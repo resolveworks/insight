@@ -263,7 +263,7 @@ pub async fn get_document_text(
         .storage_err()?
         .ok_or(CommandError::text_not_found())?;
 
-    Ok(extraction.text)
+    Ok(extraction.project_text().into_text())
 }
 
 /// Search one document's indexed content for a literal phrase

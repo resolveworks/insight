@@ -1,15 +1,14 @@
 //! Text extraction via MuPDF.
 //!
-//! Extracts per-page digital text (sorted page numbers), appends a
-//! trailing `\n` per non-empty page so per-page boundaries are obvious
-//! in the merged output, and records the text span each page produced.
+//! Extracts per-page digital text (sorted page numbers), one text item per
+//! non-empty page with a trailing `\n` so per-page boundaries are obvious.
 //! Non-paginated formats are reflowed by MuPDF onto pages.
 
 use anyhow::{Context, Result};
 use mupdf::{Document, TextExtractOptions, TextPageFlags};
 
 use super::{Format, Parser};
-use crate::text::{Extraction, ParserId, TextSpan, Unit, UnitKind};
+use crate::text::{Extraction, ExtractionContent, ExtractionItem, Page, ParserId};
 
 /// Parser name recorded on extractions produced by this module.
 const PARSER_NAME: &str = "mupdf";
@@ -80,8 +79,7 @@ impl Parser for MupdfParser {
         let page_count = usize::try_from(page_count)
             .with_context(|| format!("Source reported an invalid page count ({page_count})"))?;
 
-        let mut text = String::new();
-        let mut units = Vec::with_capacity(page_count);
+        let mut pages = Vec::with_capacity(page_count);
         for (index, page_number) in (0..page_count).enumerate() {
             let page_number = i32::try_from(page_number).context("Page index out of range")?;
             let page = doc
@@ -94,40 +92,24 @@ impl Parser for MupdfParser {
                 .with_context(|| format!("Failed to extract text from page {}", index + 1))?;
 
             // MuPDF ends a page's text with a blank line for block separation —
-            // treat whitespace-only pages as blank (no text, no boundary advance).
+            // treat whitespace-only pages as blank.
             let page_text = page_text.trim_end_matches(['\r', '\n']);
-            let span_start = text.len();
+            let mut items = Vec::new();
             if !page_text.trim().is_empty() {
-                text.push_str(page_text);
-                if !text.ends_with('\n') {
-                    text.push('\n');
+                let mut item_text = page_text.to_string();
+                if !item_text.ends_with('\n') {
+                    item_text.push('\n');
                 }
+                items.push(ExtractionItem::Text(item_text));
             }
-            let spans = if text.len() > span_start {
-                vec![TextSpan {
-                    start: span_start,
-                    end: text.len(),
-                }]
-            } else {
-                Vec::new()
-            };
-            units.push(Unit {
-                number: index + 1,
-                spans,
-            });
+            pages.push(Page { items });
         }
 
-        tracing::debug!(
-            page_count,
-            text_len = text.len(),
-            "Text extraction complete"
-        );
+        tracing::debug!(page_count, "Text extraction complete");
 
         Ok(Extraction {
             parser: self.id(),
-            text,
-            unit_kind: Some(UnitKind::Page),
-            units,
+            content: ExtractionContent::Pages(pages),
         })
     }
 }
@@ -135,6 +117,7 @@ impl Parser for MupdfParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::SourceRange;
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const BLANK_PDF: &[u8] = include_bytes!("../../tests/fixtures/blank.pdf");
@@ -160,37 +143,30 @@ mod tests {
     #[test]
     fn extract_digital_text_pdf() {
         let result = extract("application/pdf", TEXT_PDF);
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
         assert_eq!(result.page_count(), Some(1));
-        assert_eq!(result.units.len(), 1);
-        assert_eq!(result.units[0].number, 1);
-        assert!(result
-            .text
-            .contains("This is a test document with enough characters to count as digital"));
-        assert_eq!(result.units[0].spans.len(), 1);
-        assert_eq!(result.units[0].spans[0].start, 0);
-        assert_eq!(result.units[0].spans[0].end, result.text.len());
         assert_eq!(result.parser.name, "mupdf");
+
+        let projection = result.project_text();
+        assert!(projection
+            .text()
+            .contains("This is a test document with enough characters to count as digital"));
+        assert_eq!(
+            projection.source_range(0, projection.text().len()),
+            Some(SourceRange { start: 1, end: 1 })
+        );
     }
 
     #[test]
     fn extract_blank_pdf() {
         let result = extract("application/pdf", BLANK_PDF);
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
-        assert!(result.text.is_empty());
-        assert_eq!(
-            result.units,
-            vec![Unit {
-                number: 1,
-                spans: Vec::new(),
-            }]
-        );
+        assert_eq!(result.page_count(), Some(1));
+        assert!(result.project_text().text().is_empty());
     }
 
     #[test]
     fn extract_type3_custom_encoding_pdf() {
         let result = extract("application/pdf", TYPE3_PDF);
-        assert_eq!(result.text.trim(), "Search for evidence");
+        assert_eq!(result.project_text().text().trim(), "Search for evidence");
     }
 
     #[test]
@@ -202,38 +178,46 @@ mod tests {
             </body>
         </html>"#;
         let result = extract("text/html", source);
+        let projection = result.project_text();
         assert!(
-            result.text.contains("Quarterly review"),
+            projection.text().contains("Quarterly review"),
             "missing heading: {:?}",
-            result.text
+            projection.text()
         );
         assert!(
-            result.text.contains("Revenue grew across every region."),
+            projection
+                .text()
+                .contains("Revenue grew across every region."),
             "missing paragraph: {:?}",
-            result.text
+            projection.text()
         );
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
-        assert_eq!(result.page_count(), Some(result.units.len()));
         assert!(result.page_count().unwrap() >= 1);
+        assert_eq!(
+            projection.source_range(0, projection.text().len()),
+            Some(SourceRange { start: 1, end: 1 })
+        );
     }
 
     #[test]
     fn extract_plain_text_document() {
         let source = b"first line of the note\nsecond line of the note\n";
         let result = extract("text/plain", source);
+        let projection = result.project_text();
         assert!(
-            result.text.contains("first line of the note"),
+            projection.text().contains("first line of the note"),
             "missing first line: {:?}",
-            result.text
+            projection.text()
         );
         assert!(
-            result.text.contains("second line of the note"),
+            projection.text().contains("second line of the note"),
             "missing second line: {:?}",
-            result.text
+            projection.text()
         );
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
-        assert_eq!(result.page_count(), Some(result.units.len()));
         assert!(result.page_count().unwrap() >= 1);
+        assert_eq!(
+            projection.source_range(0, projection.text().len()),
+            Some(SourceRange { start: 1, end: 1 })
+        );
     }
 
     #[test]
@@ -242,19 +226,19 @@ mod tests {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             OFFICE_DOCX,
         );
+        let projection = result.project_text();
         assert!(
-            result
-                .text
+            projection
+                .text()
                 .contains("The quarterly report explains revenue growth."),
             "missing paragraph: {:?}",
-            result.text
+            projection.text()
         );
         assert!(
-            result.text.contains("Second paragraph of the memo."),
+            projection.text().contains("Second paragraph of the memo."),
             "missing second paragraph: {:?}",
-            result.text
+            projection.text()
         );
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
         assert!(result.page_count().unwrap() >= 1);
     }
 
@@ -264,14 +248,14 @@ mod tests {
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             OFFICE_XLSX,
         );
+        let projection = result.project_text();
         for expected in ["Region", "Revenue", "North", "1250"] {
             assert!(
-                result.text.contains(expected),
+                projection.text().contains(expected),
                 "missing {expected:?}: {:?}",
-                result.text
+                projection.text()
             );
         }
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
         assert!(result.page_count().unwrap() >= 1);
     }
 
@@ -281,17 +265,19 @@ mod tests {
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             OFFICE_PPTX,
         );
+        let projection = result.project_text();
         assert!(
-            result.text.contains("Findings from the field"),
+            projection.text().contains("Findings from the field"),
             "missing title: {:?}",
-            result.text
+            projection.text()
         );
         assert!(
-            result.text.contains("Revenue grew across every region."),
+            projection
+                .text()
+                .contains("Revenue grew across every region."),
             "missing body: {:?}",
-            result.text
+            projection.text()
         );
-        assert_eq!(result.unit_kind, Some(UnitKind::Page));
         assert!(result.page_count().unwrap() >= 1);
     }
 }

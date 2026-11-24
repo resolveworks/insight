@@ -227,7 +227,8 @@ async fn reconcile_document(
         return Ok(());
     };
 
-    if extraction.text.trim().is_empty() {
+    let projection = extraction.project_text();
+    if projection.text().trim().is_empty() {
         tracing::debug!(doc_id = %doc_id, "Document has no text to index");
         return Ok(());
     }
@@ -236,7 +237,7 @@ async fn reconcile_document(
         id: document_external_id(collection_id, &metadata.id),
         document_id: metadata.id.clone(),
         document_name: metadata.name.clone(),
-        content: extraction.text,
+        content: projection.into_text(),
         collection_id: collection_id.to_string(),
     };
 

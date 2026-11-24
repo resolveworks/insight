@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 
 use crate::search;
 use crate::storage::Storage;
-use crate::text::{char_to_byte, source_range, SourceRange};
+use crate::text::{char_to_byte, SourceRange};
 
 /// Per-run state shared by the document tools.
 #[derive(Clone)]
@@ -207,24 +207,20 @@ impl Tool for Search {
                 continue;
             };
 
+            let projection = extraction.project_text();
+            let source_range = |start_char: usize, end_char: usize| {
+                let start = char_to_byte(projection.text(), start_char)?;
+                let end = char_to_byte(projection.text(), end_char)?;
+                projection.source_range(start, end)
+            };
             let quote = hit.excerpt.as_ref().map(|excerpt| SearchQuoteResult {
                 content: excerpt.matched.content.clone(),
                 offset: excerpt.matched.offset,
                 next_offset: excerpt.matched.next_offset,
-                source_range: source_range(
-                    &extraction,
-                    &extraction.text,
-                    excerpt.matched.offset,
-                    excerpt.matched.next_offset,
-                ),
+                source_range: source_range(excerpt.matched.offset, excerpt.matched.next_offset),
             });
             let excerpt = hit.excerpt.map(|excerpt| SearchExcerptResult {
-                source_range: source_range(
-                    &extraction,
-                    &extraction.text,
-                    excerpt.offset,
-                    excerpt.next_offset,
-                ),
+                source_range: source_range(excerpt.offset, excerpt.next_offset),
                 content: excerpt.content,
                 offset: excerpt.offset,
                 next_offset: excerpt.next_offset,
@@ -343,17 +339,19 @@ impl Tool for ReadDocument {
                 ))
             })?;
 
-        let total_length = extraction.text.chars().count();
+        let projection = extraction.project_text();
+        let text = projection.text();
+        let total_length = text.chars().count();
         if offset > total_length {
             return Err(ToolExecutionError::invalid_args(format!(
                 "offset {offset} is beyond the extraction's {total_length} characters"
             )));
         }
         let next_offset = offset.saturating_add(max_chars).min(total_length);
-        let start_byte = char_to_byte(&extraction.text, offset).ok_or_else(|| {
+        let start_byte = char_to_byte(text, offset).ok_or_else(|| {
             ToolExecutionError::invalid_args(format!("offset {offset} is not a character boundary"))
         })?;
-        let end_byte = char_to_byte(&extraction.text, next_offset).ok_or_else(|| {
+        let end_byte = char_to_byte(text, next_offset).ok_or_else(|| {
             ToolExecutionError::invalid_args(format!(
                 "offset {next_offset} is not a character boundary"
             ))
@@ -361,13 +359,13 @@ impl Tool for ReadDocument {
 
         Ok(ReadDocumentOutput {
             document_id,
-            content: extraction.text[start_byte..end_byte].to_string(),
+            content: text[start_byte..end_byte].to_string(),
             offset,
             next_offset,
             total_length,
             has_more_before: offset > 0,
             has_more_after: next_offset < total_length,
-            source_range: source_range(&extraction, &extraction.text, offset, next_offset),
+            source_range: projection.source_range(start_byte, end_byte),
         })
     }
 }
@@ -484,7 +482,7 @@ impl Tool for ListDocuments {
 mod tests {
     use super::*;
     use crate::search::DocumentToIndex;
-    use crate::text::{Extraction, ParserId, TextSpan, Unit, UnitKind};
+    use crate::text::{Extraction, ExtractionContent, ExtractionItem, Page, ParserId};
     use milli::update::IndexerConfig;
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
@@ -518,16 +516,16 @@ mod tests {
         namespace_id.to_string()
     }
 
-    /// Store a document and, when a unit kind is given, an extraction whose
-    /// pages cover `text` up to the given end offsets. Returns the stored
-    /// document id.
+    /// Store a document and, when `paginated`, an extraction whose pages
+    /// cover `text` up to the given end offsets. Returns the stored document
+    /// id.
     async fn add_document(
         state: &ToolState,
         collection_id: &str,
         name: &str,
         text: &str,
         page_ends: Vec<usize>,
-        unit_kind: Option<UnitKind>,
+        paginated: bool,
     ) -> String {
         let namespace_id = collection_id.parse::<iroh_docs::NamespaceId>().unwrap();
         let source = format!("source-{name}");
@@ -538,27 +536,25 @@ mod tests {
             .unwrap()
             .id;
 
-        if let Some(unit_kind) = unit_kind {
+        if paginated {
             let mut start = 0;
-            let units = page_ends
+            let pages = page_ends
                 .into_iter()
-                .enumerate()
-                .map(|(index, end)| {
-                    let unit = Unit {
-                        number: index + 1,
-                        spans: vec![TextSpan { start, end }],
+                .map(|end| {
+                    let items = if start == end {
+                        Vec::new()
+                    } else {
+                        vec![ExtractionItem::Text(text[start..end].to_string())]
                     };
                     start = end;
-                    unit
+                    Page { items }
                 })
                 .collect();
             let extraction = Extraction {
                 parser: ParserId {
                     name: "test-parser".to_string(),
                 },
-                text: text.to_string(),
-                unit_kind: Some(unit_kind),
-                units,
+                content: ExtractionContent::Pages(pages),
             };
             storage
                 .write_extraction(namespace_id, &doc_id, &extraction)
@@ -648,7 +644,7 @@ mod tests {
             "Climate_Report.pdf",
             content,
             vec![content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         index_document(
@@ -699,15 +695,8 @@ mod tests {
             content.len(),
         ];
         let collection = create_collection(&state, "Paged").await;
-        let document_id = add_document(
-            &state,
-            &collection,
-            "Paged.pdf",
-            &content,
-            page_ends,
-            Some(UnitKind::Page),
-        )
-        .await;
+        let document_id =
+            add_document(&state, &collection, "Paged.pdf", &content, page_ends, true).await;
         index_document(&state, &collection, &document_id, "Paged.pdf", &content);
         state.collection_id = scope(&collection);
 
@@ -742,7 +731,7 @@ mod tests {
             "Budget_Report.pdf",
             "Annual figures.",
             vec![14],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         index_document(
@@ -773,7 +762,7 @@ mod tests {
             "Research_Paper.pdf",
             research_content,
             vec![research_content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         let finance_id = add_document(
@@ -782,7 +771,7 @@ mod tests {
             "Finance_Report.pdf",
             finance_content,
             vec![finance_content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         index_document(
@@ -819,7 +808,7 @@ mod tests {
             "Long.pdf",
             &long_content,
             vec![long_content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         index_document(&state, &collection, &document_id, "Long.pdf", &long_content);
@@ -847,7 +836,7 @@ mod tests {
             "Test_Document.pdf",
             content,
             vec![content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         state.collection_id = scope(&collection);
@@ -874,7 +863,7 @@ mod tests {
             "Latest.pdf",
             "older extraction",
             vec![16],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
@@ -882,12 +871,9 @@ mod tests {
             parser: ParserId {
                 name: "latest-parser".to_string(),
             },
-            text: "latest extraction".to_string(),
-            unit_kind: Some(UnitKind::Page),
-            units: vec![Unit {
-                number: 1,
-                spans: vec![TextSpan { start: 0, end: 17 }],
-            }],
+            content: ExtractionContent::Pages(vec![Page {
+                items: vec![ExtractionItem::Text("latest extraction".to_string())],
+            }]),
         };
         {
             let storage = state.storage.read().await;
@@ -918,7 +904,7 @@ mod tests {
             "Unicode.pdf",
             content,
             vec![content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         state.collection_id = scope(&collection);
@@ -943,7 +929,7 @@ mod tests {
             "Paged.pdf",
             "0123456789",
             vec![4, 8, 10],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         state.collection_id = scope(&collection);
@@ -959,15 +945,8 @@ mod tests {
     async fn test_read_document_rejects_invalid_arguments() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Invalid").await;
-        let document_id = add_document(
-            &state,
-            &collection,
-            "Short.pdf",
-            "short",
-            vec![5],
-            Some(UnitKind::Page),
-        )
-        .await;
+        let document_id =
+            add_document(&state, &collection, "Short.pdf", "short", vec![5], true).await;
         state.collection_id = scope(&collection);
 
         let err = read(&state, &document_id, 99, None).await.unwrap_err();
@@ -985,15 +964,7 @@ mod tests {
     async fn test_read_document_empty_extraction() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Empty Extraction").await;
-        let document_id = add_document(
-            &state,
-            &collection,
-            "Empty.pdf",
-            "",
-            vec![0],
-            Some(UnitKind::Page),
-        )
-        .await;
+        let document_id = add_document(&state, &collection, "Empty.pdf", "", vec![0], true).await;
         state.collection_id = scope(&collection);
 
         let out = read(&state, &document_id, 0, None).await.unwrap();
@@ -1016,7 +987,7 @@ mod tests {
             "Owned.pdf",
             "owned content",
             Vec::new(),
-            None,
+            false,
         )
         .await;
         let other = create_collection(&state, "Other").await;
@@ -1040,7 +1011,7 @@ mod tests {
             "Active.pdf",
             active_content,
             vec![active_content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         let deleted_id = add_document(
@@ -1049,7 +1020,7 @@ mod tests {
             "Deleted.pdf",
             deleted_content,
             vec![deleted_content.len()],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         index_document(
@@ -1160,7 +1131,7 @@ mod tests {
             "Paged.pdf",
             "0123456789",
             vec![4, 8, 10],
-            Some(UnitKind::Page),
+            true,
         )
         .await;
         add_document(
@@ -1169,7 +1140,7 @@ mod tests {
             "Unknown.pdf",
             "no extraction",
             Vec::new(),
-            None,
+            false,
         )
         .await;
         state.collection_id = scope(&collection);

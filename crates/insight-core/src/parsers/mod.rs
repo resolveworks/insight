@@ -117,7 +117,7 @@ pub fn default_registry() -> Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::UnitKind;
+    use crate::text::ExtractionContent;
 
     struct StubParser;
 
@@ -138,9 +138,7 @@ mod tests {
         fn extract(&self, _format: &Format, _source: &[u8]) -> Result<Extraction> {
             Ok(Extraction {
                 parser: self.id(),
-                text: String::new(),
-                unit_kind: Some(UnitKind::Page),
-                units: Vec::new(),
+                content: ExtractionContent::Pages(Vec::new()),
             })
         }
     }

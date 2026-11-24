@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use crate::text::Extraction;
 pub use crate::text::SourceRange;
-use crate::text::{source_range, Extraction};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -610,6 +610,7 @@ pub fn search_document(
     let tokenizer = tokenizer_builder.build();
     let matcher_builder = MatcherBuilder::new(result.matching_words, tokenizer);
 
+    let projection = extraction.project_text();
     let mut matcher = matcher_builder.build(&document.content, None);
     let matches = matcher
         .matches(&[])
@@ -623,7 +624,7 @@ pub fn search_document(
                 content: document.content[start..end].to_string(),
                 offset,
                 next_offset,
-                source_range: source_range(extraction, &document.content, offset, next_offset),
+                source_range: projection.source_range(start, end),
             }
         })
         .collect();
@@ -1004,7 +1005,7 @@ fn delete_documents_by_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{ParserId, TextSpan, Unit, UnitKind};
+    use crate::text::{ExtractionContent, ExtractionItem, Page, ParserId};
 
     fn test_indexer_config() -> IndexerConfig {
         IndexerConfig::default()
@@ -1026,28 +1027,32 @@ mod tests {
         }
     }
 
-    /// Build an extraction whose pages cover `text` up to the byte ends.
+    /// Build an extraction whose pages cover `text` up to the byte ends, or
+    /// one unpaginated item when there are no page ends.
     fn make_extraction(text: &str, page_ends: &[usize]) -> Extraction {
-        let mut start = 0;
-        let units = page_ends
-            .iter()
-            .enumerate()
-            .map(|(index, end)| {
-                let unit = Unit {
-                    number: index + 1,
-                    spans: vec![TextSpan { start, end: *end }],
-                };
-                start = *end;
-                unit
-            })
-            .collect();
+        let content = if page_ends.is_empty() {
+            ExtractionContent::Unpaginated(vec![ExtractionItem::Text(text.to_string())])
+        } else {
+            let mut start = 0;
+            let pages = page_ends
+                .iter()
+                .map(|end| {
+                    let items = if start == *end {
+                        Vec::new()
+                    } else {
+                        vec![ExtractionItem::Text(text[start..*end].to_string())]
+                    };
+                    start = *end;
+                    Page { items }
+                })
+                .collect();
+            ExtractionContent::Pages(pages)
+        };
         Extraction {
             parser: ParserId {
                 name: "test-parser".to_string(),
             },
-            text: text.to_string(),
-            unit_kind: (!page_ends.is_empty()).then_some(UnitKind::Page),
-            units,
+            content,
         }
     }
 

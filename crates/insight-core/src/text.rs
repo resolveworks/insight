@@ -1,5 +1,7 @@
-//! Extractions of a document's immutable source and the addressable units of
-//! that source.
+//! Extractions of a document's immutable source and their plain text
+//! projection.
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,49 +13,134 @@ pub struct ParserId {
     pub name: String,
 }
 
-/// A byte range in an extraction's text.
+/// One piece of content extracted from a document's source.
+///
+/// The variants grow as parsers learn to extract more than text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextSpan {
-    pub start: usize,
-    pub end: usize,
+pub enum ExtractionItem {
+    /// Extracted text.
+    Text(String),
 }
 
-/// One addressable unit of a document's source, with the text spans
-/// attributed to it.
+/// One page of a paginated source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Unit {
-    /// The 1-indexed source unit (page).
-    pub number: usize,
-    /// Byte ranges in the extraction text attributed to this unit, ascending
-    /// and non-overlapping. Empty when the unit produced no text.
-    pub spans: Vec<TextSpan>,
+pub struct Page {
+    /// Content in source order. Empty when the page is blank.
+    pub items: Vec<ExtractionItem>,
 }
 
-/// What one addressable unit of a document's source is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnitKind {
-    Page,
+/// The content one parser extracted from a document's source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtractionContent {
+    /// Ordered pages; an item's page position implies its 1-based source page.
+    /// An empty page keeps its place.
+    Pages(Vec<Page>),
+    /// Content without page structure.
+    Unpaginated(Vec<ExtractionItem>),
 }
 
-/// Text produced from a document's source by one parser, with the source's
-/// addressable units mapped onto it.
+/// What one parser extracted from a document's source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extraction {
     /// The parser that produced this extraction.
     pub parser: ParserId,
-    /// Full extracted text.
-    pub text: String,
-    /// What one unit is. `None` when the parser records no unit structure.
-    pub unit_kind: Option<UnitKind>,
-    /// Units ordered by number.
-    pub units: Vec<Unit>,
+    /// The extracted content.
+    pub content: ExtractionContent,
 }
 
 impl Extraction {
-    /// Number of pages in the source, when its units are pages.
+    /// Number of pages in the source, when the content is paginated.
     pub fn page_count(&self) -> Option<usize> {
-        (self.unit_kind == Some(UnitKind::Page)).then_some(self.units.len())
+        match &self.content {
+            ExtractionContent::Pages(pages) => Some(pages.len()),
+            ExtractionContent::Unpaginated(_) => None,
+        }
+    }
+
+    /// Project the extraction to plain text.
+    pub fn project_text(&self) -> TextProjection {
+        let mut text = String::new();
+        let mut pages = Vec::new();
+        match &self.content {
+            ExtractionContent::Pages(content) => {
+                for (index, page) in content.iter().enumerate() {
+                    let start = text.len();
+                    append_items(&mut text, &page.items);
+                    if text.len() > start {
+                        pages.push(ProjectedPage {
+                            span: start..text.len(),
+                            page: index + 1,
+                        });
+                    }
+                }
+            }
+            ExtractionContent::Unpaginated(items) => append_items(&mut text, items),
+        }
+        TextProjection { text, pages }
+    }
+}
+
+fn append_items(text: &mut String, items: &[ExtractionItem]) {
+    for item in items {
+        match item {
+            ExtractionItem::Text(value) => text.push_str(value),
+        }
+    }
+}
+
+/// A byte range in an extraction's projected text and the page it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectedPage {
+    span: Range<usize>,
+    page: usize,
+}
+
+/// Plain text projected from an extraction, with its page attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextProjection {
+    text: String,
+    /// Non-empty page spans in ascending byte order.
+    pages: Vec<ProjectedPage>,
+}
+
+impl TextProjection {
+    /// The projected text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Consume the projection and return its text.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// Inclusive source page numbers covering the byte range `[start, end)`.
+    ///
+    /// Returns `None` when the range is empty or no page span overlaps it.
+    pub fn source_range(&self, start_byte: usize, end_byte: usize) -> Option<SourceRange> {
+        if end_byte <= start_byte {
+            return None;
+        }
+
+        let first = self
+            .pages
+            .partition_point(|page| page.span.end <= start_byte);
+        let mut range: Option<SourceRange> = None;
+        for page in &self.pages[first..] {
+            if page.span.start >= end_byte {
+                break;
+            }
+            match &mut range {
+                Some(range) => range.end = page.page,
+                None => {
+                    range = Some(SourceRange {
+                        start: page.page,
+                        end: page.page,
+                    })
+                }
+            }
+        }
+        range
     }
 }
 
@@ -79,40 +166,82 @@ pub struct SourceRange {
     pub end: usize,
 }
 
-/// Inclusive source unit numbers (pages) covering a character range.
-///
-/// `text` is the text the character offsets index into; it is normally the
-/// extraction's own text. Returns `None` when the range is empty or no unit
-/// span overlaps it.
-pub fn source_range(
-    extraction: &Extraction,
-    text: &str,
-    start_char: usize,
-    end_char: usize,
-) -> Option<SourceRange> {
-    let start_byte = char_to_byte(text, start_char)?;
-    let end_byte = char_to_byte(text, end_char)?;
-    if end_byte <= start_byte {
-        return None;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut range: Option<SourceRange> = None;
-    for unit in &extraction.units {
-        let overlaps = unit
-            .spans
-            .iter()
-            .any(|span| span.start < end_byte && span.end > start_byte);
-        if overlaps {
-            match &mut range {
-                Some(range) => range.end = unit.number,
-                None => {
-                    range = Some(SourceRange {
-                        start: unit.number,
-                        end: unit.number,
-                    })
-                }
-            }
+    fn parser() -> ParserId {
+        ParserId {
+            name: "test".to_string(),
         }
     }
-    range
+
+    #[test]
+    fn projects_page_text_and_locates_bytes_by_page() {
+        let extraction = Extraction {
+            parser: parser(),
+            content: ExtractionContent::Pages(vec![
+                Page {
+                    items: vec![ExtractionItem::Text("one\n".to_string())],
+                },
+                Page { items: Vec::new() },
+                Page {
+                    items: vec![
+                        ExtractionItem::Text("three".to_string()),
+                        ExtractionItem::Text("\n".to_string()),
+                    ],
+                },
+            ]),
+        };
+
+        assert_eq!(extraction.page_count(), Some(3));
+        let projection = extraction.project_text();
+        assert_eq!(projection.text(), "one\nthree\n");
+        assert_eq!(
+            projection.source_range(0, 4),
+            Some(SourceRange { start: 1, end: 1 })
+        );
+        assert_eq!(
+            projection.source_range(3, 5),
+            Some(SourceRange { start: 1, end: 3 })
+        );
+        assert_eq!(
+            projection.source_range(4, 10),
+            Some(SourceRange { start: 3, end: 3 })
+        );
+        assert_eq!(projection.source_range(4, 4), None);
+        assert_eq!(projection.source_range(10, 11), None);
+        assert_eq!(projection.into_text(), "one\nthree\n");
+    }
+
+    #[test]
+    fn keeps_blank_pages_in_the_page_count() {
+        let extraction = Extraction {
+            parser: parser(),
+            content: ExtractionContent::Pages(vec![
+                Page { items: Vec::new() },
+                Page { items: Vec::new() },
+            ]),
+        };
+
+        assert_eq!(extraction.page_count(), Some(2));
+        assert_eq!(extraction.project_text().text(), "");
+    }
+
+    #[test]
+    fn projects_unpaginated_content_without_page_attribution() {
+        let extraction = Extraction {
+            parser: parser(),
+            content: ExtractionContent::Unpaginated(vec![
+                ExtractionItem::Text("alpha".to_string()),
+                ExtractionItem::Text("beta".to_string()),
+            ]),
+        };
+
+        assert_eq!(extraction.page_count(), None);
+        let projection = extraction.project_text();
+        assert_eq!(projection.text(), "alphabeta");
+        assert_eq!(projection.source_range(0, 10), None);
+        assert_eq!(projection.into_text(), "alphabeta");
+    }
 }

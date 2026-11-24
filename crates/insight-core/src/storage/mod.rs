@@ -1366,7 +1366,6 @@ impl Storage {
         tracing::info!(
             doc_id = %doc_id,
             page_count = extraction.page_count(),
-            text_len = extraction.text.len(),
             "Extracted text for {}",
             metadata.name
         );
@@ -1419,7 +1418,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{Unit, UnitKind};
+    use crate::text::{ExtractionContent, ExtractionItem, Page};
 
     #[tokio::test]
     async fn test_blob_roundtrip() {
@@ -1527,23 +1526,26 @@ mod tests {
 
     fn extraction(parser: ParserId, text: &str, page_ends: Vec<usize>) -> Extraction {
         let mut start = 0;
-        let units = page_ends
+        let pages = page_ends
             .into_iter()
-            .enumerate()
-            .map(|(index, end)| {
-                let unit = Unit {
-                    number: index + 1,
-                    spans: vec![crate::text::TextSpan { start, end }],
+            .map(|end| {
+                let page = Page {
+                    items: vec![ExtractionItem::Text(text[start..end].to_string())],
                 };
                 start = end;
-                unit
+                page
             })
             .collect();
         Extraction {
             parser,
-            text: text.to_string(),
-            unit_kind: Some(UnitKind::Page),
-            units,
+            content: ExtractionContent::Pages(pages),
+        }
+    }
+
+    fn unpaginated_extraction(parser: ParserId, text: &str) -> Extraction {
+        Extraction {
+            parser,
+            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(text.to_string())]),
         }
     }
 
@@ -1832,8 +1834,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut untyped_extraction = extraction(parser("untyped"), "012345678", vec![9]);
-        untyped_extraction.unit_kind = None;
+        let untyped_extraction = unpaginated_extraction(parser("untyped"), "012345678");
         storage
             .write_extraction(collection_id, &untyped, &untyped_extraction)
             .await
@@ -2653,9 +2654,8 @@ mod tests {
             .await
             .unwrap()
             .expect("canonical extraction should exist");
-        assert_eq!(canonical.unit_kind, Some(UnitKind::Page));
-        assert_eq!(canonical.units.len(), 1);
-        assert!(!canonical.text.is_empty());
+        assert_eq!(canonical.page_count(), Some(1));
+        assert!(!canonical.project_text().text().is_empty());
 
         // The same PDF is the same document, so it cannot be imported twice.
         assert!(storage

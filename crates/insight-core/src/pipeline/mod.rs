@@ -404,7 +404,7 @@ mod tests {
         indexed_document_ids, search_index, DocumentToIndex, SearchParams,
     };
     use crate::storage::{doc_meta_key, doc_source_key, doc_state_key, DocumentState};
-    use crate::text::{Extraction, ParserId};
+    use crate::text::{Extraction, ExtractionContent, ExtractionItem, ParserId};
 
     /// One-page PDF with a standard Helvetica text run.
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -709,9 +709,9 @@ mod tests {
         };
         let extraction = Extraction {
             parser: parser.clone(),
-            text: "resume marker text".to_string(),
-            unit_kind: None,
-            units: Vec::new(),
+            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(
+                "resume marker text".to_string(),
+            )]),
         };
         {
             let storage = test.storage.read().await;
@@ -912,9 +912,9 @@ mod tests {
         };
         let extraction = Extraction {
             parser: parser.clone(),
-            text: "reconcile marker text".to_string(),
-            unit_kind: None,
-            units: Vec::new(),
+            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(
+                "reconcile marker text".to_string(),
+            )]),
         };
         {
             let storage = test.storage.read().await;
