@@ -10,10 +10,16 @@
 //!   (`"openai/openai"`, `"gcp.gemini/gemini"`, `"ollama/openai"`).
 //! - [`models`] lists the chat models rig's catalog files under a provider's
 //!   vendor, with rig's display names.
-//! - [`build_model`] builds the [`DynModel<Completion>`] for persisted
-//!   settings, with the catalog facts rig's wires encode and price with.
+//! - [`build_model_with_capabilities`] builds the [`DynModel<Completion>`]
+//!   for persisted settings and reports whether it can receive tool-result
+//!   images natively.
+//! - [`build_model`] builds just the model for callers that do not need the
+//!   capability.
 
 use rig_core::catalog::Catalog;
+use rig_core::completion::ReplayTarget;
+use rig_core::providers::gemini;
+use rig_core::providers::openai::wire::OpenAiWire;
 use rig_core::providers::registry::{ProviderConfig, ProviderId, SelectionError};
 use rig_core::{operation::Completion, DynModel};
 use serde::{Deserialize, Serialize};
@@ -118,6 +124,45 @@ fn configure(
     Ok(config)
 }
 
+/// A configured model and its tool-result image capability.
+pub struct BuiltModel {
+    /// The configured completion model.
+    pub model: DynModel<Completion>,
+    /// Whether the model's completion wire accepts images in tool results.
+    pub tool_result_images: bool,
+}
+
+/// Build a rig [`DynModel<Completion>`] and report its tool-result image support.
+pub fn build_model_with_capabilities(
+    settings: &ProviderSettings,
+) -> Result<BuiltModel, ProviderRegistryError> {
+    let id = ProviderId::resolve(&settings.family)?;
+    let config = configure(
+        &id,
+        settings.api_key.as_deref(),
+        settings.base_url.as_deref(),
+    )?;
+    let model = &settings.model;
+    let facts = Catalog::builtin().facts(id, model);
+    let accepts = match &config {
+        ProviderConfig::OpenAi(provider) => {
+            match OpenAiWire::new(provider.clone(), model).with_facts(facts.clone()) {
+                OpenAiWire::Chat(wire) => wire.accepts(model),
+                OpenAiWire::Responses(wire) => wire.accepts(model),
+            }
+        }
+        ProviderConfig::Anthropic(provider) => provider
+            .completion(model)
+            .with_facts(facts.clone())
+            .accepts(model),
+        ProviderConfig::Gemini(_) => gemini::completion::accepts(model),
+    };
+    Ok(BuiltModel {
+        model: config.completion_model(model, rig::rig_reqwest::shared(), facts),
+        tool_result_images: accepts.tool_result_images,
+    })
+}
+
 /// Build a rig [`DynModel<Completion>`] for the given settings.
 ///
 /// Validates the selection's key/base URL requirements, then constructs the
@@ -128,14 +173,7 @@ fn configure(
 pub fn build_model(
     settings: &ProviderSettings,
 ) -> Result<DynModel<Completion>, ProviderRegistryError> {
-    let id = ProviderId::resolve(&settings.family)?;
-    let config = configure(
-        &id,
-        settings.api_key.as_deref(),
-        settings.base_url.as_deref(),
-    )?;
-    let facts = Catalog::builtin().facts(id, &settings.model);
-    Ok(config.completion_model(&settings.model, rig::rig_reqwest::shared(), facts))
+    Ok(build_model_with_capabilities(settings)?.model)
 }
 
 #[cfg(test)]
@@ -236,6 +274,39 @@ mod tests {
             Some("http://127.0.0.1:8080")
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn tool_result_images_follow_the_configured_model() {
+        for (family, model, accepts_images) in [
+            ("openai/openai", "gpt-4o", true),
+            ("anthropic/anthropic", "claude-sonnet-4-6", true),
+            ("gcp.gemini/gemini", "gemini-3-flash-preview", true),
+            ("gcp.gemini/gemini", "gemini-2.5-flash", false),
+            ("ollama/openai", "gemma3", false),
+        ] {
+            let mut provider = settings(family, Some("test-key"), None);
+            provider.model = model.into();
+            assert_eq!(
+                build_model_with_capabilities(&provider)
+                    .unwrap()
+                    .tool_result_images,
+                accepts_images,
+                "{family}: {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_images_do_not_depend_on_the_endpoint_address() {
+        for url in ["http://localhost:8080/v1", "https://example.com/v1"] {
+            let provider = settings("llamacpp/openai", None, Some(url));
+            assert!(
+                build_model_with_capabilities(&provider)
+                    .unwrap()
+                    .tool_result_images
+            );
+        }
     }
 
     #[test]

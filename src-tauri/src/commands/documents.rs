@@ -58,6 +58,8 @@ pub struct ImportOutcome {
 /// Every literal phrase match within one document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentSearchResultsInfo {
+    /// Extraction from which these offsets were derived.
+    pub extraction_hash: String,
     /// Whether part of the document is outside the search index's coverage.
     pub partially_indexed: bool,
     /// Matches in content order.
@@ -83,19 +85,6 @@ pub struct DocumentSearchMatchInfo {
 pub struct SourceRangeInfo {
     pub start: usize,
     pub end: usize,
-}
-
-impl From<insight_core::search::DocumentSearchResults> for DocumentSearchResultsInfo {
-    fn from(results: insight_core::search::DocumentSearchResults) -> Self {
-        Self {
-            partially_indexed: results.partially_indexed,
-            matches: results
-                .matches
-                .into_iter()
-                .map(DocumentSearchMatchInfo::from)
-                .collect(),
-        }
-    }
 }
 
 impl From<insight_core::search::DocumentSearchMatch> for DocumentSearchMatchInfo {
@@ -248,22 +237,32 @@ pub async fn get_document(
     })
 }
 
-/// Get the canonical extraction text of a document
+/// The visible text of an extraction and its identity for matching offsets.
+#[derive(Serialize)]
+pub struct DocumentTextInfo {
+    pub content: String,
+    pub extraction_hash: String,
+}
+
+/// Get the visible text of the current extraction.
 #[tauri::command]
 pub async fn get_document_text(
     collection_id: CollectionId,
     document_id: String,
     state: State<'_, AppState>,
-) -> CommandResult<String> {
+) -> CommandResult<DocumentTextInfo> {
     let storage = state.storage.read().await;
 
     let extraction = storage
-        .get_canonical_extraction(collection_id.namespace(), &document_id)
+        .document_extraction(collection_id.namespace(), &document_id)
         .await
         .storage_err()?
         .ok_or(CommandError::text_not_found())?;
 
-    Ok(extraction.project_text().into_text())
+    Ok(DocumentTextInfo {
+        content: extraction.extraction.project_text().into_text(),
+        extraction_hash: extraction.hash.to_hex(),
+    })
 }
 
 /// Search one document's indexed content for a literal phrase
@@ -282,23 +281,33 @@ pub async fn search_document(
     let namespace_id = collection_id.namespace();
     let collection_id = namespace_id.to_string();
     let extraction = storage
-        .get_canonical_extraction(namespace_id, &document_id)
+        .document_extraction(namespace_id, &document_id)
         .await
         .storage_err()?
         .ok_or(CommandError::text_not_found())?;
 
+    let extraction_hash = extraction.hash.to_hex();
     let results = insight_core::search::search_document(
         &state.search,
         insight_core::search::DocumentSearchParams {
             query: &query,
             collection_id: &collection_id,
             document_id: &document_id,
-            extraction: &extraction,
+            extraction: &extraction.extraction,
+            extraction_hash: &extraction_hash,
         },
     )
     .storage_err()?;
 
-    Ok(results.into())
+    Ok(DocumentSearchResultsInfo {
+        extraction_hash,
+        partially_indexed: results.partially_indexed,
+        matches: results
+            .matches
+            .into_iter()
+            .map(DocumentSearchMatchInfo::from)
+            .collect(),
+    })
 }
 
 /// Open a document's stored original in the OS default handler.

@@ -13,13 +13,16 @@
 
 use std::sync::Arc;
 
-use rig::tool::{Tool, ToolContext, ToolExecutionError};
+use base64::Engine as _;
+use iroh_blobs::Hash;
+use rig::message::{ImageMediaType, ToolResultContent};
+use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::search;
-use crate::storage::Storage;
+use crate::storage::{LatestExtraction, Storage};
 use crate::text::{char_to_byte, SourceRange};
 
 /// Per-run state shared by the document tools.
@@ -31,15 +34,17 @@ pub struct ToolState {
     pub storage: Arc<RwLock<Storage>>,
     /// The conversation's collection: the only collection the tools cover.
     pub collection_id: String,
+    tool_result_images: bool,
 }
 
 impl ToolState {
-    /// Build tool state from an [`crate::AppState`] and a collection id.
-    pub fn new(state: &crate::AppState, collection_id: String) -> Self {
+    /// Build collection-scoped tool state for one model run.
+    pub fn new(state: &crate::AppState, collection_id: String, tool_result_images: bool) -> Self {
         Self {
             search: state.search.clone(),
             storage: state.storage.clone(),
             collection_id,
+            tool_result_images,
         }
     }
 }
@@ -108,6 +113,8 @@ pub struct SearchHitResult {
     pub document_name: String,
     /// Document ID (use with `read_document`).
     pub document_id: String,
+    /// Extraction hash to pass to `read_document` when using a hit's offset.
+    pub extraction_hash: String,
     /// Whether part of the document is outside the search index's coverage.
     pub partially_indexed: bool,
     /// Excerpt around the content match; `None` for a filename-only match.
@@ -152,7 +159,7 @@ impl Tool for Search {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Keyword full-text search over whole documents in the collection. Returns up to 15 ranked documents with document IDs and an optional excerpt around the matching text. Use read_document with the document_id and excerpt offset to read further.".to_string()
+        "Keyword full-text search over whole documents in the collection. Returns up to 15 ranked documents with document IDs and an optional excerpt around the matching text. Use read_document with the document_id, extraction_hash, and excerpt offset to read further.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -182,54 +189,58 @@ impl Tool for Search {
         let mut hits = Vec::with_capacity(results.hits.len());
 
         for hit in results.hits {
-            // Index records outlive a reversible delete until reconciliation
-            // evicts them; the document's active state decides whether they
-            // are searchable now.
-            let active = storage
-                .get_document(namespace_id, &hit.document_id)
+            let Some(latest) = storage
+                .document_extraction(namespace_id, &hit.document_id)
                 .await
-                .map_err(infrastructure_error)?;
-            if active.is_none() {
+                .map_err(infrastructure_error)?
+            else {
+                continue;
+            };
+            if latest.hash.to_hex() != hit.extraction_hash {
                 continue;
             }
 
-            let extraction = storage
-                .get_canonical_extraction(namespace_id, &hit.document_id)
-                .await
-                .map_err(infrastructure_error)?;
-            let Some(extraction) = extraction else {
-                // The index record points at a document with no canonical
-                // extraction; reconciliation removes it.
-                tracing::debug!(
-                    document_id = %hit.document_id,
-                    "Skipping search hit with no canonical extraction"
-                );
-                continue;
-            };
-
+            let extraction = latest.extraction;
             let projection = extraction.project_text();
-            let source_range = |start_char: usize, end_char: usize| {
-                let start = char_to_byte(projection.text(), start_char)?;
-                let end = char_to_byte(projection.text(), end_char)?;
-                projection.source_range(start, end)
+            let locate = |start_char, end_char| {
+                let range = char_to_byte(projection.text(), start_char)
+                    .zip(char_to_byte(projection.text(), end_char))
+                    .and_then(|(start, end)| projection.markdown_range(start, end))
+                    .ok_or_else(|| infrastructure_error("search match has no Markdown range"))?;
+                Ok::<_, ToolExecutionError>((
+                    extraction.markdown[..range.start].chars().count(),
+                    extraction.markdown[..range.end].chars().count(),
+                    extraction.source_range(range.start, range.end),
+                ))
             };
-            let quote = hit.excerpt.as_ref().map(|excerpt| SearchQuoteResult {
-                content: excerpt.matched.content.clone(),
-                offset: excerpt.matched.offset,
-                next_offset: excerpt.matched.next_offset,
-                source_range: source_range(excerpt.matched.offset, excerpt.matched.next_offset),
-            });
-            let excerpt = hit.excerpt.map(|excerpt| SearchExcerptResult {
-                source_range: source_range(excerpt.offset, excerpt.next_offset),
-                content: excerpt.content,
-                offset: excerpt.offset,
-                next_offset: excerpt.next_offset,
-                total_length: excerpt.total_length,
-            });
+            let (quote, excerpt) = match hit.excerpt {
+                Some(excerpt) => {
+                    let (offset, next_offset, source_range) =
+                        locate(excerpt.matched.offset, excerpt.matched.next_offset)?;
+                    let quote = SearchQuoteResult {
+                        content: excerpt.matched.content,
+                        offset,
+                        next_offset,
+                        source_range,
+                    };
+                    let (offset, next_offset, source_range) =
+                        locate(excerpt.offset, excerpt.next_offset)?;
+                    let excerpt = SearchExcerptResult {
+                        content: excerpt.content,
+                        offset,
+                        next_offset,
+                        total_length: extraction.markdown.chars().count(),
+                        source_range,
+                    };
+                    (Some(quote), Some(excerpt))
+                }
+                None => (None, None),
+            };
 
             hits.push(SearchHitResult {
                 document_name: hit.document_name,
                 document_id: hit.document_id,
+                extraction_hash: hit.extraction_hash,
                 partially_indexed: hit.partially_indexed,
                 excerpt,
                 quote,
@@ -248,12 +259,14 @@ impl Tool for Search {
 
 // ==================== read_document ====================
 
-/// Output of [`ReadDocument`].
+/// A bounded read of a blob's Markdown extraction.
 #[derive(Debug, Serialize)]
-pub struct ReadDocumentOutput {
-    /// The document the extraction belongs to.
-    pub document_id: String,
-    /// Bounded extraction text starting at `offset`.
+pub struct ExtractionPassage {
+    /// The source blob ID; for a top-level document this is its document ID.
+    pub blob_id: String,
+    /// Content hash of the extraction, used when continuing at `next_offset`.
+    pub extraction_hash: String,
+    /// Bounded Markdown starting at `offset`.
     pub content: String,
     /// Zero-based character offset of `content` in the extraction.
     pub offset: usize,
@@ -267,6 +280,8 @@ pub struct ReadDocumentOutput {
     pub has_more_after: bool,
     /// Source pages covered by `content`, when the extraction maps pages.
     pub source_range: Option<SourceRange>,
+    /// Blob links in this passage that can be opened with `read_resource`.
+    pub resource_links: Vec<String>,
 }
 
 /// Document-reading tool over the per-run collection scope.
@@ -284,8 +299,10 @@ impl ReadDocument {
 pub struct ReadDocumentArgs {
     /// The document ID from a search hit.
     pub document_id: String,
-    /// Zero-based character offset into the document's text.
+    /// Zero-based character offset into the document's Markdown.
     pub offset: usize,
+    /// Extraction hash from a search result or the previous read, if any.
+    pub extraction_hash: Option<String>,
     /// Maximum characters to return (default 4000, hard maximum 8000).
     #[serde(default)]
     pub max_chars: Option<usize>,
@@ -294,11 +311,11 @@ pub struct ReadDocumentArgs {
 impl Tool for ReadDocument {
     const NAME: &'static str = "read_document";
     type Args = ReadDocumentArgs;
-    type Output = ReadDocumentOutput;
+    type Output = ExtractionPassage;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded passage of a whole document by document ID and zero-based character offset. Returns at most 8000 characters (default 4000), with offsets and source pages for reading further.".to_string()
+        "Read a bounded Markdown passage by document ID and zero-based character offset. When continuing a read or using a search offset, include its extraction_hash. Linked resources are listed in resource_links for read_resource.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -309,64 +326,184 @@ impl Tool for ReadDocument {
         &self,
         _context: &mut ToolContext,
         args: ReadDocumentArgs,
-    ) -> Result<ReadDocumentOutput, ToolExecutionError> {
-        let state = &self.state;
-        let document_id = args.document_id;
-        let offset = args.offset;
-        let max_chars = args.max_chars.unwrap_or(DEFAULT_READ_CHARS);
-        tracing::info!(
-            document_id = %document_id,
-            offset,
-            max_chars,
-            "Reading document"
-        );
-
-        if max_chars == 0 || max_chars > MAX_READ_CHARS {
-            return Err(ToolExecutionError::invalid_args(format!(
-                "max_chars must be between 1 and {MAX_READ_CHARS}, got {max_chars}"
-            )));
-        }
-
-        let namespace_id = namespace(state)?;
-        let storage = state.storage.read().await;
-        let extraction = storage
-            .get_canonical_extraction(namespace_id, &document_id)
+    ) -> Result<ExtractionPassage, ToolExecutionError> {
+        let namespace_id = namespace(&self.state)?;
+        let latest = self
+            .state
+            .storage
+            .read()
+            .await
+            .document_extraction(namespace_id, &args.document_id)
             .await
             .map_err(infrastructure_error)?
             .ok_or_else(|| {
                 ToolExecutionError::not_found(format!(
-                    "no readable extraction for document {document_id}"
+                    "no readable extraction for document {}",
+                    args.document_id
                 ))
             })?;
+        read_passage(
+            args.document_id,
+            latest,
+            args.extraction_hash,
+            args.offset,
+            args.max_chars,
+        )
+    }
+}
 
-        let projection = extraction.project_text();
-        let text = projection.text();
-        let total_length = text.chars().count();
-        if offset > total_length {
-            return Err(ToolExecutionError::invalid_args(format!(
-                "offset {offset} is beyond the extraction's {total_length} characters"
-            )));
+fn read_passage(
+    blob_id: String,
+    latest: LatestExtraction,
+    expected_hash: Option<String>,
+    offset: usize,
+    max_chars: Option<usize>,
+) -> Result<ExtractionPassage, ToolExecutionError> {
+    let extraction_hash = latest.hash.to_hex();
+    if expected_hash.is_some_and(|hash| hash != extraction_hash) {
+        return Err(ToolExecutionError::invalid_args(
+            "the extraction changed; read it again from offset 0",
+        ));
+    }
+    let max_chars = max_chars.unwrap_or(DEFAULT_READ_CHARS);
+    if !(1..=MAX_READ_CHARS).contains(&max_chars) {
+        return Err(ToolExecutionError::invalid_args(format!(
+            "max_chars must be between 1 and {MAX_READ_CHARS}, got {max_chars}"
+        )));
+    }
+
+    let extraction = latest.extraction;
+    let text = &extraction.markdown;
+    let total_length = text.chars().count();
+    let start_byte = char_to_byte(text, offset).ok_or_else(|| {
+        ToolExecutionError::invalid_args(format!(
+            "offset {offset} is beyond the extraction's {total_length} characters"
+        ))
+    })?;
+    let next_offset = offset.saturating_add(max_chars).min(total_length);
+    let end_byte = char_to_byte(text, next_offset).expect("offset is within character count");
+    let links = extraction.resource_links(start_byte, end_byte);
+
+    Ok(ExtractionPassage {
+        blob_id,
+        extraction_hash,
+        content: text[start_byte..end_byte].to_string(),
+        offset,
+        next_offset,
+        total_length,
+        has_more_before: offset > 0,
+        has_more_after: next_offset < total_length,
+        source_range: extraction.source_range(start_byte, end_byte),
+        resource_links: links.iter().map(|hash| format!("blob:{hash}")).collect(),
+    })
+}
+
+/// Follow a resource link in the conversation's collection.
+pub struct ReadResource {
+    state: ToolState,
+}
+
+impl ReadResource {
+    /// Create a collection-scoped resource-reading tool.
+    pub fn new(state: ToolState) -> Self {
+        Self { state }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ReadResourceArgs {
+    /// The exact blob link from `resource_links` in a read result.
+    pub link: String,
+    /// Zero-based character offset when continuing a Markdown read.
+    pub offset: Option<usize>,
+    /// Extraction hash from the previous read, if any.
+    pub extraction_hash: Option<String>,
+    /// Maximum characters for a Markdown read (default 4000, maximum 8000).
+    pub max_chars: Option<usize>,
+}
+
+impl Tool for ReadResource {
+    const NAME: &'static str = "read_resource";
+    type Args = ReadResourceArgs;
+    type Output = ToolOutput;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Follow a link from resource_links. Returns an image if the model supports it, otherwise the resource's latest Markdown extraction. Markdown results can link to more resources.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<ReadResourceArgs>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ReadResourceArgs,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        let blob = args
+            .link
+            .strip_prefix("blob:")
+            .and_then(|value| value.parse::<Hash>().ok())
+            .ok_or_else(|| {
+                ToolExecutionError::invalid_args("expected a blob link from a read result")
+            })?;
+        let namespace_id = namespace(&self.state)?;
+        let storage = self.state.storage.read().await;
+        let mime = storage
+            .resource_mime(namespace_id, blob)
+            .await
+            .map_err(infrastructure_error)?
+            .ok_or_else(|| {
+                ToolExecutionError::not_found("resource not found in this collection")
+            })?;
+        let offset = args.offset.unwrap_or(0);
+        if let Some(media_type) = image_media_type(&mime).filter(|_| {
+            self.state.tool_result_images && args.extraction_hash.is_none() && offset == 0
+        }) {
+            if let Some((_, bytes)) = storage
+                .get_resource(namespace_id, blob)
+                .await
+                .map_err(infrastructure_error)?
+            {
+                return ToolOutput::content(vec![
+                    ToolResultContent::text(format!("Opened {} ({mime}).", args.link)),
+                    ToolResultContent::image_base64(
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                        Some(media_type),
+                        None,
+                    ),
+                ]);
+            }
         }
-        let next_offset = offset.saturating_add(max_chars).min(total_length);
-        let start_byte = char_to_byte(text, offset).ok_or_else(|| {
-            ToolExecutionError::invalid_args(format!("offset {offset} is not a character boundary"))
-        })?;
-        let end_byte = char_to_byte(text, next_offset).ok_or_else(|| {
-            ToolExecutionError::invalid_args(format!(
-                "offset {next_offset} is not a character boundary"
-            ))
-        })?;
-
-        Ok(ReadDocumentOutput {
-            document_id,
-            content: text[start_byte..end_byte].to_string(),
+        let blob_id = blob.to_hex();
+        let latest = storage
+            .latest_extraction(namespace_id, &blob_id)
+            .await
+            .map_err(infrastructure_error)?
+            .ok_or_else(|| {
+                ToolExecutionError::not_found("no readable Markdown extraction for this resource")
+            })?;
+        let passage = read_passage(
+            blob_id,
+            latest,
+            args.extraction_hash,
             offset,
-            next_offset,
-            total_length,
-            has_more_before: offset > 0,
-            has_more_after: next_offset < total_length,
-            source_range: projection.source_range(start_byte, end_byte),
-        })
+            args.max_chars,
+        )?;
+        Ok(ToolOutput::json(
+            serde_json::to_value(passage).map_err(infrastructure_error)?,
+        ))
+    }
+}
+
+fn image_media_type(mime: &str) -> Option<ImageMediaType> {
+    match mime {
+        "image/png" => Some(ImageMediaType::PNG),
+        "image/jpeg" => Some(ImageMediaType::JPEG),
+        "image/gif" => Some(ImageMediaType::GIF),
+        "image/webp" => Some(ImageMediaType::WEBP),
+        _ => None,
     }
 }
 
@@ -482,12 +619,11 @@ impl Tool for ListDocuments {
 mod tests {
     use super::*;
     use crate::search::DocumentToIndex;
-    use crate::text::{Extraction, ExtractionContent, ExtractionItem, Page, ParserId};
+    use crate::text::{Extraction, ParserId, SourceLocation, Unit};
     use milli::update::IndexerConfig;
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
-    /// Tool state over a temporary index/storage, with an empty scope.
-    async fn create_state() -> (tempfile::TempDir, ToolState) {
+    async fn create_app() -> (tempfile::TempDir, crate::AppState) {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::Config {
             data_dir: temp_dir.path().to_path_buf(),
@@ -499,14 +635,12 @@ mod tests {
         std::fs::create_dir_all(&config.iroh_dir).unwrap();
         std::fs::create_dir_all(&config.search_dir).unwrap();
         let (state, _progress_rx) = crate::AppState::new(config).await.unwrap();
-        (
-            temp_dir,
-            ToolState {
-                search: state.search,
-                storage: state.storage,
-                collection_id: String::new(),
-            },
-        )
+        (temp_dir, state)
+    }
+
+    async fn create_state() -> (tempfile::TempDir, ToolState) {
+        let (dir, app) = create_app().await;
+        (dir, ToolState::new(&app, String::new(), false))
     }
 
     /// Create a real collection and return its namespace ID.
@@ -538,30 +672,28 @@ mod tests {
 
         if paginated {
             let mut start = 0;
-            let pages = page_ends
+            let units = page_ends
                 .into_iter()
-                .map(|end| {
-                    let items = if start == end {
-                        Vec::new()
-                    } else {
-                        vec![ExtractionItem::Text(text[start..end].to_string())]
-                    };
+                .enumerate()
+                .map(|(index, end)| {
+                    let spans = (start < end).then_some(start..end).into_iter().collect();
                     start = end;
-                    Page { items }
+                    Unit {
+                        location: SourceLocation::Page(index + 1),
+                        spans,
+                    }
                 })
                 .collect();
             let extraction = Extraction {
                 parser: ParserId {
                     name: "test-parser".to_string(),
                 },
-                content: ExtractionContent::Pages(pages),
+                markdown: text.to_string(),
+                units,
+                resources: Default::default(),
             };
             storage
                 .write_extraction(namespace_id, &doc_id, &extraction)
-                .await
-                .unwrap();
-            storage
-                .set_canonical_extraction(namespace_id, &doc_id, &extraction.parser)
                 .await
                 .unwrap();
         }
@@ -570,13 +702,16 @@ mod tests {
     }
 
     /// Index an already-stored document as a whole extraction.
-    fn index_document(
-        state: &ToolState,
-        collection_id: &str,
-        document_id: &str,
-        name: &str,
-        content: &str,
-    ) {
+    async fn index_document(state: &ToolState, collection_id: &str, document_id: &str, name: &str) {
+        let namespace_id = collection_id.parse().unwrap();
+        let latest = state
+            .storage
+            .read()
+            .await
+            .document_extraction(namespace_id, document_id)
+            .await
+            .unwrap()
+            .unwrap();
         search::index_documents_batch(
             &state.search,
             &IndexerConfig::default(),
@@ -584,7 +719,8 @@ mod tests {
                 id: search::document_external_id(collection_id, document_id),
                 document_id: document_id.to_string(),
                 document_name: name.to_string(),
-                content: content.to_string(),
+                content: latest.extraction.project_text().into_text(),
+                extraction_hash: latest.hash.to_hex(),
                 collection_id: collection_id.to_string(),
             }],
         )
@@ -611,17 +747,234 @@ mod tests {
         document_id: &str,
         offset: usize,
         max_chars: Option<usize>,
-    ) -> Result<ReadDocumentOutput, ToolExecutionError> {
+    ) -> Result<ExtractionPassage, ToolExecutionError> {
         ReadDocument::new(state.clone())
             .call(
                 &mut ToolContext::new(),
                 ReadDocumentArgs {
                     document_id: document_id.to_string(),
+                    extraction_hash: None,
                     offset,
                     max_chars,
                 },
             )
             .await
+    }
+
+    async fn read_resource(
+        state: &ToolState,
+        link: &str,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        ReadResource::new(state.clone())
+            .call(
+                &mut ToolContext::new(),
+                ReadResourceArgs {
+                    link: link.to_owned(),
+                    offset: None,
+                    extraction_hash: None,
+                    max_chars: None,
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn follows_an_imported_pdf_image_on_a_synced_peer() {
+        use std::time::Duration;
+
+        let (source_dir, author) = create_app().await;
+        let (namespace, _) = author
+            .storage
+            .read()
+            .await
+            .create_collection("Evidence")
+            .await
+            .unwrap();
+        let collection = namespace.to_string();
+        let pdf_path = source_dir.path().join("evidence.pdf");
+        std::fs::write(
+            &pdf_path,
+            include_bytes!("../../tests/fixtures/resource.pdf"),
+        )
+        .unwrap();
+        let (documents, errors) = author
+            .pipeline
+            .import_files(namespace, vec![pdf_path])
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let doc_id = &documents[0].id;
+        let author_tools = ToolState::new(&author, collection.clone(), false);
+        let passage = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let results = search(&author_tools, "Figure evidence").await.unwrap();
+                if let Some(hit) = results.hits.first() {
+                    let quote = hit.quote.as_ref().unwrap();
+                    assert_eq!(quote.source_range, Some(SourceRange { start: 1, end: 1 }));
+                    break ReadDocument::new(author_tools.clone())
+                        .call(
+                            &mut ToolContext::new(),
+                            ReadDocumentArgs {
+                                document_id: hit.document_id.clone(),
+                                extraction_hash: Some(hit.extraction_hash.clone()),
+                                offset: quote.offset,
+                                max_chars: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("PDF should be searchable");
+        assert!(passage.content.starts_with("Figure evidence"));
+        let [link] = passage.resource_links.as_slice() else {
+            panic!("expected one image link")
+        };
+        assert!(passage.content.contains(link));
+        let blob: Hash = link.strip_prefix("blob:").unwrap().parse().unwrap();
+        assert_eq!(
+            read_resource(&author_tools, link).await.unwrap_err().kind(),
+            ToolErrorKind::NotFound
+        );
+
+        assert_eq!(
+            read_resource(&author_tools, &format!("blob:{doc_id}"))
+                .await
+                .unwrap_err()
+                .kind(),
+            ToolErrorKind::NotFound,
+            "a top-level document ID is not a resource link"
+        );
+        let other_collection = create_collection(&author_tools, "Other evidence").await;
+        let other_tools = ToolState::new(&author, other_collection, true);
+        assert_eq!(
+            read_resource(&other_tools, link).await.unwrap_err().kind(),
+            ToolErrorKind::NotFound,
+            "a resource link cannot be followed from a different collection"
+        );
+
+        let text_for_image = |parser: &str, markdown: &str| Extraction {
+            parser: ParserId {
+                name: parser.to_owned(),
+            },
+            markdown: markdown.to_owned(),
+            units: Vec::new(),
+            resources: Default::default(),
+        };
+        let image_id = blob.to_hex();
+        author
+            .storage
+            .read()
+            .await
+            .write_extraction(
+                namespace,
+                &image_id,
+                &text_for_image("z-ocr", "First transcript"),
+            )
+            .await
+            .unwrap();
+
+        let ticket = author
+            .storage
+            .read()
+            .await
+            .share_collection(namespace)
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (_peer_dir, peer) = create_app().await;
+        peer.storage
+            .read()
+            .await
+            .register_collection_import(&ticket)
+            .await
+            .unwrap();
+        peer.pipeline.watch(namespace).await.unwrap();
+        peer.storage
+            .read()
+            .await
+            .start_collection_sync(&ticket)
+            .await
+            .unwrap();
+
+        let peer_text = ToolState::new(&peer, collection.clone(), false);
+        let peer_image = ToolState::new(&peer, collection, true);
+        let sync_budget = Duration::from_secs(30);
+        tokio::time::timeout(sync_budget, async {
+            loop {
+                if let Ok(output) = read_resource(&peer_image, link).await {
+                    if let Some(image) = output.as_content().iter().find_map(|part| match part {
+                        ToolResultContent::Image(image) => Some(image),
+                        _ => None,
+                    }) {
+                        let rig::message::DocumentSourceKind::Base64(ref data) = image.data else {
+                            panic!("expected an inline image")
+                        };
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .unwrap();
+                        assert_eq!(Hash::new(&bytes), blob);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the synced link should open as native media without rereading the document");
+        assert_eq!(
+            peer.storage
+                .read()
+                .await
+                .count_documents(namespace)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            read(&peer_text, doc_id, 0, None)
+                .await
+                .unwrap()
+                .resource_links,
+            passage.resource_links
+        );
+        let wait_for_text = async |expected: &str| {
+            tokio::time::timeout(sync_budget, async {
+                loop {
+                    if let Ok(output) = read_resource(&peer_text, link).await {
+                        if output.as_json().unwrap()["content"] == expected {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the newest extraction should sync and be served as Markdown");
+        };
+        wait_for_text("First transcript").await;
+        author
+            .storage
+            .read()
+            .await
+            .write_extraction(
+                namespace,
+                &image_id,
+                &text_for_image("a-ocr", "Updated **transcript**"),
+            )
+            .await
+            .unwrap();
+        wait_for_text("Updated **transcript**").await;
+        assert_eq!(
+            read(&peer_text, doc_id, 0, None)
+                .await
+                .unwrap()
+                .extraction_hash,
+            passage.extraction_hash
+        );
     }
 
     #[tokio::test]
@@ -647,13 +1000,7 @@ mod tests {
             true,
         )
         .await;
-        index_document(
-            &state,
-            &collection,
-            &document_id,
-            "Climate_Report.pdf",
-            content,
-        );
+        index_document(&state, &collection, &document_id, "Climate_Report.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "climate temperatures").await.unwrap();
@@ -697,7 +1044,7 @@ mod tests {
         let collection = create_collection(&state, "Paged").await;
         let document_id =
             add_document(&state, &collection, "Paged.pdf", &content, page_ends, true).await;
-        index_document(&state, &collection, &document_id, "Paged.pdf", &content);
+        index_document(&state, &collection, &document_id, "Paged.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "needle").await.unwrap();
@@ -734,13 +1081,7 @@ mod tests {
             true,
         )
         .await;
-        index_document(
-            &state,
-            &collection,
-            &document_id,
-            "Budget_Report.pdf",
-            "Annual figures.",
-        );
+        index_document(&state, &collection, &document_id, "Budget_Report.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "Budget_Report").await.unwrap();
@@ -774,20 +1115,8 @@ mod tests {
             true,
         )
         .await;
-        index_document(
-            &state,
-            &research,
-            &research_id,
-            "Research_Paper.pdf",
-            research_content,
-        );
-        index_document(
-            &state,
-            &finance,
-            &finance_id,
-            "Finance_Report.pdf",
-            finance_content,
-        );
+        index_document(&state, &research, &research_id, "Research_Paper.pdf").await;
+        index_document(&state, &finance, &finance_id, "Finance_Report.pdf").await;
         state.collection_id = scope(&research);
 
         let out = search(&state, "climate").await.unwrap();
@@ -811,7 +1140,7 @@ mod tests {
             true,
         )
         .await;
-        index_document(&state, &collection, &document_id, "Long.pdf", &long_content);
+        index_document(&state, &collection, &document_id, "Long.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "climate").await.unwrap();
@@ -843,7 +1172,7 @@ mod tests {
 
         let out = read(&state, &document_id, 0, None).await.unwrap();
 
-        assert_eq!(out.document_id, document_id);
+        assert_eq!(out.blob_id, document_id);
         assert_eq!(out.content, content);
         assert_eq!(out.offset, 0);
         assert_eq!(out.next_offset, content.chars().count());
@@ -854,7 +1183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_document_uses_canonical_extraction() {
+    async fn test_read_document_uses_latest_extraction() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Latest").await;
         let document_id = add_document(
@@ -866,14 +1195,16 @@ mod tests {
             true,
         )
         .await;
+        state.collection_id = scope(&collection);
+        let first = read(&state, &document_id, 0, Some(5)).await.unwrap();
         let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
         let latest = Extraction {
             parser: ParserId {
                 name: "latest-parser".to_string(),
             },
-            content: ExtractionContent::Pages(vec![Page {
-                items: vec![ExtractionItem::Text("latest extraction".to_string())],
-            }]),
+            markdown: "latest extraction".to_string(),
+            units: Vec::new(),
+            resources: Default::default(),
         };
         {
             let storage = state.storage.read().await;
@@ -881,15 +1212,22 @@ mod tests {
                 .write_extraction(namespace_id, &document_id, &latest)
                 .await
                 .unwrap();
-            storage
-                .set_canonical_extraction(namespace_id, &document_id, &latest.parser)
-                .await
-                .unwrap();
         }
-        state.collection_id = scope(&collection);
+        let stale = ReadDocument::new(state.clone())
+            .call(
+                &mut ToolContext::new(),
+                ReadDocumentArgs {
+                    document_id: document_id.clone(),
+                    extraction_hash: Some(first.extraction_hash),
+                    offset: first.next_offset,
+                    max_chars: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale.kind(), ToolErrorKind::InvalidArgs);
 
         let out = read(&state, &document_id, 0, None).await.unwrap();
-
         assert_eq!(out.content, "latest extraction");
     }
 
@@ -1023,20 +1361,8 @@ mod tests {
             true,
         )
         .await;
-        index_document(
-            &state,
-            &collection,
-            &active_id,
-            "Active.pdf",
-            active_content,
-        );
-        index_document(
-            &state,
-            &collection,
-            &deleted_id,
-            "Deleted.pdf",
-            deleted_content,
-        );
+        index_document(&state, &collection, &active_id, "Active.pdf").await;
+        index_document(&state, &collection, &deleted_id, "Deleted.pdf").await;
         state.collection_id = scope(&collection);
 
         state

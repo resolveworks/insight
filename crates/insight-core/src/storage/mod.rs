@@ -1,5 +1,6 @@
 mod sharing;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -31,11 +32,11 @@ pub use sharing::{
 // Key Structure Constants
 // =============================================================================
 //
-// Document entries follow the pattern: files/{doc_id}/{part}
-// where part is one of: meta, source, extractions/{parser}.
+// Entries follow the pattern: files/{blob_id}/{part}
+// where part is one of: meta, state, source, mime, extractions/{parser}.
 // A document's id is the BLAKE3 hash iroh computed for its source blob.
-//
-// This structure ensures iroh-docs syncs all parts automatically.
+// Linked resources use the same source and extraction slots without meta or
+// state entries, so they sync but never appear as top-level documents.
 
 /// Key for collection metadata
 pub const COLLECTION_KEY: &[u8] = b"_collection";
@@ -51,6 +52,9 @@ const STATE_SUFFIX: &str = "/state";
 
 /// Suffix for document source file entries
 const SOURCE_SUFFIX: &str = "/source";
+
+/// Suffix for a linked resource's MIME type entry
+const MIME_SUFFIX: &str = "/mime";
 
 /// Segment for a document's extraction entries
 const EXTRACTIONS_SEGMENT: &str = "/extractions/";
@@ -82,6 +86,12 @@ pub fn doc_extraction_key(doc_id: &str, parser: &ParserId) -> String {
     )
 }
 
+/// Build the key for a linked resource's MIME type entry.
+#[inline]
+fn resource_mime_key(blob_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, blob_id, MIME_SUFFIX)
+}
+
 /// Check if a key is a document metadata entry
 #[inline]
 pub fn is_doc_meta_key(key: &str) -> bool {
@@ -110,7 +120,7 @@ pub struct CollectionMetadata {
 ///
 /// The actual content is stored in separate entries:
 /// - `files/{id}/source` - original file bytes (PDF, etc.)
-/// - `files/{id}/extractions/{parser}` - one extraction per parser
+/// - `files/{id}/extractions/{parser}` - the latest extraction per parser
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentMetadata {
     pub id: String,
@@ -118,9 +128,6 @@ pub struct DocumentMetadata {
     /// MIME type or file extension (e.g., "application/pdf", "pdf")
     #[serde(default = "default_file_type")]
     pub file_type: String,
-    /// The extraction currently indexed for this document, if any.
-    #[serde(default)]
-    pub extraction: Option<ParserId>,
     pub tags: Vec<String>,
     pub created_at: String,
 }
@@ -159,22 +166,39 @@ pub struct DeletedDocument {
     pub deleted_at: String,
 }
 
-/// Latest entries for one document, collected from a single snapshot scan.
+/// Latest entries for one blob, collected from a single snapshot scan.
 #[derive(Debug, Default)]
 struct DocumentEntries {
     meta: Option<Entry>,
     state: Option<Entry>,
     source: Option<Entry>,
-    extractions: std::collections::HashMap<String, Entry>,
+    mime: Option<Entry>,
+    extractions: BTreeMap<String, Entry>,
 }
 
-/// Outcome of committing a document's extraction.
-#[derive(Debug, Clone)]
+impl DocumentEntries {
+    fn latest_extraction(&self) -> Option<&Entry> {
+        self.extractions
+            .values()
+            .max_by(|a, b| (a.timestamp(), a.key()).cmp(&(b.timestamp(), b.key())))
+    }
+}
+
+/// The latest extraction of a blob and the content hash it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestExtraction {
+    /// The extraction record's content hash.
+    pub hash: iroh_blobs::Hash,
+    /// The extraction record.
+    pub extraction: Extraction,
+}
+
+/// Outcome of committing a blob's extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
-    /// The extraction was written; the metadata reflects the document after
-    /// the commit.
-    Written(DocumentMetadata),
-    /// The document was deleted before the extraction could be committed.
+    /// The extraction was written.
+    Written,
+    /// Neither an active document nor a registered resource exists for the blob.
     DocumentGone,
 }
 
@@ -534,6 +558,7 @@ impl Storage {
                 "meta" => entries.meta = Some(entry),
                 "state" => entries.state = Some(entry),
                 "source" => entries.source = Some(entry),
+                "mime" => entries.mime = Some(entry),
                 part if part.starts_with("extractions/") => {
                     entries.extractions.insert(key, entry);
                 }
@@ -623,7 +648,7 @@ impl Storage {
     /// Read an extraction entry's content, if its blob is available.
     async fn read_extraction(
         &self,
-        doc_id: &str,
+        blob_id: &str,
         entry: Option<&Entry>,
     ) -> Result<Option<Extraction>> {
         let Some(entry) = entry else {
@@ -633,8 +658,42 @@ impl Storage {
             return Ok(None);
         };
         serde_json::from_slice(&bytes)
-            .with_context(|| format!("Invalid extraction for document {doc_id}"))
+            .with_context(|| format!("Invalid extraction for blob {blob_id}"))
             .map(Some)
+    }
+
+    /// Read a resource's MIME entry, if its content is available.
+    async fn read_mime(&self, blob_id: &str, entry: Option<&Entry>) -> Result<Option<String>> {
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.get_blob(&entry.content_hash()).await? else {
+            return Ok(None);
+        };
+        let mime = String::from_utf8(bytes)
+            .with_context(|| format!("Invalid resource MIME type for blob {blob_id}"))?;
+        Ok(Some(mime))
+    }
+
+    /// The latest extraction among the parser slots in `entries`.
+    ///
+    /// The newest entry is read directly; when its content has not synced yet,
+    /// no older parser slot is substituted.
+    async fn latest_extraction_from_entries(
+        &self,
+        blob_id: &str,
+        entries: &DocumentEntries,
+    ) -> Result<Option<LatestExtraction>> {
+        let Some(entry) = entries.latest_extraction() else {
+            return Ok(None);
+        };
+        let Some(extraction) = self.read_extraction(blob_id, Some(entry)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(LatestExtraction {
+            hash: entry.content_hash(),
+            extraction,
+        }))
     }
 
     /// Metadata of an active document: readable latest metadata plus a
@@ -708,7 +767,6 @@ impl Storage {
             id: source_hash.to_hex(),
             name: name.to_string(),
             file_type: file_type.to_string(),
-            extraction: None,
             tags: Vec::new(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -805,11 +863,11 @@ impl Storage {
         Ok(deleted)
     }
 
-    /// List all active documents in a collection with their canonical page counts.
+    /// List all active documents in a collection with their latest extraction's
+    /// page counts.
     ///
-    /// The collection is scanned once: the listing identifies each active
-    /// document's canonical extraction key, and only those extraction records
-    /// are read.
+    /// The collection is scanned once: each active document's latest extraction
+    /// record across parser slots is read from that scan.
     pub async fn list_documents_with_page_counts(
         &self,
         namespace_id: NamespaceId,
@@ -823,21 +881,10 @@ impl Storage {
             let Some(metadata) = self.active_metadata(doc_id, Some(entries)).await? else {
                 continue;
             };
-            let page_count = match metadata.extraction.as_ref() {
-                Some(parser) => {
-                    let key = doc_extraction_key(doc_id, parser);
-                    match entries.extractions.get(&key) {
-                        Some(entry) => match self.get_blob(&entry.content_hash()).await? {
-                            Some(bytes) => {
-                                serde_json::from_slice::<Extraction>(&bytes)?.page_count()
-                            }
-                            None => None,
-                        },
-                        None => None,
-                    }
-                }
-                None => None,
-            };
+            let page_count = self
+                .latest_extraction_from_entries(doc_id, entries)
+                .await?
+                .and_then(|latest| latest.extraction.page_count());
             listed.push((metadata, page_count));
         }
         Ok(listed)
@@ -855,12 +902,13 @@ impl Storage {
             .map(|(metadata, _)| metadata))
     }
 
-    /// Write an extraction for a document without changing which extraction
-    /// is canonical.
+    /// Write an extraction in a blob's parser slot.
+    ///
+    /// The slot is replaced; a later `latest_extraction` reads this revision.
     pub async fn write_extraction(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
+        blob_id: &str,
         extraction: &Extraction,
     ) -> Result<()> {
         let doc = self
@@ -873,7 +921,7 @@ impl Storage {
         let extraction_bytes = serde_json::to_vec(extraction)?;
         let extraction_hash = self.store_blob(&extraction_bytes).await?;
 
-        let key = doc_extraction_key(doc_id, &extraction.parser);
+        let key = doc_extraction_key(blob_id, &extraction.parser);
         doc.set_hash(
             self.author_id,
             key.into_bytes(),
@@ -886,19 +934,126 @@ impl Storage {
         Ok(())
     }
 
-    /// Make one of a document's extractions canonical.
+    /// Read the latest extraction of a blob, whether or not it is a top-level
+    /// document.
     ///
-    /// The extraction entry must exist; selecting an unknown parser throws.
-    pub async fn set_canonical_extraction(
+    /// The latest parser slot is selected by write timestamp, then key. Its
+    /// content must be locally available; this does not fall back to an older
+    /// parser slot whose content has synced.
+    pub async fn latest_extraction(
+        &self,
+        namespace_id: NamespaceId,
+        blob_id: &str,
+    ) -> Result<Option<LatestExtraction>> {
+        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+            return Ok(None);
+        };
+        self.latest_extraction_from_entries(blob_id, &entries).await
+    }
+
+    /// Read the latest extraction of an active document.
+    ///
+    /// Returns `Ok(None)` when the document is not active or the latest
+    /// extraction's content is not locally available.
+    pub async fn document_extraction(
         &self,
         namespace_id: NamespaceId,
         doc_id: &str,
+    ) -> Result<Option<LatestExtraction>> {
+        let Some((_, entries)) = self.active_document(namespace_id, doc_id).await? else {
+            return Ok(None);
+        };
+        self.latest_extraction_from_entries(doc_id, &entries).await
+    }
+
+    /// Latest extraction hashes for active documents, without reading their text.
+    pub async fn document_extraction_heads(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<HashMap<String, String>> {
+        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+            return Ok(HashMap::new());
+        };
+        let mut heads = HashMap::new();
+        for (id, entries) in &documents {
+            if let Some(entry) = entries.latest_extraction() {
+                if self.active_metadata(id, Some(entries)).await?.is_some() {
+                    heads.insert(id.clone(), entry.content_hash().to_hex());
+                }
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Read every parser's latest extraction for a blob.
+    ///
+    /// Slots whose latest content has not synced are omitted.
+    pub async fn list_extractions(
+        &self,
+        namespace_id: NamespaceId,
+        blob_id: &str,
+    ) -> Result<Vec<LatestExtraction>> {
+        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut extractions = Vec::new();
+        for entry in entries.extractions.values() {
+            let Some(extraction) = self.read_extraction(blob_id, Some(entry)).await? else {
+                continue;
+            };
+            extractions.push(LatestExtraction {
+                hash: entry.content_hash(),
+                extraction,
+            });
+        }
+        Ok(extractions)
+    }
+
+    /// Read one parser slot's extraction for a blob.
+    ///
+    /// Returns `Ok(None)` when the slot is absent or its content is not
+    /// available locally yet (sync in flight).
+    pub async fn get_extraction(
+        &self,
+        namespace_id: NamespaceId,
+        blob_id: &str,
         parser: &ParserId,
-    ) -> Result<()> {
-        let mut metadata = self
-            .get_document(namespace_id, doc_id)
+    ) -> Result<Option<Extraction>> {
+        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+            return Ok(None);
+        };
+        let key = doc_extraction_key(blob_id, parser);
+        self.read_extraction(blob_id, entries.extractions.get(&key))
+            .await
+    }
+
+    /// Number of pages in a document's latest extraction.
+    pub async fn page_count(
+        &self,
+        namespace_id: NamespaceId,
+        doc_id: &str,
+    ) -> Result<Option<usize>> {
+        Ok(self
+            .document_extraction(namespace_id, doc_id)
             .await?
-            .context("Document not found")?;
+            .and_then(|latest| latest.extraction.page_count()))
+    }
+
+    /// Register linked bytes as a resource of a collection and return their
+    /// hash.
+    ///
+    /// The resource has no metadata or lifecycle entry, so it is not a
+    /// top-level document. Its source entry makes the bytes sync; its MIME
+    /// entry lets callers decide whether to load them. Registering the same
+    /// bytes again is idempotent.
+    pub async fn store_resource(
+        &self,
+        namespace_id: NamespaceId,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<Hash> {
+        let hash = self.store_blob(bytes).await?;
+        let blob_id = hash.to_hex();
 
         let doc = self
             .docs
@@ -907,71 +1062,85 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        let key = doc_extraction_key(doc_id, parser);
-        let entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
+        let source_key = doc_source_key(&blob_id);
+        let source = doc
+            .get_one(Query::single_latest_per_key().key_exact(source_key.as_bytes()))
             .await?;
-        if entry.is_none() {
-            doc.close().await?;
-            anyhow::bail!(
-                "Extraction {} not found for document {}",
-                parser.name,
-                doc_id
+        if let Some(source) = source {
+            anyhow::ensure!(
+                source.content_hash() == hash,
+                "Wrong source hash for resource {blob_id}"
             );
+        } else {
+            doc.set_hash(
+                self.author_id,
+                source_key.into_bytes(),
+                hash,
+                bytes.len() as u64,
+            )
+            .await?;
         }
 
-        metadata.extraction = Some(parser.clone());
-        self.store_meta_inner(&doc, doc_id, &metadata).await?;
+        let mime_key = resource_mime_key(&blob_id);
+        let mime_hash = Hash::new(mime.as_bytes());
+        let existing = doc
+            .get_one(Query::single_latest_per_key().key_exact(mime_key.as_bytes()))
+            .await?;
+        match existing {
+            Some(entry) if entry.content_hash() == mime_hash => {
+                self.store_blob(mime.as_bytes()).await?;
+            }
+            Some(_) => anyhow::bail!("Conflicting MIME type for resource {blob_id}"),
+            None => {
+                doc.set_bytes(
+                    self.author_id,
+                    mime_key.into_bytes(),
+                    mime.as_bytes().to_vec(),
+                )
+                .await?;
+            }
+        }
+
         doc.close().await?;
-        Ok(())
+        Ok(hash)
     }
 
-    /// Read one of a document's extractions.
+    /// Read a registered resource's MIME type without loading its bytes.
+    pub async fn resource_mime(
+        &self,
+        namespace_id: NamespaceId,
+        hash: Hash,
+    ) -> Result<Option<String>> {
+        let blob_id = hash.to_hex();
+        let Some(entries) = self.document_entries(namespace_id, &blob_id).await? else {
+            return Ok(None);
+        };
+        self.read_mime(&blob_id, entries.mime.as_ref()).await
+    }
+
+    /// Read a registered resource's MIME type and bytes.
     ///
-    /// Returns `Ok(None)` when the document is not active, the extraction
-    /// entry is absent, or its content is not available locally yet (sync in
-    /// flight).
-    pub async fn get_extraction(
+    /// Returns `Ok(None)` when the resource is not registered in the collection
+    /// or either entry's content is not available locally.
+    pub async fn get_resource(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
-        parser: &ParserId,
-    ) -> Result<Option<Extraction>> {
-        let Some((_, entries)) = self.active_document(namespace_id, doc_id).await? else {
+        hash: Hash,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let blob_id = hash.to_hex();
+        let Some(entries) = self.document_entries(namespace_id, &blob_id).await? else {
             return Ok(None);
         };
-        let key = doc_extraction_key(doc_id, parser);
-        self.read_extraction(doc_id, entries.extractions.get(&key))
-            .await
-    }
-
-    /// Read a document's canonical extraction, if one is selected.
-    pub async fn get_canonical_extraction(
-        &self,
-        namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<Extraction>> {
-        let Some((metadata, entries)) = self.active_document(namespace_id, doc_id).await? else {
+        let Some(mime) = self.read_mime(&blob_id, entries.mime.as_ref()).await? else {
             return Ok(None);
         };
-        let Some(parser) = metadata.extraction else {
+        let Some(source) = entries.source.as_ref() else {
             return Ok(None);
         };
-        let key = doc_extraction_key(doc_id, &parser);
-        self.read_extraction(doc_id, entries.extractions.get(&key))
-            .await
-    }
-
-    /// Number of pages in a document's canonical extraction.
-    pub async fn page_count(
-        &self,
-        namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<usize>> {
-        Ok(self
-            .get_canonical_extraction(namespace_id, doc_id)
-            .await?
-            .and_then(|extraction| extraction.page_count()))
+        let Some(bytes) = self.get_blob(&source.content_hash()).await? else {
+            return Ok(None);
+        };
+        Ok(Some((mime, bytes)))
     }
 
     /// Get a document's original source file.
@@ -1250,7 +1419,7 @@ impl Storage {
     ///
     /// This is the first phase of the pipeline - just copies the source bytes
     /// to iroh storage without text extraction. Creates:
-    /// - `files/{id}/meta` - metadata with no canonical extraction yet
+    /// - `files/{id}/meta` - document metadata
     /// - `files/{id}/source` - original source bytes
     ///
     /// `file_type` is the source's MIME type, chosen by the caller from the
@@ -1290,87 +1459,118 @@ impl Storage {
         Ok(metadata)
     }
 
-    /// Read the inputs needed to extract a document's text.
+    /// Read the MIME type and bytes needed to extract a blob.
     ///
-    /// Returns `Ok(None)` when extraction is terminal for this job: the
-    /// document is gone, or it already has a canonical extraction.
+    /// A blob is either an active top-level document or a registered resource.
+    /// Returns `Ok(None)` when it is neither, already has an extraction slot,
+    /// or its content is not locally ready. A deleted document is not rescued
+    /// by its retained source.
     pub async fn extraction_input(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<(DocumentMetadata, Vec<u8>)>> {
-        let metadata = match self.get_document(namespace_id, doc_id).await? {
-            Some(metadata) => metadata,
-            None => {
-                tracing::debug!(doc_id = %doc_id, "Document gone before extract");
-                return Ok(None);
-            }
+        blob_id: &str,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+            return Ok(None);
         };
 
-        if metadata.extraction.is_some() {
-            tracing::debug!(doc_id = %doc_id, "Document already has a canonical extraction");
+        if !entries.extractions.is_empty() {
+            tracing::debug!(blob_id = %blob_id, "Blob already has an extraction");
             return Ok(None);
         }
 
-        let source = self.get_document_source(namespace_id, doc_id).await?;
-
-        match source {
-            Some(source) => Ok(Some((metadata, source))),
+        let mime = match self.active_metadata(blob_id, Some(&entries)).await? {
+            Some(metadata) => metadata.file_type,
             None => {
-                // A delete racing the source read removes both entries, so a
-                // missing source is terminal only when the document is gone.
-                if self.get_document(namespace_id, doc_id).await?.is_none() {
-                    tracing::debug!(doc_id = %doc_id, "Document gone during extract input read");
+                let Some(mime) = self.read_mime(blob_id, entries.mime.as_ref()).await? else {
                     return Ok(None);
-                }
-                anyhow::bail!("Document {doc_id} has metadata but no source")
+                };
+                mime
             }
-        }
+        };
+        let source = entries
+            .source
+            .as_ref()
+            .with_context(|| format!("Blob {blob_id} has a MIME type but no source"))?;
+        let Some(bytes) = self.get_blob(&source.content_hash()).await? else {
+            return Ok(None);
+        };
+        Ok(Some((mime, bytes)))
     }
 
     /// Commit an extraction produced from [`Self::extraction_input`].
     ///
-    /// Writes `files/{id}/extractions/{parser}` and selects it canonical
-    /// when the document has no canonical extraction yet. A document deleted
-    /// while extraction was running yields [`CommitOutcome::DocumentGone`]
-    /// without recreating any of its entries.
+    /// Writes `files/{id}/extractions/{parser}`. A deleted document or a
+    /// missing resource yields [`CommitOutcome::DocumentGone`] without
+    /// recreating any entries.
     pub async fn commit_extraction(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
+        blob_id: &str,
         extraction: &Extraction,
     ) -> Result<CommitOutcome> {
         let _mutation = self.document_mutations.lock().await;
 
-        let metadata = match self.get_document(namespace_id, doc_id).await? {
-            Some(metadata) => metadata,
-            None => {
-                tracing::debug!(doc_id = %doc_id, "Document deleted during extract");
-                return Ok(CommitOutcome::DocumentGone);
-            }
+        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+            tracing::debug!(blob_id = %blob_id, "Blob gone during extract");
+            return Ok(CommitOutcome::DocumentGone);
         };
 
-        self.write_extraction(namespace_id, doc_id, extraction)
+        let resource = entries.source.is_some() && entries.mime.is_some();
+        if !resource
+            && self
+                .active_metadata(blob_id, Some(&entries))
+                .await?
+                .is_none()
+        {
+            tracing::debug!(blob_id = %blob_id, "Blob is neither a document nor a resource");
+            return Ok(CommitOutcome::DocumentGone);
+        }
+
+        self.write_extraction(namespace_id, blob_id, extraction)
             .await?;
 
-        let metadata = if metadata.extraction.is_none() {
-            self.set_canonical_extraction(namespace_id, doc_id, &extraction.parser)
-                .await?;
-            self.get_document(namespace_id, doc_id)
-                .await?
-                .context("Document vanished while committing its extraction")?
-        } else {
-            metadata
-        };
-
         tracing::info!(
-            doc_id = %doc_id,
-            page_count = extraction.page_count(),
-            "Extracted text for {}",
-            metadata.name
+            blob_id = %blob_id,
+            "Committed extraction from parser {}",
+            extraction.parser.name
         );
 
-        Ok(CommitOutcome::Written(metadata))
+        Ok(CommitOutcome::Written)
+    }
+
+    /// List `(blob_id, mime)` pairs this node wrote that still need extraction.
+    pub async fn pending_extractions(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, String)>> {
+        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut pending = Vec::new();
+        for (blob_id, entries) in &documents {
+            let Some(source) = entries.source.as_ref() else {
+                continue;
+            };
+            if !entries.extractions.is_empty() {
+                continue;
+            }
+            if source.author() == self.author_id {
+                if let Some(document) = self.active_metadata(blob_id, Some(entries)).await? {
+                    pending.push((blob_id.clone(), document.file_type));
+                    continue;
+                }
+            }
+            let local_mime = entries
+                .mime
+                .as_ref()
+                .filter(|entry| entry.author() == self.author_id);
+            if let Some(mime) = self.read_mime(blob_id, local_mime).await? {
+                pending.push((blob_id.clone(), mime));
+            }
+        }
+        Ok(pending)
     }
 
     /// Internal helper: serialize + store the metadata entry on an open
@@ -1418,7 +1618,8 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{ExtractionContent, ExtractionItem, Page};
+    use crate::text::{SourceLocation, Unit};
+    use std::collections::BTreeSet;
 
     #[tokio::test]
     async fn test_blob_roundtrip() {
@@ -1524,28 +1725,29 @@ mod tests {
         }
     }
 
-    fn extraction(parser: ParserId, text: &str, page_ends: Vec<usize>) -> Extraction {
+    fn extraction(parser: ParserId, markdown: &str, page_ends: Vec<usize>) -> Extraction {
         let mut start = 0;
-        let pages = page_ends
+        let units = page_ends
             .into_iter()
-            .map(|end| {
-                let page = Page {
-                    items: vec![ExtractionItem::Text(text[start..end].to_string())],
-                };
+            .enumerate()
+            .map(|(index, end)| {
+                let span = start..end;
                 start = end;
-                page
+                Unit {
+                    location: SourceLocation::Page(index + 1),
+                    spans: if span.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![span]
+                    },
+                }
             })
             .collect();
         Extraction {
             parser,
-            content: ExtractionContent::Pages(pages),
-        }
-    }
-
-    fn unpaginated_extraction(parser: ParserId, text: &str) -> Extraction {
-        Extraction {
-            parser,
-            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(text.to_string())]),
+            markdown: markdown.to_string(),
+            units,
+            resources: BTreeSet::new(),
         }
     }
 
@@ -1607,10 +1809,6 @@ mod tests {
             .write_extraction(collection_id, &doc_id, &extraction)
             .await
             .unwrap();
-        storage
-            .set_canonical_extraction(collection_id, &doc_id, &extraction.parser)
-            .await
-            .unwrap();
 
         // Count should be 1 (counts documents, not entries)
         let count = storage.count_documents(collection_id).await.unwrap();
@@ -1621,18 +1819,22 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].id, doc_id);
         assert_eq!(docs[0].name, "test.pdf");
-        assert_eq!(docs[0].extraction, Some(extraction.parser.clone()));
         assert_eq!(
             storage.page_count(collection_id, &doc_id).await.unwrap(),
             Some(5)
         );
 
-        // Verify we can retrieve the canonical extraction and source
+        // The latest extraction is the one written to the only parser slot.
         let stored = storage
-            .get_canonical_extraction(collection_id, &doc_id)
+            .document_extraction(collection_id, &doc_id)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(stored, Some(extraction));
+        assert_eq!(stored.extraction, extraction);
+        assert_eq!(
+            stored.hash,
+            Hash::new(serde_json::to_vec(&stored.extraction).unwrap())
+        );
 
         let source = storage
             .get_document_source(collection_id, &doc_id)
@@ -1642,7 +1844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multiple_extractions_and_canonical_selection() {
+    async fn test_latest_extraction_is_newest_parser_slot() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("My Docs").await.unwrap();
@@ -1655,19 +1857,13 @@ mod tests {
             .write_extraction(collection_id, &doc_id, &first)
             .await
             .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage
             .write_extraction(collection_id, &doc_id, &second)
             .await
             .unwrap();
 
-        // Writing extractions does not choose a canonical one.
-        assert_eq!(
-            storage
-                .get_canonical_extraction(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            None
-        );
+        // Every parser slot remains individually readable.
         assert_eq!(
             storage
                 .get_extraction(collection_id, &doc_id, &first.parser)
@@ -1683,43 +1879,48 @@ mod tests {
             Some(second.clone())
         );
 
-        storage
-            .set_canonical_extraction(collection_id, &doc_id, &first.parser)
+        // The newest slot is the extraction by blob id, independent of any
+        // selected parser.
+        let latest = storage
+            .latest_extraction(collection_id, &doc_id)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            storage
-                .get_canonical_extraction(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            Some(first.clone())
-        );
-        assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
-            Some(1)
-        );
-
-        storage
-            .set_canonical_extraction(collection_id, &doc_id, &second.parser)
-            .await
-            .unwrap();
-        assert_eq!(
-            storage
-                .get_canonical_extraction(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            Some(second)
-        );
+        assert_eq!(latest.extraction, second);
+        assert_eq!(latest.hash, Hash::new(serde_json::to_vec(&second).unwrap()));
         assert_eq!(
             storage.page_count(collection_id, &doc_id).await.unwrap(),
             Some(2)
         );
 
-        // Selecting an extraction that was never written throws.
-        assert!(storage
-            .set_canonical_extraction(collection_id, &doc_id, &parser("missing"))
+        let listed = storage
+            .list_extractions(collection_id, &doc_id)
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|item| item.extraction == first));
+        assert!(listed.iter().any(|item| item.extraction == second));
+
+        // Replacing the older slot with a newer write makes it latest again.
+        let first_again = extraction(parser("first"), "one page again", vec![14]);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        storage
+            .write_extraction(collection_id, &doc_id, &first_again)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &doc_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .extraction,
+            first_again
+        );
+        assert_eq!(
+            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            Some(1)
+        );
     }
 
     #[tokio::test]
@@ -1736,10 +1937,6 @@ mod tests {
         );
         source
             .write_extraction(collection_id, &doc_id, &expected)
-            .await
-            .unwrap();
-        source
-            .set_canonical_extraction(collection_id, &doc_id, &expected.parser)
             .await
             .unwrap();
 
@@ -1772,12 +1969,20 @@ mod tests {
         .expect("shared extraction should become locally readable");
 
         assert_eq!(synced, expected);
+        let latest = target
+            .latest_extraction(collection_id, &doc_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.extraction, expected);
         assert_eq!(
             target
-                .get_canonical_extraction(collection_id, &doc_id)
+                .document_extraction(collection_id, &doc_id)
                 .await
-                .unwrap(),
-            Some(expected.clone())
+                .unwrap()
+                .unwrap()
+                .extraction,
+            latest.extraction
         );
         assert_eq!(
             target.page_count(collection_id, &doc_id).await.unwrap(),
@@ -1807,50 +2012,23 @@ mod tests {
             b"many pages source",
         )
         .await;
-        let untyped = add_document(&storage, collection_id, "untyped.pdf", b"untyped source").await;
-        let blank = add_document(&storage, collection_id, "blank.pdf", b"blank source").await;
 
         let one = extraction(parser("one"), "012345678", vec![9]);
         storage
             .write_extraction(collection_id, &one_page, &one)
             .await
             .unwrap();
-        storage
-            .set_canonical_extraction(collection_id, &one_page, &one.parser)
-            .await
-            .unwrap();
 
-        // Only the canonical extraction's page count may be listed.
+        // The latest parser slot supplies the listed page count.
         let short = extraction(parser("short"), "012345678", vec![9]);
         let long = extraction(parser("long"), "012345678", vec![3, 6, 9]);
-        for candidate in [&short, &long] {
-            storage
-                .write_extraction(collection_id, &many_pages, candidate)
-                .await
-                .unwrap();
-        }
         storage
-            .set_canonical_extraction(collection_id, &many_pages, &long.parser)
+            .write_extraction(collection_id, &many_pages, &short)
             .await
             .unwrap();
-
-        let untyped_extraction = unpaginated_extraction(parser("untyped"), "012345678");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage
-            .write_extraction(collection_id, &untyped, &untyped_extraction)
-            .await
-            .unwrap();
-        storage
-            .set_canonical_extraction(collection_id, &untyped, &untyped_extraction.parser)
-            .await
-            .unwrap();
-
-        let blank_extraction = extraction(parser("blank"), "", vec![]);
-        storage
-            .write_extraction(collection_id, &blank, &blank_extraction)
-            .await
-            .unwrap();
-        storage
-            .set_canonical_extraction(collection_id, &blank, &blank_extraction.parser)
+            .write_extraction(collection_id, &many_pages, &long)
             .await
             .unwrap();
 
@@ -1858,7 +2036,7 @@ mod tests {
             .list_documents_with_page_counts(collection_id)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 5);
+        assert_eq!(listed.len(), 3);
 
         let counts: std::collections::HashMap<&str, Option<usize>> = listed
             .iter()
@@ -1867,8 +2045,6 @@ mod tests {
         assert_eq!(counts[no_extraction.as_str()], None);
         assert_eq!(counts[one_page.as_str()], Some(1));
         assert_eq!(counts[many_pages.as_str()], Some(3));
-        assert_eq!(counts[untyped.as_str()], None);
-        assert_eq!(counts[blank.as_str()], Some(0));
 
         // The batch listing reports exactly what the single-document API does.
         for (document, count) in &listed {
@@ -1900,10 +2076,6 @@ mod tests {
             .write_extraction(collection_id, &doc_id, &worked)
             .await
             .unwrap();
-        storage
-            .set_canonical_extraction(collection_id, &doc_id, &worked.parser)
-            .await
-            .unwrap();
         let original_metadata = storage
             .get_document(collection_id, &doc_id)
             .await
@@ -1932,16 +2104,27 @@ mod tests {
             storage.source_author(collection_id, &doc_id).await.unwrap(),
             None
         );
+        // The retained extraction slot stays readable by blob id, while the
+        // active document read surfaces hide it.
         assert_eq!(
             storage
                 .get_extraction(collection_id, &doc_id, &worked.parser)
                 .await
                 .unwrap(),
-            None
+            Some(worked.clone())
         );
         assert_eq!(
             storage
-                .get_canonical_extraction(collection_id, &doc_id)
+                .latest_extraction(collection_id, &doc_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .extraction,
+            worked
+        );
+        assert_eq!(
+            storage
+                .document_extraction(collection_id, &doc_id)
                 .await
                 .unwrap(),
             None
@@ -1978,7 +2161,7 @@ mod tests {
             .await
             .is_err());
 
-        // Undelete restores the same document with its source, canonical
+        // Undelete restores the same document with its source, latest
         // extraction and page count intact.
         storage
             .undelete_document(collection_id, &doc_id)
@@ -1992,7 +2175,6 @@ mod tests {
         assert_eq!(restored.id, original_metadata.id);
         assert_eq!(restored.name, original_metadata.name);
         assert_eq!(restored.file_type, original_metadata.file_type);
-        assert_eq!(restored.extraction, original_metadata.extraction);
         assert_eq!(restored.tags, original_metadata.tags);
         assert_eq!(restored.created_at, original_metadata.created_at);
         assert_eq!(
@@ -2011,10 +2193,12 @@ mod tests {
         );
         assert_eq!(
             storage
-                .get_canonical_extraction(collection_id, &doc_id)
+                .document_extraction(collection_id, &doc_id)
                 .await
-                .unwrap(),
-            Some(worked)
+                .unwrap()
+                .unwrap()
+                .extraction,
+            worked
         );
         assert_eq!(
             storage.page_count(collection_id, &doc_id).await.unwrap(),
@@ -2084,7 +2268,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .get_canonical_extraction(collection_id, &doc_id)
+                .document_extraction(collection_id, &doc_id)
                 .await
                 .unwrap(),
             None
@@ -2599,18 +2783,19 @@ mod tests {
         let doc_id = document.id;
         assert_eq!(doc_id, Hash::new(&pdf_bytes).to_hex());
 
-        // After phase 1: metadata exists but no extraction is canonical.
-        let meta1 = storage.get_document(collection_id, &doc_id).await.unwrap();
-        assert!(meta1.is_some());
-        let meta1 = meta1.unwrap();
-        assert_eq!(meta1.extraction, None);
+        // After phase 1: metadata exists but no extraction has been written.
+        assert!(storage
+            .get_document(collection_id, &doc_id)
+            .await
+            .unwrap()
+            .is_some());
         assert_eq!(
             storage.page_count(collection_id, &doc_id).await.unwrap(),
             None
         );
         assert_eq!(
             storage
-                .get_canonical_extraction(collection_id, &doc_id)
+                .document_extraction(collection_id, &doc_id)
                 .await
                 .unwrap(),
             None
@@ -2624,38 +2809,40 @@ mod tests {
         assert!(source.is_some());
         assert_eq!(source.unwrap(), pdf_bytes);
 
-        // Phase 2: Read the input, extract, and commit the text.
-        let (input_metadata, source) = storage
+        // Phase 2: Read the input, extract, register its resources, and commit.
+        let (mime, source) = storage
             .extraction_input(collection_id, &doc_id)
             .await
             .unwrap()
             .expect("document should need extraction");
-        assert_eq!(input_metadata.extraction, None);
+        assert_eq!(mime, "application/pdf");
         let registry = crate::parsers::default_registry();
-        let (document_parser, format) = registry.parser_for(&input_metadata.file_type).unwrap();
-        let extraction = document_parser.extract(format, &source).unwrap();
-        let extracted = match storage
-            .commit_extraction(collection_id, &doc_id, &extraction)
+        let (document_parser, format) = registry.parser_for(&mime).unwrap();
+        let parsed = document_parser.extract(format, &source).unwrap();
+        for resource in &parsed.resources {
+            storage
+                .store_resource(collection_id, &resource.bytes, resource.mime)
+                .await
+                .unwrap();
+        }
+        let outcome = storage
+            .commit_extraction(collection_id, &doc_id, &parsed.extraction)
             .await
-            .unwrap()
-        {
-            CommitOutcome::Written(metadata) => metadata,
-            CommitOutcome::DocumentGone => panic!("document vanished during extraction"),
-        };
-        assert_eq!(extracted.extraction, Some(parser("mupdf")));
+            .unwrap();
+        assert!(matches!(outcome, CommitOutcome::Written));
 
-        // The canonical extraction carries the page structure and text.
+        // The latest extraction carries the page structure and text.
         assert_eq!(
             storage.page_count(collection_id, &doc_id).await.unwrap(),
             Some(1)
         );
-        let canonical = storage
-            .get_canonical_extraction(collection_id, &doc_id)
+        let latest = storage
+            .document_extraction(collection_id, &doc_id)
             .await
             .unwrap()
-            .expect("canonical extraction should exist");
-        assert_eq!(canonical.page_count(), Some(1));
-        assert!(!canonical.project_text().text().is_empty());
+            .expect("latest extraction should exist");
+        assert_eq!(latest.extraction.page_count(), Some(1));
+        assert!(!latest.extraction.project_text().text().is_empty());
 
         // The same PDF is the same document, so it cannot be imported twice.
         assert!(storage
@@ -2663,5 +2850,231 @@ mod tests {
             .await
             .is_err());
         assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_latest_extraction_does_not_fall_back_when_newest_content_is_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Missing Content").await.unwrap();
+        let doc_id = add_document(&storage, collection_id, "doc.pdf", b"source").await;
+
+        let available = extraction(parser("available"), "text", vec![4]);
+        storage
+            .write_extraction(collection_id, &doc_id, &available)
+            .await
+            .unwrap();
+
+        // A newer parser slot names content this peer has not synced.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let missing = parser("missing");
+        let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
+        doc.set_hash(
+            storage.author_id(),
+            doc_extraction_key(&doc_id, &missing).into_bytes(),
+            Hash::from_bytes([7u8; 32]),
+            1,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &doc_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .document_extraction(collection_id, &doc_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            None
+        );
+
+        let listed = storage
+            .list_extractions(collection_id, &doc_id)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].extraction, available);
+    }
+
+    #[tokio::test]
+    async fn test_resource_is_link_only_and_idempotent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Resources").await.unwrap();
+
+        let bytes = b"image bytes";
+        let hash = storage
+            .store_resource(collection_id, bytes, "image/png")
+            .await
+            .unwrap();
+        assert_eq!(hash, Hash::new(bytes));
+        assert_eq!(
+            storage
+                .store_resource(collection_id, bytes, "image/png")
+                .await
+                .unwrap(),
+            hash
+        );
+
+        assert_eq!(
+            storage.resource_mime(collection_id, hash).await.unwrap(),
+            Some("image/png".to_string())
+        );
+        assert_eq!(
+            storage.get_resource(collection_id, hash).await.unwrap(),
+            Some(("image/png".to_string(), bytes.to_vec()))
+        );
+
+        // A resource has no top-level document entry, so it is not listed or
+        // counted as a document.
+        assert!(storage
+            .list_documents(collection_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 0);
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &hash.to_hex())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let (mime, input) = storage
+            .extraction_input(collection_id, &hash.to_hex())
+            .await
+            .unwrap()
+            .expect("resource should need extraction");
+        assert_eq!(mime, "image/png");
+        assert_eq!(input, bytes);
+
+        let mut child = extraction(parser("image"), "", vec![0]);
+        child.resources.insert(hash);
+        assert!(matches!(
+            storage
+                .commit_extraction(collection_id, &hash.to_hex(), &child)
+                .await
+                .unwrap(),
+            CommitOutcome::Written
+        ));
+
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &hash.to_hex())
+                .await
+                .unwrap()
+                .unwrap()
+                .extraction,
+            child
+        );
+        assert_eq!(
+            storage
+                .document_extraction(collection_id, &hash.to_hex())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .extraction_input(collection_id, &hash.to_hex())
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(storage
+            .list_documents(collection_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pending_extractions_include_local_documents_and_resources() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Pending").await.unwrap();
+
+        let pending_doc = add_document(&storage, collection_id, "pending.pdf", b"pending").await;
+        let extracted_doc = add_document(&storage, collection_id, "done.pdf", b"done").await;
+        let extracted = extraction(parser("done"), "done", vec![4]);
+        storage
+            .write_extraction(collection_id, &extracted_doc, &extracted)
+            .await
+            .unwrap();
+
+        let resource_hash = storage
+            .store_resource(collection_id, b"child", "image/png")
+            .await
+            .unwrap();
+        let extracted_resource = storage
+            .store_resource(collection_id, b"child done", "image/png")
+            .await
+            .unwrap();
+        storage
+            .write_extraction(
+                collection_id,
+                &extracted_resource.to_hex(),
+                &extraction(parser("done"), "", vec![0]),
+            )
+            .await
+            .unwrap();
+
+        // A source written by a peer is not this node's pending work.
+        let peer_doc = add_document(&storage, collection_id, "peer.pdf", b"peer source").await;
+        let peer = storage.docs().author_create().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
+        doc.set_hash(
+            peer,
+            doc_source_key(&peer_doc).into_bytes(),
+            Hash::new(b"peer source"),
+            b"peer source".len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+
+        let mut pending = storage.pending_extractions(collection_id).await.unwrap();
+        pending.sort();
+        let mut expected = vec![
+            (pending_doc.clone(), "application/pdf".to_string()),
+            (resource_hash.to_hex(), "image/png".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(pending, expected);
+
+        // Committing extraction removes a blob from the pending set.
+        storage
+            .write_extraction(
+                collection_id,
+                &pending_doc,
+                &extraction(parser("done"), "", vec![0]),
+            )
+            .await
+            .unwrap();
+        storage
+            .write_extraction(
+                collection_id,
+                &resource_hash.to_hex(),
+                &extraction(parser("done"), "", vec![0]),
+            )
+            .await
+            .unwrap();
+        assert!(storage
+            .pending_extractions(collection_id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

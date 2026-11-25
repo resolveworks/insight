@@ -49,8 +49,16 @@ export interface DocumentSearchMatch {
 	source_range: SourceRange | null;
 }
 
+/** Visible extraction text and the hash that identifies its offsets. */
+export interface DocumentText {
+	content: string;
+	extraction_hash: string;
+}
+
 /** Every literal phrase match within one document. */
 export interface DocumentSearchResults {
+	/** Extraction from which the match offsets were derived. */
+	extraction_hash: string;
 	/** Whether part of the document is outside the search index's coverage. */
 	partially_indexed: boolean;
 	/** Matches in content order. */

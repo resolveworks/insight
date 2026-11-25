@@ -139,7 +139,7 @@ pub async fn send_message(
         .context("failed to read collection metadata")?
         .map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
 
-    let model = build_configured_model(state)?;
+    let configured = build_configured_model(state)?;
     run_agent(
         state,
         collection_id,
@@ -147,21 +147,24 @@ pub async fn send_message(
         &collection_name,
         meta.title.is_empty(),
         message,
-        model,
+        configured.model,
+        configured.tool_result_images,
         on_event,
         cancel,
     )
     .await
 }
 
-/// Read provider settings and construct the configured model handle.
-fn build_configured_model(state: &AppState) -> Result<DynModel<Completion>> {
+/// Read provider settings and construct the configured model and its
+/// tool-result image capability.
+fn build_configured_model(state: &AppState) -> Result<providers::BuiltModel> {
     let settings =
         Settings::load(&state.config.settings_file).context("failed to load settings")?;
     let provider = settings
         .provider
         .ok_or_else(|| anyhow!("no chat provider configured"))?;
-    providers::build_model(&provider).map_err(|e| anyhow!("failed to build chat model: {e}"))
+    providers::build_model_with_capabilities(&provider)
+        .map_err(|e| anyhow!("failed to build chat model: {e}"))
 }
 
 /// Build the fully-configured agent for one conversation run.
@@ -173,12 +176,14 @@ fn build_agent(
     collection_id: &str,
     conversation_id: &str,
     model: DynModel<Completion>,
+    tool_result_images: bool,
 ) -> Result<rig::Agent> {
-    let tool_state = ToolState::new(state, collection_id.to_string());
+    let tool_state = ToolState::new(state, collection_id.to_string(), tool_result_images);
     Ok(AgentBuilder::new(model)
         .preamble(BASE_SYSTEM_PROMPT)
         .tool(tools::Search::new(tool_state.clone()))
         .tool(tools::ReadDocument::new(tool_state.clone()))
+        .tool(tools::ReadResource::new(tool_state.clone()))
         .tool(tools::ListDocuments::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
@@ -198,6 +203,7 @@ async fn run_agent(
     needs_title: bool,
     message: String,
     model: DynModel<Completion>,
+    tool_result_images: bool,
     on_event: impl Fn(ChatEvent) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -207,7 +213,13 @@ async fn run_agent(
         item: user_item(base, &message),
     });
 
-    let agent = build_agent(state, collection_id, conversation_id, model.clone())?;
+    let agent = build_agent(
+        state,
+        collection_id,
+        conversation_id,
+        model.clone(),
+        tool_result_images,
+    )?;
     let scope_document = Document {
         id: "active_collection".to_string(),
         text: format_scope_document(collection_name),
@@ -370,7 +382,12 @@ fn first_user_text(history: &[Message]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::memory::{ConversationSummary, DEFAULT_TITLE};
+    use rig::completion::message::AssistantContent;
     use rig::completion::Usage;
+    use rig::message::{
+        CallId, DocumentSourceKind, Image, Text, ToolName, ToolResult, ToolResultContent,
+        UserContent,
+    };
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
     use std::sync::Mutex;
 
@@ -475,6 +492,7 @@ mod tests {
             false,
             "summarize".into(),
             handle(probe),
+            false,
             |_| {},
             CancellationToken::new(),
         )
@@ -543,6 +561,7 @@ mod tests {
             true,
             "What do the reports say?".into(),
             model,
+            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -608,6 +627,7 @@ mod tests {
             true,
             "What do the reports say?".into(),
             model,
+            false,
             move |event| {
                 if matches!(event, ChatEvent::RunFinished { .. }) {
                     let listed = tokio::task::block_in_place(|| {
@@ -652,6 +672,7 @@ mod tests {
             false,
             "What do the reports say?".into(),
             model,
+            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -750,6 +771,7 @@ mod tests {
             handle(MockCompletionModel::from_stream_turns([text_stream_turn(
                 "First answer",
             )])),
+            false,
             |_| {},
             CancellationToken::new(),
         )
@@ -776,6 +798,7 @@ mod tests {
             false,
             "Second question".into(),
             model,
+            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -836,6 +859,7 @@ mod tests {
             true,
             "hello".into(),
             model,
+            false,
             move |event| sink.lock().unwrap().push(event),
             cancel,
         )
@@ -877,6 +901,7 @@ mod tests {
             true,
             "hello".into(),
             model,
+            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -905,6 +930,7 @@ mod tests {
             document_id: document_id.to_string(),
             document_name: format!("{document_id}.pdf"),
             content: content.to_string(),
+            extraction_hash: format!("{document_id}-extraction"),
             collection_id: collection_id.clone(),
         };
         state
@@ -958,6 +984,7 @@ mod tests {
             true,
             "summarize".into(),
             handle(probe),
+            false,
             |_| {},
             CancellationToken::new(),
         )
@@ -1067,6 +1094,92 @@ mod tests {
         // Storage reports a missing namespace rather than `Ok(None)`, so the
         // lookup fails instead of reaching the explicit not-found branch.
         assert!(err.to_string().contains("collection metadata"), "{err:#}");
+    }
+
+    /// A recorded turn whose tool result carries an image.
+    fn tool_result_image_history() -> Vec<Message> {
+        let name = ToolName::new("read_resource").unwrap();
+        let call = "call-1";
+        vec![
+            Message::user("What does the image show?"),
+            Message::Assistant(rig::completion::AssistantMessage::new(vec![
+                AssistantContent::tool_call(
+                    call,
+                    name.clone(),
+                    serde_json::json!({"link": "resource:1"}),
+                ),
+            ])),
+            Message::User {
+                content: vec![UserContent::ToolResult(ToolResult {
+                    call: CallId::from_wire(call),
+                    name,
+                    content: vec![
+                        ToolResultContent::Text(Text::new("the resource")),
+                        ToolResultContent::Image(Image {
+                            data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
+                            ..Default::default()
+                        }),
+                    ],
+                    is_error: false,
+                })],
+            },
+            Message::assistant("It shows a chart."),
+        ]
+    }
+
+    /// How many images a request's messages carry inside tool results.
+    fn tool_result_image_count(history: &[std::sync::Arc<Message>]) -> usize {
+        history
+            .iter()
+            .map(|message| match message.as_ref() {
+                Message::User { content } => content
+                    .iter()
+                    .map(|content| match content {
+                        UserContent::ToolResult(result) => result
+                            .content
+                            .iter()
+                            .filter(|content| matches!(content, ToolResultContent::Image(_)))
+                            .count(),
+                        _ => 0,
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn agent_passes_recorded_tool_result_images_to_the_completion_model() {
+        let (_tmp, state) = test_state().await;
+        let id = "conv-image-replay";
+        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let store = state.memory.store(&collection_id, id).unwrap();
+        let mut log = rig_memory::load_async(&store, id).await.unwrap();
+        log.extend(tool_result_image_history());
+        rig_memory::save_async(&store, id, &mut log).await.unwrap();
+
+        let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
+        run_agent(
+            &state,
+            &collection_id,
+            id,
+            &name,
+            false,
+            "Continue".into(),
+            handle(probe.clone()),
+            false,
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let requests = probe.requests();
+        assert_eq!(
+            tool_result_image_count(&requests[0].chat_history),
+            1,
+            "the completion model handles replay of the recorded image"
+        );
     }
 
     #[tokio::test]

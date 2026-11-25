@@ -4,6 +4,7 @@ import type {
 	DeletedDocument,
 	Document,
 	DocumentSearchResults,
+	DocumentText,
 	ImportOutcome,
 	PipelineProgress,
 } from '#lib/types/documents.js';
@@ -25,8 +26,11 @@ export async function getDocument(
 export async function getDocumentText(
 	collectionId: string,
 	documentId: string,
-): Promise<string> {
-	return invoke<string>('get_document_text', { collectionId, documentId });
+): Promise<DocumentText> {
+	return invoke<DocumentText>('get_document_text', {
+		collectionId,
+		documentId,
+	});
 }
 
 /** Search one document's indexed content for a literal phrase. */

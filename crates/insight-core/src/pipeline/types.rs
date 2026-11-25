@@ -23,10 +23,13 @@ impl std::fmt::Display for Stage {
 }
 
 /// Job for the extract worker pool.
+///
+/// `blob_id` is a document's source hash or a resource's registered hash; both
+/// use the same `files/{blob_id}/` entry layout.
 #[derive(Debug, Clone)]
 pub struct ExtractJob {
     pub namespace_id: NamespaceId,
-    pub doc_id: String,
+    pub blob_id: String,
 }
 
 /// Job for the index worker.

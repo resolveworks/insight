@@ -84,10 +84,15 @@ describe('Document detail load', () => {
 	});
 });
 
+const extractedText = {
+	content: 'Extracted text',
+	extraction_hash: 'extraction',
+};
+
 describe('Document detail page', () => {
 	it('names the document with a second-level content heading', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage();
@@ -100,7 +105,7 @@ describe('Document detail page', () => {
 
 	it('links back to the documents list above the title', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage();
@@ -114,7 +119,7 @@ describe('Document detail page', () => {
 
 	it('summarises the document under its title', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage({ page_count: 1, tags: ['budget', 'eu'] });
@@ -128,7 +133,7 @@ describe('Document detail page', () => {
 
 	it('renders the extracted document text', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage();
@@ -138,7 +143,7 @@ describe('Document detail page', () => {
 
 	it('warns that search covers only part of a partially indexed document', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage({ partially_indexed: true });
@@ -153,7 +158,7 @@ describe('Document detail page', () => {
 
 	it('shows no partial-index warning when coverage is full', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage({ partially_indexed: false });
@@ -164,7 +169,7 @@ describe('Document detail page', () => {
 
 	it('shows no partial-index warning while coverage is unknown', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 		});
 
 		renderPage({ partially_indexed: null });
@@ -179,7 +184,7 @@ describe('Document detail open original', () => {
 		let resolveOpen!: () => void;
 		const opened: unknown[] = [];
 		mockIPC((cmd, payload) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 			if (cmd === 'open_document_original') {
 				opened.push(payload);
 				return new Promise<void>((resolve) => {
@@ -204,7 +209,7 @@ describe('Document detail open original', () => {
 
 	it('shows a clear error when opening the original fails', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_document_text') return 'Extracted text';
+			if (cmd === 'get_document_text') return extractedText;
 			if (cmd === 'open_document_original') {
 				throw { code: 'not_found', message: 'Original file is missing' };
 			}
@@ -242,13 +247,18 @@ describe('Document detail search', () => {
 		{ content: 'needle', offset: 13, next_offset: 19, source_range: null },
 		{ content: 'needle', offset: 25, next_offset: 31, source_range: null },
 	];
-	const results = { partially_indexed: false, matches };
+	const results = {
+		extraction_hash: 'extraction',
+		partially_indexed: false,
+		matches,
+	};
 	const text = 'needle alpha needle beta needle';
 
 	function mockSearch(handler: (payload: unknown) => unknown = () => results) {
 		const searches: unknown[] = [];
 		mockIPC((cmd, payload) => {
-			if (cmd === 'get_document_text') return text;
+			if (cmd === 'get_document_text')
+				return { ...extractedText, content: text };
 			if (cmd === 'search_document') {
 				searches.push(payload);
 				return handler(payload);
@@ -272,6 +282,19 @@ describe('Document detail search', () => {
 		const marks = document.querySelectorAll('mark');
 		expect(marks).toHaveLength(3);
 		expect(marks[1]).toHaveAttribute('data-active', 'true');
+	});
+
+	it('does not highlight offsets from a different extraction', async () => {
+		page.url = new URL(
+			'http://localhost/collections/col1/documents/doc1?q=needle',
+		);
+		mockSearch(() => ({ ...results, extraction_hash: 'older-extraction' }));
+
+		renderPage({ partially_indexed: false });
+
+		expect(await screen.findByText('1 of 3')).toBeVisible();
+		expect(await screen.findByText(text)).toBeVisible();
+		expect(document.querySelectorAll('mark')).toHaveLength(0);
 	});
 
 	it('searches after manual typing settles and resets the URL hit', async () => {
@@ -347,7 +370,7 @@ describe('Document detail search', () => {
 		page.url = new URL(
 			'http://localhost/collections/col1/documents/doc1?q=missing',
 		);
-		mockSearch(() => ({ partially_indexed: false, matches: [] }));
+		mockSearch(() => ({ ...results, matches: [] }));
 		renderPage({ partially_indexed: false });
 
 		expect(await screen.findByText('No matches')).toBeVisible();

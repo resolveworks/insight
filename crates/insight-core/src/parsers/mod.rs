@@ -15,6 +15,22 @@ use crate::text::{Extraction, ParserId};
 
 pub use mupdf::MupdfParser;
 
+/// A resource blob produced by a parser and linked from its Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedResource {
+    /// The resource's bytes, stored as a blob.
+    pub bytes: Vec<u8>,
+    /// The resource's MIME type.
+    pub mime: &'static str,
+}
+
+/// What a parser returns: the extraction and the resource bytes it links to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedExtraction {
+    pub extraction: Extraction,
+    pub resources: Vec<ExtractedResource>,
+}
+
 /// One input format a parser accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
@@ -35,7 +51,7 @@ pub trait Parser: Send + Sync {
     /// Extract text from a source in `format`.
     ///
     /// `format` is always one of [`Self::formats`].
-    fn extract(&self, format: &Format, source: &[u8]) -> Result<Extraction>;
+    fn extract(&self, format: &Format, source: &[u8]) -> Result<ParsedExtraction>;
 }
 
 /// The set of parsers available to extraction.
@@ -117,7 +133,9 @@ pub fn default_registry() -> Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::ExtractionContent;
+    use std::collections::BTreeSet;
+
+    use crate::text::Extraction;
 
     struct StubParser;
 
@@ -135,10 +153,15 @@ mod tests {
             }]
         }
 
-        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<Extraction> {
-            Ok(Extraction {
-                parser: self.id(),
-                content: ExtractionContent::Pages(Vec::new()),
+        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
+            Ok(ParsedExtraction {
+                extraction: Extraction {
+                    parser: self.id(),
+                    markdown: String::new(),
+                    units: Vec::new(),
+                    resources: BTreeSet::new(),
+                },
+                resources: Vec::new(),
             })
         }
     }
@@ -159,7 +182,7 @@ mod tests {
             }]
         }
 
-        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<Extraction> {
+        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
             unreachable!("duplicate claims cannot be registered")
         }
     }
@@ -180,7 +203,7 @@ mod tests {
             }]
         }
 
-        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<Extraction> {
+        fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
             unreachable!("duplicate claims cannot be registered")
         }
     }

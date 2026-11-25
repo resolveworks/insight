@@ -2,7 +2,7 @@ mod index_worker;
 
 pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -132,8 +132,10 @@ pub struct DocumentToIndex {
     pub document_id: String,
     /// Document filename, indexed as its own searchable field.
     pub document_name: String,
-    /// Complete canonical extraction text.
+    /// Complete visible text projected from the extraction's Markdown.
     pub content: String,
+    /// Content hash of the extraction that supplied this text.
+    pub extraction_hash: String,
     /// Collection this document belongs to.
     pub collection_id: String,
 }
@@ -151,8 +153,10 @@ pub struct IndexedDocument {
     pub document_id: String,
     /// Document filename.
     pub document_name: String,
-    /// Complete canonical extraction text.
+    /// Complete visible text projected from the extraction's Markdown.
     pub content: String,
+    /// Content hash of the extraction that supplied this text.
+    pub extraction_hash: String,
     /// Collection this document belongs to.
     pub collection_id: String,
     /// Whether part of the content exceeded milli's per-field token-position
@@ -231,6 +235,10 @@ fn index_document_batch(
             m.insert(
                 "content".to_string(),
                 Value::String(document.content.clone()),
+            );
+            m.insert(
+                "extraction_hash".to_string(),
+                Value::String(document.extraction_hash.clone()),
             );
             m.insert(
                 "collection_id".to_string(),
@@ -391,6 +399,8 @@ pub struct SearchHit {
     pub document_id: String,
     /// Document filename.
     pub document_name: String,
+    /// Content hash of the extraction that supplied this hit.
+    pub extraction_hash: String,
     /// Whether part of the content is outside the search index's coverage.
     pub partially_indexed: bool,
     /// An excerpt around the matching content, when the content matched.
@@ -436,9 +446,10 @@ pub struct DocumentSearchParams<'a> {
     pub collection_id: &'a str,
     /// Document to search.
     pub document_id: &'a str,
-    /// The document's canonical extraction, used to attribute matches to
-    /// source pages.
+    /// The extraction used to attribute matches to source pages.
     pub extraction: &'a Extraction,
+    /// Content hash of that extraction.
+    pub extraction_hash: &'a str,
 }
 
 /// Every match of a literal phrase within one indexed document.
@@ -534,6 +545,7 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
             scores,
             document_id: document.document_id,
             document_name: document.document_name,
+            extraction_hash: document.extraction_hash,
             partially_indexed: document.partially_indexed,
             excerpt,
         });
@@ -559,13 +571,19 @@ pub fn search_document(
         collection_id,
         document_id,
         extraction,
+        extraction_hash,
     } = params;
 
     let external_id = document_external_id(collection_id, document_id);
+    let rtxn = index.read_txn()?;
     let document =
-        get_indexed_document_by_external_id(index, &external_id)?.with_context(|| {
+        indexed_document_by_external_id(index, &rtxn, &external_id)?.with_context(|| {
             format!("document {document_id} in collection {collection_id} is not indexed")
         })?;
+    anyhow::ensure!(
+        document.extraction_hash == extraction_hash,
+        "document {document_id} was indexed from a different extraction"
+    );
 
     let query = query.trim();
     if query.is_empty() {
@@ -576,7 +594,6 @@ pub fn search_document(
     }
 
     let phrase_query = literal_phrase_query(query);
-    let rtxn = index.read_txn()?;
     let result = execute_search_with_filter(
         index,
         &rtxn,
@@ -763,11 +780,17 @@ pub fn get_indexed_document_by_external_id(
     external_id: &str,
 ) -> Result<Option<IndexedDocument>> {
     let rtxn = index.read_txn()?;
+    indexed_document_by_external_id(index, &rtxn, external_id)
+}
 
-    // O(1) lookup: external ID -> internal ID via B-tree
+fn indexed_document_by_external_id(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    external_id: &str,
+) -> Result<Option<IndexedDocument>> {
     let external_ids = index.external_documents_ids();
-    match external_ids.get(&rtxn, external_id)? {
-        Some(internal_id) => get_indexed_document(index, &rtxn, internal_id),
+    match external_ids.get(rtxn, external_id)? {
+        Some(internal_id) => get_indexed_document(index, rtxn, internal_id),
         None => Ok(None),
     }
 }
@@ -816,14 +839,46 @@ fn indexed_document_ids_in_collection(index: &Index, collection_id: &str) -> Res
 /// Document IDs repeat across collections, so the collection scope is part of
 /// the lookup.
 pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
+    Ok(indexed_extraction_hashes(index, collection_id)?
+        .into_keys()
+        .collect())
+}
+
+/// Extraction hashes for a collection's indexed documents, without reading their text.
+pub fn indexed_extraction_hashes(
+    index: &Index,
+    collection_id: &str,
+) -> Result<HashMap<String, String>> {
     let rtxn = index.read_txn()?;
-    let mut documents = HashSet::new();
-    for doc_id in indexed_document_ids_in_collection(index, collection_id)? {
-        let document = get_indexed_document(index, &rtxn, doc_id)?
-            .context("indexed document row is missing")?;
-        documents.insert(document.document_id);
+    let ids = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?.documents_ids;
+    if ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(documents)
+    let fields = index.fields_ids_map(&rtxn)?;
+    let document_id = fields
+        .id("document_id")
+        .context("missing indexed document_id field")?;
+    let extraction_hash = fields
+        .id("extraction_hash")
+        .context("missing indexed extraction_hash field")?;
+    index
+        .documents(&rtxn, ids)?
+        .into_iter()
+        .map(|(_, fields)| {
+            Ok((
+                serde_json::from_slice(
+                    fields
+                        .get(document_id)
+                        .context("missing indexed document ID")?,
+                )?,
+                serde_json::from_slice(
+                    fields
+                        .get(extraction_hash)
+                        .context("missing indexed extraction hash")?,
+                )?,
+            ))
+        })
+        .collect()
 }
 
 /// Delete one document's index record in one collection.
@@ -1005,7 +1060,7 @@ fn delete_documents_by_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{ExtractionContent, ExtractionItem, Page, ParserId};
+    use crate::text::{ParserId, SourceLocation, Unit};
 
     fn test_indexer_config() -> IndexerConfig {
         IndexerConfig::default()
@@ -1023,36 +1078,33 @@ mod tests {
             document_id: document_id.to_string(),
             document_name: document_name.to_string(),
             content: content.to_string(),
+            extraction_hash: "test-extraction".to_string(),
             collection_id: collection_id.to_string(),
         }
     }
 
-    /// Build an extraction whose pages cover `text` up to the byte ends, or
-    /// one unpaginated item when there are no page ends.
+    /// Build an extraction whose page units cover `text` up to the byte ends.
     fn make_extraction(text: &str, page_ends: &[usize]) -> Extraction {
-        let content = if page_ends.is_empty() {
-            ExtractionContent::Unpaginated(vec![ExtractionItem::Text(text.to_string())])
-        } else {
-            let mut start = 0;
-            let pages = page_ends
-                .iter()
-                .map(|end| {
-                    let items = if start == *end {
-                        Vec::new()
-                    } else {
-                        vec![ExtractionItem::Text(text[start..*end].to_string())]
-                    };
-                    start = *end;
-                    Page { items }
-                })
-                .collect();
-            ExtractionContent::Pages(pages)
-        };
+        let mut start = 0;
+        let units = page_ends
+            .iter()
+            .enumerate()
+            .map(|(index, &end)| {
+                let spans = (start < end).then_some(start..end).into_iter().collect();
+                start = end;
+                Unit {
+                    location: SourceLocation::Page(index + 1),
+                    spans,
+                }
+            })
+            .collect();
         Extraction {
             parser: ParserId {
                 name: "test-parser".to_string(),
             },
-            content,
+            markdown: text.to_string(),
+            units,
+            resources: Default::default(),
         }
     }
 
@@ -1070,6 +1122,7 @@ mod tests {
                 collection_id,
                 document_id,
                 extraction,
+                extraction_hash: "test-extraction",
             },
         )
         .unwrap()
@@ -1661,6 +1714,7 @@ mod tests {
                 collection_id: "col1",
                 document_id: "missing",
                 extraction: &extraction,
+                extraction_hash: "test-extraction",
             },
         )
         .unwrap_err();
@@ -1676,6 +1730,7 @@ mod tests {
                 collection_id: "missing",
                 document_id: "doc1",
                 extraction: &extraction,
+                extraction_hash: "test-extraction",
             },
         )
         .unwrap_err();

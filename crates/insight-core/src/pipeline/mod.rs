@@ -8,17 +8,24 @@
 //! import_files()
 //!       │ store source bytes (format from the path's extension)
 //!       ▼
-//!   Extract worker ──commit extraction──► Index worker
-//!                                           │
-//!                                           ▼
-//!                              complete canonical extraction text
-//!                              → milli index
+//!   Extract worker ──register resources, commit extraction──► Index worker
+//!       │                                                      │
+//!       │ linked resource with a parser                        ▼
+//!       └──────────────► Extract worker             project latest extraction
+//!                                                       → milli index
 //! ```
 //!
-//! The watcher only queues index reconciliation for remote `files/` entries.
-//! It ignores local insert events because the local import path already
-//! handed the work off explicitly.
+//! One extract job means "ensure this blob has an extraction". A blob is a
+//! document source or a resource emitted by a parser; both use the same
+//! `files/{blob_id}/` layout and the same job kind. Resources are stored before
+//! the extraction that links them is published. A linked resource whose MIME
+//! type has no parser is stored but not queued; it is not an extraction
+//! failure.
+//!
+//! Remote metadata, state, and extraction changes trigger index reconciliation.
+//! Local mutations hand off their work explicitly.
 
+mod extract_queue;
 mod index_queue;
 mod progress;
 mod types;
@@ -30,7 +37,7 @@ pub use progress::{PipelineProgress, ProgressTracker, StageProgress};
 pub use types::{ExtractJob, IndexJob, Stage};
 pub use watcher::{CollectionWatcher, JobSenders};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,10 +47,11 @@ use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::search::{indexed_document_ids, IndexWorkerHandle};
+use crate::search::{indexed_extraction_hashes, IndexWorkerHandle};
 use crate::storage::{DocumentMetadata, Storage};
 
-use workers::{spawn_extract_workers, SharedReceiver};
+use extract_queue::ExtractQueue;
+use workers::spawn_extract_workers;
 
 /// Number of workers per stage.
 const EXTRACT_WORKERS: usize = 4;
@@ -73,8 +81,8 @@ pub struct Pipeline {
     // Parser backends extraction dispatches to by stored MIME type
     registry: Arc<crate::parsers::Registry>,
 
-    // Worker pool channels (unbounded to avoid blocking the event watcher)
-    extract_tx: mpsc::UnboundedSender<ExtractJob>,
+    // Coalescing extract queue shared by every producer and the extract workers
+    extract_queue: ExtractQueue,
 
     // Coalescing queue shared by every index producer and the index worker
     index_queue: IndexQueue,
@@ -105,12 +113,8 @@ impl Pipeline {
         let progress = ProgressTracker::new(events.clone());
         let cancel = CancellationToken::new();
 
-        // Create unbounded channel (avoids blocking the event watcher)
-        let (extract_tx, extract_rx) = mpsc::unbounded_channel();
+        let extract_queue = ExtractQueue::new(progress.clone());
         let index_queue = IndexQueue::new(progress.clone());
-
-        // Shared receiver for multi-worker stage
-        let extract_rx = SharedReceiver::new_unbounded(extract_rx);
 
         let registry = Arc::new(crate::parsers::default_registry());
 
@@ -121,11 +125,12 @@ impl Pipeline {
         // Spawn worker pools
         spawn_extract_workers(
             EXTRACT_WORKERS,
-            extract_rx,
+            extract_queue.clone(),
             registry.clone(),
             storage.clone(),
             index_queue.clone(),
             progress.clone(),
+            cancel.child_token(),
         );
 
         workers::spawn_index_worker(
@@ -133,6 +138,7 @@ impl Pipeline {
             storage.clone(),
             index_worker,
             progress.clone(),
+            cancel.child_token(),
         );
 
         tracing::info!(extract_workers = EXTRACT_WORKERS, "Pipeline started");
@@ -141,7 +147,7 @@ impl Pipeline {
             Self {
                 storage,
                 registry,
-                extract_tx,
+                extract_queue,
                 index_queue,
                 watchers: Arc::new(RwLock::new(HashMap::new())),
                 progress,
@@ -200,8 +206,9 @@ impl Pipeline {
     /// Import files into a collection.
     ///
     /// Stores each file's source bytes and queues extraction for every
-    /// document it stored, returning the metadata. The extract worker hands
-    /// a successful extraction to the index worker.
+    /// document it stored, returning the metadata. The extract worker registers
+    /// any emitted resources and hands a successful extraction to the index
+    /// worker.
     pub async fn import_files(
         &self,
         namespace_id: NamespaceId,
@@ -229,10 +236,11 @@ impl Pipeline {
 
             match result {
                 Ok(metadata) => {
-                    tracing::info!(doc_id = %metadata.id, path = %path.display(), "Stored source");
+                    tracing::info!(blob_id = %metadata.id, path = %path.display(), "Stored source");
                     // Queue the next stage before settling this one so progress
                     // never reports every stage idle between the handoff.
-                    self.enqueue_extract(namespace_id, metadata.id.clone())
+                    self.extract_queue
+                        .enqueue(namespace_id, metadata.id.clone())
                         .await;
                     self.progress.finish_ok(&collection_id, Stage::Store).await;
                     documents.push(metadata);
@@ -250,10 +258,11 @@ impl Pipeline {
 
     /// Queue catch-up work for a collection after startup.
     ///
-    /// Locally authored documents without a canonical extraction are queued
-    /// for extraction. Documents with a canonical extraction but no index
-    /// record are queued for index reconciliation, as are indexed documents
-    /// that no longer exist in storage (their records are evicted).
+    /// Storage's pending list yields local active documents and registered
+    /// resources that have no extraction; all are queued for extraction. Its
+    /// active-document extraction heads and the index's revisions are diffed in
+    /// both directions: missing or stale records are queued for reconciliation,
+    /// and index records with no active extraction head are evicted.
     ///
     /// Returns after enqueueing the work; the workers run it asynchronously.
     pub async fn resume_collection(
@@ -263,44 +272,30 @@ impl Pipeline {
     ) -> anyhow::Result<()> {
         let collection_id = namespace_id.to_string();
 
-        let (documents, to_extract) = {
+        let (heads, pending) = {
             let storage = self.storage.read().await;
-            let documents = storage.list_documents(namespace_id).await?;
-            let local_author = storage.author_id();
-            let mut to_extract = Vec::new();
-            for document in &documents {
-                if document.extraction.is_none()
-                    && storage.source_author(namespace_id, &document.id).await?
-                        == Some(local_author)
-                {
-                    to_extract.push(document.id.clone());
-                }
-            }
-            (documents, to_extract)
+            let heads = storage.document_extraction_heads(namespace_id).await?;
+            let pending = storage.pending_extractions(namespace_id).await?;
+            (heads, pending)
         };
 
-        let indexed = indexed_document_ids(index, &collection_id)?;
-        let present: HashSet<&str> = documents
-            .iter()
-            .map(|document| document.id.as_str())
-            .collect();
-
-        for doc_id in to_extract {
-            self.enqueue_extract(namespace_id, doc_id).await;
+        for (blob_id, mime) in pending {
+            if self.registry.parser_for(&mime).is_ok() {
+                self.extract_queue.enqueue(namespace_id, blob_id).await;
+            }
         }
 
-        for document in &documents {
-            if document.extraction.is_some() && !indexed.contains(&document.id) {
+        let indexed = indexed_extraction_hashes(index, &collection_id)?;
+
+        for (document_id, latest_hash) in &heads {
+            if indexed.get(document_id) != Some(latest_hash) {
                 self.index_queue
-                    .enqueue(namespace_id, document.id.clone())
+                    .enqueue(namespace_id, document_id.clone())
                     .await;
             }
         }
 
-        for document_id in indexed
-            .iter()
-            .filter(|document_id| !present.contains(document_id.as_str()))
-        {
+        for document_id in indexed.keys().filter(|id| !heads.contains_key(*id)) {
             self.index_queue
                 .enqueue(namespace_id, document_id.clone())
                 .await;
@@ -314,20 +309,9 @@ impl Pipeline {
     /// Producers that change a document's indexable state outside the watcher
     /// (local delete and undelete) use this: the index worker re-reads storage
     /// and evicts records for absent or deleted documents, or reindexes the
-    /// canonical extraction.
+    /// latest extraction.
     pub async fn request_index(&self, namespace_id: NamespaceId, doc_id: String) {
         self.index_queue.enqueue(namespace_id, doc_id).await;
-    }
-
-    /// Queue an extraction job and its progress accounting.
-    async fn enqueue_extract(&self, namespace_id: NamespaceId, doc_id: String) {
-        self.progress
-            .enqueue(&namespace_id.to_string(), Stage::Extract)
-            .await;
-        let _ = self.extract_tx.send(ExtractJob {
-            namespace_id,
-            doc_id,
-        });
     }
 
     /// Get progress for a collection.
@@ -393,6 +377,7 @@ fn spawn_relay_watcher(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use milli::update::IndexerConfig;
@@ -404,7 +389,7 @@ mod tests {
         indexed_document_ids, search_index, DocumentToIndex, SearchParams,
     };
     use crate::storage::{doc_meta_key, doc_source_key, doc_state_key, DocumentState};
-    use crate::text::{Extraction, ExtractionContent, ExtractionItem, ParserId};
+    use crate::text::{Extraction, ParserId, SourceLocation, Unit};
 
     /// One-page PDF with a standard Helvetica text run.
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -439,6 +424,50 @@ mod tests {
         }
     }
 
+    fn extraction(markdown: &str) -> Extraction {
+        Extraction {
+            parser: ParserId {
+                name: "test".to_string(),
+            },
+            markdown: markdown.to_string(),
+            units: vec![Unit {
+                location: SourceLocation::Page(1),
+                spans: std::iter::once(0..markdown.len()).collect(),
+            }],
+            resources: BTreeSet::new(),
+        }
+    }
+
+    /// Wait until the collection has no active work and the named stages have
+    /// completed at least `extract` and `index` jobs.
+    async fn wait_idle(
+        pipeline: &Pipeline,
+        namespace_id: NamespaceId,
+        extract: usize,
+        index: usize,
+    ) {
+        let collection_id = namespace_id.to_string();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let progress = pipeline
+                    .get_progress(&collection_id)
+                    .await
+                    .expect("collection progress");
+                assert_eq!(progress.extract.failed, 0);
+                assert_eq!(progress.index.failed, 0);
+                if progress.extract.completed >= extract
+                    && progress.index.completed >= index
+                    && !progress.is_active()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pipeline did not settle");
+    }
+
     /// A local import runs Store → Extract → Index exactly once per document
     /// and the document becomes searchable by its extracted text.
     #[tokio::test]
@@ -467,29 +496,9 @@ mod tests {
         assert_eq!(documents.len(), 1);
         let doc_id = documents[0].id.clone();
 
-        let collection_id = namespace_id.to_string();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let progress = pipeline
-                    .get_progress(&collection_id)
-                    .await
-                    .expect("collection progress");
-                assert_eq!(progress.store.failed, 0);
-                assert_eq!(progress.extract.failed, 0);
-                assert_eq!(progress.index.failed, 0);
-                if progress.store.completed == 1
-                    && progress.extract.completed == 1
-                    && progress.index.completed == 1
-                    && !progress.is_active()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("pipeline did not settle");
+        wait_idle(&pipeline, namespace_id, 1, 1).await;
 
+        let collection_id = namespace_id.to_string();
         let results = search_index(
             &index,
             SearchParams {
@@ -509,8 +518,9 @@ mod tests {
 
         pipeline.shutdown();
     }
-    /// A locally authored document with no canonical extraction is extracted
-    /// and indexed by the startup resume pass.
+
+    /// A locally authored document with no extraction is extracted and indexed
+    /// by the startup resume pass.
     #[tokio::test]
     async fn resume_extracts_and_indexes_local_document_without_extraction() {
         let test = test_pipeline().await;
@@ -534,33 +544,13 @@ mod tests {
             .await
             .unwrap();
 
-        let collection_id = namespace_id.to_string();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let progress = test
-                    .pipeline
-                    .get_progress(&collection_id)
-                    .await
-                    .expect("collection progress");
-                assert_eq!(progress.extract.failed, 0);
-                assert_eq!(progress.index.failed, 0);
-                if progress.extract.completed == 1
-                    && progress.index.completed == 1
-                    && !progress.is_active()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("resumed pipeline did not settle");
+        wait_idle(&test.pipeline, namespace_id, 1, 1).await;
 
         let extraction = test
             .storage
             .read()
             .await
-            .get_canonical_extraction(namespace_id, &document.id)
+            .document_extraction(namespace_id, &document.id)
             .await
             .unwrap();
         assert!(
@@ -568,6 +558,7 @@ mod tests {
             "resume did not extract the local document"
         );
 
+        let collection_id = namespace_id.to_string();
         let results = search_index(
             &test.index,
             SearchParams {
@@ -588,8 +579,61 @@ mod tests {
         test.pipeline.shutdown();
     }
 
+    /// A registered resource with a supported MIME type is extracted through
+    /// the pending list but is not treated as a top-level document to index.
+    #[tokio::test]
+    async fn resume_extracts_registered_child_without_indexing_it() {
+        let test = test_pipeline().await;
+        let (namespace_id, _) = test
+            .storage
+            .read()
+            .await
+            .create_collection("Resume Child")
+            .await
+            .unwrap();
+        let hash = test
+            .storage
+            .read()
+            .await
+            .store_resource(
+                namespace_id,
+                b"This is a test document with enough characters to count as digital",
+                "text/plain",
+            )
+            .await
+            .unwrap();
+        let child = hash.to_hex();
+
+        test.pipeline
+            .resume_collection(namespace_id, &test.index)
+            .await
+            .unwrap();
+
+        wait_idle(&test.pipeline, namespace_id, 1, 0).await;
+
+        let extraction = test
+            .storage
+            .read()
+            .await
+            .latest_extraction(namespace_id, &child)
+            .await
+            .unwrap();
+        assert!(
+            extraction.is_some(),
+            "resume did not extract the registered child"
+        );
+        assert!(
+            indexed_document_ids(&test.index, &namespace_id.to_string())
+                .unwrap()
+                .is_empty(),
+            "a linked child was indexed as a document"
+        );
+
+        test.pipeline.shutdown();
+    }
+
     /// A source written by a peer is not extracted locally, even though it has
-    /// no canonical extraction yet.
+    /// no extraction yet.
     #[tokio::test]
     async fn resume_skips_peer_authored_source_without_extraction() {
         let test = test_pipeline().await;
@@ -604,7 +648,6 @@ mod tests {
                 id: document_id.clone(),
                 name: "peer.pdf".to_string(),
                 file_type: "application/pdf".to_string(),
-                extraction: None,
                 tags: Vec::new(),
                 created_at: "test".to_string(),
             };
@@ -660,7 +703,7 @@ mod tests {
             .storage
             .read()
             .await
-            .get_canonical_extraction(namespace_id, &document_id)
+            .latest_extraction(namespace_id, &document_id)
             .await
             .unwrap();
         assert!(
@@ -678,17 +721,17 @@ mod tests {
         test.pipeline.shutdown();
     }
 
-    /// A canonical extraction with no index record in its own collection is
+    /// A latest extraction with no index record in its own collection is
     /// queued for indexing, even when the same document ID is indexed
     /// elsewhere.
     #[tokio::test]
-    async fn resume_indexes_canonical_extraction_missing_from_its_collection() {
+    async fn resume_indexes_extraction_missing_from_its_collection() {
         let test = test_pipeline().await;
         let (namespace_id, _) = test
             .storage
             .read()
             .await
-            .create_collection("Resume Canonical")
+            .create_collection("Resume Extraction")
             .await
             .unwrap();
         let document = test
@@ -704,23 +747,14 @@ mod tests {
             .await
             .unwrap();
 
-        let parser = ParserId {
-            name: "test".to_string(),
-        };
-        let extraction = Extraction {
-            parser: parser.clone(),
-            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(
-                "resume marker text".to_string(),
-            )]),
-        };
         {
             let storage = test.storage.read().await;
             storage
-                .write_extraction(namespace_id, &document.id, &extraction)
-                .await
-                .unwrap();
-            storage
-                .set_canonical_extraction(namespace_id, &document.id, &parser)
+                .write_extraction(
+                    namespace_id,
+                    &document.id,
+                    &extraction("resume marker text"),
+                )
                 .await
                 .unwrap();
         }
@@ -731,6 +765,7 @@ mod tests {
             document_id: document.id.clone(),
             document_name: "report.pdf".to_string(),
             content: "other collection text".to_string(),
+            extraction_hash: "other-hash".to_string(),
             collection_id: other_collection.to_string(),
         };
         test.index_worker
@@ -744,22 +779,7 @@ mod tests {
             .unwrap();
 
         let collection_id = namespace_id.to_string();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let progress = test
-                    .pipeline
-                    .get_progress(&collection_id)
-                    .await
-                    .expect("collection progress");
-                assert_eq!(progress.index.failed, 0);
-                if progress.index.completed == 1 && !progress.is_active() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("resume did not index the canonical extraction");
+        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
 
         let indexed = indexed_document_ids(&test.index, &collection_id).unwrap();
         assert!(indexed.contains(&document.id));
@@ -780,11 +800,81 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            results.hits.len(),
-            1,
-            "canonical extraction was not indexed"
-        );
+        assert_eq!(results.hits.len(), 1, "extraction was not indexed");
+
+        test.pipeline.shutdown();
+    }
+
+    /// An index record whose revision differs from the latest extraction is
+    /// reconciled by the startup resume pass.
+    #[tokio::test]
+    async fn resume_reindexes_stale_index_revision() {
+        let test = test_pipeline().await;
+        let (namespace_id, _) = test
+            .storage
+            .read()
+            .await
+            .create_collection("Resume Revision")
+            .await
+            .unwrap();
+        let collection_id = namespace_id.to_string();
+        let document = test
+            .storage
+            .read()
+            .await
+            .add_document(
+                namespace_id,
+                "report.pdf",
+                "application/pdf",
+                b"revision source",
+            )
+            .await
+            .unwrap();
+        let latest = {
+            let storage = test.storage.read().await;
+            let latest = extraction("fresh revision marker");
+            storage
+                .write_extraction(namespace_id, &document.id, &latest)
+                .await
+                .unwrap();
+            latest
+        };
+        let latest_hash = test
+            .storage
+            .read()
+            .await
+            .latest_extraction(namespace_id, &document.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hash
+            .to_hex();
+
+        let external_id = document_external_id(&collection_id, &document.id);
+        test.index_worker
+            .index_documents(vec![DocumentToIndex {
+                id: external_id.clone(),
+                document_id: document.id.clone(),
+                document_name: "report.pdf".to_string(),
+                content: "stale revision marker".to_string(),
+                extraction_hash: "stale-hash".to_string(),
+                collection_id: collection_id.clone(),
+            }])
+            .await
+            .unwrap();
+
+        test.pipeline
+            .resume_collection(namespace_id, &test.index)
+            .await
+            .unwrap();
+
+        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
+
+        let indexed = get_indexed_document_by_external_id(&test.index, &external_id)
+            .unwrap()
+            .expect("document index record");
+        assert_eq!(indexed.extraction_hash, latest_hash);
+        assert_eq!(indexed.content, latest.project_text().text());
 
         test.pipeline.shutdown();
     }
@@ -810,6 +900,7 @@ mod tests {
                 document_id: ghost_id.to_string(),
                 document_name: "vanished.pdf".to_string(),
                 content: "vanished document text".to_string(),
+                extraction_hash: "vanished-hash".to_string(),
                 collection_id: collection_id.clone(),
             }])
             .await
@@ -825,22 +916,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let progress = test
-                    .pipeline
-                    .get_progress(&collection_id)
-                    .await
-                    .expect("collection progress");
-                assert_eq!(progress.index.failed, 0);
-                if progress.index.completed == 1 && !progress.is_active() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("resume did not reconcile the vanished document");
+        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
 
         assert!(
             get_indexed_document_by_external_id(&test.index, &external_id)
@@ -907,23 +983,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let parser = ParserId {
-            name: "test".to_string(),
-        };
-        let extraction = Extraction {
-            parser: parser.clone(),
-            content: ExtractionContent::Unpaginated(vec![ExtractionItem::Text(
-                "reconcile marker text".to_string(),
-            )]),
-        };
         {
             let storage = test.storage.read().await;
             storage
-                .write_extraction(namespace_id, &document.id, &extraction)
-                .await
-                .unwrap();
-            storage
-                .set_canonical_extraction(namespace_id, &document.id, &parser)
+                .write_extraction(
+                    namespace_id,
+                    &document.id,
+                    &extraction("reconcile marker text"),
+                )
                 .await
                 .unwrap();
         }
@@ -933,7 +1000,7 @@ mod tests {
             indexed_document_ids(&test.index, &collection_id)
                 .unwrap()
                 .contains(&document.id),
-            "document's canonical extraction was not indexed"
+            "document's extraction was not indexed"
         );
 
         test.storage
@@ -961,7 +1028,7 @@ mod tests {
             indexed_document_ids(&test.index, &collection_id)
                 .unwrap()
                 .contains(&document.id),
-            "restored document's canonical extraction was not indexed"
+            "restored document's extraction was not indexed"
         );
 
         test.pipeline.shutdown();

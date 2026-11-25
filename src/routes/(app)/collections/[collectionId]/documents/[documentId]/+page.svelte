@@ -18,7 +18,10 @@
 	} from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { formatTimestamp } from '#lib/format.js';
-	import type { DocumentSearchResults } from '#lib/types/documents.js';
+	import type {
+		DocumentSearchResults,
+		DocumentText as ExtractedText,
+	} from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -30,7 +33,7 @@
 		return Number.isInteger(parsed) && parsed > 0 ? parsed : 1;
 	}
 
-	let content = $state<string | null>(null);
+	let content = $state<ExtractedText | null>(null);
 	let loadingContent = $state(false);
 	let contentError = $state<string | null>(null);
 	let query = $state(page.url.searchParams.get('q') ?? '');
@@ -43,6 +46,11 @@
 
 	const collectionId = $derived(data.collection.id);
 	const documentId = $derived(data.document.id);
+	const visibleMatches = $derived(
+		results !== null && content?.extraction_hash === results.extraction_hash
+			? results.matches
+			: [],
+	);
 
 	let searchRequest = 0;
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -236,10 +244,10 @@
 	/>
 
 	<DocumentText
-		{content}
+		content={content?.content ?? null}
 		error={contentError}
 		loading={loadingContent}
-		matches={results?.matches ?? []}
+		matches={visibleMatches}
 		{activeHit}
 	/>
 </Page>

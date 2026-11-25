@@ -1,7 +1,10 @@
 //! Collection watcher for remote pipeline changes.
 //!
-//! Local imports hand work to the workers explicitly. The watcher only reacts
-//! to remote `files/` entries, queuing index reconciliation for their document.
+//! Local imports and extraction commits hand work to the workers explicitly.
+//! The watcher only reacts to remote `files/` entries. Any entry under the
+//! document prefix means that blob changed, so the watcher queues index
+//! reconciliation for it. A resource-only entry has no active top-level
+//! document, so its reconciliation is a small no-op.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,10 +29,10 @@ pub struct JobSenders {
     pub sharing: SharingTracker,
 }
 
-/// Extract doc_id from a files/{doc_id}/... key
-fn extract_doc_id(key: &str) -> Option<&str> {
-    let rest = key.strip_prefix("files/")?;
-    rest.split('/').next()
+/// Return the ID for a key whose contents can change the search index.
+fn indexed_document_id(key: &str) -> Option<&str> {
+    let (id, part) = key.strip_prefix("files/")?.split_once('/')?;
+    (matches!(part, "meta" | "state") || part.starts_with("extractions/")).then_some(id)
 }
 
 /// Watches a collection for iroh events and dispatches to worker pools.
@@ -43,8 +46,7 @@ impl CollectionWatcher {
     ///
     /// Subscribes to iroh-docs events before returning, so a caller that
     /// starts sync afterwards cannot miss the first neighbor or sync events.
-    /// Local inserts are ignored; remote `files/` entries queue index
-    /// reconciliation for their document.
+    /// Remote metadata, state, and extraction entries queue index reconciliation.
     pub async fn spawn(
         namespace_id: NamespaceId,
         storage: Arc<RwLock<Storage>>,
@@ -206,14 +208,14 @@ async fn handle_event(
     };
 
     let key = String::from_utf8_lossy(key_bytes);
-    let Some(doc_id) = extract_doc_id(&key) else {
+    let Some(doc_id) = indexed_document_id(&key) else {
         return;
     };
     let doc_id = doc_id.to_string();
 
     if content_status != ContentStatus::Complete {
         // The entry arrived before its content blob. Wait for the matching
-        // ContentReady before queueing the index job.
+        // ContentReady before re-queueing the index job.
         tracing::debug!(
             doc_id = %doc_id,
             "Remote entry pending content; waiting for ContentReady"
@@ -401,17 +403,15 @@ mod tests {
         assert!(progress.get(&namespace.to_string()).await.is_none());
     }
 
-    /// Remote `files/` entries queue index reconciliation for their document;
-    /// keys outside a document prefix route nowhere.
     #[tokio::test]
-    async fn queues_remote_files_entries_for_indexing() {
+    async fn queues_only_remote_entries_that_can_change_the_index() {
         let namespace = NamespaceId::default();
         let (senders, queue, _progress, mut events_rx) = dispatch();
         let mut pending = HashMap::new();
 
         for key in [
             "files/doc1/meta",
-            "files/doc1/source",
+            "files/doc1/state",
             "files/doc1/extractions/test",
         ] {
             handle_event(
@@ -428,13 +428,15 @@ mod tests {
             assert_eq!(job.namespace_id, namespace);
         }
 
-        handle_event(
-            &insert_remote(namespace, "_collection", ContentStatus::Complete),
-            namespace,
-            &senders,
-            &mut pending,
-        )
-        .await;
+        for key in ["_collection", "files/blob/source", "files/blob/mime"] {
+            handle_event(
+                &insert_remote(namespace, key, ContentStatus::Complete),
+                namespace,
+                &senders,
+                &mut pending,
+            )
+            .await;
+        }
         assert!(recv_job(&queue, Duration::from_millis(200)).await.is_none());
         assert_quiet(&mut events_rx, namespace, Duration::from_millis(200)).await;
         assert!(pending.is_empty());
@@ -536,7 +538,7 @@ mod tests {
         let (senders, queue, _progress, _events_rx) = dispatch();
         let mut pending = HashMap::new();
 
-        for key in ["files/doc1/source", "files/doc2/source"] {
+        for key in ["files/doc1/extractions/p", "files/doc2/extractions/p"] {
             handle_event(
                 &insert_remote_with_hash(namespace, key, content_hash),
                 namespace,
