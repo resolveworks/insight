@@ -9,10 +9,8 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use iroh_blobs::Hash;
-use mupdf::{
-    text_page::TextBlockType, ColorParams, Colorspace, Device, Document, ImageFormat, Matrix,
-    Pixmap, TextBlock, TextPageFlags,
-};
+use mupdf::{text_page::TextBlockType, Document, TextBlock, TextPageFlags};
+use rig::message::{ImageMediaType, MimeType};
 
 use super::{ExtractedResource, Format, ParsedExtraction, Parser};
 use crate::text::{Extraction, ParserId, SourceLocation, Unit};
@@ -108,15 +106,14 @@ impl Parser for MupdfParser {
                 match block.r#type() {
                     TextBlockType::Text => append_text_block(&mut markdown, &block),
                     TextBlockType::Image => {
-                        let png = image_png(&block).with_context(|| {
+                        let bytes = image_bytes(&block).with_context(|| {
                             format!("Failed to extract image on page {}", index + 1)
                         })?;
-                        let hash = Hash::new(&png);
+                        let mime = ImageMediaType::sniff(&bytes)
+                            .map_or("application/octet-stream", |kind| kind.to_mime_type());
+                        let hash = Hash::new(&bytes);
                         if resources.insert(hash) {
-                            extracted_resources.push(ExtractedResource {
-                                bytes: png,
-                                mime: "image/png",
-                            });
+                            extracted_resources.push(ExtractedResource { bytes, mime });
                         }
                         if !markdown.is_empty() && !markdown.ends_with("\n\n") {
                             markdown.push('\n');
@@ -200,33 +197,38 @@ fn escape_markdown(text: &str) -> String {
     escaped
 }
 
-/// Encode an image as PNG, letting MuPDF convert colors the encoder cannot represent.
-fn image_png(block: &TextBlock) -> Result<Vec<u8>> {
+/// Copy an image's original encoded bytes without decoding or re-encoding it.
+fn image_bytes(block: &TextBlock) -> Result<Vec<u8>> {
     let image = block.image().context("Image block has no image")?;
-    let pixmap = if image
-        .color_space()
-        .is_some_and(|cs| !cs.is_rgb() && !cs.is_gray())
-    {
-        let width = i32::try_from(image.width()).context("Image width out of range")?;
-        let height = i32::try_from(image.height()).context("Image height out of range")?;
-        let mut pixmap = Pixmap::new_with_w_h(&Colorspace::device_rgb(), width, height, true)?;
-        pixmap.clear()?;
-        let transform = Matrix::new_scale(width as f32, height as f32);
-        Device::from_pixmap(&pixmap)?.fill_image(
-            &image,
-            &transform,
-            1.0,
-            ColorParams::default(),
-        )?;
-        pixmap
-    } else {
-        image.to_pixmap().context("Failed to decode image block")?
+
+    const _: () = {
+        assert!(size_of::<mupdf::Image>() == size_of::<*mut mupdf_sys::fz_image>());
+        assert!(align_of::<mupdf::Image>() == align_of::<*mut mupdf_sys::fz_image>());
     };
-    let mut png = Vec::new();
-    pixmap
-        .write_to(&mut png, ImageFormat::PNG)
-        .context("Failed to encode image as PNG")?;
-    Ok(png)
+    // SAFETY: mupdf 0.8's Image consists of one raw pointer and PhantomData,
+    // as checked above. The image keeps that pointer alive while we copy.
+    let raw = unsafe {
+        std::ptr::from_ref(&image)
+            .cast::<*mut mupdf_sys::fz_image>()
+            .read()
+    };
+    // SAFETY: `raw` is a live fz_image. MuPDF 0.8's accessor only inspects the
+    // image and does not use the context argument.
+    let compressed = unsafe {
+        mupdf_sys::fz_compressed_image_buffer(std::ptr::null_mut(), raw)
+            .as_ref()
+            .context("Image block has no original encoded bytes")?
+    };
+    // SAFETY: A compressed image owns its buffer for as long as `image` lives.
+    let buffer = unsafe { compressed.buffer.as_ref() }
+        .context("Image block has no original encoded bytes")?;
+    if buffer.len == 0 {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(!buffer.data.is_null(), "Image block has a null data buffer");
+    // SAFETY: MuPDF guarantees `data` points to `len` initialized bytes, and
+    // `image` keeps the allocation alive for this copy.
+    Ok(unsafe { std::slice::from_raw_parts(buffer.data, buffer.len) }.to_vec())
 }
 
 #[cfg(test)]
@@ -294,8 +296,14 @@ mod tests {
         assert_eq!(parsed.resources.len(), 1);
 
         let resource = &parsed.resources[0];
-        assert_eq!(resource.mime, "image/png");
-        assert!(resource.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let pdf = mupdf::pdf::PdfDocument::from_bytes(RESOURCE_PDF).unwrap();
+        let page = mupdf::pdf::PdfPage::try_from(pdf.load_page(0).unwrap()).unwrap();
+        let original = pdf
+            .extract_image(page.images().unwrap()[0].xref)
+            .unwrap()
+            .encoded;
+        assert_eq!(resource.mime, "image/jpeg");
+        assert_eq!(resource.bytes, original);
         let hash = Hash::new(&resource.bytes);
         assert_eq!(extraction.resources, BTreeSet::from([hash]));
 

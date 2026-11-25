@@ -5467,7 +5467,6 @@ name = "insight-core"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "bumpalo",
  "chrono",
  "dirs 7.0.0",
@@ -5480,6 +5479,7 @@ dependencies = [
  "iroh-gossip",
  "milli",
  "mupdf",
+ "mupdf-sys",
  "pulldown-cmark",
  "rand 0.10.3",
  "rig",

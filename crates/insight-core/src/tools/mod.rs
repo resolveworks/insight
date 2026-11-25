@@ -13,7 +13,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use iroh_blobs::Hash;
 use rig::message::{ImageMediaType, ToolResultContent};
 use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
@@ -429,7 +428,7 @@ impl Tool for ReadResource {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Follow a link from resource_links. Returns an image if the model supports it, otherwise the resource's latest Markdown extraction. Markdown results can link to more resources.".to_string()
+        "Follow a link from resource_links. Returns the original image if the model supports it, otherwise the resource's latest Markdown extraction. Markdown results can link to more resources.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -458,22 +457,18 @@ impl Tool for ReadResource {
                 ToolExecutionError::not_found("resource not found in this collection")
             })?;
         let offset = args.offset.unwrap_or(0);
-        if let Some(media_type) = image_media_type(&mime).filter(|_| {
-            self.state.tool_result_images && args.extraction_hash.is_none() && offset == 0
-        }) {
+        if self.state.tool_result_images && args.extraction_hash.is_none() && offset == 0 {
             if let Some((_, bytes)) = storage
                 .get_resource(namespace_id, blob)
                 .await
                 .map_err(infrastructure_error)?
             {
-                return ToolOutput::content(vec![
-                    ToolResultContent::text(format!("Opened {} ({mime}).", args.link)),
-                    ToolResultContent::image_base64(
-                        base64::engine::general_purpose::STANDARD.encode(bytes),
-                        Some(media_type),
-                        None,
-                    ),
-                ]);
+                if let Some(media_type) = ImageMediaType::sniff(&bytes) {
+                    return ToolOutput::content(vec![
+                        ToolResultContent::text(format!("Opened {} ({mime}).", args.link)),
+                        ToolResultContent::image_raw(bytes, Some(media_type), None),
+                    ]);
+                }
             }
         }
         let blob_id = blob.to_hex();
@@ -494,16 +489,6 @@ impl Tool for ReadResource {
         Ok(ToolOutput::json(
             serde_json::to_value(passage).map_err(infrastructure_error)?,
         ))
-    }
-}
-
-fn image_media_type(mime: &str) -> Option<ImageMediaType> {
-    match mime {
-        "image/png" => Some(ImageMediaType::PNG),
-        "image/jpeg" => Some(ImageMediaType::JPEG),
-        "image/gif" => Some(ImageMediaType::GIF),
-        "image/webp" => Some(ImageMediaType::WEBP),
-        _ => None,
     }
 }
 
@@ -910,13 +895,10 @@ mod tests {
                         ToolResultContent::Image(image) => Some(image),
                         _ => None,
                     }) {
-                        let rig::message::DocumentSourceKind::Base64(ref data) = image.data else {
-                            panic!("expected an inline image")
+                        let rig::message::DocumentSourceKind::Raw(ref bytes) = image.data else {
+                            panic!("expected the original image bytes")
                         };
-                        let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(data)
-                            .unwrap();
-                        assert_eq!(Hash::new(&bytes), blob);
+                        assert_eq!(Hash::new(bytes), blob);
                         break;
                     }
                 }
