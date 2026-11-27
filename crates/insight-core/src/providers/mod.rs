@@ -11,8 +11,7 @@
 //! - [`models`] lists the chat models rig's catalog files under a provider's
 //!   vendor, with rig's display names.
 //! - [`build_model_with_capabilities`] builds the [`DynModel<Completion>`]
-//!   for persisted settings and reports whether it can receive tool-result
-//!   images natively.
+//!   for persisted settings and reports whether it can receive resource images.
 //! - [`build_model`] builds just the model for callers that do not need the
 //!   capability.
 
@@ -124,15 +123,16 @@ fn configure(
     Ok(config)
 }
 
-/// A configured model and its tool-result image capability.
+/// A configured model and its resource-image capability.
 pub struct BuiltModel {
     /// The configured completion model.
     pub model: DynModel<Completion>,
-    /// Whether the model's completion wire accepts images in tool results.
-    pub tool_result_images: bool,
+    /// Whether the model reads images supplied by a resource-reading tool,
+    /// either in the tool result or relocated into a user message by rig.
+    pub resource_images: bool,
 }
 
-/// Build a rig [`DynModel<Completion>`] and report its tool-result image support.
+/// Build a rig [`DynModel<Completion>`] and report its resource-image support.
 pub fn build_model_with_capabilities(
     settings: &ProviderSettings,
 ) -> Result<BuiltModel, ProviderRegistryError> {
@@ -155,11 +155,15 @@ pub fn build_model_with_capabilities(
             .completion(model)
             .with_facts(facts.clone())
             .accepts(model),
-        ProviderConfig::Gemini(_) => gemini::completion::accepts(model),
+        ProviderConfig::Gemini(provider) => {
+            gemini::completion::GenerateContent::new(provider.clone(), model)
+                .with_facts(facts.clone())
+                .accepts(model)
+        }
     };
     Ok(BuiltModel {
         model: config.completion_model(model, rig::rig_reqwest::shared(), facts),
-        tool_result_images: accepts.tool_result_images,
+        resource_images: accepts.user_images || accepts.tool_result_images,
     })
 }
 
@@ -277,20 +281,22 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_images_follow_the_configured_model() {
+    fn resource_images_follow_the_configured_model() {
         for (family, model, accepts_images) in [
             ("openai/openai", "gpt-4o", true),
             ("anthropic/anthropic", "claude-sonnet-4-6", true),
             ("gcp.gemini/gemini", "gemini-3-flash-preview", true),
-            ("gcp.gemini/gemini", "gemini-2.5-flash", false),
-            ("ollama/openai", "gemma3", false),
+            ("gcp.gemini/gemini", "gemini-2.5-flash", true),
+            ("ollama/openai", "gemma3", true),
+            ("deepseek/openai", "deepseek-flash", true),
+            ("deepseek/openai", "deepseek-v4-pro", false),
         ] {
             let mut provider = settings(family, Some("test-key"), None);
             provider.model = model.into();
             assert_eq!(
                 build_model_with_capabilities(&provider)
                     .unwrap()
-                    .tool_result_images,
+                    .resource_images,
                 accepts_images,
                 "{family}: {model}"
             );
@@ -298,13 +304,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_images_do_not_depend_on_the_endpoint_address() {
+    fn resource_images_do_not_depend_on_the_endpoint_address() {
         for url in ["http://localhost:8080/v1", "https://example.com/v1"] {
             let provider = settings("llamacpp/openai", None, Some(url));
             assert!(
                 build_model_with_capabilities(&provider)
                     .unwrap()
-                    .tool_result_images
+                    .resource_images
             );
         }
     }

@@ -44,12 +44,12 @@ time = "0.3"
 rand = "0.10"
 
 # Remote LLM providers — rig (LLM framework: providers, agent runtime, tools, memory)
-# Tracks released crates.io versions. The local ~/Projects/rig checkout (tag
-# v0.46.0) is the API reference for this dependency.
-rig = "0.46"
+# Tracks released crates.io versions. The corresponding tag in the local
+# ~/Projects/rig checkout is the API reference for this dependency.
+rig = "0.47"
 # Direct companion-crate access for DynModel, directory sessions, and tool schemas.
-rig-core = "0.46"
-rig-memory = { version = "0.46", features = ["fs"] }
+rig-core = "0.47"
+rig-memory = { version = "0.47", features = ["fs"] }
 schemars = "1"
 
 # Utilities
@@ -63,4 +63,4 @@ tokio-util = "0.7"
 [dev-dependencies]
 tempfile = "3"
 # Test-only rig features (mock completion models for runtime tests).
-rig = { version = "0.46", features = ["test-utils"] }
+rig = { version = "0.47", features = ["test-utils"] }

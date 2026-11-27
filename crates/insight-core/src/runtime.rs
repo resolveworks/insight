@@ -148,7 +148,7 @@ pub async fn send_message(
         meta.title.is_empty(),
         message,
         configured.model,
-        configured.tool_result_images,
+        configured.resource_images,
         on_event,
         cancel,
     )
@@ -156,7 +156,7 @@ pub async fn send_message(
 }
 
 /// Read provider settings and construct the configured model and its
-/// tool-result image capability.
+/// resource-image capability.
 fn build_configured_model(state: &AppState) -> Result<providers::BuiltModel> {
     let settings =
         Settings::load(&state.config.settings_file).context("failed to load settings")?;
@@ -176,9 +176,9 @@ fn build_agent(
     collection_id: &str,
     conversation_id: &str,
     model: DynModel<Completion>,
-    tool_result_images: bool,
+    resource_images: bool,
 ) -> Result<rig::Agent> {
-    let tool_state = ToolState::new(state, collection_id.to_string(), tool_result_images);
+    let tool_state = ToolState::new(state, collection_id.to_string(), resource_images);
     Ok(AgentBuilder::new(model)
         .preamble(BASE_SYSTEM_PROMPT)
         .tool(tools::Search::new(tool_state.clone()))
@@ -203,7 +203,7 @@ async fn run_agent(
     needs_title: bool,
     message: String,
     model: DynModel<Completion>,
-    tool_result_images: bool,
+    resource_images: bool,
     on_event: impl Fn(ChatEvent) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -218,7 +218,7 @@ async fn run_agent(
         collection_id,
         conversation_id,
         model.clone(),
-        tool_result_images,
+        resource_images,
     )?;
     let scope_document = Document {
         id: "active_collection".to_string(),

@@ -33,17 +33,17 @@ pub struct ToolState {
     pub storage: Arc<RwLock<Storage>>,
     /// The conversation's collection: the only collection the tools cover.
     pub collection_id: String,
-    tool_result_images: bool,
+    resource_images: bool,
 }
 
 impl ToolState {
     /// Build collection-scoped tool state for one model run.
-    pub fn new(state: &crate::AppState, collection_id: String, tool_result_images: bool) -> Self {
+    pub fn new(state: &crate::AppState, collection_id: String, resource_images: bool) -> Self {
         Self {
             search: state.search.clone(),
             storage: state.storage.clone(),
             collection_id,
-            tool_result_images,
+            resource_images,
         }
     }
 }
@@ -457,7 +457,7 @@ impl Tool for ReadResource {
                 ToolExecutionError::not_found("resource not found in this collection")
             })?;
         let offset = args.offset.unwrap_or(0);
-        if self.state.tool_result_images && args.extraction_hash.is_none() && offset == 0 {
+        if self.state.resource_images && args.extraction_hash.is_none() && offset == 0 {
             if let Some((_, bytes)) = storage
                 .get_resource(namespace_id, blob)
                 .await
