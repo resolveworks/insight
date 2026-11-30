@@ -2,7 +2,7 @@
 	import { page } from '$app/state';
 	import { replaceState } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { onMount, untrack } from 'svelte';
+	import { untrack } from 'svelte';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ButtonLink from '#lib/components/ButtonLink.svelte';
@@ -11,17 +11,10 @@
 	import DocumentText from '#lib/components/DocumentText.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import TagList from '#lib/components/TagList.svelte';
-	import {
-		getDocumentText,
-		openDocumentOriginal,
-		searchDocument,
-	} from '#lib/api/document.js';
+	import { openDocumentOriginal, searchDocument } from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { formatTimestamp } from '#lib/format.js';
-	import type {
-		DocumentSearchResults,
-		DocumentText as ExtractedText,
-	} from '#lib/types/documents.js';
+	import type { DocumentSearchResults } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -33,9 +26,6 @@
 		return Number.isInteger(parsed) && parsed > 0 ? parsed : 1;
 	}
 
-	let content = $state<ExtractedText | null>(null);
-	let loadingContent = $state(false);
-	let contentError = $state<string | null>(null);
 	let query = $state(page.url.searchParams.get('q') ?? '');
 	let results = $state<DocumentSearchResults | null>(null);
 	let activeHit = $state(0);
@@ -47,7 +37,8 @@
 	const collectionId = $derived(data.collection.id);
 	const documentId = $derived(data.document.id);
 	const visibleMatches = $derived(
-		results !== null && content?.extraction_hash === results.extraction_hash
+		results !== null &&
+			data.content?.extraction_hash === results.extraction_hash
 			? results.matches
 			: [],
 	);
@@ -160,19 +151,6 @@
 			openingOriginal = false;
 		}
 	}
-
-	onMount(async () => {
-		// Load document content — failure here is non-critical;
-		// the document was just imported and extraction may still be running.
-		loadingContent = true;
-		try {
-			content = await getDocumentText(collectionId, documentId);
-		} catch (e) {
-			contentError = describeError(e);
-		} finally {
-			loadingContent = false;
-		}
-	});
 </script>
 
 <Page measure="prose">
@@ -244,9 +222,9 @@
 	/>
 
 	<DocumentText
-		content={content?.content ?? null}
-		error={contentError}
-		loading={loadingContent}
+		content={data.content?.content ?? null}
+		error={data.contentError}
+		loading={false}
 		matches={visibleMatches}
 		{activeHit}
 	/>
