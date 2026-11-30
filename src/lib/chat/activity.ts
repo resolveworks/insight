@@ -84,7 +84,7 @@ export function reasoningPreview(text: string): string {
 	return text.replace(/\s+/g, ' ').trim();
 }
 
-/** `read_document` → `Read document`: capitalise the first word, lower the rest. */
+/** `list_sources` → `List sources`: capitalise the first word, lower the rest. */
 export function sentenceCase(name: string): string {
 	return name
 		.split('_')
@@ -144,11 +144,11 @@ export function toolLabel(name: string, argsText: string): string {
 				}
 				return pairsLabel(name, args);
 
-			case 'read_document':
-				return 'Read document';
+			case 'read':
+				return 'Read source';
 
-			case 'list_documents':
-				return 'List documents';
+			case 'list_sources':
+				return 'List sources';
 		}
 		return pairsLabel(name, args);
 	}
@@ -175,7 +175,7 @@ export function resultHint(
 	if (name === 'search' && Array.isArray(result.hits)) {
 		return plural(result.hits.length, 'document');
 	}
-	if (name === 'list_documents' && typeof result.total === 'number') {
+	if (name === 'list_sources' && typeof result.total === 'number') {
 		return plural(result.total, 'document');
 	}
 	return null;
