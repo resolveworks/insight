@@ -327,9 +327,9 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::extraction::{ParserId, SourceLocation, Unit};
     use crate::parsers::{ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser};
     use crate::pipeline::progress::ProgressTracker;
-    use crate::text::{ParserId, SourceLocation, Unit};
 
     /// A queued extract job whose source was deleted before the worker picked
     /// it up is still terminal: progress settles as completed instead of
@@ -487,7 +487,7 @@ mod tests {
         let (namespace_id, _) = storage
             .read()
             .await
-            .create_collection("Resource Test")
+            .create_collection("Linked Source Test")
             .await
             .unwrap();
         let parent_id = storage
@@ -550,8 +550,8 @@ mod tests {
             .expect("parent extraction");
         let child_hash = Hash::new(b"child text");
         let image_hash = Hash::new(b"image bytes");
-        assert!(parent.extraction.resources.contains(&child_hash));
-        assert!(parent.extraction.resources.contains(&image_hash));
+        assert!(parent.extraction.links.contains(&child_hash));
+        assert!(parent.extraction.links.contains(&image_hash));
 
         let child = storage
             .latest_extraction(namespace_id, &child_hash.to_hex())

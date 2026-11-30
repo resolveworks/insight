@@ -13,23 +13,24 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use iroh_blobs::Hash;
 
-use crate::text::{Extraction, ParserId, Unit};
+use crate::extraction::{Extraction, ParserId, Unit};
 
 pub use mupdf::MupdfParser;
 
-/// A source blob produced by a parser and linked from its Markdown.
+/// A linked source blob produced by a parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedSource {
-    /// The source's bytes, stored as a blob.
+    /// The linked source's bytes, stored as a blob.
     pub bytes: Vec<u8>,
-    /// The source's MIME type.
+    /// The linked source's MIME type.
     pub mime: &'static str,
 }
 
-/// What a parser returns: the extraction and the unique sources it links to.
+/// What a parser returns: the extraction and the unique linked sources it
+/// emitted.
 ///
 /// The fields stay private so a parser can only produce this through
-/// [`ExtractionBuilder`], keeping the extraction's links and the source
+/// [`ExtractionBuilder`], keeping the extraction's links and the linked-source
 /// payloads consistent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedExtraction {
@@ -38,26 +39,26 @@ pub struct ParsedExtraction {
 }
 
 impl ParsedExtraction {
-    /// Split into the extraction and the unique source payloads.
+    /// Split into the extraction and the unique linked-source payloads.
     pub fn into_parts(self) -> (Extraction, Vec<ExtractedSource>) {
         (self.extraction, self.sources)
     }
 }
 
-/// How one source occurrence appears in extraction Markdown.
+/// How one linked source occurrence appears in extraction Markdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourcePresentation {
     Link,
     Image,
 }
 
-/// Builds extraction Markdown and the unique sources it links to.
+/// Builds extraction Markdown and the unique linked sources it references.
 ///
-/// A source is registered by emitting its occurrence: the builder records the
-/// bytes and hash, so a source emitted more than once under different labels is
-/// stored once while every occurrence keeps its label and position. Markdown
-/// added with [`Self::push_markdown`] never registers a source, even when it
-/// happens to contain a `blob:` link.
+/// A linked source is registered by emitting its occurrence: the builder
+/// records the bytes and hash, so a linked source emitted more than once under
+/// different labels is stored once while every occurrence keeps its label and
+/// position. Markdown added with [`Self::push_markdown`] never registers a
+/// linked source, even when it happens to contain a `blob:` link.
 pub struct ExtractionBuilder {
     parser: ParserId,
     markdown: String,
@@ -74,7 +75,7 @@ impl ExtractionBuilder {
         }
     }
 
-    /// Append Markdown that does not itself link a source.
+    /// Append Markdown without a linked source.
     pub fn push_markdown(&mut self, markdown: &str) {
         self.markdown.push_str(markdown);
     }
@@ -84,25 +85,25 @@ impl ExtractionBuilder {
         self.markdown.len()
     }
 
-    /// Append `label` as a plain link to `source`.
+    /// Append `label` as a plain link to the linked source.
     pub fn link(&mut self, label: &str, source: ExtractedSource) -> Result<()> {
         self.append_source(SourcePresentation::Link, label, source)
     }
 
-    /// Append `label` as an embedded image of `source`.
+    /// Append `label` as an embedded image of the linked source.
     pub fn image(&mut self, label: &str, source: ExtractedSource) -> Result<()> {
         self.append_source(SourcePresentation::Image, label, source)
     }
 
     /// Finish the extraction with its source units.
     pub fn finish(self, units: Vec<Unit>) -> ParsedExtraction {
-        let resources = self.sources.keys().copied().collect();
+        let links = self.sources.keys().copied().collect();
         ParsedExtraction {
             extraction: Extraction {
                 parser: self.parser,
                 markdown: self.markdown,
                 units,
-                resources,
+                links,
             },
             sources: self.sources.into_values().collect(),
         }
@@ -271,7 +272,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    use crate::text::SourceLocation;
+    use crate::extraction::SourceLocation;
 
     struct StubParser;
 
@@ -491,7 +492,7 @@ mod tests {
             .iter()
             .any(|source| source.bytes == ATTACHMENT_BYTES && source.mime == "text/plain"));
         assert_eq!(
-            extraction.resources,
+            extraction.links,
             BTreeSet::from([image_hash, attachment_hash])
         );
 
@@ -505,11 +506,11 @@ mod tests {
             extraction.markdown
         );
         assert_eq!(
-            extraction.resource_links(image_at, image_at + image.len()),
+            extraction.links_in(image_at, image_at + image.len()),
             vec![image_hash]
         );
         assert_eq!(
-            extraction.resource_links(link_at, link_at + link.len()),
+            extraction.links_in(link_at, link_at + link.len()),
             vec![image_hash]
         );
     }
@@ -520,9 +521,9 @@ mod tests {
         let unregistered = Hash::new(b"unregistered source");
         let fake = format!("![fake](blob:{unregistered})");
         let fake_at = extraction.markdown.find(&fake).unwrap();
-        assert!(!extraction.resources.contains(&unregistered));
+        assert!(!extraction.links.contains(&unregistered));
         assert!(extraction
-            .resource_links(fake_at, fake_at + fake.len())
+            .links_in(fake_at, fake_at + fake.len())
             .is_empty());
         assert!(
             extraction

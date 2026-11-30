@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::text::Extraction;
-pub use crate::text::SourceRange;
+use crate::extraction::Extraction;
+pub use crate::extraction::SourceRange;
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -1060,7 +1060,7 @@ fn delete_documents_by_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{ParserId, SourceLocation, Unit};
+    use crate::extraction::{ParserId, SourceLocation, Unit};
 
     fn test_indexer_config() -> IndexerConfig {
         IndexerConfig::default()
@@ -1104,7 +1104,7 @@ mod tests {
             },
             markdown: text.to_string(),
             units,
-            resources: Default::default(),
+            links: Default::default(),
         }
     }
 

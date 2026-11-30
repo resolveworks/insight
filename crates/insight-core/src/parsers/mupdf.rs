@@ -2,8 +2,8 @@
 //!
 //! Extracts per-page content as Markdown, one source unit per page. Text
 //! blocks become escape-safe prose and image blocks become Markdown images
-//! whose destination is the source blob's hash. Non-paginated formats are
-//! reflowed by MuPDF onto pages.
+//! whose destination is the linked source blob's hash. Non-paginated formats
+//! are reflowed by MuPDF onto pages.
 
 use anyhow::{Context, Result};
 use mupdf::{text_page::TextBlockType, Document, TextBlock, TextPageFlags};
@@ -12,7 +12,7 @@ use rig::message::{ImageMediaType, MimeType};
 use super::{
     escape_markdown, ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser,
 };
-use crate::text::{ParserId, SourceLocation, Unit};
+use crate::extraction::{ParserId, SourceLocation, Unit};
 
 /// Parser name recorded on extractions produced by this module.
 const PARSER_NAME: &str = "mupdf";
@@ -198,7 +198,7 @@ mod tests {
 
     use iroh_blobs::Hash;
 
-    use crate::text::SourceRange;
+    use crate::extraction::SourceRange;
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const BLANK_PDF: &[u8] = include_bytes!("../../tests/fixtures/blank.pdf");
@@ -227,7 +227,7 @@ mod tests {
         let (result, _) = extract("application/pdf", TEXT_PDF).into_parts();
         assert_eq!(result.page_count(), Some(1));
         assert_eq!(result.parser.name, "mupdf");
-        assert!(result.resources.is_empty());
+        assert!(result.links.is_empty());
 
         let projection = result.project_text();
         assert!(projection
@@ -268,14 +268,14 @@ mod tests {
         assert_eq!(source.mime, "image/jpeg");
         assert_eq!(source.bytes, original);
         let hash = Hash::new(&source.bytes);
-        assert_eq!(extraction.resources, BTreeSet::from([hash]));
+        assert_eq!(extraction.links, BTreeSet::from([hash]));
 
         let link_at = extraction.markdown.find("![](blob:").unwrap();
         assert_eq!(
-            extraction.resource_links(0, extraction.markdown.len()),
+            extraction.links_in(0, extraction.markdown.len()),
             vec![hash]
         );
-        assert!(extraction.resource_links(0, link_at).is_empty());
+        assert!(extraction.links_in(0, link_at).is_empty());
         assert_eq!(
             extraction.source_range(link_at, extraction.markdown.len()),
             Some(SourceRange { start: 1, end: 1 })

@@ -22,7 +22,7 @@ use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 use serde::{Deserialize, Serialize};
 
-use crate::text::{Extraction, ParserId};
+use crate::extraction::{Extraction, ParserId};
 
 pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
@@ -1664,7 +1664,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{SourceLocation, Unit};
+    use crate::extraction::{SourceLocation, Unit};
     use std::collections::BTreeSet;
 
     const PDF_MIME: &str = "application/pdf";
@@ -1791,7 +1791,7 @@ mod tests {
             parser,
             markdown: markdown.to_string(),
             units,
-            resources: BTreeSet::new(),
+            links: BTreeSet::new(),
         }
     }
 
@@ -3055,7 +3055,7 @@ mod tests {
         assert_eq!(input, bytes);
 
         let mut child = extraction(parser("image"), "", vec![0]);
-        child.resources.insert(hash);
+        child.links.insert(hash);
         assert!(matches!(
             storage
                 .commit_extraction(collection_id, &source_id, &child)
