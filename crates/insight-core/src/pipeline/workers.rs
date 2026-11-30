@@ -185,9 +185,10 @@ async fn extract_source(
             .await?
     };
     let Some((mime, source)) = input else {
-        // A source that was extracted by another producer while this job waited
-        // still needs its new membership reconciled.
-        reconcile_extracted_root(storage, index_queue, namespace_id, source_id).await?;
+        tracing::debug!(
+            source_id = %source_id,
+            "Extract has no work: source gone, unreadable, or already extracted"
+        );
         return Ok(());
     };
 
@@ -255,35 +256,6 @@ async fn extract_source(
         extract_queue.enqueue(namespace_id, hash.to_hex()).await;
     }
 
-    Ok(())
-}
-
-/// Queue index reconciliation for an active root that already has an
-/// extraction, so adding a membership for an extracted linked source does not
-/// re-extract it.
-async fn reconcile_extracted_root(
-    storage: &RwLock<Storage>,
-    index_queue: &IndexQueue,
-    namespace_id: iroh_docs::NamespaceId,
-    source_id: &str,
-) -> anyhow::Result<()> {
-    let storage_guard = storage.read().await;
-    let is_root = storage_guard
-        .get_root(namespace_id, source_id)
-        .await?
-        .is_some();
-    let has_extraction = is_root
-        && storage_guard
-            .latest_extraction(namespace_id, source_id)
-            .await?
-            .is_some();
-    drop(storage_guard);
-
-    if has_extraction {
-        index_queue
-            .enqueue(namespace_id, source_id.to_string())
-            .await;
-    }
     Ok(())
 }
 

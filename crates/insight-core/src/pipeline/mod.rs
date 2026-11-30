@@ -205,11 +205,10 @@ impl Pipeline {
 
     /// Import files into a collection.
     ///
-    /// Stores each file's source bytes and queues extraction for every root it
-    /// stored, returning the roots. A root whose source already has an
-    /// extraction is handed straight to index reconciliation instead of being
-    /// extracted again. The extract worker registers any emitted linked sources
-    /// and hands a successful extraction to the index worker.
+    /// Stores each file's source bytes and hands every stored root to extraction
+    /// and index reconciliation, returning the roots. The extract worker
+    /// registers any emitted linked sources and hands a successful extraction to
+    /// the index worker.
     pub async fn import_files(
         &self,
         namespace_id: NamespaceId,
@@ -238,35 +237,11 @@ impl Pipeline {
             match result {
                 Ok(root) => {
                     tracing::info!(root_id = %root.id, path = %path.display(), "Stored root");
-                    // Queue the next stage before settling this one so progress
-                    // never reports every stage idle between the handoff. A
-                    // source that already has an extraction only needs its new
-                    // membership indexed.
-                    let extracted = {
-                        let storage = self.storage.read().await;
-                        storage
-                            .latest_extraction(namespace_id, &root.id)
-                            .await
-                            .map(|latest| latest.is_some())
-                    };
-                    match extracted {
-                        Ok(true) => {
-                            self.index_queue
-                                .enqueue(namespace_id, root.id.clone())
-                                .await;
-                        }
-                        Ok(false) => {
-                            self.extract_queue
-                                .enqueue(namespace_id, root.id.clone())
-                                .await;
-                        }
-                        Err(e) => {
-                            tracing::error!(path = %path.display(), error = %e, "Failed to read stored root");
-                            self.progress.finish_err(&collection_id, Stage::Store).await;
-                            errors.push((path, e.to_string()));
-                            continue;
-                        }
-                    }
+                    // Queue both independent next steps before settling this one
+                    // so progress never reports every stage idle between the
+                    // handoff. A source that is already extracted makes its
+                    // extraction job a no-op while reconciliation indexes it.
+                    self.handoff_root(namespace_id, &root.id).await;
                     self.progress.finish_ok(&collection_id, Stage::Store).await;
                     roots.push(root);
                 }
@@ -329,6 +304,21 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Hand a root to the independent extraction and index stages.
+    ///
+    /// Adding or restoring membership does not inspect the source's extraction:
+    /// an extraction job ensures one exists and is a no-op when it already
+    /// does, while index reconciliation indexes the root whenever it is
+    /// currently extractable.
+    async fn handoff_root(&self, namespace_id: NamespaceId, root_id: &str) {
+        self.extract_queue
+            .enqueue(namespace_id, root_id.to_string())
+            .await;
+        self.index_queue
+            .enqueue(namespace_id, root_id.to_string())
+            .await;
+    }
+
     /// Delete a root from a collection and reconcile its index record.
     ///
     /// The deletion is reversible in storage; index reconciliation evicts the
@@ -362,22 +352,8 @@ impl Pipeline {
             let storage = self.storage.read().await;
             storage.restore_root(namespace_id, root_id).await?;
         }
-        self.extract_queue
-            .enqueue(namespace_id, root_id.to_string())
-            .await;
-        self.index_queue
-            .enqueue(namespace_id, root_id.to_string())
-            .await;
+        self.handoff_root(namespace_id, root_id).await;
         Ok(())
-    }
-
-    /// Queue index reconciliation for one root.
-    ///
-    /// Producers that change a root's indexable state outside the watcher use
-    /// this: the index worker re-reads storage and evicts records for absent,
-    /// deleted, or extraction-less roots, or reindexes the latest extraction.
-    pub async fn request_index(&self, namespace_id: NamespaceId, root_id: String) {
-        self.index_queue.enqueue(namespace_id, root_id).await;
     }
 
     /// Get progress for a collection.
@@ -809,7 +785,13 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            test.pipeline
+                .get_progress(&namespace_id.to_string())
+                .await
+                .is_none(),
+            "peer-authored source was queued for extraction"
+        );
         let extraction = test
             .storage
             .read()
@@ -820,13 +802,6 @@ mod tests {
         assert!(
             extraction.is_none(),
             "peer-authored source was extracted locally"
-        );
-        assert!(
-            test.pipeline
-                .get_progress(&namespace_id.to_string())
-                .await
-                .is_none(),
-            "peer-authored source was queued for extraction"
         );
 
         test.pipeline.shutdown();
@@ -1082,7 +1057,13 @@ mod tests {
             .resume_collection(namespace_id, &test.index)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            test.pipeline
+                .get_progress(&namespace_id.to_string())
+                .await
+                .is_none(),
+            "a linked source with an extraction queued independent work"
+        );
         assert!(test
             .storage
             .read()
@@ -1104,7 +1085,6 @@ mod tests {
         assert_eq!(roots[0].id, linked_id);
         assert_eq!(roots[0].mime, "application/pdf");
 
-        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
         wait_for_search(&test, namespace_id, "sentinel", 1).await;
         assert_eq!(
             search(&test, namespace_id, "digital"),
@@ -1136,7 +1116,6 @@ mod tests {
             .delete_root(namespace_id, &linked_id)
             .await
             .unwrap();
-        wait_idle(&test.pipeline, namespace_id, 0, 2).await;
         wait_for_search(&test, namespace_id, "sentinel", 0).await;
         assert!(test
             .storage
@@ -1260,7 +1239,7 @@ mod tests {
         assert!(errors.is_empty(), "import failed: {errors:?}");
         let root_id = roots[0].id.clone();
 
-        wait_idle(&test.pipeline, namespace_id, 1, 1).await;
+        wait_for_search(&test, namespace_id, "image", 1).await;
 
         let storage = test.storage.read().await;
         let parent = storage
