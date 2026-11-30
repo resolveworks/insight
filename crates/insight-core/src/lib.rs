@@ -11,6 +11,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod extraction;
 pub mod memory;
 pub mod parsers;
 pub mod pipeline;
@@ -18,7 +19,6 @@ pub mod providers;
 pub mod runtime;
 pub mod search;
 pub mod storage;
-pub mod text;
 pub mod tools;
 
 use anyhow::Context;

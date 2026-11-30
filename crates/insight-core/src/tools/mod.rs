@@ -22,9 +22,9 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::extraction::{char_to_byte, SourceRange};
 use crate::search;
 use crate::storage::{LatestExtraction, Storage};
-use crate::text::{char_to_byte, SourceRange};
 
 /// Per-run state shared by the source tools.
 #[derive(Clone)]
@@ -427,7 +427,7 @@ fn read_passage(
     })?;
     let next_offset = offset.saturating_add(max_chars).min(total_length);
     let end_byte = char_to_byte(text, next_offset).expect("offset is within character count");
-    let links = extraction.resource_links(start_byte, end_byte);
+    let links = extraction.links_in(start_byte, end_byte);
 
     Ok(Passage {
         source: source_ref(&source_id),
@@ -552,9 +552,9 @@ impl Tool for ListSources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extraction::{Extraction, ParserId, SourceLocation, Unit};
     use crate::search::DocumentToIndex;
     use crate::storage::CommitOutcome;
-    use crate::text::{Extraction, ParserId, SourceLocation, Unit};
     use milli::update::IndexerConfig;
     use rig::message::DocumentSourceKind;
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
@@ -657,7 +657,7 @@ mod tests {
             },
             markdown: text.to_string(),
             units,
-            resources: Default::default(),
+            links: Default::default(),
         }
     }
 

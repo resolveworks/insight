@@ -426,6 +426,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::extraction::{Extraction, ParserId, SourceLocation, Unit};
     use crate::search::{
         document_external_id, get_indexed_document, get_indexed_document_by_external_id,
         indexed_document_ids, search_index, DocumentToIndex, SearchParams,
@@ -433,7 +434,6 @@ mod tests {
     use crate::storage::{
         root_meta_key, root_state_key, source_bytes_key, source_mime_key, RootMetadata, RootState,
     };
-    use crate::text::{Extraction, ParserId, SourceLocation, Unit};
 
     /// One-page PDF with a standard Helvetica text run.
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -480,7 +480,7 @@ mod tests {
                 location: SourceLocation::Page(1),
                 spans: std::iter::once(0..markdown.len()).collect(),
             }],
-            resources: BTreeSet::new(),
+            links: BTreeSet::new(),
         }
     }
 
@@ -1227,7 +1227,7 @@ mod tests {
             .storage
             .read()
             .await
-            .create_collection("Resource Link")
+            .create_collection("Linked Source Link")
             .await
             .unwrap();
         let pdf_path = test._temp.path().join("resource.pdf");
@@ -1247,8 +1247,8 @@ mod tests {
             .await
             .unwrap()
             .expect("parent extraction");
-        assert_eq!(parent.extraction.resources.len(), 1);
-        let linked = parent.extraction.resources.iter().next().unwrap().to_hex();
+        assert_eq!(parent.extraction.links.len(), 1);
+        let linked = parent.extraction.links.iter().next().unwrap().to_hex();
         assert_eq!(
             storage
                 .source(namespace_id, &linked)

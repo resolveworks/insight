@@ -1,5 +1,5 @@
-//! Extractions of a document's immutable source: Markdown with links to
-//! resource blobs, plus the source units those bytes came from.
+//! Canonical extraction of a document's immutable source: Markdown referencing
+//! any linked source blobs, plus the source units those bytes came from.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -56,8 +56,8 @@ pub struct Extraction {
     pub markdown: String,
     /// Source locations mapped onto `markdown`.
     pub units: Vec<Unit>,
-    /// Resource blobs linked from `markdown`.
-    pub resources: BTreeSet<Hash>,
+    /// Hashes of the linked source blobs referenced from `markdown`.
+    pub links: BTreeSet<Hash>,
 }
 
 impl Extraction {
@@ -86,10 +86,10 @@ impl Extraction {
         unit_source_range(&self.units, start_byte..end_byte)
     }
 
-    /// Registered resources with a Markdown link overlapping `[start, end)`.
+    /// Linked sources with a Markdown link overlapping `[start, end)`.
     /// Results are distinct and ordered by first occurrence.
-    pub fn resource_links(&self, start_byte: usize, end_byte: usize) -> Vec<Hash> {
-        if self.resources.is_empty() || end_byte <= start_byte {
+    pub fn links_in(&self, start_byte: usize, end_byte: usize) -> Vec<Hash> {
+        if self.links.is_empty() || end_byte <= start_byte {
             return Vec::new();
         }
         let mut links = Vec::new();
@@ -104,10 +104,10 @@ impl Extraction {
             if range.end <= start_byte || range.start >= end_byte {
                 continue;
             }
-            let Some(hash) = resource_hash(&destination) else {
+            let Some(hash) = link_hash(&destination) else {
                 continue;
             };
-            if self.resources.contains(&hash) && seen.insert(hash) {
+            if self.links.contains(&hash) && seen.insert(hash) {
                 links.push(hash);
             }
         }
@@ -116,7 +116,7 @@ impl Extraction {
 }
 
 /// Parse a `blob:{hash}` Markdown destination.
-fn resource_hash(destination: &str) -> Option<Hash> {
+fn link_hash(destination: &str) -> Option<Hash> {
     Hash::from_str(destination.strip_prefix("blob:")?).ok()
 }
 
@@ -421,12 +421,12 @@ mod tests {
         }
     }
 
-    fn extraction(markdown: &str, units: Vec<Unit>, resources: BTreeSet<Hash>) -> Extraction {
+    fn extraction(markdown: &str, units: Vec<Unit>, links: BTreeSet<Hash>) -> Extraction {
         Extraction {
             parser: parser(),
             markdown: markdown.to_string(),
             units,
-            resources,
+            links,
         }
     }
 
@@ -548,30 +548,30 @@ mod tests {
     }
 
     #[test]
-    fn reports_registered_resource_links_overlapping_the_range() {
-        let first = Hash::new(b"first resource");
-        let second = Hash::new(b"second resource");
+    fn reports_registered_links_overlapping_the_range() {
+        let first = Hash::new(b"first linked source");
+        let second = Hash::new(b"second linked source");
         let unregistered = Hash::new(b"not registered");
         let markdown = format!(
             "![chart](blob:{first}) and [sheet](blob:{second}).\n\
              ![unknown](blob:{unregistered})\n"
         );
-        let resources = BTreeSet::from([first, second]);
-        let extraction = extraction(&markdown, Vec::new(), resources);
+        let links = BTreeSet::from([first, second]);
+        let extraction = extraction(&markdown, Vec::new(), links);
 
         assert_eq!(
-            extraction.resource_links(0, markdown.len()),
+            extraction.links_in(0, markdown.len()),
             vec![first, second],
             "links keep occurrence order and omit unregistered destinations"
         );
         assert_eq!(
-            extraction.resource_links(0, "![chart".len()),
+            extraction.links_in(0, "![chart".len()),
             vec![first],
             "a link remains followable when a bounded read cuts through it"
         );
         assert!(extraction
-            .resource_links(markdown.find(" and").unwrap(), markdown.len())
+            .links_in(markdown.find(" and").unwrap(), markdown.len())
             .contains(&second));
-        assert!(extraction.resource_links(0, 0).is_empty());
+        assert!(extraction.links_in(0, 0).is_empty());
     }
 }
