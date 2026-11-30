@@ -32,77 +32,76 @@ pub use sharing::{
 // Key Structure Constants
 // =============================================================================
 //
-// Entries follow the pattern: files/{blob_id}/{part}
-// where part is one of: meta, state, source, mime, extractions/{parser}.
-// A document's id is the BLAKE3 hash iroh computed for its source blob.
-// Linked resources use the same source and extraction slots without meta or
-// state entries, so they sync but never appear as top-level documents.
+// Entries follow the pattern: files/{source_id}/{part}
+// where part is one of: source, mime, link, meta, state, extractions/{parser}.
+// A source's id is the BLAKE3 hash iroh computed for its bytes.
+//
+// Every source has `source` and `mime` entries. A source linked from another
+// extraction has a durable `link` marker. Direct collection membership is the
+// separate `meta` + `state` pair, so deleting a root never removes its links,
+// bytes or extractions.
 
 /// Key for collection metadata
 pub const COLLECTION_KEY: &[u8] = b"_collection";
 
-/// Prefix for all document entries
+/// Prefix for all source entries
 const FILES_PREFIX: &str = "files/";
 
-/// Suffix for document metadata entries
+/// Suffix for a root's metadata entry
 const META_SUFFIX: &str = "/meta";
 
-/// Suffix for document lifecycle state entries
+/// Suffix for a root's lifecycle state entry
 const STATE_SUFFIX: &str = "/state";
 
-/// Suffix for document source file entries
+/// Suffix for a source's bytes entry
 const SOURCE_SUFFIX: &str = "/source";
 
-/// Suffix for a linked resource's MIME type entry
+/// Suffix for a source's MIME type entry
 const MIME_SUFFIX: &str = "/mime";
 
-/// Segment for a document's extraction entries
+/// Suffix for a source's durable linked-registration marker
+const LINK_SUFFIX: &str = "/link";
+
+/// Segment for a source's extraction entries
 const EXTRACTIONS_SEGMENT: &str = "/extractions/";
 
-/// Build the key for a document's metadata entry
+/// Build the key for a root's metadata entry.
 #[inline]
-pub fn doc_meta_key(doc_id: &str) -> String {
-    format!("{}{}{}", FILES_PREFIX, doc_id, META_SUFFIX)
+pub fn root_meta_key(root_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, root_id, META_SUFFIX)
 }
 
-/// Build the key for a document's lifecycle state entry
+/// Build the key for a root's lifecycle state entry.
 #[inline]
-pub fn doc_state_key(doc_id: &str) -> String {
-    format!("{}{}{}", FILES_PREFIX, doc_id, STATE_SUFFIX)
+pub fn root_state_key(root_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, root_id, STATE_SUFFIX)
 }
 
-/// Build the key for a document's source file entry
+/// Build the key for a source's bytes entry.
 #[inline]
-pub fn doc_source_key(doc_id: &str) -> String {
-    format!("{}{}{}", FILES_PREFIX, doc_id, SOURCE_SUFFIX)
+pub fn source_bytes_key(source_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, source_id, SOURCE_SUFFIX)
 }
 
-/// Build the key for one of a document's extraction entries
+/// Build the key for a source's MIME type entry.
 #[inline]
-pub fn doc_extraction_key(doc_id: &str, parser: &ParserId) -> String {
+pub fn source_mime_key(source_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, source_id, MIME_SUFFIX)
+}
+
+/// Build the key for a source's linked-registration marker.
+#[inline]
+pub fn source_link_key(source_id: &str) -> String {
+    format!("{}{}{}", FILES_PREFIX, source_id, LINK_SUFFIX)
+}
+
+/// Build the key for one of a source's extraction entries.
+#[inline]
+pub fn source_extraction_key(source_id: &str, parser: &ParserId) -> String {
     format!(
         "{}{}{}{}",
-        FILES_PREFIX, doc_id, EXTRACTIONS_SEGMENT, parser.name
+        FILES_PREFIX, source_id, EXTRACTIONS_SEGMENT, parser.name
     )
-}
-
-/// Build the key for a linked resource's MIME type entry.
-#[inline]
-fn resource_mime_key(blob_id: &str) -> String {
-    format!("{}{}{}", FILES_PREFIX, blob_id, MIME_SUFFIX)
-}
-
-/// Check if a key is a document metadata entry
-#[inline]
-pub fn is_doc_meta_key(key: &str) -> bool {
-    key.starts_with(FILES_PREFIX) && key.ends_with(META_SUFFIX)
-}
-
-/// Extract the document ID from a files/{id}/meta key
-#[inline]
-pub fn extract_doc_id(key: &str) -> Option<&str> {
-    key.strip_prefix(FILES_PREFIX)
-        .and_then(|s| s.strip_suffix(META_SUFFIX))
 }
 
 // =============================================================================
@@ -116,37 +115,37 @@ pub struct CollectionMetadata {
     pub created_at: String,
 }
 
-/// Document metadata stored in iroh-docs under `files/{id}/meta` key
+/// Direct collection membership persisted under `files/{id}/meta`.
 ///
-/// The actual content is stored in separate entries:
-/// - `files/{id}/source` - original file bytes (PDF, etc.)
-/// - `files/{id}/extractions/{parser}` - the latest extraction per parser
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DocumentMetadata {
-    pub id: String,
+/// The root's id comes from the key and its MIME type from the source's
+/// `files/{id}/mime` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootMetadata {
     pub name: String,
-    /// MIME type or file extension (e.g., "application/pdf", "pdf")
-    #[serde(default = "default_file_type")]
-    pub file_type: String,
     pub tags: Vec<String>,
     pub created_at: String,
 }
 
-fn default_file_type() -> String {
-    "application/pdf".to_string()
+/// A source added directly to a collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub tags: Vec<String>,
+    pub created_at: String,
 }
 
 /// Lifecycle state stored in iroh-docs under `files/{id}/state`.
 ///
 /// Lifecycle is separate from metadata so a stale metadata write cannot
-/// change whether a document is visible. A document with no state entry is
-/// not active.
+/// change whether a root is visible. A root with no state entry is not active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum DocumentState {
-    /// The document is visible to listings, extraction and chat.
+pub enum RootState {
+    /// The root is visible to listings, extraction and chat.
     Active,
-    /// The document is retained but hidden until it is undeleted.
+    /// The root is retained but hidden until it is restored.
     Deleted {
         /// Author that performed the deletion.
         deleted_by: AuthorId,
@@ -155,28 +154,40 @@ pub enum DocumentState {
     },
 }
 
-/// A deleted document as exposed by [`Storage::list_deleted_documents`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeletedDocument {
-    /// Metadata retained from before the deletion.
-    pub metadata: DocumentMetadata,
+/// A deleted root as exposed by [`Storage::list_deleted_roots`].
+#[derive(Debug, Clone)]
+pub struct DeletedRoot {
+    /// Root retained from before the deletion.
+    pub root: Root,
     /// Author that performed the deletion.
     pub deleted_by: AuthorId,
     /// RFC 3339 deletion timestamp.
     pub deleted_at: String,
 }
 
-/// Latest entries for one blob, collected from a single snapshot scan.
+/// A readable source resolved through collection membership.
+///
+/// Resolving a source reads only its MIME type. Bytes and the latest
+/// extraction are separate reads so opening the original never loads an
+/// extraction and reading text never downloads the original media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub id: String,
+    pub mime: String,
+}
+
+/// Latest entries for one source, collected from a single snapshot scan.
 #[derive(Debug, Default)]
-struct DocumentEntries {
+struct SourceEntries {
     meta: Option<Entry>,
     state: Option<Entry>,
     source: Option<Entry>,
     mime: Option<Entry>,
+    link: Option<Entry>,
     extractions: BTreeMap<String, Entry>,
 }
 
-impl DocumentEntries {
+impl SourceEntries {
     fn latest_extraction(&self) -> Option<&Entry> {
         self.extractions
             .values()
@@ -184,7 +195,7 @@ impl DocumentEntries {
     }
 }
 
-/// The latest extraction of a blob and the content hash it was read from.
+/// The latest extraction of a source and the content hash it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestExtraction {
     /// The extraction record's content hash.
@@ -193,13 +204,13 @@ pub struct LatestExtraction {
     pub extraction: Extraction,
 }
 
-/// Outcome of committing a blob's extraction.
+/// Outcome of committing a source's extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
     /// The extraction was written.
     Written,
-    /// Neither an active document nor a registered resource exists for the blob.
-    DocumentGone,
+    /// No readable source exists for the id.
+    SourceGone,
 }
 
 /// Storage layer using iroh for P2P content-addressed storage
@@ -207,7 +218,7 @@ pub enum CommitOutcome {
 /// Uses iroh_docs::Engine via the Docs protocol wrapper for native event subscriptions.
 /// This enables subscribing to LiveEvent (InsertLocal, InsertRemote) for reactive indexing.
 pub struct Storage {
-    /// Content-addressed blob storage (PDFs, extracted text)
+    /// Content-addressed blob storage (source bytes, extractions, metadata)
     pub blobs: FsStore,
     /// Docs protocol wrapper containing the Engine
     docs: Docs,
@@ -219,9 +230,9 @@ pub struct Storage {
     router: Router,
     /// Default author ID for this node
     author_id: AuthorId,
-    /// Serializes document mutations that must observe one consistent state:
-    /// extraction commits and document deletion.
-    document_mutations: tokio::sync::Mutex<()>,
+    /// Serializes source mutations that must observe one consistent state:
+    /// root membership, link registration, extraction commits and deletion.
+    source_mutations: tokio::sync::Mutex<()>,
     /// Live sharing state fed by the collection watcher.
     sharing: SharingTracker,
 }
@@ -338,7 +349,7 @@ impl Storage {
             gossip,
             router,
             author_id,
-            document_mutations: tokio::sync::Mutex::new(()),
+            source_mutations: tokio::sync::Mutex::new(()),
             sharing: SharingTracker::new(),
         })
     }
@@ -412,9 +423,12 @@ impl Storage {
         }
     }
 
-    /// Store bytes in blob storage and return the hash
-    /// Creates a permanent tag to prevent garbage collection
-    pub async fn store_blob(&self, data: &[u8]) -> Result<Hash> {
+    /// Store bytes in blob storage and return the hash.
+    ///
+    /// Creates a permanent tag to prevent garbage collection. Source bytes are
+    /// read through [`Self::source`] and [`Self::source_bytes`], never by an
+    /// arbitrary hash outside storage.
+    pub(crate) async fn store_blob(&self, data: &[u8]) -> Result<Hash> {
         // add_slice returns a TempTag that will keep the blob alive
         let tag = self.blobs.add_slice(data).await?;
         let hash = tag.hash;
@@ -429,8 +443,8 @@ impl Storage {
         Ok(hash)
     }
 
-    /// Get bytes from blob storage by hash
-    pub async fn get_blob(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+    /// Get bytes from blob storage by hash for storage-internal reads.
+    pub(crate) async fn get_blob(&self, hash: &Hash) -> Result<Option<Vec<u8>>> {
         // Check if blob exists and is complete
         if !self.blobs.has(*hash).await? {
             return Ok(None);
@@ -530,35 +544,36 @@ impl Storage {
         }
     }
 
-    /// Read the latest entry per key under `prefix`, grouped by document id.
+    /// Read the latest entry per key under `prefix`, grouped by source id.
     async fn read_entries(
         &self,
         doc: &iroh_docs::api::Doc,
         prefix: &str,
-    ) -> Result<std::collections::BTreeMap<String, DocumentEntries>> {
+    ) -> Result<std::collections::BTreeMap<String, SourceEntries>> {
         let query = Query::single_latest_per_key().key_prefix(prefix);
         let stream = doc.get_many(query).await?;
         tokio::pin!(stream);
 
-        let mut documents = std::collections::BTreeMap::new();
+        let mut sources = std::collections::BTreeMap::new();
         while let Some(result) = stream.next().await {
             let entry = result?;
             let key = String::from_utf8_lossy(entry.key()).into_owned();
-            let Some((doc_id, part)) = key
+            let Some((source_id, part)) = key
                 .strip_prefix(FILES_PREFIX)
                 .and_then(|rest| rest.split_once('/'))
             else {
                 continue;
             };
 
-            let entries = documents
-                .entry(doc_id.to_string())
-                .or_insert_with(DocumentEntries::default);
+            let entries = sources
+                .entry(source_id.to_string())
+                .or_insert_with(SourceEntries::default);
             match part {
                 "meta" => entries.meta = Some(entry),
                 "state" => entries.state = Some(entry),
                 "source" => entries.source = Some(entry),
                 "mime" => entries.mime = Some(entry),
+                "link" => entries.link = Some(entry),
                 part if part.starts_with("extractions/") => {
                     entries.extractions.insert(key, entry);
                 }
@@ -566,78 +581,70 @@ impl Storage {
             }
         }
 
-        Ok(documents)
+        Ok(sources)
     }
 
-    /// Read a collection's latest document entries in one scan.
+    /// Read a collection's latest source entries in one scan.
     async fn collection_snapshot(
         &self,
         namespace_id: NamespaceId,
-    ) -> Result<Option<std::collections::BTreeMap<String, DocumentEntries>>> {
+    ) -> Result<Option<std::collections::BTreeMap<String, SourceEntries>>> {
         let Some(doc) = self.open_collection(namespace_id).await? else {
             return Ok(None);
         };
-        let documents = self.read_entries(&doc, FILES_PREFIX).await?;
+        let sources = self.read_entries(&doc, FILES_PREFIX).await?;
         doc.close().await?;
-        Ok(Some(documents))
+        Ok(Some(sources))
     }
 
-    /// Read one document's latest entries in one scan.
-    async fn document_entries(
+    /// Read one source's latest entries in one scan.
+    async fn source_entries(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<DocumentEntries>> {
+        source_id: &str,
+    ) -> Result<Option<SourceEntries>> {
         let Some(doc) = self.open_collection(namespace_id).await? else {
             return Ok(None);
         };
-        let prefix = format!("{}{}/", FILES_PREFIX, doc_id);
-        let mut documents = self.read_entries(&doc, &prefix).await?;
+        let prefix = format!("{}{}/", FILES_PREFIX, source_id);
+        let mut sources = self.read_entries(&doc, &prefix).await?;
         doc.close().await?;
-        Ok(Some(documents.remove(doc_id).unwrap_or_default()))
+        Ok(Some(sources.remove(source_id).unwrap_or_default()))
     }
 
-    /// Read a document's latest metadata, if its blob is available.
+    /// Read a root's latest metadata, if its content has synced.
     async fn read_metadata(
         &self,
-        doc_id: &str,
+        root_id: &str,
         entry: Option<&Entry>,
-    ) -> Result<Option<DocumentMetadata>> {
+    ) -> Result<Option<RootMetadata>> {
         let Some(entry) = entry else {
             return Ok(None);
         };
         let Some(data) = self.get_blob(&entry.content_hash()).await? else {
             return Ok(None);
         };
-        match serde_json::from_slice(&data) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(e) => {
-                tracing::warn!("Failed to parse document metadata for {}: {}", doc_id, e);
-                Ok(None)
-            }
-        }
+        serde_json::from_slice(&data)
+            .with_context(|| format!("Invalid metadata for root {root_id}"))
+            .map(Some)
     }
 
-    /// Read a document's latest lifecycle state, if its blob is available.
-    async fn read_state(
-        &self,
-        doc_id: &str,
-        entry: Option<&Entry>,
-    ) -> Result<Option<DocumentState>> {
+    /// Read a root's latest lifecycle state, if its content has synced.
+    async fn read_state(&self, root_id: &str, entry: Option<&Entry>) -> Result<Option<RootState>> {
         let Some(entry) = entry else {
             return Ok(None);
         };
         let Some(data) = self.get_blob(&entry.content_hash()).await? else {
             return Ok(None);
         };
-        let state: DocumentState = serde_json::from_slice(&data)
-            .with_context(|| format!("Invalid lifecycle state for document {doc_id}"))?;
+        let state: RootState = serde_json::from_slice(&data)
+            .with_context(|| format!("Invalid root state for root {root_id}"))?;
 
-        if let DocumentState::Deleted { deleted_by, .. } = &state {
+        if let RootState::Deleted { deleted_by, .. } = &state {
             let author = entry.author();
             if *deleted_by != author {
                 anyhow::bail!(
-                    "Document {doc_id} deletion state names author {deleted_by}, but the state entry was written by {author}"
+                    "Root {root_id} deletion state names author {deleted_by}, but the state entry was written by {author}"
                 );
             }
         }
@@ -648,7 +655,7 @@ impl Storage {
     /// Read an extraction entry's content, if its blob is available.
     async fn read_extraction(
         &self,
-        blob_id: &str,
+        source_id: &str,
         entry: Option<&Entry>,
     ) -> Result<Option<Extraction>> {
         let Some(entry) = entry else {
@@ -658,21 +665,80 @@ impl Storage {
             return Ok(None);
         };
         serde_json::from_slice(&bytes)
-            .with_context(|| format!("Invalid extraction for blob {blob_id}"))
+            .with_context(|| format!("Invalid extraction for source {source_id}"))
             .map(Some)
     }
 
-    /// Read a resource's MIME entry, if its content is available.
-    async fn read_mime(&self, blob_id: &str, entry: Option<&Entry>) -> Result<Option<String>> {
+    /// Read a source's MIME entry, if its content is available.
+    async fn read_mime(&self, source_id: &str, entry: Option<&Entry>) -> Result<Option<String>> {
         let Some(entry) = entry else {
             return Ok(None);
         };
         let Some(bytes) = self.get_blob(&entry.content_hash()).await? else {
             return Ok(None);
         };
-        let mime = String::from_utf8(bytes)
-            .with_context(|| format!("Invalid resource MIME type for blob {blob_id}"))?;
-        Ok(Some(mime))
+        String::from_utf8(bytes)
+            .with_context(|| format!("Invalid source MIME type for source {source_id}"))
+            .map(Some)
+    }
+
+    /// Read a source's MIME entry, if the registration has synced.
+    async fn readable_mime(
+        &self,
+        source_id: &str,
+        entries: &SourceEntries,
+    ) -> Result<Option<String>> {
+        self.read_mime(source_id, entries.mime.as_ref()).await
+    }
+
+    /// Validate that a source entry names the source id's content hash.
+    fn source_content_hash(source_id: &str, entry: &Entry) -> Result<Hash> {
+        let expected: Hash = source_id
+            .parse()
+            .with_context(|| format!("Source {source_id} has an invalid id"))?;
+        if entry.content_hash() != expected {
+            anyhow::bail!(
+                "Source {source_id} points at content {}, expected {expected}",
+                entry.content_hash()
+            );
+        }
+        Ok(expected)
+    }
+
+    /// Resolve a collection-scoped source through linked registration or
+    /// direct active membership.
+    ///
+    /// Missing local content yields `None`; malformed or conflicting entries
+    /// throw.
+    async fn resolve_source(
+        &self,
+        source_id: &str,
+        entries: &SourceEntries,
+    ) -> Result<Option<Source>> {
+        let readable = if entries.link.is_some() {
+            true
+        } else {
+            matches!(
+                self.read_state(source_id, entries.state.as_ref()).await?,
+                Some(RootState::Active)
+            )
+        };
+        if !readable {
+            return Ok(None);
+        }
+
+        let Some(source) = entries.source.as_ref() else {
+            return Ok(None);
+        };
+        Self::source_content_hash(source_id, source)?;
+
+        let Some(mime) = self.readable_mime(source_id, entries).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Source {
+            id: source_id.to_string(),
+            mime,
+        }))
     }
 
     /// The latest extraction among the parser slots in `entries`.
@@ -681,13 +747,13 @@ impl Storage {
     /// no older parser slot is substituted.
     async fn latest_extraction_from_entries(
         &self,
-        blob_id: &str,
-        entries: &DocumentEntries,
+        source_id: &str,
+        entries: &SourceEntries,
     ) -> Result<Option<LatestExtraction>> {
         let Some(entry) = entries.latest_extraction() else {
             return Ok(None);
         };
-        let Some(extraction) = self.read_extraction(blob_id, Some(entry)).await? else {
+        let Some(extraction) = self.read_extraction(source_id, Some(entry)).await? else {
             return Ok(None);
         };
         Ok(Some(LatestExtraction {
@@ -696,77 +762,96 @@ impl Storage {
         }))
     }
 
-    /// Metadata of an active document: readable latest metadata plus a
-    /// readable latest `Active` state.
-    async fn active_metadata(
+    /// Metadata of an active root: readable latest metadata plus a readable
+    /// latest `Active` state.
+    async fn active_root_metadata(
         &self,
-        doc_id: &str,
-        entries: Option<&DocumentEntries>,
-    ) -> Result<Option<DocumentMetadata>> {
+        root_id: &str,
+        entries: Option<&SourceEntries>,
+    ) -> Result<Option<RootMetadata>> {
         let Some(entries) = entries else {
             return Ok(None);
         };
-        let state = self.read_state(doc_id, entries.state.as_ref()).await?;
-        let Some(metadata) = self.read_metadata(doc_id, entries.meta.as_ref()).await? else {
+        let state = self.read_state(root_id, entries.state.as_ref()).await?;
+        let Some(metadata) = self.read_metadata(root_id, entries.meta.as_ref()).await? else {
             return Ok(None);
         };
-        Ok(matches!(state, Some(DocumentState::Active)).then_some(metadata))
+        Ok(matches!(state, Some(RootState::Active)).then_some(metadata))
     }
 
-    /// Read one document's entries and active metadata together.
-    async fn active_document(
+    /// Build a root from metadata and its source's MIME registration.
+    async fn root_from_entries(
         &self,
-        namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<(DocumentMetadata, DocumentEntries)>> {
-        let Some(entries) = self.document_entries(namespace_id, doc_id).await? else {
+        root_id: &str,
+        metadata: RootMetadata,
+        entries: &SourceEntries,
+    ) -> Result<Option<Root>> {
+        let Some(mime) = self.readable_mime(root_id, entries).await? else {
             return Ok(None);
         };
-        let metadata = self.active_metadata(doc_id, Some(&entries)).await?;
+        Ok(Some(Root {
+            id: root_id.to_string(),
+            name: metadata.name,
+            mime,
+            tags: metadata.tags,
+            created_at: metadata.created_at,
+        }))
+    }
+
+    /// Read one root's entries, active metadata and MIME together.
+    async fn active_root(
+        &self,
+        namespace_id: NamespaceId,
+        root_id: &str,
+    ) -> Result<Option<(RootMetadata, SourceEntries)>> {
+        let Some(entries) = self.source_entries(namespace_id, root_id).await? else {
+            return Ok(None);
+        };
+        let metadata = self.active_root_metadata(root_id, Some(&entries)).await?;
         Ok(metadata.map(|metadata| (metadata, entries)))
     }
 
-    /// Count documents in a collection.
+    /// Count roots in a collection.
     ///
-    /// Counts active documents only: each needs readable latest metadata and
+    /// Counts active roots only: each needs readable latest metadata and
     /// a readable latest `Active` state.
-    pub async fn count_documents(&self, namespace_id: NamespaceId) -> Result<usize> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+    pub async fn count_roots(&self, namespace_id: NamespaceId) -> Result<usize> {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(0);
         };
 
         let mut count = 0;
-        for (doc_id, entries) in &documents {
-            if self.active_metadata(doc_id, Some(entries)).await?.is_some() {
+        for (root_id, entries) in &sources {
+            if self
+                .active_root_metadata(root_id, Some(entries))
+                .await?
+                .is_some()
+            {
                 count += 1;
             }
         }
         Ok(count)
     }
 
-    /// Add a document's immutable source to a collection.
+    /// Add a source directly to a collection.
     ///
-    /// Stores three entries:
-    /// - `files/{id}/meta` - document metadata (JSON)
-    /// - `files/{id}/source` - original file bytes
-    /// - `files/{id}/state` - lifecycle state, written last as the visibility
-    ///   marker
-    ///
-    /// The document's id is the BLAKE3 hash iroh computes for the source, so
-    /// a source already present in the collection is the same document and
-    /// adding it again throws, including while that document is deleted.
-    pub async fn add_document(
+    /// Registers the source's bytes and MIME type once, then writes root
+    /// metadata and an `Active` state last as the visibility marker. The root's
+    /// id is the BLAKE3 hash iroh computed for the source, so adding the same
+    /// bytes again throws, including while the root is deleted.
+    pub async fn add_root(
         &self,
         namespace_id: NamespaceId,
         name: &str,
-        file_type: &str,
+        mime: &str,
         source_content: &[u8],
-    ) -> Result<DocumentMetadata> {
+    ) -> Result<Root> {
+        let _mutation = self.source_mutations.lock().await;
+
         let source_hash = self.store_blob(source_content).await?;
-        let metadata = DocumentMetadata {
-            id: source_hash.to_hex(),
+        let root_id = source_hash.to_hex();
+        let metadata = RootMetadata {
             name: name.to_string(),
-            file_type: file_type.to_string(),
             tags: Vec::new(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -778,84 +863,109 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        let meta_key = doc_meta_key(&metadata.id);
+        let meta_key = root_meta_key(&root_id);
         if doc
             .get_one(Query::single_latest_per_key().key_exact(meta_key.as_bytes()))
             .await?
             .is_some()
         {
-            anyhow::bail!("Duplicate document: {name}");
+            doc.close().await?;
+            anyhow::bail!("Duplicate root: {name}");
         }
 
-        self.store_meta_inner(&doc, &metadata.id, &metadata).await?;
-
-        doc.set_hash(
-            self.author_id,
-            doc_source_key(&metadata.id).into_bytes(),
-            source_hash,
-            source_content.len() as u64,
-        )
-        .await?;
-
-        self.store_state_inner(&doc, &metadata.id, &DocumentState::Active)
+        self.store_source_registration_inner(&doc, &root_id, source_hash, source_content, mime)
+            .await?;
+        self.store_root_meta_inner(&doc, &root_id, &metadata)
+            .await?;
+        self.store_root_state_inner(&doc, &root_id, &RootState::Active)
             .await?;
 
         doc.close().await?;
 
         tracing::info!(
-            "Added document '{}' to collection {}",
+            "Added root '{}' to collection {}",
             metadata.name,
             namespace_id
         );
 
-        Ok(metadata)
+        Ok(Root {
+            id: root_id,
+            name: metadata.name,
+            mime: mime.to_string(),
+            tags: metadata.tags,
+            created_at: metadata.created_at,
+        })
     }
 
-    /// List all active documents in a collection.
+    /// Read a whole file and add it as a root.
     ///
-    /// Deleted documents and documents whose lifecycle state is missing or not
-    /// locally readable are omitted.
-    pub async fn list_documents(&self, namespace_id: NamespaceId) -> Result<Vec<DocumentMetadata>> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+    /// `mime` is the source's media type, chosen by the caller from the parser
+    /// registry; it is what extraction later dispatches on.
+    pub async fn store_root(
+        &self,
+        path: &std::path::Path,
+        namespace_id: NamespaceId,
+        mime: &str,
+    ) -> Result<Root> {
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .with_context(|| format!("Path {} has no file name", path.display()))?;
+
+        let source_bytes = tokio::fs::read(path)
+            .await
+            .context("Failed to read source file")?;
+
+        let root = self
+            .add_root(namespace_id, &file_name, mime, &source_bytes)
+            .await?;
+
+        tracing::info!(source_id = %root.id, "Stored source for {file_name}");
+
+        Ok(root)
+    }
+
+    /// List all active roots in a collection.
+    pub async fn list_roots(&self, namespace_id: NamespaceId) -> Result<Vec<Root>> {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(Vec::new());
         };
 
-        let mut active = Vec::new();
-        for (doc_id, entries) in &documents {
-            if let Some(metadata) = self.active_metadata(doc_id, Some(entries)).await? {
-                active.push(metadata);
+        let mut roots = Vec::new();
+        for (root_id, entries) in &sources {
+            let Some(metadata) = self.active_root_metadata(root_id, Some(entries)).await? else {
+                continue;
+            };
+            if let Some(root) = self.root_from_entries(root_id, metadata, entries).await? {
+                roots.push(root);
             }
         }
-        Ok(active)
+        Ok(roots)
     }
 
-    /// List all deleted documents in a collection.
-    ///
-    /// Each item carries the retained metadata plus the full author id and
-    /// RFC 3339 timestamp of the deletion. Documents whose latest metadata or
-    /// state blob is not locally readable are omitted.
-    pub async fn list_deleted_documents(
-        &self,
-        namespace_id: NamespaceId,
-    ) -> Result<Vec<DeletedDocument>> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+    /// List all deleted roots in a collection.
+    pub async fn list_deleted_roots(&self, namespace_id: NamespaceId) -> Result<Vec<DeletedRoot>> {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(Vec::new());
         };
 
         let mut deleted = Vec::new();
-        for (doc_id, entries) in &documents {
-            let Some(DocumentState::Deleted {
+        for (root_id, entries) in &sources {
+            let Some(RootState::Deleted {
                 deleted_by,
                 deleted_at,
-            }) = self.read_state(doc_id, entries.state.as_ref()).await?
+            }) = self.read_state(root_id, entries.state.as_ref()).await?
             else {
                 continue;
             };
-            let Some(metadata) = self.read_metadata(doc_id, entries.meta.as_ref()).await? else {
+            let Some(metadata) = self.read_metadata(root_id, entries.meta.as_ref()).await? else {
                 continue;
             };
-            deleted.push(DeletedDocument {
-                metadata,
+            let Some(root) = self.root_from_entries(root_id, metadata, entries).await? else {
+                continue;
+            };
+            deleted.push(DeletedRoot {
+                root,
                 deleted_by,
                 deleted_at,
             });
@@ -863,52 +973,88 @@ impl Storage {
         Ok(deleted)
     }
 
-    /// List all active documents in a collection with their latest extraction's
+    /// List all active roots in a collection with their latest extraction's
     /// page counts.
     ///
-    /// The collection is scanned once: each active document's latest extraction
+    /// The collection is scanned once: each active root's latest extraction
     /// record across parser slots is read from that scan.
-    pub async fn list_documents_with_page_counts(
+    pub async fn list_roots_with_page_counts(
         &self,
         namespace_id: NamespaceId,
-    ) -> Result<Vec<(DocumentMetadata, Option<usize>)>> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+    ) -> Result<Vec<(Root, Option<usize>)>> {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(Vec::new());
         };
 
         let mut listed = Vec::new();
-        for (doc_id, entries) in &documents {
-            let Some(metadata) = self.active_metadata(doc_id, Some(entries)).await? else {
+        for (root_id, entries) in &sources {
+            let Some(metadata) = self.active_root_metadata(root_id, Some(entries)).await? else {
+                continue;
+            };
+            let Some(root) = self.root_from_entries(root_id, metadata, entries).await? else {
                 continue;
             };
             let page_count = self
-                .latest_extraction_from_entries(doc_id, entries)
+                .latest_extraction_from_entries(root_id, entries)
                 .await?
                 .and_then(|latest| latest.extraction.page_count());
-            listed.push((metadata, page_count));
+            listed.push((root, page_count));
         }
         Ok(listed)
     }
 
-    /// Get a single active document's metadata from a collection by ID.
-    pub async fn get_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<DocumentMetadata>> {
-        Ok(self
-            .active_document(namespace_id, document_id)
-            .await?
-            .map(|(metadata, _)| metadata))
+    /// Get a single active root from a collection by id.
+    pub async fn get_root(&self, namespace_id: NamespaceId, root_id: &str) -> Result<Option<Root>> {
+        let Some((metadata, entries)) = self.active_root(namespace_id, root_id).await? else {
+            return Ok(None);
+        };
+        self.root_from_entries(root_id, metadata, &entries).await
     }
 
-    /// Write an extraction in a blob's parser slot.
+    /// Resolve a collection-scoped source.
     ///
-    /// The slot is replaced; a later `latest_extraction` reads this revision.
-    pub async fn write_extraction(
+    /// Returns `Ok(None)` when the source is neither linked nor an active root,
+    /// or its MIME type has not synced. Deleted roots remain readable only when
+    /// the same source is also registered as a link.
+    pub async fn source(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
+    ) -> Result<Option<Source>> {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
+            return Ok(None);
+        };
+        self.resolve_source(source_id, &entries).await
+    }
+
+    /// Read a readable source's original bytes.
+    ///
+    /// The caller supplies a source id, but this read is still collection
+    /// scoped: it resolves the same membership as [`Self::source`] first.
+    pub async fn source_bytes(
+        &self,
+        namespace_id: NamespaceId,
+        source_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
+            return Ok(None);
+        };
+        if self.resolve_source(source_id, &entries).await?.is_none() {
+            return Ok(None);
+        }
+        let Some(source) = entries.source.as_ref() else {
+            return Ok(None);
+        };
+        self.get_blob(&source.content_hash()).await
+    }
+
+    /// Write an extraction in a source's parser slot.
+    ///
+    /// The slot is replaced; a later `latest_extraction` reads this revision.
+    async fn write_extraction(
+        &self,
+        namespace_id: NamespaceId,
+        source_id: &str,
         extraction: &Extraction,
     ) -> Result<()> {
         let doc = self
@@ -921,7 +1067,7 @@ impl Storage {
         let extraction_bytes = serde_json::to_vec(extraction)?;
         let extraction_hash = self.store_blob(&extraction_bytes).await?;
 
-        let key = doc_extraction_key(blob_id, &extraction.parser);
+        let key = source_extraction_key(source_id, &extraction.parser);
         doc.set_hash(
             self.author_id,
             key.into_bytes(),
@@ -934,8 +1080,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Read the latest extraction of a blob, whether or not it is a top-level
-    /// document.
+    /// Read the latest extraction of a readable source.
     ///
     /// The latest parser slot is selected by write timestamp, then key. Its
     /// content must be locally available; this does not fall back to an older
@@ -943,62 +1088,58 @@ impl Storage {
     pub async fn latest_extraction(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
     ) -> Result<Option<LatestExtraction>> {
-        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
             return Ok(None);
         };
-        self.latest_extraction_from_entries(blob_id, &entries).await
-    }
-
-    /// Read the latest extraction of an active document.
-    ///
-    /// Returns `Ok(None)` when the document is not active or the latest
-    /// extraction's content is not locally available.
-    pub async fn document_extraction(
-        &self,
-        namespace_id: NamespaceId,
-        doc_id: &str,
-    ) -> Result<Option<LatestExtraction>> {
-        let Some((_, entries)) = self.active_document(namespace_id, doc_id).await? else {
+        if self.resolve_source(source_id, &entries).await?.is_none() {
             return Ok(None);
-        };
-        self.latest_extraction_from_entries(doc_id, &entries).await
+        }
+        self.latest_extraction_from_entries(source_id, &entries)
+            .await
     }
 
-    /// Latest extraction hashes for active documents, without reading their text.
-    pub async fn document_extraction_heads(
+    /// Latest extraction hashes for active roots, without reading their text.
+    pub async fn root_extraction_heads(
         &self,
         namespace_id: NamespaceId,
     ) -> Result<HashMap<String, String>> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(HashMap::new());
         };
         let mut heads = HashMap::new();
-        for (id, entries) in &documents {
+        for (root_id, entries) in &sources {
             if let Some(entry) = entries.latest_extraction() {
-                if self.active_metadata(id, Some(entries)).await?.is_some() {
-                    heads.insert(id.clone(), entry.content_hash().to_hex());
+                if self
+                    .active_root_metadata(root_id, Some(entries))
+                    .await?
+                    .is_some()
+                {
+                    heads.insert(root_id.clone(), entry.content_hash().to_hex());
                 }
             }
         }
         Ok(heads)
     }
 
-    /// Read every parser's latest extraction for a blob.
+    /// Read every parser's latest extraction for a readable source.
     ///
     /// Slots whose latest content has not synced are omitted.
     pub async fn list_extractions(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
     ) -> Result<Vec<LatestExtraction>> {
-        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
             return Ok(Vec::new());
         };
+        if self.resolve_source(source_id, &entries).await?.is_none() {
+            return Ok(Vec::new());
+        }
         let mut extractions = Vec::new();
         for entry in entries.extractions.values() {
-            let Some(extraction) = self.read_extraction(blob_id, Some(entry)).await? else {
+            let Some(extraction) = self.read_extraction(source_id, Some(entry)).await? else {
                 continue;
             };
             extractions.push(LatestExtraction {
@@ -1009,51 +1150,57 @@ impl Storage {
         Ok(extractions)
     }
 
-    /// Read one parser slot's extraction for a blob.
+    /// Read one parser slot's extraction for a readable source.
     ///
     /// Returns `Ok(None)` when the slot is absent or its content is not
     /// available locally yet (sync in flight).
     pub async fn get_extraction(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
         parser: &ParserId,
     ) -> Result<Option<Extraction>> {
-        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
             return Ok(None);
         };
-        let key = doc_extraction_key(blob_id, parser);
-        self.read_extraction(blob_id, entries.extractions.get(&key))
+        if self.resolve_source(source_id, &entries).await?.is_none() {
+            return Ok(None);
+        }
+        let key = source_extraction_key(source_id, parser);
+        self.read_extraction(source_id, entries.extractions.get(&key))
             .await
     }
 
-    /// Number of pages in a document's latest extraction.
+    /// Number of pages in an active root's latest extraction.
     pub async fn page_count(
         &self,
         namespace_id: NamespaceId,
-        doc_id: &str,
+        root_id: &str,
     ) -> Result<Option<usize>> {
+        let Some((_, entries)) = self.active_root(namespace_id, root_id).await? else {
+            return Ok(None);
+        };
         Ok(self
-            .document_extraction(namespace_id, doc_id)
+            .latest_extraction_from_entries(root_id, &entries)
             .await?
             .and_then(|latest| latest.extraction.page_count()))
     }
 
-    /// Register linked bytes as a resource of a collection and return their
-    /// hash.
+    /// Register a source linked from an extraction and return its hash.
     ///
-    /// The resource has no metadata or lifecycle entry, so it is not a
-    /// top-level document. Its source entry makes the bytes sync; its MIME
-    /// entry lets callers decide whether to load them. Registering the same
-    /// bytes again is idempotent.
-    pub async fn store_resource(
+    /// Registration is durable: deleting a root never removes it. The source
+    /// bytes and MIME type are shared with direct roots, so registering the
+    /// same bytes again is idempotent and a different MIME type throws.
+    pub async fn register_link(
         &self,
         namespace_id: NamespaceId,
         bytes: &[u8],
         mime: &str,
     ) -> Result<Hash> {
+        let _mutation = self.source_mutations.lock().await;
+
         let hash = self.store_blob(bytes).await?;
-        let blob_id = hash.to_hex();
+        let source_id = hash.to_hex();
 
         let doc = self
             .docs
@@ -1062,132 +1209,37 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        let source_key = doc_source_key(&blob_id);
-        let source = doc
-            .get_one(Query::single_latest_per_key().key_exact(source_key.as_bytes()))
+        self.store_source_registration_inner(&doc, &source_id, hash, bytes, mime)
             .await?;
-        if let Some(source) = source {
-            anyhow::ensure!(
-                source.content_hash() == hash,
-                "Wrong source hash for resource {blob_id}"
-            );
-        } else {
+
+        let link_key = source_link_key(&source_id);
+        let existing = doc
+            .get_one(Query::single_latest_per_key().key_exact(link_key.as_bytes()))
+            .await?;
+        if existing.is_none() {
+            let marker = b"linked";
+            let marker_hash = self.store_blob(marker).await?;
             doc.set_hash(
                 self.author_id,
-                source_key.into_bytes(),
-                hash,
-                bytes.len() as u64,
+                link_key.into_bytes(),
+                marker_hash,
+                marker.len() as u64,
             )
             .await?;
-        }
-
-        let mime_key = resource_mime_key(&blob_id);
-        let mime_hash = Hash::new(mime.as_bytes());
-        let existing = doc
-            .get_one(Query::single_latest_per_key().key_exact(mime_key.as_bytes()))
-            .await?;
-        match existing {
-            Some(entry) if entry.content_hash() == mime_hash => {
-                self.store_blob(mime.as_bytes()).await?;
-            }
-            Some(_) => anyhow::bail!("Conflicting MIME type for resource {blob_id}"),
-            None => {
-                doc.set_bytes(
-                    self.author_id,
-                    mime_key.into_bytes(),
-                    mime.as_bytes().to_vec(),
-                )
-                .await?;
-            }
         }
 
         doc.close().await?;
         Ok(hash)
     }
 
-    /// Read a registered resource's MIME type without loading its bytes.
-    pub async fn resource_mime(
-        &self,
-        namespace_id: NamespaceId,
-        hash: Hash,
-    ) -> Result<Option<String>> {
-        let blob_id = hash.to_hex();
-        let Some(entries) = self.document_entries(namespace_id, &blob_id).await? else {
-            return Ok(None);
-        };
-        self.read_mime(&blob_id, entries.mime.as_ref()).await
-    }
-
-    /// Read a registered resource's MIME type and bytes.
+    /// Reversibly delete a root from a collection.
     ///
-    /// Returns `Ok(None)` when the resource is not registered in the collection
-    /// or either entry's content is not available locally.
-    pub async fn get_resource(
-        &self,
-        namespace_id: NamespaceId,
-        hash: Hash,
-    ) -> Result<Option<(String, Vec<u8>)>> {
-        let blob_id = hash.to_hex();
-        let Some(entries) = self.document_entries(namespace_id, &blob_id).await? else {
-            return Ok(None);
-        };
-        let Some(mime) = self.read_mime(&blob_id, entries.mime.as_ref()).await? else {
-            return Ok(None);
-        };
-        let Some(source) = entries.source.as_ref() else {
-            return Ok(None);
-        };
-        let Some(bytes) = self.get_blob(&source.content_hash()).await? else {
-            return Ok(None);
-        };
-        Ok(Some((mime, bytes)))
-    }
-
-    /// Get a document's original source file.
-    ///
-    /// Returns `Ok(None)` when the document is not active or its source is not
-    /// available locally.
-    pub async fn get_document_source(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some((_, entries)) = self.active_document(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        let Some(entry) = entries.source.as_ref() else {
-            return Ok(None);
-        };
-        self.get_blob(&entry.content_hash()).await
-    }
-
-    /// Return the author of a document's source entry.
-    ///
-    /// Returns `Ok(None)` when the document is not active or its source entry
-    /// is absent.
-    pub async fn source_author(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<AuthorId>> {
-        let Some((_, entries)) = self.active_document(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        Ok(entries.source.as_ref().map(|entry| entry.author()))
-    }
-
-    /// Reversibly delete a document from a collection.
-    ///
-    /// Requires an active document. Writes a `Deleted` lifecycle state under
-    /// the existing mutation lock; metadata, source and extractions are kept
-    /// so the document can be undeleted. Deleting an already deleted document
-    /// or an unknown document throws.
-    pub async fn delete_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<()> {
-        let _mutation = self.document_mutations.lock().await;
+    /// Requires an active root. Writes a `Deleted` lifecycle state under the
+    /// mutation lock; metadata, source, MIME, links and extractions are kept so
+    /// the root can be restored and links stay readable. Deleting an already
+    /// deleted or unknown root throws.
+    pub async fn delete_root(&self, namespace_id: NamespaceId, root_id: &str) -> Result<()> {
+        let _mutation = self.source_mutations.lock().await;
 
         let doc = self
             .docs
@@ -1197,46 +1249,42 @@ impl Storage {
             .context("Collection not found")?;
 
         let entries = {
-            let prefix = format!("{}{}/", FILES_PREFIX, document_id);
-            let mut documents = self.read_entries(&doc, &prefix).await?;
-            documents.remove(document_id).unwrap_or_default()
+            let prefix = format!("{}{}/", FILES_PREFIX, root_id);
+            let mut sources = self.read_entries(&doc, &prefix).await?;
+            sources.remove(root_id).unwrap_or_default()
         };
         if self
-            .active_metadata(document_id, Some(&entries))
+            .active_root_metadata(root_id, Some(&entries))
             .await?
             .is_none()
         {
             doc.close().await?;
-            anyhow::bail!("Document {document_id} is not active");
+            anyhow::bail!("Root {root_id} is not active");
         }
 
-        let state = DocumentState::Deleted {
+        let state = RootState::Deleted {
             deleted_by: self.author_id,
             deleted_at: chrono::Utc::now().to_rfc3339(),
         };
-        self.store_state_inner(&doc, document_id, &state).await?;
+        self.store_root_state_inner(&doc, root_id, &state).await?;
         doc.close().await?;
 
         tracing::info!(
-            "Deleted document '{}' from collection {}",
-            document_id,
+            "Deleted root '{}' from collection {}",
+            root_id,
             namespace_id
         );
 
         Ok(())
     }
 
-    /// Restore a deleted document.
+    /// Restore a deleted root.
     ///
     /// Requires a readable `Deleted` lifecycle state and readable metadata.
-    /// Writes an `Active` state under the existing mutation lock. Undeleting
-    /// an active or unknown document throws.
-    pub async fn undelete_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<()> {
-        let _mutation = self.document_mutations.lock().await;
+    /// Writes an `Active` state under the mutation lock. Restoring an active or
+    /// unknown root throws.
+    pub async fn restore_root(&self, namespace_id: NamespaceId, root_id: &str) -> Result<()> {
+        let _mutation = self.source_mutations.lock().await;
 
         let doc = self
             .docs
@@ -1246,33 +1294,29 @@ impl Storage {
             .context("Collection not found")?;
 
         let entries = {
-            let prefix = format!("{}{}/", FILES_PREFIX, document_id);
-            let mut documents = self.read_entries(&doc, &prefix).await?;
-            documents.remove(document_id).unwrap_or_default()
+            let prefix = format!("{}{}/", FILES_PREFIX, root_id);
+            let mut sources = self.read_entries(&doc, &prefix).await?;
+            sources.remove(root_id).unwrap_or_default()
         };
-        let state = self.read_state(document_id, entries.state.as_ref()).await?;
-        if !matches!(state, Some(DocumentState::Deleted { .. })) {
+        let state = self.read_state(root_id, entries.state.as_ref()).await?;
+        if !matches!(state, Some(RootState::Deleted { .. })) {
             doc.close().await?;
-            anyhow::bail!("Document {document_id} is not deleted");
+            anyhow::bail!("Root {root_id} is not deleted");
         }
         if self
-            .read_metadata(document_id, entries.meta.as_ref())
+            .read_metadata(root_id, entries.meta.as_ref())
             .await?
             .is_none()
         {
             doc.close().await?;
-            anyhow::bail!("Document {document_id} has no readable metadata");
+            anyhow::bail!("Root {root_id} has no readable metadata");
         }
 
-        self.store_state_inner(&doc, document_id, &DocumentState::Active)
+        self.store_root_state_inner(&doc, root_id, &RootState::Active)
             .await?;
         doc.close().await?;
 
-        tracing::info!(
-            "Undeleted document '{}' in collection {}",
-            document_id,
-            namespace_id
-        );
+        tracing::info!("Restored root '{}' in collection {}", root_id, namespace_id);
 
         Ok(())
     }
@@ -1411,127 +1455,67 @@ impl Storage {
         Ok(())
     }
 
-    // =========================================================================
-    // Two-phase import methods (for pipeline)
-    // =========================================================================
-
-    /// Phase 1: Store a source's bytes into a collection.
+    /// Read the MIME type and bytes needed to extract a source.
     ///
-    /// This is the first phase of the pipeline - just copies the source bytes
-    /// to iroh storage without text extraction. Creates:
-    /// - `files/{id}/meta` - document metadata
-    /// - `files/{id}/source` - original source bytes
-    ///
-    /// `file_type` is the source's MIME type, chosen by the caller from the
-    /// parser registry; it is what extraction later dispatches on.
-    ///
-    /// The document's id is the source's BLAKE3 hash.
-    ///
-    /// Returns the new document's metadata for the next phase.
-    ///
-    /// Note: No extraction exists until an extract worker reads the source
-    /// with [`Self::extraction_input`] and commits the result with
-    /// [`Self::commit_extraction`].
-    pub async fn store_source(
-        &self,
-        path: &std::path::Path,
-        namespace_id: NamespaceId,
-        file_type: &str,
-    ) -> Result<DocumentMetadata> {
-        let file_name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .with_context(|| format!("Path {} has no file name", path.display()))?;
-
-        let source_bytes = tokio::fs::read(path)
-            .await
-            .context("Failed to read source file")?;
-
-        let metadata = self
-            .add_document(namespace_id, &file_name, file_type, &source_bytes)
-            .await?;
-
-        tracing::info!(
-            doc_id = %metadata.id,
-            "Stored source for {file_name}"
-        );
-
-        Ok(metadata)
-    }
-
-    /// Read the MIME type and bytes needed to extract a blob.
-    ///
-    /// A blob is either an active top-level document or a registered resource.
-    /// Returns `Ok(None)` when it is neither, already has an extraction slot,
-    /// or its content is not locally ready. A deleted document is not rescued
-    /// by its retained source.
+    /// A source is readable when it has a durable link or is an active root.
+    /// Returns `Ok(None)` when it is neither readable, already has an
+    /// extraction slot, or its content is not locally ready. A deleted
+    /// standalone root is not rescued by its retained source.
     pub async fn extraction_input(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
     ) -> Result<Option<(String, Vec<u8>)>> {
-        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
+            return Ok(None);
+        };
+
+        let Some(source) = self.resolve_source(source_id, &entries).await? else {
             return Ok(None);
         };
 
         if !entries.extractions.is_empty() {
-            tracing::debug!(blob_id = %blob_id, "Blob already has an extraction");
+            tracing::debug!(source_id = %source_id, "Source already has an extraction");
             return Ok(None);
         }
 
-        let mime = match self.active_metadata(blob_id, Some(&entries)).await? {
-            Some(metadata) => metadata.file_type,
-            None => {
-                let Some(mime) = self.read_mime(blob_id, entries.mime.as_ref()).await? else {
-                    return Ok(None);
-                };
-                mime
-            }
-        };
-        let source = entries
-            .source
-            .as_ref()
-            .with_context(|| format!("Blob {blob_id} has a MIME type but no source"))?;
-        let Some(bytes) = self.get_blob(&source.content_hash()).await? else {
+        let Some(entry) = entries.source.as_ref() else {
             return Ok(None);
         };
-        Ok(Some((mime, bytes)))
+        let Some(bytes) = self.get_blob(&entry.content_hash()).await? else {
+            return Ok(None);
+        };
+        Ok(Some((source.mime, bytes)))
     }
 
     /// Commit an extraction produced from [`Self::extraction_input`].
     ///
-    /// Writes `files/{id}/extractions/{parser}`. A deleted document or a
-    /// missing resource yields [`CommitOutcome::DocumentGone`] without
-    /// recreating any entries.
+    /// Writes `files/{id}/extractions/{parser}`. An unreadable source (a
+    /// deleted standalone root, or one whose link vanished) yields
+    /// [`CommitOutcome::SourceGone`] without recreating any entries.
     pub async fn commit_extraction(
         &self,
         namespace_id: NamespaceId,
-        blob_id: &str,
+        source_id: &str,
         extraction: &Extraction,
     ) -> Result<CommitOutcome> {
-        let _mutation = self.document_mutations.lock().await;
+        let _mutation = self.source_mutations.lock().await;
 
-        let Some(entries) = self.document_entries(namespace_id, blob_id).await? else {
-            tracing::debug!(blob_id = %blob_id, "Blob gone during extract");
-            return Ok(CommitOutcome::DocumentGone);
+        let Some(entries) = self.source_entries(namespace_id, source_id).await? else {
+            tracing::debug!(source_id = %source_id, "Source gone during extract");
+            return Ok(CommitOutcome::SourceGone);
         };
 
-        let resource = entries.source.is_some() && entries.mime.is_some();
-        if !resource
-            && self
-                .active_metadata(blob_id, Some(&entries))
-                .await?
-                .is_none()
-        {
-            tracing::debug!(blob_id = %blob_id, "Blob is neither a document nor a resource");
-            return Ok(CommitOutcome::DocumentGone);
+        if self.resolve_source(source_id, &entries).await?.is_none() {
+            tracing::debug!(source_id = %source_id, "Source is no longer readable");
+            return Ok(CommitOutcome::SourceGone);
         }
 
-        self.write_extraction(namespace_id, blob_id, extraction)
+        self.write_extraction(namespace_id, source_id, extraction)
             .await?;
 
         tracing::info!(
-            blob_id = %blob_id,
+            source_id = %source_id,
             "Committed extraction from parser {}",
             extraction.parser.name
         );
@@ -1539,51 +1523,107 @@ impl Storage {
         Ok(CommitOutcome::Written)
     }
 
-    /// List `(blob_id, mime)` pairs this node wrote that still need extraction.
+    /// List `(source_id, mime)` pairs this node wrote that still need
+    /// extraction.
     pub async fn pending_extractions(
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Vec<(String, String)>> {
-        let Some(documents) = self.collection_snapshot(namespace_id).await? else {
+        let Some(sources) = self.collection_snapshot(namespace_id).await? else {
             return Ok(Vec::new());
         };
 
         let mut pending = Vec::new();
-        for (blob_id, entries) in &documents {
+        for (source_id, entries) in &sources {
             let Some(source) = entries.source.as_ref() else {
                 continue;
             };
-            if !entries.extractions.is_empty() {
+            if source.author() != self.author_id || !entries.extractions.is_empty() {
                 continue;
             }
-            if source.author() == self.author_id {
-                if let Some(document) = self.active_metadata(blob_id, Some(entries)).await? {
-                    pending.push((blob_id.clone(), document.file_type));
-                    continue;
-                }
+            let Some(mime) = entries.mime.as_ref() else {
+                continue;
+            };
+            if mime.author() != self.author_id {
+                continue;
             }
-            let local_mime = entries
-                .mime
-                .as_ref()
-                .filter(|entry| entry.author() == self.author_id);
-            if let Some(mime) = self.read_mime(blob_id, local_mime).await? {
-                pending.push((blob_id.clone(), mime));
-            }
+            let Some(source) = self.resolve_source(source_id, entries).await? else {
+                continue;
+            };
+            pending.push((source_id.clone(), source.mime));
         }
         Ok(pending)
     }
 
-    /// Internal helper: serialize + store the metadata entry on an open
-    /// doc handle.
-    async fn store_meta_inner(
+    /// Register a source's shared bytes and MIME type on an open doc handle.
+    ///
+    /// The source entry's content hash must remain the id's hash. A source may
+    /// have only one MIME registration; a conflicting one throws.
+    async fn store_source_registration_inner(
         &self,
         doc: &iroh_docs::api::Doc,
-        doc_id: &str,
-        metadata: &DocumentMetadata,
+        source_id: &str,
+        source_hash: Hash,
+        source_bytes: &[u8],
+        mime: &str,
+    ) -> Result<()> {
+        let source_key = source_bytes_key(source_id);
+        let existing = doc
+            .get_one(Query::single_latest_per_key().key_exact(source_key.as_bytes()))
+            .await?;
+        match existing {
+            Some(entry) if entry.content_hash() == source_hash => {
+                self.store_blob(source_bytes).await?;
+            }
+            Some(entry) => anyhow::bail!(
+                "Source {source_id} points at content {}, expected {source_hash}",
+                entry.content_hash()
+            ),
+            None => {
+                doc.set_hash(
+                    self.author_id,
+                    source_key.into_bytes(),
+                    source_hash,
+                    source_bytes.len() as u64,
+                )
+                .await?;
+            }
+        }
+
+        let mime_key = source_mime_key(source_id);
+        let mime_hash = Hash::new(mime.as_bytes());
+        let existing = doc
+            .get_one(Query::single_latest_per_key().key_exact(mime_key.as_bytes()))
+            .await?;
+        match existing {
+            Some(entry) if entry.content_hash() == mime_hash => {
+                self.store_blob(mime.as_bytes()).await?;
+            }
+            Some(_) => anyhow::bail!("Conflicting MIME type for source {source_id}"),
+            None => {
+                self.store_blob(mime.as_bytes()).await?;
+                doc.set_hash(
+                    self.author_id,
+                    mime_key.into_bytes(),
+                    mime_hash,
+                    mime.len() as u64,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Internal helper: serialize + store root metadata on an open doc handle.
+    async fn store_root_meta_inner(
+        &self,
+        doc: &iroh_docs::api::Doc,
+        root_id: &str,
+        metadata: &RootMetadata,
     ) -> Result<()> {
         let metadata_bytes = serde_json::to_vec(metadata)?;
         let meta_hash = self.store_blob(&metadata_bytes).await?;
-        let meta_key = doc_meta_key(doc_id);
+        let meta_key = root_meta_key(root_id);
         doc.set_hash(
             self.author_id,
             meta_key.into_bytes(),
@@ -1594,19 +1634,19 @@ impl Storage {
         Ok(())
     }
 
-    /// Internal helper: serialize + store a lifecycle state entry on an open
+    /// Internal helper: serialize + store a root lifecycle state on an open
     /// doc handle.
-    async fn store_state_inner(
+    async fn store_root_state_inner(
         &self,
         doc: &iroh_docs::api::Doc,
-        doc_id: &str,
-        state: &DocumentState,
+        root_id: &str,
+        state: &RootState,
     ) -> Result<()> {
         let state_bytes = serde_json::to_vec(state)?;
         let state_hash = self.store_blob(&state_bytes).await?;
         doc.set_hash(
             self.author_id,
-            doc_state_key(doc_id).into_bytes(),
+            root_state_key(root_id).into_bytes(),
             state_hash,
             state_bytes.len() as u64,
         )
@@ -1620,6 +1660,8 @@ mod tests {
     use super::*;
     use crate::text::{SourceLocation, Unit};
     use std::collections::BTreeSet;
+
+    const PDF_MIME: &str = "application/pdf";
 
     #[tokio::test]
     async fn test_blob_roundtrip() {
@@ -1662,15 +1704,12 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
 
-        // Initially empty
         let collections = storage.list_collections().await.unwrap();
         assert!(collections.is_empty());
 
-        // Create a collection
         let (id, metadata) = storage.create_collection("Test Collection").await.unwrap();
         assert_eq!(metadata.name, "Test Collection");
 
-        // Should now list one collection
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].0, id);
@@ -1696,27 +1735,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_count_documents_empty() {
+    async fn test_count_roots_empty() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
 
         let (id, _) = storage.create_collection("Empty").await.unwrap();
-        let count = storage.count_documents(id).await.unwrap();
+        let count = storage.count_roots(id).await.unwrap();
         assert_eq!(count, 0);
     }
 
-    /// Add a document, returning its id: the source's BLAKE3 hash.
-    async fn add_document(
+    /// Add a root, returning it.
+    async fn add_root(
         storage: &Storage,
         collection_id: NamespaceId,
         name: &str,
         source: &[u8],
-    ) -> String {
+    ) -> Root {
         storage
-            .add_document(collection_id, name, "application/pdf", source)
+            .add_root(collection_id, name, PDF_MIME, source)
             .await
             .unwrap()
-            .id
     }
 
     fn parser(name: &str) -> ParserId {
@@ -1751,19 +1789,20 @@ mod tests {
         }
     }
 
-    /// Write a metadata entry directly, as a peer editor would.
-    async fn write_metadata_entry(
+    /// Write a root metadata entry directly, as a peer editor would.
+    async fn write_root_metadata_entry(
         storage: &Storage,
         collection_id: NamespaceId,
         author: AuthorId,
-        metadata: &DocumentMetadata,
+        root_id: &str,
+        metadata: &RootMetadata,
     ) {
         let bytes = serde_json::to_vec(metadata).unwrap();
         let hash = storage.store_blob(&bytes).await.unwrap();
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
         doc.set_hash(
             author,
-            doc_meta_key(&metadata.id).into_bytes(),
+            root_meta_key(root_id).into_bytes(),
             hash,
             bytes.len() as u64,
         )
@@ -1772,20 +1811,20 @@ mod tests {
         doc.close().await.unwrap();
     }
 
-    /// Write a lifecycle state entry directly, as a peer would.
-    async fn write_state_entry(
+    /// Write a root lifecycle state entry directly, as a peer would.
+    async fn write_root_state_entry(
         storage: &Storage,
         collection_id: NamespaceId,
-        doc_id: &str,
+        root_id: &str,
         author: AuthorId,
-        state: &DocumentState,
+        state: &RootState,
     ) {
         let bytes = serde_json::to_vec(state).unwrap();
         let hash = storage.store_blob(&bytes).await.unwrap();
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
         doc.set_hash(
             author,
-            doc_state_key(doc_id).into_bytes(),
+            root_state_key(root_id).into_bytes(),
             hash,
             bytes.len() as u64,
         )
@@ -1795,38 +1834,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_and_list_documents() {
+    async fn test_add_and_list_roots() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
 
         let (collection_id, _) = storage.create_collection("My Docs").await.unwrap();
 
         let source_content = b"PDF bytes here";
-        let doc_id = add_document(&storage, collection_id, "test.pdf", source_content).await;
+        let root = add_root(&storage, collection_id, "test.pdf", source_content).await;
+        assert_eq!(root.id, Hash::new(source_content).to_hex());
+        assert_eq!(root.name, "test.pdf");
+        assert_eq!(root.mime, PDF_MIME);
+        assert!(root.tags.is_empty());
+        assert!(chrono::DateTime::parse_from_rfc3339(&root.created_at).is_ok());
 
         let extraction = extraction(parser("test-parser"), "0123456789", vec![2, 4, 6, 8, 10]);
         storage
-            .write_extraction(collection_id, &doc_id, &extraction)
+            .write_extraction(collection_id, &root.id, &extraction)
             .await
             .unwrap();
 
-        // Count should be 1 (counts documents, not entries)
-        let count = storage.count_documents(collection_id).await.unwrap();
-        assert_eq!(count, 1);
-
-        // List documents (should return 1 document metadata)
-        let docs = storage.list_documents(collection_id).await.unwrap();
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0].id, doc_id);
-        assert_eq!(docs[0].name, "test.pdf");
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.list_roots(collection_id).await.unwrap(),
+            vec![root.clone()]
+        );
+        assert_eq!(
+            storage.get_root(collection_id, &root.id).await.unwrap(),
+            Some(root.clone())
+        );
+        assert_eq!(
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             Some(5)
         );
 
-        // The latest extraction is the one written to the only parser slot.
+        let source = storage
+            .source(collection_id, &root.id)
+            .await
+            .unwrap()
+            .expect("active root should resolve as a source");
+        assert_eq!(
+            source,
+            Source {
+                id: root.id.clone(),
+                mime: PDF_MIME.to_string(),
+            }
+        );
+        assert_eq!(
+            storage.source_bytes(collection_id, &root.id).await.unwrap(),
+            Some(source_content.to_vec())
+        );
+
         let stored = storage
-            .document_extraction(collection_id, &doc_id)
+            .latest_extraction(collection_id, &root.id)
             .await
             .unwrap()
             .unwrap();
@@ -1835,12 +1895,14 @@ mod tests {
             stored.hash,
             Hash::new(serde_json::to_vec(&stored.extraction).unwrap())
         );
-
-        let source = storage
-            .get_document_source(collection_id, &doc_id)
-            .await
-            .unwrap();
-        assert_eq!(source, Some(source_content.to_vec()));
+        assert_eq!(
+            storage
+                .root_extraction_heads(collection_id)
+                .await
+                .unwrap()
+                .get(&root.id),
+            Some(&stored.hash.to_hex())
+        );
     }
 
     #[tokio::test]
@@ -1849,68 +1911,64 @@ mod tests {
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("My Docs").await.unwrap();
 
-        let doc_id = add_document(&storage, collection_id, "test.pdf", b"source").await;
+        let root = add_root(&storage, collection_id, "test.pdf", b"source").await;
 
         let first = extraction(parser("first"), "one page", vec![8]);
         let second = extraction(parser("second"), "two pages", vec![3, 9]);
         storage
-            .write_extraction(collection_id, &doc_id, &first)
+            .write_extraction(collection_id, &root.id, &first)
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage
-            .write_extraction(collection_id, &doc_id, &second)
+            .write_extraction(collection_id, &root.id, &second)
             .await
             .unwrap();
 
-        // Every parser slot remains individually readable.
         assert_eq!(
             storage
-                .get_extraction(collection_id, &doc_id, &first.parser)
+                .get_extraction(collection_id, &root.id, &first.parser)
                 .await
                 .unwrap(),
             Some(first.clone())
         );
         assert_eq!(
             storage
-                .get_extraction(collection_id, &doc_id, &second.parser)
+                .get_extraction(collection_id, &root.id, &second.parser)
                 .await
                 .unwrap(),
             Some(second.clone())
         );
 
-        // The newest slot is the extraction by blob id, independent of any
-        // selected parser.
         let latest = storage
-            .latest_extraction(collection_id, &doc_id)
+            .latest_extraction(collection_id, &root.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.extraction, second);
         assert_eq!(latest.hash, Hash::new(serde_json::to_vec(&second).unwrap()));
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             Some(2)
         );
 
         let listed = storage
-            .list_extractions(collection_id, &doc_id)
+            .list_extractions(collection_id, &root.id)
             .await
             .unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().any(|item| item.extraction == first));
         assert!(listed.iter().any(|item| item.extraction == second));
 
-        // Replacing the older slot with a newer write makes it latest again.
         let first_again = extraction(parser("first"), "one page again", vec![14]);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage
-            .write_extraction(collection_id, &doc_id, &first_again)
+            .write_extraction(collection_id, &root.id, &first_again)
             .await
             .unwrap();
         assert_eq!(
             storage
-                .latest_extraction(collection_id, &doc_id)
+                .latest_extraction(collection_id, &root.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1918,7 +1976,7 @@ mod tests {
             first_again
         );
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             Some(1)
         );
     }
@@ -1928,7 +1986,7 @@ mod tests {
         let source_dir = tempfile::tempdir().unwrap();
         let source = Storage::open(source_dir.path()).await.unwrap();
         let (collection_id, _) = source.create_collection("Shared Extraction").await.unwrap();
-        let doc_id = add_document(&source, collection_id, "synced.pdf", b"synced source").await;
+        let root = add_root(&source, collection_id, "synced.pdf", b"synced source").await;
 
         let expected = extraction(
             parser("sync-test"),
@@ -1936,7 +1994,7 @@ mod tests {
             vec![9, 20, 29, 40],
         );
         source
-            .write_extraction(collection_id, &doc_id, &expected)
+            .write_extraction(collection_id, &root.id, &expected)
             .await
             .unwrap();
 
@@ -1956,7 +2014,7 @@ mod tests {
         let synced = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if let Some(extraction) = target
-                    .get_extraction(collection_id, &doc_id, &expected.parser)
+                    .get_extraction(collection_id, &root.id, &expected.parser)
                     .await
                     .unwrap()
                 {
@@ -1970,42 +2028,41 @@ mod tests {
 
         assert_eq!(synced, expected);
         let latest = target
-            .latest_extraction(collection_id, &doc_id)
+            .latest_extraction(collection_id, &root.id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.extraction, expected);
         assert_eq!(
             target
-                .document_extraction(collection_id, &doc_id)
+                .get_root(collection_id, &root.id)
                 .await
                 .unwrap()
                 .unwrap()
-                .extraction,
-            latest.extraction
+                .mime,
+            PDF_MIME
         );
         assert_eq!(
-            target.page_count(collection_id, &doc_id).await.unwrap(),
+            target.page_count(collection_id, &root.id).await.unwrap(),
             Some(4)
         );
     }
 
     #[tokio::test]
-    async fn test_list_documents_with_page_counts_matches_single_document_reads() {
+    async fn test_list_roots_with_page_counts_matches_single_root_reads() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Page Counts").await.unwrap();
 
-        let no_extraction = add_document(
+        let no_extraction = add_root(
             &storage,
             collection_id,
             "no-extraction.pdf",
             b"no extraction",
         )
         .await;
-        let one_page =
-            add_document(&storage, collection_id, "one-page.pdf", b"one page source").await;
-        let many_pages = add_document(
+        let one_page = add_root(&storage, collection_id, "one-page.pdf", b"one page source").await;
+        let many_pages = add_root(
             &storage,
             collection_id,
             "many-pages.pdf",
@@ -2015,185 +2072,133 @@ mod tests {
 
         let one = extraction(parser("one"), "012345678", vec![9]);
         storage
-            .write_extraction(collection_id, &one_page, &one)
+            .write_extraction(collection_id, &one_page.id, &one)
             .await
             .unwrap();
 
-        // The latest parser slot supplies the listed page count.
         let short = extraction(parser("short"), "012345678", vec![9]);
         let long = extraction(parser("long"), "012345678", vec![3, 6, 9]);
         storage
-            .write_extraction(collection_id, &many_pages, &short)
+            .write_extraction(collection_id, &many_pages.id, &short)
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         storage
-            .write_extraction(collection_id, &many_pages, &long)
+            .write_extraction(collection_id, &many_pages.id, &long)
             .await
             .unwrap();
 
         let listed = storage
-            .list_documents_with_page_counts(collection_id)
+            .list_roots_with_page_counts(collection_id)
             .await
             .unwrap();
         assert_eq!(listed.len(), 3);
 
         let counts: std::collections::HashMap<&str, Option<usize>> = listed
             .iter()
-            .map(|(document, count)| (document.id.as_str(), *count))
+            .map(|(root, count)| (root.id.as_str(), *count))
             .collect();
-        assert_eq!(counts[no_extraction.as_str()], None);
-        assert_eq!(counts[one_page.as_str()], Some(1));
-        assert_eq!(counts[many_pages.as_str()], Some(3));
+        assert_eq!(counts[no_extraction.id.as_str()], None);
+        assert_eq!(counts[one_page.id.as_str()], Some(1));
+        assert_eq!(counts[many_pages.id.as_str()], Some(3));
 
-        // The batch listing reports exactly what the single-document API does.
-        for (document, count) in &listed {
+        for (root, count) in &listed {
             assert_eq!(
                 *count,
-                storage
-                    .page_count(collection_id, &document.id)
-                    .await
-                    .unwrap(),
+                storage.page_count(collection_id, &root.id).await.unwrap(),
                 "page count for {}",
-                document.name
+                root.name
             );
         }
     }
 
     #[tokio::test]
-    async fn test_delete_document_hides_but_retains_document() {
+    async fn test_delete_root_hides_but_retains_root() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
 
         let (collection_id, _) = storage.create_collection("My Docs").await.unwrap();
 
         let source = b"source1";
-        let doc_id = add_document(&storage, collection_id, "first.pdf", source).await;
-        add_document(&storage, collection_id, "second.pdf", b"source2").await;
+        let root = add_root(&storage, collection_id, "first.pdf", source).await;
+        add_root(&storage, collection_id, "second.pdf", b"source2").await;
 
         let worked = extraction(parser("worked"), "doc one", vec![7]);
         storage
-            .write_extraction(collection_id, &doc_id, &worked)
+            .write_extraction(collection_id, &root.id, &worked)
             .await
             .unwrap();
-        let original_metadata = storage
-            .get_document(collection_id, &doc_id)
+
+        storage.delete_root(collection_id, &root.id).await.unwrap();
+
+        // A deleted standalone root is not readable anywhere.
+        assert!(storage
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
-            .unwrap();
-
-        storage
-            .delete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
-
-        // Deleted documents are absent from every active read surface.
+            .is_none());
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .source(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
         assert_eq!(
+            storage.source_bytes(collection_id, &root.id).await.unwrap(),
+            None
+        );
+        assert_eq!(
             storage
-                .get_document_source(collection_id, &doc_id)
+                .latest_extraction(collection_id, &root.id)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            storage.source_author(collection_id, &doc_id).await.unwrap(),
-            None
-        );
-        // The retained extraction slot stays readable by blob id, while the
-        // active document read surfaces hide it.
-        assert_eq!(
             storage
-                .get_extraction(collection_id, &doc_id, &worked.parser)
-                .await
-                .unwrap(),
-            Some(worked.clone())
-        );
-        assert_eq!(
-            storage
-                .latest_extraction(collection_id, &doc_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .extraction,
-            worked
-        );
-        assert_eq!(
-            storage
-                .document_extraction(collection_id, &doc_id)
+                .get_extraction(collection_id, &root.id, &worked.parser)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             None
         );
 
-        // The document disappears from active listings and counts.
-        let docs = storage.list_documents(collection_id).await.unwrap();
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0].name, "second.pdf");
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+        let roots = storage.list_roots(collection_id).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "second.pdf");
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
         let listed = storage
-            .list_documents_with_page_counts(collection_id)
+            .list_roots_with_page_counts(collection_id)
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0.name, "second.pdf");
 
-        // The deleted listing exposes the retained metadata and the deletion
-        // author and timestamp.
-        let deleted = storage.list_deleted_documents(collection_id).await.unwrap();
+        let deleted = storage.list_deleted_roots(collection_id).await.unwrap();
         assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted[0].metadata.id, doc_id);
-        assert_eq!(deleted[0].metadata.name, "first.pdf");
+        assert_eq!(deleted[0].root.id, root.id);
+        assert_eq!(deleted[0].root.name, "first.pdf");
+        assert_eq!(deleted[0].root.mime, PDF_MIME);
         assert_eq!(deleted[0].deleted_by, storage.author_id());
         assert!(chrono::DateTime::parse_from_rfc3339(&deleted[0].deleted_at).is_ok());
 
-        // Deleting again is invalid.
-        assert!(storage
-            .delete_document(collection_id, &doc_id)
-            .await
-            .is_err());
+        assert!(storage.delete_root(collection_id, &root.id).await.is_err());
 
-        // Undelete restores the same document with its source, latest
-        // extraction and page count intact.
-        storage
-            .undelete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
-        let restored = storage
-            .get_document(collection_id, &doc_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(restored.id, original_metadata.id);
-        assert_eq!(restored.name, original_metadata.name);
-        assert_eq!(restored.file_type, original_metadata.file_type);
-        assert_eq!(restored.tags, original_metadata.tags);
-        assert_eq!(restored.created_at, original_metadata.created_at);
+        // Restoring makes the same root, source and extraction readable again.
+        storage.restore_root(collection_id, &root.id).await.unwrap();
         assert_eq!(
-            storage
-                .get_document_source(collection_id, &doc_id)
-                .await
-                .unwrap(),
+            storage.get_root(collection_id, &root.id).await.unwrap(),
+            Some(root.clone())
+        );
+        assert_eq!(
+            storage.source_bytes(collection_id, &root.id).await.unwrap(),
             Some(source.to_vec())
         );
         assert_eq!(
             storage
-                .get_extraction(collection_id, &doc_id, &worked.parser)
-                .await
-                .unwrap(),
-            Some(worked.clone())
-        );
-        assert_eq!(
-            storage
-                .document_extraction(collection_id, &doc_id)
+                .latest_extraction(collection_id, &root.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2201,98 +2206,181 @@ mod tests {
             worked
         );
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             Some(1)
         );
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 2);
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 2);
         assert!(storage
-            .list_deleted_documents(collection_id)
+            .list_deleted_roots(collection_id)
             .await
             .unwrap()
             .is_empty());
 
-        // Undeleting an already active document is invalid.
-        assert!(storage
-            .undelete_document(collection_id, &doc_id)
-            .await
-            .is_err());
+        assert!(storage.restore_root(collection_id, &root.id).await.is_err());
     }
 
     #[tokio::test]
-    async fn test_commit_extraction_after_delete_is_document_gone() {
+    async fn test_deleted_linked_source_stays_readable_but_deleted_root_does_not() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
-        let (collection_id, _) = storage.create_collection("Deleted Doc").await.unwrap();
+        let (collection_id, _) = storage.create_collection("Links").await.unwrap();
 
-        let doc_id = add_document(&storage, collection_id, "gone.pdf", b"gone source").await;
-        let late = extraction(parser("late"), "extracted after deletion", vec![24]);
-
+        let linked_bytes = b"linked image bytes";
+        let linked_hash = storage
+            .register_link(collection_id, linked_bytes, "image/png")
+            .await
+            .unwrap();
+        let linked_id = linked_hash.to_hex();
+        let linked_extraction = extraction(parser("image"), "an image", vec![0]);
         storage
-            .delete_document(collection_id, &doc_id)
+            .write_extraction(collection_id, &linked_id, &linked_extraction)
             .await
             .unwrap();
 
-        // Reading input after deletion is terminal, not an error.
+        // The same bytes can be added directly without changing the link.
+        let linked_root = storage
+            .add_root(collection_id, "image.png", "image/png", linked_bytes)
+            .await
+            .unwrap();
+        assert_eq!(linked_root.id, linked_id);
+        assert_eq!(
+            storage.list_roots(collection_id).await.unwrap(),
+            vec![linked_root]
+        );
+
+        storage
+            .delete_root(collection_id, &linked_id)
+            .await
+            .unwrap();
+
+        // The link keeps the source readable after its root listing is deleted.
+        assert_eq!(
+            storage.source(collection_id, &linked_id).await.unwrap(),
+            Some(Source {
+                id: linked_id.clone(),
+                mime: "image/png".to_string(),
+            })
+        );
+        assert_eq!(
+            storage
+                .source_bytes(collection_id, &linked_id)
+                .await
+                .unwrap(),
+            Some(linked_bytes.to_vec())
+        );
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &linked_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .extraction,
+            linked_extraction
+        );
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+        assert_eq!(
+            storage
+                .list_deleted_roots(collection_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A deleted root without a link is not readable, even with the same
+        // retained bytes and extraction.
+        let standalone = add_root(&storage, collection_id, "standalone.pdf", b"standalone").await;
+        let standalone_extraction = extraction(parser("standalone"), "standalone text", vec![15]);
+        storage
+            .write_extraction(collection_id, &standalone.id, &standalone_extraction)
+            .await
+            .unwrap();
+        storage
+            .delete_root(collection_id, &standalone.id)
+            .await
+            .unwrap();
+
         assert!(storage
-            .extraction_input(collection_id, &doc_id)
+            .source(collection_id, &standalone.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            storage
+                .source_bytes(collection_id, &standalone.id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &standalone.id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Registering a link makes the deleted standalone root readable again
+        // without restoring its listing.
+        storage
+            .register_link(collection_id, b"standalone", PDF_MIME)
+            .await
+            .unwrap();
+        assert!(storage
+            .source(collection_id, &standalone.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_commit_extraction_after_delete_is_source_gone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Deleted Root").await.unwrap();
+
+        let root = add_root(&storage, collection_id, "gone.pdf", b"gone source").await;
+        let late = extraction(parser("late"), "extracted after deletion", vec![24]);
+
+        storage.delete_root(collection_id, &root.id).await.unwrap();
+
+        assert!(storage
+            .extraction_input(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
 
         let outcome = storage
-            .commit_extraction(collection_id, &doc_id, &late)
+            .commit_extraction(collection_id, &root.id, &late)
             .await
             .unwrap();
-        assert!(matches!(outcome, CommitOutcome::DocumentGone));
+        assert!(matches!(outcome, CommitOutcome::SourceGone));
 
-        // The late commit wrote no extraction; a deleted document keeps its
-        // original entries but gains nothing from the racing pipeline.
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
         assert_eq!(
             storage
-                .get_document_source(collection_id, &doc_id)
+                .get_extraction(collection_id, &root.id, &late.parser)
                 .await
                 .unwrap(),
             None
         );
-        assert_eq!(
-            storage
-                .get_extraction(collection_id, &doc_id, &late.parser)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            storage
-                .document_extraction(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(storage
-            .list_documents(collection_id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 0);
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 0);
 
-        // Undelete restores the document without the late extraction.
-        storage
-            .undelete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
+        storage.restore_root(collection_id, &root.id).await.unwrap();
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_some());
         assert_eq!(
             storage
-                .get_extraction(collection_id, &doc_id, &late.parser)
+                .get_extraction(collection_id, &root.id, &late.parser)
                 .await
                 .unwrap(),
             None
@@ -2300,43 +2388,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_document_without_state_is_not_active() {
+    async fn test_root_without_state_is_not_active() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("No State").await.unwrap();
 
-        let doc_id = add_document(&storage, collection_id, "state-less.pdf", b"state-less").await;
+        let root = add_root(&storage, collection_id, "state-less.pdf", b"state-less").await;
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
-        doc.del(storage.author_id(), doc_state_key(&doc_id).into_bytes())
+        doc.del(storage.author_id(), root_state_key(&root.id).into_bytes())
             .await
             .unwrap();
         doc.close().await.unwrap();
 
-        // Metadata and source remain, but without a readable Active state the
-        // document is invisible everywhere.
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
-        assert_eq!(
-            storage
-                .get_document_source(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            None
-        );
         assert!(storage
-            .list_documents(collection_id)
+            .source(collection_id, &root.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+        assert!(storage
+            .list_deleted_roots(collection_id)
             .await
             .unwrap()
             .is_empty());
-        assert!(storage
-            .list_deleted_documents(collection_id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 0);
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -2345,23 +2425,19 @@ mod tests {
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Stale Meta").await.unwrap();
 
-        let doc_id = add_document(&storage, collection_id, "original.pdf", b"stale meta").await;
-        let original = storage
-            .get_document(collection_id, &doc_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let root = add_root(&storage, collection_id, "original.pdf", b"stale meta").await;
         let peer = storage.docs().author_create().await.unwrap();
 
-        // A peer's newer metadata wins the per-key race without changing
-        // lifecycle.
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let mut renamed = original.clone();
-        renamed.name = "renamed.pdf".to_string();
-        write_metadata_entry(&storage, collection_id, peer, &renamed).await;
+        let mut renamed = RootMetadata {
+            name: "renamed.pdf".to_string(),
+            tags: root.tags.clone(),
+            created_at: root.created_at.clone(),
+        };
+        write_root_metadata_entry(&storage, collection_id, peer, &root.id, &renamed).await;
         assert_eq!(
             storage
-                .get_document(collection_id, &doc_id)
+                .get_root(collection_id, &root.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2370,38 +2446,30 @@ mod tests {
         );
 
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        storage
-            .delete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
+        storage.delete_root(collection_id, &root.id).await.unwrap();
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
 
-        // A metadata edit after deletion also leaves lifecycle untouched.
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let mut after_delete = renamed.clone();
-        after_delete.name = "edited-after-delete.pdf".to_string();
-        write_metadata_entry(&storage, collection_id, peer, &after_delete).await;
+        renamed.name = "edited-after-delete.pdf".to_string();
+        write_root_metadata_entry(&storage, collection_id, peer, &root.id, &renamed).await;
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 0);
-        let deleted = storage.list_deleted_documents(collection_id).await.unwrap();
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 0);
+        let deleted = storage.list_deleted_roots(collection_id).await.unwrap();
         assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted[0].metadata.name, "edited-after-delete.pdf");
+        assert_eq!(deleted[0].root.name, "edited-after-delete.pdf");
 
-        storage
-            .undelete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
+        storage.restore_root(collection_id, &root.id).await.unwrap();
         assert_eq!(
             storage
-                .get_document(collection_id, &doc_id)
+                .get_root(collection_id, &root.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2416,92 +2484,92 @@ mod tests {
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Multi Author").await.unwrap();
 
-        let doc_id = add_document(&storage, collection_id, "shared.pdf", b"multi author").await;
+        let root = add_root(&storage, collection_id, "shared.pdf", b"multi author").await;
         let peer = storage.docs().author_create().await.unwrap();
 
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        write_state_entry(
+        write_root_state_entry(
             &storage,
             collection_id,
-            &doc_id,
+            &root.id,
             peer,
-            &DocumentState::Deleted {
+            &RootState::Deleted {
                 deleted_by: peer,
                 deleted_at: chrono::Utc::now().to_rfc3339(),
             },
         )
         .await;
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_none());
-        let deleted = storage.list_deleted_documents(collection_id).await.unwrap();
+        let deleted = storage.list_deleted_roots(collection_id).await.unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].deleted_by, peer);
 
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        write_state_entry(
+        write_root_state_entry(
             &storage,
             collection_id,
-            &doc_id,
+            &root.id,
             storage.author_id(),
-            &DocumentState::Active,
+            &RootState::Active,
         )
         .await;
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_some());
         assert!(storage
-            .list_deleted_documents(collection_id)
+            .list_deleted_roots(collection_id)
             .await
             .unwrap()
             .is_empty());
     }
 
     #[tokio::test]
-    async fn test_invalid_lifecycle_state_is_an_error() {
+    async fn test_invalid_root_state_is_an_error() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Invalid State").await.unwrap();
 
-        let malformed = add_document(&storage, collection_id, "malformed.pdf", b"malformed").await;
+        let malformed = add_root(&storage, collection_id, "malformed.pdf", b"malformed").await;
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
         doc.set_bytes(
             storage.author_id(),
-            doc_state_key(&malformed).into_bytes(),
+            root_state_key(&malformed.id).into_bytes(),
             b"not json".to_vec(),
         )
         .await
         .unwrap();
         doc.close().await.unwrap();
         let err = storage
-            .get_document(collection_id, &malformed)
+            .get_root(collection_id, &malformed.id)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("Invalid lifecycle state"),
+            err.to_string().contains("Invalid root state"),
             "unexpected error: {err}"
         );
 
-        let mismatched = add_document(&storage, collection_id, "mismatch.pdf", b"mismatch").await;
+        let mismatched = add_root(&storage, collection_id, "mismatch.pdf", b"mismatch").await;
         let peer = storage.docs().author_create().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        write_state_entry(
+        write_root_state_entry(
             &storage,
             collection_id,
-            &mismatched,
+            &mismatched.id,
             peer,
-            &DocumentState::Deleted {
+            &RootState::Deleted {
                 deleted_by: storage.author_id(),
                 deleted_at: chrono::Utc::now().to_rfc3339(),
             },
         )
         .await;
         let err = storage
-            .get_document(collection_id, &mismatched)
+            .get_root(collection_id, &mismatched.id)
             .await
             .unwrap_err();
         assert!(
@@ -2511,20 +2579,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_malformed_root_metadata_is_an_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Invalid Meta").await.unwrap();
+
+        let root = add_root(&storage, collection_id, "malformed.pdf", b"malformed meta").await;
+        let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
+        doc.set_bytes(
+            storage.author_id(),
+            root_meta_key(&root.id).into_bytes(),
+            b"not json".to_vec(),
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+
+        let err = storage.get_root(collection_id, &root.id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid metadata"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_delete_collection() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
 
-        // Create two collections
         let (id1, _) = storage.create_collection("First").await.unwrap();
         let (id2, _) = storage.create_collection("Second").await.unwrap();
 
         assert_eq!(storage.list_collections().await.unwrap().len(), 2);
 
-        // Delete first collection
         storage.delete_collection(id1).await.unwrap();
 
-        // Should have 1 collection left
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].0, id2);
@@ -2568,7 +2657,6 @@ mod tests {
             .sharing()
             .peer_connected(collection_id, second)
             .await;
-        // A repeated NeighborUp for the same peer is still one connection.
         storage.sharing().peer_connected(collection_id, first).await;
         assert_eq!(
             storage
@@ -2721,43 +2809,29 @@ mod tests {
         let (collection_id, _) = storage.create_collection("Duplicates Test").await.unwrap();
 
         let source_content = b"unique source content";
-        let doc_id = add_document(&storage, collection_id, "report.pdf", source_content).await;
-
-        // The id is the hash iroh computed for the source, so the same source
-        // imported again is the same document.
-        assert_eq!(doc_id, Hash::new(source_content).to_hex());
+        let root = add_root(&storage, collection_id, "report.pdf", source_content).await;
+        assert_eq!(root.id, Hash::new(source_content).to_hex());
         assert!(storage
-            .add_document(collection_id, "copy.pdf", "application/pdf", source_content)
+            .add_root(collection_id, "copy.pdf", PDF_MIME, source_content)
             .await
             .is_err());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
 
-        // A different source is a different document.
-        add_document(&storage, collection_id, "other.pdf", b"different content").await;
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 2);
+        add_root(&storage, collection_id, "other.pdf", b"different content").await;
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 2);
 
-        // Deleting hides the source from active reads but keeps it: the same
-        // source cannot be imported again while the document is deleted.
-        storage
-            .delete_document(collection_id, &doc_id)
-            .await
-            .unwrap();
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+        storage.delete_root(collection_id, &root.id).await.unwrap();
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
         assert!(storage
-            .add_document(
-                collection_id,
-                "report.pdf",
-                "application/pdf",
-                source_content
-            )
+            .add_root(collection_id, "report.pdf", PDF_MIME, source_content)
             .await
             .is_err());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
         assert_eq!(
-            storage.list_deleted_documents(collection_id).await.unwrap()[0]
-                .metadata
+            storage.list_deleted_roots(collection_id).await.unwrap()[0]
+                .root
                 .id,
-            doc_id
+            root.id
         );
     }
 
@@ -2770,86 +2844,76 @@ mod tests {
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Two Phase Test").await.unwrap();
 
-        // Create a test PDF file with extractable digital text.
         let pdf_path = temp_dir.path().join("test.pdf");
         let pdf_bytes = TEXT_PDF.to_vec();
         std::fs::write(&pdf_path, &pdf_bytes).unwrap();
 
-        // Phase 1: Store source
-        let document = storage
-            .store_source(&pdf_path, collection_id, "application/pdf")
+        let root = storage
+            .store_root(&pdf_path, collection_id, PDF_MIME)
             .await
             .unwrap();
-        let doc_id = document.id;
-        assert_eq!(doc_id, Hash::new(&pdf_bytes).to_hex());
+        assert_eq!(root.id, Hash::new(&pdf_bytes).to_hex());
 
-        // After phase 1: metadata exists but no extraction has been written.
         assert!(storage
-            .get_document(collection_id, &doc_id)
+            .get_root(collection_id, &root.id)
             .await
             .unwrap()
             .is_some());
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             None
         );
         assert_eq!(
             storage
-                .document_extraction(collection_id, &doc_id)
+                .latest_extraction(collection_id, &root.id)
                 .await
                 .unwrap(),
             None
         );
+        assert_eq!(
+            storage.source_bytes(collection_id, &root.id).await.unwrap(),
+            Some(pdf_bytes.clone())
+        );
 
-        // Source should exist
-        let source = storage
-            .get_document_source(collection_id, &doc_id)
-            .await
-            .unwrap();
-        assert!(source.is_some());
-        assert_eq!(source.unwrap(), pdf_bytes);
-
-        // Phase 2: Read the input, extract, register its resources, and commit.
         let (mime, source) = storage
-            .extraction_input(collection_id, &doc_id)
+            .extraction_input(collection_id, &root.id)
             .await
             .unwrap()
-            .expect("document should need extraction");
-        assert_eq!(mime, "application/pdf");
+            .expect("root should need extraction");
+        assert_eq!(mime, PDF_MIME);
         let registry = crate::parsers::default_registry();
         let (document_parser, format) = registry.parser_for(&mime).unwrap();
         let parsed = document_parser.extract(format, &source).unwrap();
-        for resource in &parsed.resources {
+        let (extraction, sources) = parsed.into_parts();
+        for source in &sources {
             storage
-                .store_resource(collection_id, &resource.bytes, resource.mime)
+                .register_link(collection_id, &source.bytes, source.mime)
                 .await
                 .unwrap();
         }
         let outcome = storage
-            .commit_extraction(collection_id, &doc_id, &parsed.extraction)
+            .commit_extraction(collection_id, &root.id, &extraction)
             .await
             .unwrap();
         assert!(matches!(outcome, CommitOutcome::Written));
 
-        // The latest extraction carries the page structure and text.
         assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             Some(1)
         );
         let latest = storage
-            .document_extraction(collection_id, &doc_id)
+            .latest_extraction(collection_id, &root.id)
             .await
             .unwrap()
             .expect("latest extraction should exist");
         assert_eq!(latest.extraction.page_count(), Some(1));
         assert!(!latest.extraction.project_text().text().is_empty());
 
-        // The same PDF is the same document, so it cannot be imported twice.
         assert!(storage
-            .store_source(&pdf_path, collection_id, "application/pdf")
+            .store_root(&pdf_path, collection_id, PDF_MIME)
             .await
             .is_err());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 1);
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -2857,21 +2921,20 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Missing Content").await.unwrap();
-        let doc_id = add_document(&storage, collection_id, "doc.pdf", b"source").await;
+        let root = add_root(&storage, collection_id, "doc.pdf", b"source").await;
 
         let available = extraction(parser("available"), "text", vec![4]);
         storage
-            .write_extraction(collection_id, &doc_id, &available)
+            .write_extraction(collection_id, &root.id, &available)
             .await
             .unwrap();
 
-        // A newer parser slot names content this peer has not synced.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let missing = parser("missing");
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
         doc.set_hash(
             storage.author_id(),
-            doc_extraction_key(&doc_id, &missing).into_bytes(),
+            source_extraction_key(&root.id, &missing).into_bytes(),
             Hash::from_bytes([7u8; 32]),
             1,
         )
@@ -2881,25 +2944,18 @@ mod tests {
 
         assert_eq!(
             storage
-                .latest_extraction(collection_id, &doc_id)
+                .latest_extraction(collection_id, &root.id)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            storage
-                .document_extraction(collection_id, &doc_id)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            storage.page_count(collection_id, &doc_id).await.unwrap(),
+            storage.page_count(collection_id, &root.id).await.unwrap(),
             None
         );
 
         let listed = storage
-            .list_extractions(collection_id, &doc_id)
+            .list_extractions(collection_id, &root.id)
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);
@@ -2907,55 +2963,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resource_is_link_only_and_idempotent() {
+    async fn test_link_is_link_only_and_idempotent() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
-        let (collection_id, _) = storage.create_collection("Resources").await.unwrap();
+        let (collection_id, _) = storage.create_collection("Links").await.unwrap();
 
         let bytes = b"image bytes";
         let hash = storage
-            .store_resource(collection_id, bytes, "image/png")
+            .register_link(collection_id, bytes, "image/png")
             .await
             .unwrap();
         assert_eq!(hash, Hash::new(bytes));
         assert_eq!(
             storage
-                .store_resource(collection_id, bytes, "image/png")
+                .register_link(collection_id, bytes, "image/png")
                 .await
                 .unwrap(),
             hash
         );
 
+        let source_id = hash.to_hex();
         assert_eq!(
-            storage.resource_mime(collection_id, hash).await.unwrap(),
-            Some("image/png".to_string())
+            storage.source(collection_id, &source_id).await.unwrap(),
+            Some(Source {
+                id: source_id.clone(),
+                mime: "image/png".to_string(),
+            })
         );
-        assert_eq!(
-            storage.get_resource(collection_id, hash).await.unwrap(),
-            Some(("image/png".to_string(), bytes.to_vec()))
-        );
-
-        // A resource has no top-level document entry, so it is not listed or
-        // counted as a document.
-        assert!(storage
-            .list_documents(collection_id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(storage.count_documents(collection_id).await.unwrap(), 0);
         assert_eq!(
             storage
-                .latest_extraction(collection_id, &hash.to_hex())
+                .source_bytes(collection_id, &source_id)
+                .await
+                .unwrap(),
+            Some(bytes.to_vec())
+        );
+
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+        assert_eq!(storage.count_roots(collection_id).await.unwrap(), 0);
+        assert_eq!(
+            storage
+                .latest_extraction(collection_id, &source_id)
                 .await
                 .unwrap(),
             None
         );
 
         let (mime, input) = storage
-            .extraction_input(collection_id, &hash.to_hex())
+            .extraction_input(collection_id, &source_id)
             .await
             .unwrap()
-            .expect("resource should need extraction");
+            .expect("link should need extraction");
         assert_eq!(mime, "image/png");
         assert_eq!(input, bytes);
 
@@ -2963,7 +3020,7 @@ mod tests {
         child.resources.insert(hash);
         assert!(matches!(
             storage
-                .commit_extraction(collection_id, &hash.to_hex(), &child)
+                .commit_extraction(collection_id, &source_id, &child)
                 .await
                 .unwrap(),
             CommitOutcome::Written
@@ -2971,7 +3028,7 @@ mod tests {
 
         assert_eq!(
             storage
-                .latest_extraction(collection_id, &hash.to_hex())
+                .latest_extraction(collection_id, &source_id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2980,64 +3037,112 @@ mod tests {
         );
         assert_eq!(
             storage
-                .document_extraction(collection_id, &hash.to_hex())
+                .extraction_input(collection_id, &source_id)
                 .await
                 .unwrap(),
             None
         );
-        assert_eq!(
-            storage
-                .extraction_input(collection_id, &hash.to_hex())
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(storage
-            .list_documents(collection_id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn test_pending_extractions_include_local_documents_and_resources() {
+    async fn test_mixed_mime_registration_conflicts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("MIME").await.unwrap();
+
+        let bytes = b"same bytes";
+        storage
+            .register_link(collection_id, bytes, "image/png")
+            .await
+            .unwrap();
+
+        // The same source cannot change its MIME type when it becomes a root.
+        let err = storage
+            .add_root(collection_id, "conflict.pdf", PDF_MIME, bytes)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Conflicting MIME"),
+            "unexpected error: {err}"
+        );
+        assert!(storage.list_roots(collection_id).await.unwrap().is_empty());
+
+        // The link's MIME registration is unchanged.
+        let source_id = Hash::new(bytes).to_hex();
+        assert_eq!(
+            storage
+                .source(collection_id, &source_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .mime,
+            "image/png"
+        );
+
+        // A different source can be a root, but linking it under another MIME
+        // type conflicts without writing the link marker.
+        let root = add_root(&storage, collection_id, "document.pdf", b"document bytes").await;
+        let err = storage
+            .register_link(collection_id, b"document bytes", "image/png")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Conflicting MIME"),
+            "unexpected error: {err}"
+        );
+        storage.delete_root(collection_id, &root.id).await.unwrap();
+        assert!(storage
+            .source(collection_id, &root.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pending_extractions_include_local_roots_and_links() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path()).await.unwrap();
         let (collection_id, _) = storage.create_collection("Pending").await.unwrap();
 
-        let pending_doc = add_document(&storage, collection_id, "pending.pdf", b"pending").await;
-        let extracted_doc = add_document(&storage, collection_id, "done.pdf", b"done").await;
-        let extracted = extraction(parser("done"), "done", vec![4]);
-        storage
-            .write_extraction(collection_id, &extracted_doc, &extracted)
-            .await
-            .unwrap();
-
-        let resource_hash = storage
-            .store_resource(collection_id, b"child", "image/png")
-            .await
-            .unwrap();
-        let extracted_resource = storage
-            .store_resource(collection_id, b"child done", "image/png")
-            .await
-            .unwrap();
+        let pending_root = add_root(&storage, collection_id, "pending.pdf", b"pending").await;
+        let extracted_root = add_root(&storage, collection_id, "done.pdf", b"done").await;
         storage
             .write_extraction(
                 collection_id,
-                &extracted_resource.to_hex(),
+                &extracted_root.id,
+                &extraction(parser("done"), "done", vec![4]),
+            )
+            .await
+            .unwrap();
+
+        let pending_link = storage
+            .register_link(collection_id, b"child", "image/png")
+            .await
+            .unwrap()
+            .to_hex();
+        let extracted_link = storage
+            .register_link(collection_id, b"child done", "image/png")
+            .await
+            .unwrap()
+            .to_hex();
+        storage
+            .write_extraction(
+                collection_id,
+                &extracted_link,
                 &extraction(parser("done"), "", vec![0]),
             )
             .await
             .unwrap();
 
         // A source written by a peer is not this node's pending work.
-        let peer_doc = add_document(&storage, collection_id, "peer.pdf", b"peer source").await;
+        let peer_root = add_root(&storage, collection_id, "peer.pdf", b"peer source").await;
         let peer = storage.docs().author_create().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
         doc.set_hash(
             peer,
-            doc_source_key(&peer_doc).into_bytes(),
+            source_bytes_key(&peer_root.id).into_bytes(),
             Hash::new(b"peer source"),
             b"peer source".len() as u64,
         )
@@ -3048,25 +3153,24 @@ mod tests {
         let mut pending = storage.pending_extractions(collection_id).await.unwrap();
         pending.sort();
         let mut expected = vec![
-            (pending_doc.clone(), "application/pdf".to_string()),
-            (resource_hash.to_hex(), "image/png".to_string()),
+            (pending_root.id.clone(), PDF_MIME.to_string()),
+            (pending_link.clone(), "image/png".to_string()),
         ];
         expected.sort();
         assert_eq!(pending, expected);
 
-        // Committing extraction removes a blob from the pending set.
         storage
-            .write_extraction(
+            .commit_extraction(
                 collection_id,
-                &pending_doc,
+                &pending_root.id,
                 &extraction(parser("done"), "", vec![0]),
             )
             .await
             .unwrap();
         storage
-            .write_extraction(
+            .commit_extraction(
                 collection_id,
-                &resource_hash.to_hex(),
+                &pending_link,
                 &extraction(parser("done"), "", vec![0]),
             )
             .await
