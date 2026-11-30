@@ -1,6 +1,6 @@
 //! Rig-based agent runtime.
 //!
-//! [`send_message`] drives a rig agent over the document tools
+//! [`send_message`] drives a rig agent over the source tools
 //! ([`crate::tools`]) with [`crate::memory::FileConversationMemory`] persistence,
 //! streaming app-owned [`ChatEvent`]s built by [`RunTranscript`]. A conversation
 //! belongs to one collection, fixed at creation; that collection's name and
@@ -30,14 +30,14 @@ use crate::AppState;
 /// not baked into the preamble.
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
 
-Your search and list tools are filtered to the conversation's collection — the "active collection" described in the context documents. Results outside that collection do not exist for you.
+Your search, list and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Sources outside that collection do not exist for you.
 
-Be concise. Answer in 2-4 sentences unless the user asks for more detail. Cite document names so findings are verifiable.
+Be concise. Answer in 2-4 sentences unless the user asks for more detail. Cite source names so findings are verifiable.
 
 When answering questions:
-1. Search to find relevant documents
-2. Read documents to extract specific details
-3. Cite sources (document name)
+1. Search to find relevant sources
+2. Read sources to extract specific details
+3. Cite sources (source name)
 4. Note any gaps or contradictions worth pursuing"#;
 
 /// Prompt used to summarize a conversation into a short title.
@@ -52,7 +52,7 @@ const COLLECTION_TERMS_LIMIT: usize = 50;
 /// The text of the scope document attached to every agent run.
 fn format_scope_document(collection_name: &str) -> String {
     format!(
-        "You are working in collection \"{collection_name}\". Your search and list tools only cover this collection."
+        "You are working in collection \"{collection_name}\". Your search, list and read tools only cover this collection."
     )
 }
 
@@ -99,7 +99,7 @@ fn format_collection_terms(terms: &[TermFrequency]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "The most common terms in the collection by document frequency, each count followed by the terms found in that many documents. Use them to judge what the collection covers; this is a sample, not the full index.\n\n{lines}"
+        "The most common terms in the collection by source frequency, each count followed by the terms found in that many sources. Use them to judge what the collection covers; this is a sample, not the full index.\n\n{lines}"
     )
 }
 
@@ -148,7 +148,7 @@ pub async fn send_message(
         meta.title.is_empty(),
         message,
         configured.model,
-        configured.resource_images,
+        configured.native_images,
         on_event,
         cancel,
     )
@@ -156,7 +156,7 @@ pub async fn send_message(
 }
 
 /// Read provider settings and construct the configured model and its
-/// resource-image capability.
+/// native-image capability.
 fn build_configured_model(state: &AppState) -> Result<providers::BuiltModel> {
     let settings =
         Settings::load(&state.config.settings_file).context("failed to load settings")?;
@@ -176,15 +176,14 @@ fn build_agent(
     collection_id: &str,
     conversation_id: &str,
     model: DynModel<Completion>,
-    resource_images: bool,
+    native_images: bool,
 ) -> Result<rig::Agent> {
-    let tool_state = ToolState::new(state, collection_id.to_string(), resource_images);
+    let tool_state = ToolState::new(state, collection_id.to_string(), native_images);
     Ok(AgentBuilder::new(model)
         .preamble(BASE_SYSTEM_PROMPT)
         .tool(tools::Search::new(tool_state.clone()))
-        .tool(tools::ReadDocument::new(tool_state.clone()))
-        .tool(tools::ReadResource::new(tool_state.clone()))
-        .tool(tools::ListDocuments::new(tool_state))
+        .tool(tools::Read::new(tool_state.clone()))
+        .tool(tools::ListSources::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
         .default_max_turns(MAX_TURNS)
@@ -203,7 +202,7 @@ async fn run_agent(
     needs_title: bool,
     message: String,
     model: DynModel<Completion>,
-    resource_images: bool,
+    native_images: bool,
     on_event: impl Fn(ChatEvent) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -218,7 +217,7 @@ async fn run_agent(
         collection_id,
         conversation_id,
         model.clone(),
-        resource_images,
+        native_images,
     )?;
     let scope_document = Document {
         id: "active_collection".to_string(),
@@ -1098,7 +1097,7 @@ mod tests {
 
     /// A recorded turn whose tool result carries an image.
     fn tool_result_image_history() -> Vec<Message> {
-        let name = ToolName::new("read_resource").unwrap();
+        let name = ToolName::new("read").unwrap();
         let call = "call-1";
         vec![
             Message::user("What does the image show?"),
@@ -1106,7 +1105,7 @@ mod tests {
                 AssistantContent::tool_call(
                     call,
                     name.clone(),
-                    serde_json::json!({"link": "resource:1"}),
+                    serde_json::json!({"source": "blob:abc"}),
                 ),
             ])),
             Message::User {
@@ -1114,7 +1113,7 @@ mod tests {
                     call: CallId::from_wire(call),
                     name,
                     content: vec![
-                        ToolResultContent::Text(Text::new("the resource")),
+                        ToolResultContent::Text(Text::new("the source")),
                         ToolResultContent::Image(Image {
                             data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
                             ..Default::default()
