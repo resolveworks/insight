@@ -133,7 +133,10 @@ pub async fn start_import(
     }
 
     Ok(ImportOutcome {
-        documents: documents.into_iter().map(stored_document).collect(),
+        documents: documents
+            .into_iter()
+            .map(|root| document_info(root, None, None))
+            .collect(),
         failures: errors
             .into_iter()
             .map(|(path, message)| ImportFailure {
@@ -144,16 +147,22 @@ pub async fn start_import(
     })
 }
 
-/// A document that was just stored has no extraction yet, so no page count.
-fn stored_document(metadata: insight_core::storage::DocumentMetadata) -> DocumentInfo {
+/// Build a document response from root membership and any derived fields the
+/// caller already read. Import reports membership only and does not fetch
+/// page or index state.
+fn document_info(
+    root: insight_core::storage::Root,
+    page_count: Option<usize>,
+    partially_indexed: Option<bool>,
+) -> DocumentInfo {
     DocumentInfo {
-        id: metadata.id,
-        name: metadata.name,
-        file_type: metadata.file_type,
-        page_count: None,
-        partially_indexed: None,
-        tags: metadata.tags,
-        created_at: metadata.created_at,
+        id: root.id,
+        name: root.name,
+        file_type: root.mime,
+        page_count: page_count.map(|pages| pages as u32),
+        partially_indexed,
+        tags: root.tags,
+        created_at: root.created_at,
     }
 }
 
@@ -178,25 +187,17 @@ pub async fn get_documents(
 
     let namespace_id = collection_id.namespace();
     let collection_id = namespace_id.to_string();
-    let documents = storage
-        .list_documents_with_page_counts(namespace_id)
+    let roots = storage
+        .list_roots_with_page_counts(namespace_id)
         .await
         .storage_err()?;
 
-    let mut infos = Vec::with_capacity(documents.len());
-    for (document, page_count) in documents {
+    let mut infos = Vec::with_capacity(roots.len());
+    for (root, page_count) in roots {
         let partially_indexed =
-            insight_core::search::is_partially_indexed(&state.search, &collection_id, &document.id)
+            insight_core::search::is_partially_indexed(&state.search, &collection_id, &root.id)
                 .storage_err()?;
-        infos.push(DocumentInfo {
-            page_count: page_count.map(|p| p as u32),
-            partially_indexed,
-            id: document.id,
-            name: document.name,
-            file_type: document.file_type,
-            tags: document.tags,
-            created_at: document.created_at,
-        });
+        infos.push(document_info(root, page_count, partially_indexed));
     }
     Ok(infos)
 }
@@ -212,29 +213,21 @@ pub async fn get_document(
 
     let namespace_id = collection_id.namespace();
     let collection_id = namespace_id.to_string();
-    let document = storage
-        .get_document(namespace_id, &document_id)
+    let root = storage
+        .get_root(namespace_id, &document_id)
         .await
         .storage_err()?
         .ok_or(CommandError::document_not_found())?;
     let page_count = storage
-        .page_count(namespace_id, &document.id)
+        .page_count(namespace_id, &root.id)
         .await
         .storage_err()?;
 
     let partially_indexed =
-        insight_core::search::is_partially_indexed(&state.search, &collection_id, &document.id)
+        insight_core::search::is_partially_indexed(&state.search, &collection_id, &root.id)
             .storage_err()?;
 
-    Ok(DocumentInfo {
-        page_count: page_count.map(|p| p as u32),
-        partially_indexed,
-        id: document.id,
-        name: document.name,
-        file_type: document.file_type,
-        tags: document.tags,
-        created_at: document.created_at,
-    })
+    Ok(document_info(root, page_count, partially_indexed))
 }
 
 /// The visible text of an extraction and its identity for matching offsets.
@@ -253,8 +246,15 @@ pub async fn get_document_text(
 ) -> CommandResult<DocumentTextInfo> {
     let storage = state.storage.read().await;
 
+    let namespace_id = collection_id.namespace();
+    storage
+        .get_root(namespace_id, &document_id)
+        .await
+        .storage_err()?
+        .ok_or(CommandError::document_not_found())?;
+
     let extraction = storage
-        .document_extraction(collection_id.namespace(), &document_id)
+        .latest_extraction(namespace_id, &document_id)
         .await
         .storage_err()?
         .ok_or(CommandError::text_not_found())?;
@@ -280,8 +280,14 @@ pub async fn search_document(
 
     let namespace_id = collection_id.namespace();
     let collection_id = namespace_id.to_string();
+    storage
+        .get_root(namespace_id, &document_id)
+        .await
+        .storage_err()?
+        .ok_or(CommandError::document_not_found())?;
+
     let extraction = storage
-        .document_extraction(namespace_id, &document_id)
+        .latest_extraction(namespace_id, &document_id)
         .await
         .storage_err()?
         .ok_or(CommandError::text_not_found())?;
@@ -322,25 +328,25 @@ pub async fn open_document_original(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    let (metadata, source) = {
+    let (root, source) = {
         let storage = state.storage.read().await;
         let namespace_id = collection_id.namespace();
 
-        let metadata = storage
-            .get_document(namespace_id, &document_id)
+        let root = storage
+            .get_root(namespace_id, &document_id)
             .await
             .storage_err()?
             .ok_or(CommandError::document_not_found())?;
         let source = storage
-            .get_document_source(namespace_id, &document_id)
+            .source_bytes(namespace_id, &document_id)
             .await
             .storage_err()?
             .ok_or(CommandError::source_not_available())?;
 
-        (metadata, source)
+        (root, source)
     };
 
-    let path = write_original_copy(&app, &metadata, &source)?;
+    let path = write_original_copy(&app, &root, &source)?;
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|error| {
@@ -359,19 +365,19 @@ pub async fn open_document_original(
 /// extension because a document can arrive without a local source path.
 fn write_original_copy(
     app: &tauri::AppHandle,
-    document: &insight_core::storage::DocumentMetadata,
+    root: &insight_core::storage::Root,
     source: &[u8],
 ) -> CommandResult<PathBuf> {
-    let extension = Path::new(&document.name)
+    let extension = Path::new(&root.name)
         .extension()
         .and_then(|extension| extension.to_str())
         .filter(|extension| !extension.is_empty())
-        .ok_or_else(|| CommandError::original_name_without_extension(&document.name))?;
+        .ok_or_else(|| CommandError::original_name_without_extension(&root.name))?;
 
     let directory = app.path().app_cache_dir().internal_err()?.join("originals");
     std::fs::create_dir_all(&directory)?;
 
-    let path = directory.join(format!("{}.{extension}", document.id));
+    let path = directory.join(format!("{}.{extension}", root.id));
     std::fs::write(&path, source)?;
     Ok(path)
 }
@@ -384,15 +390,15 @@ pub async fn get_deleted_documents(
 ) -> CommandResult<Vec<DeletedDocumentInfo>> {
     let storage = state.storage.read().await;
     let deleted = storage
-        .list_deleted_documents(collection_id.namespace())
+        .list_deleted_roots(collection_id.namespace())
         .await
         .storage_err()?;
 
     Ok(deleted
         .into_iter()
         .map(|document| DeletedDocumentInfo {
-            id: document.metadata.id,
-            name: document.metadata.name,
+            id: document.root.id,
+            name: document.root.name,
             deleted_by: document.deleted_by.to_string(),
             deleted_at: document.deleted_at,
         })
@@ -416,18 +422,11 @@ pub async fn delete_document(
         namespace_id
     );
 
-    {
-        let storage = state.storage.read().await;
-        storage
-            .delete_document(namespace_id, &document_id)
-            .await
-            .storage_err()?;
-    }
-
     state
         .pipeline
-        .request_index(namespace_id, document_id)
-        .await;
+        .delete_root(namespace_id, &document_id)
+        .await
+        .storage_err()?;
 
     Ok(())
 }
@@ -448,18 +447,11 @@ pub async fn undelete_document(
         namespace_id
     );
 
-    {
-        let storage = state.storage.read().await;
-        storage
-            .undelete_document(namespace_id, &document_id)
-            .await
-            .storage_err()?;
-    }
-
     state
         .pipeline
-        .request_index(namespace_id, document_id)
-        .await;
+        .restore_root(namespace_id, &document_id)
+        .await
+        .storage_err()?;
 
     Ok(())
 }
