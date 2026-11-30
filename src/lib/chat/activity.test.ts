@@ -229,14 +229,14 @@ describe('toolLabel', () => {
 		);
 	});
 
-	it('labels a document read generically', () => {
-		expect(
-			toolLabel('read_document', '{"document_id":"doc1","offset":400}'),
-		).toBe('Read document');
+	it('labels a source read generically', () => {
+		expect(toolLabel('read', '{"source":"blob:doc1","offset":400}')).toBe(
+			'Read source',
+		);
 	});
 
-	it('labels the document listing', () => {
-		expect(toolLabel('list_documents', '{}')).toBe('List documents');
+	it('labels the source listing', () => {
+		expect(toolLabel('list_sources', '{}')).toBe('List sources');
 	});
 
 	it('sentence-cases an unknown tool and renders its arguments as pairs', () => {
@@ -256,14 +256,14 @@ describe('resultHint', () => {
 		expect(resultHint('search', '{"hits":[{}]}', false)).toBe('1 document');
 	});
 
-	it('counts the documents known to list_documents', () => {
-		expect(resultHint('list_documents', '{"total":12}', false)).toBe(
+	it('counts the documents known to list_sources', () => {
+		expect(resultHint('list_sources', '{"total":12}', false)).toBe(
 			'12 documents',
 		);
 	});
 
-	it('gives no hint for read_document or a failed result', () => {
-		expect(resultHint('read_document', '{"content":"text"}', false)).toBeNull();
+	it('gives no hint for read or a failed result', () => {
+		expect(resultHint('read', '{"content":"text"}', false)).toBeNull();
 		expect(resultHint('search', '{"hits":[{}]}', true)).toBeNull();
 	});
 

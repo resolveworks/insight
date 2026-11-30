@@ -221,8 +221,8 @@ describe('Chat', () => {
 						total_hits: 2,
 						hits: [
 							{
-								document_name: 'report.pdf',
-								document_id: 'doc-1',
+								source_name: 'report.pdf',
+								source: 'blob:doc-1',
 								quote: {
 									content: 'climate budget',
 									offset: 120,
@@ -232,8 +232,8 @@ describe('Chat', () => {
 								excerpt: { content: 'unique excerpt content' },
 							},
 							{
-								document_name: 'notes.txt',
-								document_id: 'doc-2',
+								source_name: 'notes.txt',
+								source: 'blob:doc-2',
 								quote: null,
 								excerpt: null,
 							},
@@ -291,8 +291,8 @@ describe('Chat', () => {
 						total_hits: 1,
 						hits: [
 							{
-								document_name: 'report.pdf',
-								document_id: 'doc-1',
+								source_name: 'report.pdf',
+								source: 'blob:doc-1',
 								quote: {
 									content: 'needle & thread',
 									offset: 40,
@@ -362,19 +362,19 @@ describe('Chat', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('labels a document read generically', async () => {
+	it('labels a source read generically', async () => {
 		await renderChat(
-			'read-document',
+			'read-source',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'read_document', {
-						document_id: 'doc-1',
+					toolCall('1-0', 'read', {
+						source: 'blob:doc-1',
 						offset: 400,
 					}),
-					toolResult('2-0', 'read_document', {
-						document_id: 'doc-1',
+					toolResult('2-0', 'read', {
+						source: 'blob:doc-1',
 						content: 'excerpt text',
 						offset: 400,
 						next_offset: 452,
@@ -386,7 +386,7 @@ describe('Chat', () => {
 			},
 		);
 
-		const label = await screen.findByText('Read document');
+		const label = await screen.findByText('Read source');
 		expect(label.closest('details')).not.toHaveAttribute('open');
 	});
 

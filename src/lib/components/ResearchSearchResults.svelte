@@ -27,11 +27,13 @@
 	}
 
 	interface SearchHit {
-		document_name: string;
-		document_id: string;
+		source: string;
+		source_name: string;
 		quote: Quote | null;
 		excerpt: Excerpt | null;
 	}
+
+	const BLOB_PREFIX = 'blob:';
 
 	function isRecord(value: unknown): value is Record<string, unknown> {
 		return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -109,8 +111,8 @@
 				throw new Error(`${context} is not an object`);
 			}
 			return {
-				document_name: stringField(value, 'document_name', context),
-				document_id: stringField(value, 'document_id', context),
+				source: stringField(value, 'source', context),
+				source_name: stringField(value, 'source_name', context),
 				quote: parseQuote(value.quote, context),
 				excerpt: parseExcerpt(value.excerpt, context),
 			};
@@ -119,9 +121,19 @@
 
 	const hits = $derived(parseSearchOutput(resultText));
 
+	function documentId(source: string): string {
+		if (
+			!source.startsWith(BLOB_PREFIX) ||
+			source.length === BLOB_PREFIX.length
+		) {
+			throw new Error(`Search hit source "${source}" is not a blob reference`);
+		}
+		return source.slice(BLOB_PREFIX.length);
+	}
+
 	function hrefFor(hit: SearchHit): string {
 		const path = resolve(
-			`collections/${collectionId}/documents/${hit.document_id}`,
+			`collections/${collectionId}/documents/${documentId(hit.source)}`,
 		);
 		if (hit.quote === null) return path;
 
@@ -140,9 +152,9 @@
 	<p class="text-sm text-neutral-500">No documents found.</p>
 {:else}
 	<List>
-		{#each hits as hit (hit.document_id)}
+		{#each hits as hit (hit.source)}
 			<ListRow href={hrefFor(hit)}>
-				<span class="text-sm text-neutral-800">{hit.document_name}</span>
+				<span class="text-sm text-neutral-800">{hit.source_name}</span>
 				{#if hit.quote?.source_range}
 					<p class="mt-1 text-xs text-neutral-500">
 						{pageLabel(hit.quote.source_range)}
