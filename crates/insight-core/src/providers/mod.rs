@@ -11,7 +11,7 @@
 //! - [`models`] lists the chat models rig's catalog files under a provider's
 //!   vendor, with rig's display names.
 //! - [`build_model_with_capabilities`] builds the [`DynModel<Completion>`]
-//!   for persisted settings and reports whether it can receive resource images.
+//!   for persisted settings and reports whether it can receive native source images.
 //! - [`build_model`] builds just the model for callers that do not need the
 //!   capability.
 
@@ -123,16 +123,16 @@ fn configure(
     Ok(config)
 }
 
-/// A configured model and its resource-image capability.
+/// A configured model and its native-image capability.
 pub struct BuiltModel {
     /// The configured completion model.
     pub model: DynModel<Completion>,
-    /// Whether the model reads images supplied by a resource-reading tool,
-    /// either in the tool result or relocated into a user message by rig.
-    pub resource_images: bool,
+    /// Whether the model reads original images supplied by a source-reading
+    /// tool, either in the tool result or relocated into a user message by rig.
+    pub native_images: bool,
 }
 
-/// Build a rig [`DynModel<Completion>`] and report its resource-image support.
+/// Build a rig [`DynModel<Completion>`] and report its native-image support.
 pub fn build_model_with_capabilities(
     settings: &ProviderSettings,
 ) -> Result<BuiltModel, ProviderRegistryError> {
@@ -163,7 +163,7 @@ pub fn build_model_with_capabilities(
     };
     Ok(BuiltModel {
         model: config.completion_model(model, rig::rig_reqwest::shared(), facts),
-        resource_images: accepts.user_images || accepts.tool_result_images,
+        native_images: accepts.user_images || accepts.tool_result_images,
     })
 }
 
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn resource_images_follow_the_configured_model() {
+    fn native_images_follow_the_configured_model() {
         for (family, model, accepts_images) in [
             ("openai/openai", "gpt-4o", true),
             ("anthropic/anthropic", "claude-sonnet-4-6", true),
@@ -296,7 +296,7 @@ mod tests {
             assert_eq!(
                 build_model_with_capabilities(&provider)
                     .unwrap()
-                    .resource_images,
+                    .native_images,
                 accepts_images,
                 "{family}: {model}"
             );
@@ -304,13 +304,13 @@ mod tests {
     }
 
     #[test]
-    fn resource_images_do_not_depend_on_the_endpoint_address() {
+    fn native_images_do_not_depend_on_the_endpoint_address() {
         for url in ["http://localhost:8080/v1", "https://example.com/v1"] {
             let provider = settings("llamacpp/openai", None, Some(url));
             assert!(
                 build_model_with_capabilities(&provider)
                     .unwrap()
-                    .resource_images
+                    .native_images
             );
         }
     }

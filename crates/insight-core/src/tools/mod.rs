@@ -1,7 +1,9 @@
-//! Document tools for the Insight agent.
+//! Source tools for the Insight agent.
 //!
 //! Each tool implements rig's [`Tool`](rig::tool::Tool) trait with typed
-//! arguments and model-facing JSON schemas.
+//! arguments and model-facing JSON schemas. Sources are addressed by
+//! `blob:<hash>` references across reads, search results, listings and the
+//! Markdown links inside extractions.
 //!
 //! Each tool owns a clone of its per-run [`ToolState`]. Rig's tool context is
 //! reserved for serializable values, while the search index and iroh storage
@@ -24,7 +26,7 @@ use crate::search;
 use crate::storage::{LatestExtraction, Storage};
 use crate::text::{char_to_byte, SourceRange};
 
-/// Per-run state shared by the document tools.
+/// Per-run state shared by the source tools.
 #[derive(Clone)]
 pub struct ToolState {
     /// milli search index (shared for reads; LMDB handles concurrency)
@@ -33,29 +35,29 @@ pub struct ToolState {
     pub storage: Arc<RwLock<Storage>>,
     /// The conversation's collection: the only collection the tools cover.
     pub collection_id: String,
-    resource_images: bool,
+    native_images: bool,
 }
 
 impl ToolState {
     /// Build collection-scoped tool state for one model run.
-    pub fn new(state: &crate::AppState, collection_id: String, resource_images: bool) -> Self {
+    pub fn new(state: &crate::AppState, collection_id: String, native_images: bool) -> Self {
         Self {
             search: state.search.clone(),
             storage: state.storage.clone(),
             collection_id,
-            resource_images,
+            native_images,
         }
     }
 }
 
-/// Maximum number of documents returned by [`Search`].
+/// Maximum number of sources returned by [`Search`].
 const SEARCH_LIMIT: usize = 15;
-/// Maximum characters read by [`ReadDocument`] when `max_chars` is omitted.
+/// Maximum characters read by [`Read`] when `max_chars` is omitted.
 const DEFAULT_READ_CHARS: usize = 4_000;
-/// Hard cap on characters returned by [`ReadDocument`].
+/// Hard cap on characters returned by [`Read`].
 const MAX_READ_CHARS: usize = 8_000;
-/// Maximum document entries shown by [`ListDocuments`].
-const MAX_DOCS_TO_SHOW: usize = 25;
+/// Maximum source entries shown by [`ListSources`].
+const MAX_SOURCES_TO_SHOW: usize = 25;
 
 /// Wrap an internal failure for safe model-facing presentation.
 fn infrastructure_error(error: impl std::fmt::Display) -> ToolExecutionError {
@@ -73,6 +75,35 @@ fn namespace(state: &ToolState) -> Result<iroh_docs::NamespaceId, ToolExecutionE
                 state.collection_id
             ))
         })
+}
+
+/// Parse a `blob:<hash>` source reference.
+fn source_hash(source: &str) -> Result<Hash, ToolExecutionError> {
+    source
+        .strip_prefix("blob:")
+        .and_then(|value| value.parse::<Hash>().ok())
+        .ok_or_else(|| {
+            ToolExecutionError::invalid_args(format!(
+                "source {source} is not a blob source reference"
+            ))
+        })
+}
+
+/// Render a source id as the reference tools and Markdown links use.
+fn source_ref(source_id: &str) -> String {
+    format!("blob:{source_id}")
+}
+
+/// Whether a source's MIME type rules out it being a native image.
+///
+/// Unknown and `image/*` types are still sniffed from bytes so a mislabelled
+/// image keeps opening natively; known document formats never load their
+/// bytes on the native path.
+fn may_be_native_image(mime: &str) -> bool {
+    !(mime.starts_with("text/")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+        || mime.starts_with("application/vnd.oasis.opendocument.")
+        || matches!(mime, "application/pdf" | "application/epub+zip"))
 }
 
 // ==================== search ====================
@@ -105,21 +136,19 @@ pub struct SearchQuoteResult {
     pub source_range: Option<SourceRange>,
 }
 
-/// One ranked document search hit.
+/// One ranked source search hit.
 #[derive(Debug, Serialize)]
 pub struct SearchHitResult {
-    /// Name of the matched document.
-    pub document_name: String,
-    /// Document ID (use with `read_document`).
-    pub document_id: String,
-    /// Extraction hash to pass to `read_document` when using a hit's offset.
-    pub extraction_hash: String,
-    /// Whether part of the document is outside the search index's coverage.
+    /// Source reference (`blob:<hash>`) to pass to `read`.
+    pub source: String,
+    /// Name of the matched source.
+    pub source_name: String,
+    /// Whether part of the source is outside the search index's coverage.
     pub partially_indexed: bool,
     /// Excerpt around the content match; `None` for a filename-only match.
     pub excerpt: Option<SearchExcerptResult>,
     /// Exact first content match; `None` for a filename-only match. The
-    /// content can be reused verbatim as the document search query.
+    /// content can be reused verbatim as the source search query.
     pub quote: Option<SearchQuoteResult>,
     /// Relevance score.
     pub score: f64,
@@ -128,7 +157,7 @@ pub struct SearchHitResult {
 /// Output of [`Search`].
 #[derive(Debug, Serialize)]
 pub struct SearchOutput {
-    /// Total number of matching documents before the limit.
+    /// Total number of matching sources before the limit.
     pub total_hits: usize,
     /// The returned hits.
     pub hits: Vec<SearchHitResult>,
@@ -158,7 +187,7 @@ impl Tool for Search {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Keyword full-text search over whole documents in the collection. Returns up to 15 ranked documents with document IDs and an optional excerpt around the matching text. Use read_document with the document_id, extraction_hash, and excerpt offset to read further.".to_string()
+        "Keyword full-text search over whole sources in the collection. Returns up to 15 ranked sources with source references and an optional excerpt around the matching text. Use read with the source and excerpt offset to read further.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -188,8 +217,15 @@ impl Tool for Search {
         let mut hits = Vec::with_capacity(results.hits.len());
 
         for hit in results.hits {
+            let Some(source) = storage
+                .source(namespace_id, &hit.document_id)
+                .await
+                .map_err(infrastructure_error)?
+            else {
+                continue;
+            };
             let Some(latest) = storage
-                .document_extraction(namespace_id, &hit.document_id)
+                .latest_extraction(namespace_id, &hit.document_id)
                 .await
                 .map_err(infrastructure_error)?
             else {
@@ -237,9 +273,8 @@ impl Tool for Search {
             };
 
             hits.push(SearchHitResult {
-                document_name: hit.document_name,
-                document_id: hit.document_id,
-                extraction_hash: hit.extraction_hash,
+                source: source_ref(&source.id),
+                source_name: hit.document_name,
                 partially_indexed: hit.partially_indexed,
                 excerpt,
                 quote,
@@ -256,15 +291,13 @@ impl Tool for Search {
     }
 }
 
-// ==================== read_document ====================
+// ==================== read ====================
 
-/// A bounded read of a blob's Markdown extraction.
+/// A bounded read of a source's latest Markdown extraction.
 #[derive(Debug, Serialize)]
-pub struct ExtractionPassage {
-    /// The source blob ID; for a top-level document this is its document ID.
-    pub blob_id: String,
-    /// Content hash of the extraction, used when continuing at `next_offset`.
-    pub extraction_hash: String,
+pub struct Passage {
+    /// The source reference (`blob:<hash>`) this passage belongs to.
+    pub source: String,
     /// Bounded Markdown starting at `offset`.
     pub content: String,
     /// Zero-based character offset of `content` in the extraction.
@@ -279,91 +312,108 @@ pub struct ExtractionPassage {
     pub has_more_after: bool,
     /// Source pages covered by `content`, when the extraction maps pages.
     pub source_range: Option<SourceRange>,
-    /// Blob links in this passage that can be opened with `read_resource`.
-    pub resource_links: Vec<String>,
+    /// Source references linked from this passage.
+    pub links: Vec<String>,
 }
 
-/// Document-reading tool over the per-run collection scope.
-pub struct ReadDocument {
+/// Source-reading tool over the per-run collection scope.
+pub struct Read {
     state: ToolState,
 }
 
-impl ReadDocument {
+impl Read {
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-pub struct ReadDocumentArgs {
-    /// The document ID from a search hit.
-    pub document_id: String,
-    /// Zero-based character offset into the document's Markdown.
-    pub offset: usize,
-    /// Extraction hash from a search result or the previous read, if any.
-    pub extraction_hash: Option<String>,
+pub struct ReadArgs {
+    /// The source reference from a search hit, listing or Markdown link.
+    pub source: String,
+    /// Zero-based character offset into the latest Markdown extraction. Omit
+    /// to open the original source instead.
+    pub offset: Option<usize>,
     /// Maximum characters to return (default 4000, hard maximum 8000).
-    #[serde(default)]
     pub max_chars: Option<usize>,
 }
 
-impl Tool for ReadDocument {
-    const NAME: &'static str = "read_document";
-    type Args = ReadDocumentArgs;
-    type Output = ExtractionPassage;
+impl Tool for Read {
+    const NAME: &'static str = "read";
+    type Args = ReadArgs;
+    type Output = ToolOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded Markdown passage by document ID and zero-based character offset. When continuing a read or using a search offset, include its extraction_hash. Linked resources are listed in resource_links for read_resource.".to_string()
+        "Open a source by its source reference. Without offset, returns the original image when the model supports it, otherwise the source's latest Markdown extraction from the start. With an offset, returns a bounded Markdown passage from the latest extraction. Markdown passages link to more sources in `links`.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
-        args_schema::<ReadDocumentArgs>()
+        args_schema::<ReadArgs>()
     }
 
     async fn call(
         &self,
         _context: &mut ToolContext,
-        args: ReadDocumentArgs,
-    ) -> Result<ExtractionPassage, ToolExecutionError> {
+        args: ReadArgs,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        let hash = source_hash(&args.source)?;
+        let source_id = hash.to_hex();
         let namespace_id = namespace(&self.state)?;
-        let latest = self
-            .state
-            .storage
-            .read()
-            .await
-            .document_extraction(namespace_id, &args.document_id)
+        let storage = self.state.storage.read().await;
+        let source = storage
+            .source(namespace_id, &source_id)
             .await
             .map_err(infrastructure_error)?
             .ok_or_else(|| {
                 ToolExecutionError::not_found(format!(
-                    "no readable extraction for document {}",
-                    args.document_id
+                    "source {} not found in this collection",
+                    args.source
                 ))
             })?;
-        read_passage(
-            args.document_id,
-            latest,
-            args.extraction_hash,
-            args.offset,
-            args.max_chars,
-        )
+
+        if args.offset.is_none() && self.state.native_images && may_be_native_image(&source.mime) {
+            if let Some(bytes) = storage
+                .source_bytes(namespace_id, &source_id)
+                .await
+                .map_err(infrastructure_error)?
+            {
+                if let Some(media_type) = ImageMediaType::sniff(&bytes) {
+                    return ToolOutput::content(vec![
+                        ToolResultContent::text(format!(
+                            "Opened {} ({}).",
+                            args.source, source.mime
+                        )),
+                        ToolResultContent::image_raw(bytes, Some(media_type), None),
+                    ]);
+                }
+            }
+        }
+
+        let offset = args.offset.unwrap_or(0);
+        let latest = storage
+            .latest_extraction(namespace_id, &source_id)
+            .await
+            .map_err(infrastructure_error)?
+            .ok_or_else(|| {
+                ToolExecutionError::not_found(format!(
+                    "no readable Markdown extraction for source {}",
+                    args.source
+                ))
+            })?;
+        let passage = read_passage(source_id, latest, offset, args.max_chars)?;
+        Ok(ToolOutput::json(
+            serde_json::to_value(passage).map_err(infrastructure_error)?,
+        ))
     }
 }
 
 fn read_passage(
-    blob_id: String,
+    source_id: String,
     latest: LatestExtraction,
-    expected_hash: Option<String>,
     offset: usize,
     max_chars: Option<usize>,
-) -> Result<ExtractionPassage, ToolExecutionError> {
-    let extraction_hash = latest.hash.to_hex();
-    if expected_hash.is_some_and(|hash| hash != extraction_hash) {
-        return Err(ToolExecutionError::invalid_args(
-            "the extraction changed; read it again from offset 0",
-        ));
-    }
+) -> Result<Passage, ToolExecutionError> {
     let max_chars = max_chars.unwrap_or(DEFAULT_READ_CHARS);
     if !(1..=MAX_READ_CHARS).contains(&max_chars) {
         return Err(ToolExecutionError::invalid_args(format!(
@@ -383,9 +433,8 @@ fn read_passage(
     let end_byte = char_to_byte(text, next_offset).expect("offset is within character count");
     let links = extraction.resource_links(start_byte, end_byte);
 
-    Ok(ExtractionPassage {
-        blob_id,
-        extraction_hash,
+    Ok(Passage {
+        source: source_ref(&source_id),
         content: text[start_byte..end_byte].to_string(),
         offset,
         next_offset,
@@ -393,209 +442,113 @@ fn read_passage(
         has_more_before: offset > 0,
         has_more_after: next_offset < total_length,
         source_range: extraction.source_range(start_byte, end_byte),
-        resource_links: links.iter().map(|hash| format!("blob:{hash}")).collect(),
+        links: links
+            .iter()
+            .map(|hash| source_ref(&hash.to_hex()))
+            .collect(),
     })
 }
 
-/// Follow a resource link in the conversation's collection.
-pub struct ReadResource {
-    state: ToolState,
-}
+// ==================== list_sources ====================
 
-impl ReadResource {
-    /// Create a collection-scoped resource-reading tool.
-    pub fn new(state: ToolState) -> Self {
-        Self { state }
-    }
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct ReadResourceArgs {
-    /// The exact blob link from `resource_links` in a read result.
-    pub link: String,
-    /// Zero-based character offset when continuing a Markdown read.
-    pub offset: Option<usize>,
-    /// Extraction hash from the previous read, if any.
-    pub extraction_hash: Option<String>,
-    /// Maximum characters for a Markdown read (default 4000, maximum 8000).
-    pub max_chars: Option<usize>,
-}
-
-impl Tool for ReadResource {
-    const NAME: &'static str = "read_resource";
-    type Args = ReadResourceArgs;
-    type Output = ToolOutput;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Follow a link from resource_links. Returns the original image if the model supports it, otherwise the resource's latest Markdown extraction. Markdown results can link to more resources.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        args_schema::<ReadResourceArgs>()
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: ReadResourceArgs,
-    ) -> Result<ToolOutput, ToolExecutionError> {
-        let blob = args
-            .link
-            .strip_prefix("blob:")
-            .and_then(|value| value.parse::<Hash>().ok())
-            .ok_or_else(|| {
-                ToolExecutionError::invalid_args("expected a blob link from a read result")
-            })?;
-        let namespace_id = namespace(&self.state)?;
-        let storage = self.state.storage.read().await;
-        let mime = storage
-            .resource_mime(namespace_id, blob)
-            .await
-            .map_err(infrastructure_error)?
-            .ok_or_else(|| {
-                ToolExecutionError::not_found("resource not found in this collection")
-            })?;
-        let offset = args.offset.unwrap_or(0);
-        if self.state.resource_images && args.extraction_hash.is_none() && offset == 0 {
-            if let Some((_, bytes)) = storage
-                .get_resource(namespace_id, blob)
-                .await
-                .map_err(infrastructure_error)?
-            {
-                if let Some(media_type) = ImageMediaType::sniff(&bytes) {
-                    return ToolOutput::content(vec![
-                        ToolResultContent::text(format!("Opened {} ({mime}).", args.link)),
-                        ToolResultContent::image_raw(bytes, Some(media_type), None),
-                    ]);
-                }
-            }
-        }
-        let blob_id = blob.to_hex();
-        let latest = storage
-            .latest_extraction(namespace_id, &blob_id)
-            .await
-            .map_err(infrastructure_error)?
-            .ok_or_else(|| {
-                ToolExecutionError::not_found("no readable Markdown extraction for this resource")
-            })?;
-        let passage = read_passage(
-            blob_id,
-            latest,
-            args.extraction_hash,
-            offset,
-            args.max_chars,
-        )?;
-        Ok(ToolOutput::json(
-            serde_json::to_value(passage).map_err(infrastructure_error)?,
-        ))
-    }
-}
-
-// ==================== list_documents ====================
-
-/// One document entry.
+/// One directly added source entry.
 #[derive(Debug, Serialize)]
-pub struct DocumentEntry {
-    /// Document file name.
+pub struct SourceEntry {
+    /// Source file name.
     pub name: String,
-    /// Document ID (use with read_document / search).
-    pub id: String,
+    /// Source reference (`blob:<hash>`) to pass to `read` or `search`.
+    pub source: String,
     /// Total page count, when the source is paginated.
     pub page_count: Option<usize>,
 }
 
-/// Output of [`ListDocuments`].
+/// Output of [`ListSources`].
 #[derive(Debug, Serialize)]
-pub struct ListDocumentsOutput {
-    /// Total documents in the collection.
+pub struct ListSourcesOutput {
+    /// Total sources added directly to the collection.
     pub total: usize,
     /// Number of entries included (capped at 25).
     pub shown: usize,
-    /// Whether the document list was truncated.
+    /// Whether the source list was truncated.
     pub truncated: bool,
-    /// Total pages across all documents, when known.
+    /// Total pages across all sources, when known.
     pub total_pages: Option<usize>,
-    /// Documents in the collection, sorted by name (capped at 25).
-    pub documents: Vec<DocumentEntry>,
+    /// Sources in the collection, sorted by name (capped at 25).
+    pub sources: Vec<SourceEntry>,
 }
 
-/// Document-listing tool over the per-run collection scope.
-pub struct ListDocuments {
+/// Source-listing tool over the per-run collection scope.
+pub struct ListSources {
     state: ToolState,
 }
 
-impl ListDocuments {
+impl ListSources {
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-pub struct ListDocumentsArgs {}
+pub struct ListSourcesArgs {}
 
-impl Tool for ListDocuments {
-    const NAME: &'static str = "list_documents";
-    type Args = ListDocumentsArgs;
-    type Output = ListDocumentsOutput;
+impl Tool for ListSources {
+    const NAME: &'static str = "list_sources";
+    type Args = ListSourcesArgs;
+    type Output = ListSourcesOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "List all documents in the collection, with document IDs and page counts where known. At most 25 entries are returned; use search to find specific documents beyond that.".to_string()
+        "List sources added directly to the collection, with source references and page counts where known. At most 25 entries are returned; use search to find specific sources beyond that.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
-        args_schema::<ListDocumentsArgs>()
+        args_schema::<ListSourcesArgs>()
     }
 
     async fn call(
         &self,
         _context: &mut ToolContext,
-        _args: ListDocumentsArgs,
-    ) -> Result<ListDocumentsOutput, ToolExecutionError> {
+        _args: ListSourcesArgs,
+    ) -> Result<ListSourcesOutput, ToolExecutionError> {
         let state = &self.state;
-        tracing::info!("Listing documents");
+        tracing::info!("Listing sources");
         let storage = state.storage.read().await;
 
         let namespace_id = namespace(state)?;
 
-        let mut documents = storage
-            .list_documents(namespace_id)
+        let mut roots = storage
+            .list_roots_with_page_counts(namespace_id)
             .await
             .map_err(infrastructure_error)?;
-        documents.sort_by(|a, b| a.name.cmp(&b.name));
+        roots.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
 
-        let mut entries = Vec::with_capacity(documents.len().min(MAX_DOCS_TO_SHOW));
+        let mut entries = Vec::with_capacity(roots.len().min(MAX_SOURCES_TO_SHOW));
         let mut total_pages = None;
-        for doc in &documents {
-            let page_count = storage
-                .page_count(namespace_id, &doc.id)
-                .await
-                .map_err(infrastructure_error)?;
+        for (root, page_count) in &roots {
             if let Some(pages) = page_count {
                 *total_pages.get_or_insert(0) += pages;
             }
-            if entries.len() < MAX_DOCS_TO_SHOW {
-                entries.push(DocumentEntry {
-                    page_count,
-                    name: doc.name.clone(),
-                    id: doc.id.clone(),
+            if entries.len() < MAX_SOURCES_TO_SHOW {
+                entries.push(SourceEntry {
+                    name: root.name.clone(),
+                    source: source_ref(&root.id),
+                    page_count: *page_count,
                 });
             }
         }
 
-        let total = documents.len();
+        let total = roots.len();
         let shown = entries.len();
-        let truncated = total > MAX_DOCS_TO_SHOW;
+        let truncated = total > MAX_SOURCES_TO_SHOW;
 
-        tracing::info!(document_count = total, total_pages, "Listed documents");
+        tracing::info!(source_count = total, total_pages, "Listed sources");
 
-        Ok(ListDocumentsOutput {
+        Ok(ListSourcesOutput {
             total,
             shown,
             truncated,
             total_pages,
-            documents: entries,
+            sources: entries,
         })
     }
 }
@@ -604,8 +557,10 @@ impl Tool for ListDocuments {
 mod tests {
     use super::*;
     use crate::search::DocumentToIndex;
+    use crate::storage::CommitOutcome;
     use crate::text::{Extraction, ParserId, SourceLocation, Unit};
     use milli::update::IndexerConfig;
+    use rig::message::DocumentSourceKind;
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     async fn create_app() -> (tempfile::TempDir, crate::AppState) {
@@ -635,9 +590,8 @@ mod tests {
         namespace_id.to_string()
     }
 
-    /// Store a document and, when `paginated`, an extraction whose pages
-    /// cover `text` up to the given end offsets. Returns the stored document
-    /// id.
+    /// Store a source and, when `paginated`, an extraction whose pages
+    /// cover `text` up to the given end offsets. Returns the source id.
     async fn add_document(
         state: &ToolState,
         collection_id: &str,
@@ -649,11 +603,10 @@ mod tests {
         let namespace_id = collection_id.parse::<iroh_docs::NamespaceId>().unwrap();
         let source = format!("source-{name}");
         let storage = state.storage.read().await;
-        let doc_id = storage
-            .add_document(namespace_id, name, "application/pdf", source.as_bytes())
+        let root = storage
+            .add_root(namespace_id, name, "application/pdf", source.as_bytes())
             .await
-            .unwrap()
-            .id;
+            .unwrap();
 
         if paginated {
             let mut start = 0;
@@ -669,31 +622,57 @@ mod tests {
                     }
                 })
                 .collect();
-            let extraction = Extraction {
-                parser: ParserId {
-                    name: "test-parser".to_string(),
-                },
-                markdown: text.to_string(),
-                units,
-                resources: Default::default(),
-            };
-            storage
-                .write_extraction(namespace_id, &doc_id, &extraction)
-                .await
-                .unwrap();
+            let extraction = extraction(text, units);
+            assert_eq!(
+                storage
+                    .commit_extraction(namespace_id, &root.id, &extraction)
+                    .await
+                    .unwrap(),
+                CommitOutcome::Written
+            );
         }
 
-        doc_id
+        root.id
     }
 
-    /// Index an already-stored document as a whole extraction.
-    async fn index_document(state: &ToolState, collection_id: &str, document_id: &str, name: &str) {
+    /// Store one source with no extraction.
+    async fn add_source(
+        state: &ToolState,
+        collection_id: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> String {
+        let namespace_id = collection_id.parse::<iroh_docs::NamespaceId>().unwrap();
+        state
+            .storage
+            .read()
+            .await
+            .add_root(namespace_id, name, mime, bytes)
+            .await
+            .unwrap()
+            .id
+    }
+
+    fn extraction(text: &str, units: Vec<Unit>) -> Extraction {
+        Extraction {
+            parser: ParserId {
+                name: "test-parser".to_string(),
+            },
+            markdown: text.to_string(),
+            units,
+            resources: Default::default(),
+        }
+    }
+
+    /// Index an already-stored source as a whole extraction.
+    async fn index_document(state: &ToolState, collection_id: &str, source_id: &str, name: &str) {
         let namespace_id = collection_id.parse().unwrap();
         let latest = state
             .storage
             .read()
             .await
-            .document_extraction(namespace_id, document_id)
+            .latest_extraction(namespace_id, source_id)
             .await
             .unwrap()
             .unwrap();
@@ -701,8 +680,8 @@ mod tests {
             &state.search,
             &IndexerConfig::default(),
             vec![DocumentToIndex {
-                id: search::document_external_id(collection_id, document_id),
-                document_id: document_id.to_string(),
+                id: search::document_external_id(collection_id, source_id),
+                document_id: source_id.to_string(),
                 document_name: name.to_string(),
                 content: latest.extraction.project_text().into_text(),
                 extraction_hash: latest.hash.to_hex(),
@@ -727,18 +706,17 @@ mod tests {
             .await
     }
 
-    async fn read(
+    async fn read_source(
         state: &ToolState,
-        document_id: &str,
-        offset: usize,
+        source: &str,
+        offset: Option<usize>,
         max_chars: Option<usize>,
-    ) -> Result<ExtractionPassage, ToolExecutionError> {
-        ReadDocument::new(state.clone())
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        Read::new(state.clone())
             .call(
                 &mut ToolContext::new(),
-                ReadDocumentArgs {
-                    document_id: document_id.to_string(),
-                    extraction_hash: None,
+                ReadArgs {
+                    source: source.to_string(),
                     offset,
                     max_chars,
                 },
@@ -746,21 +724,20 @@ mod tests {
             .await
     }
 
-    async fn read_resource(
-        state: &ToolState,
-        link: &str,
-    ) -> Result<ToolOutput, ToolExecutionError> {
-        ReadResource::new(state.clone())
-            .call(
-                &mut ToolContext::new(),
-                ReadResourceArgs {
-                    link: link.to_owned(),
-                    offset: None,
-                    extraction_hash: None,
-                    max_chars: None,
-                },
-            )
-            .await
+    fn passage(output: &ToolOutput) -> &serde_json::Value {
+        output
+            .as_json()
+            .expect("expected a Markdown passage, not native content")
+    }
+
+    fn image_bytes(output: &ToolOutput) -> Option<&[u8]> {
+        output.as_content().iter().find_map(|part| match part {
+            ToolResultContent::Image(image) => match &image.data {
+                DocumentSourceKind::Raw(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     #[tokio::test]
@@ -789,74 +766,60 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let doc_id = &documents[0].id;
         let author_tools = ToolState::new(&author, collection.clone(), false);
-        let passage = tokio::time::timeout(Duration::from_secs(10), async {
+        let first_passage = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let results = search(&author_tools, "Figure evidence").await.unwrap();
                 if let Some(hit) = results.hits.first() {
                     let quote = hit.quote.as_ref().unwrap();
                     assert_eq!(quote.source_range, Some(SourceRange { start: 1, end: 1 }));
-                    break ReadDocument::new(author_tools.clone())
-                        .call(
-                            &mut ToolContext::new(),
-                            ReadDocumentArgs {
-                                document_id: hit.document_id.clone(),
-                                extraction_hash: Some(hit.extraction_hash.clone()),
-                                offset: quote.offset,
-                                max_chars: None,
-                            },
-                        )
+                    let output = read_source(&author_tools, &hit.source, Some(quote.offset), None)
                         .await
                         .unwrap();
+                    break passage(&output).clone();
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
         .expect("PDF should be searchable");
-        assert!(passage.content.starts_with("Figure evidence"));
-        let [link] = passage.resource_links.as_slice() else {
+        assert!(first_passage["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Figure evidence"));
+        let links = first_passage["links"].as_array().unwrap();
+        let [link] = links.as_slice() else {
             panic!("expected one image link")
         };
-        assert!(passage.content.contains(link));
+        let link = link.as_str().unwrap();
+        assert!(first_passage["content"].as_str().unwrap().contains(link));
         let blob: Hash = link.strip_prefix("blob:").unwrap().parse().unwrap();
         assert_eq!(
-            read_resource(&author_tools, link).await.unwrap_err().kind(),
-            ToolErrorKind::NotFound
-        );
-
-        assert_eq!(
-            read_resource(&author_tools, &format!("blob:{doc_id}"))
+            read_source(&author_tools, link, None, None)
                 .await
                 .unwrap_err()
                 .kind(),
-            ToolErrorKind::NotFound,
-            "a top-level document ID is not a resource link"
+            ToolErrorKind::NotFound
         );
         let other_collection = create_collection(&author_tools, "Other evidence").await;
         let other_tools = ToolState::new(&author, other_collection, true);
         assert_eq!(
-            read_resource(&other_tools, link).await.unwrap_err().kind(),
+            read_source(&other_tools, link, None, None)
+                .await
+                .unwrap_err()
+                .kind(),
             ToolErrorKind::NotFound,
-            "a resource link cannot be followed from a different collection"
+            "a source link cannot be followed from a different collection"
         );
 
-        let text_for_image = |parser: &str, markdown: &str| Extraction {
-            parser: ParserId {
-                name: parser.to_owned(),
-            },
-            markdown: markdown.to_owned(),
-            units: Vec::new(),
-            resources: Default::default(),
-        };
         let image_id = blob.to_hex();
         author
             .storage
             .read()
             .await
-            .write_extraction(
+            .commit_extraction(
                 namespace,
                 &image_id,
-                &text_for_image("z-ocr", "First transcript"),
+                &extraction("First transcript", Vec::new()),
             )
             .await
             .unwrap();
@@ -886,18 +849,12 @@ mod tests {
             .unwrap();
 
         let peer_text = ToolState::new(&peer, collection.clone(), false);
-        let peer_image = ToolState::new(&peer, collection, true);
+        let peer_image = ToolState::new(&peer, collection.clone(), true);
         let sync_budget = Duration::from_secs(30);
         tokio::time::timeout(sync_budget, async {
             loop {
-                if let Ok(output) = read_resource(&peer_image, link).await {
-                    if let Some(image) = output.as_content().iter().find_map(|part| match part {
-                        ToolResultContent::Image(image) => Some(image),
-                        _ => None,
-                    }) {
-                        let rig::message::DocumentSourceKind::Raw(ref bytes) = image.data else {
-                            panic!("expected the original image bytes")
-                        };
+                if let Ok(output) = read_source(&peer_image, link, None, None).await {
+                    if let Some(bytes) = image_bytes(&output) {
                         assert_eq!(Hash::new(bytes), blob);
                         break;
                     }
@@ -911,23 +868,24 @@ mod tests {
             peer.storage
                 .read()
                 .await
-                .count_documents(namespace)
+                .count_roots(namespace)
                 .await
                 .unwrap(),
             1
         );
+        let source = source_ref(doc_id);
+        let peer_passage = read_source(&peer_text, &source, Some(0), None)
+            .await
+            .unwrap();
         assert_eq!(
-            read(&peer_text, doc_id, 0, None)
-                .await
-                .unwrap()
-                .resource_links,
-            passage.resource_links
+            passage(&peer_passage)["links"].as_array().unwrap(),
+            first_passage["links"].as_array().unwrap()
         );
         let wait_for_text = async |expected: &str| {
             tokio::time::timeout(sync_budget, async {
                 loop {
-                    if let Ok(output) = read_resource(&peer_text, link).await {
-                        if output.as_json().unwrap()["content"] == expected {
+                    if let Ok(output) = read_source(&peer_text, link, None, None).await {
+                        if passage(&output)["content"] == expected {
                             break;
                         }
                     }
@@ -942,21 +900,14 @@ mod tests {
             .storage
             .read()
             .await
-            .write_extraction(
+            .commit_extraction(
                 namespace,
                 &image_id,
-                &text_for_image("a-ocr", "Updated **transcript**"),
+                &extraction("Updated **transcript**", Vec::new()),
             )
             .await
             .unwrap();
         wait_for_text("Updated **transcript**").await;
-        assert_eq!(
-            read(&peer_text, doc_id, 0, None)
-                .await
-                .unwrap()
-                .extraction_hash,
-            passage.extraction_hash
-        );
     }
 
     #[tokio::test]
@@ -969,11 +920,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_finds_indexed_document() {
+    async fn test_search_finds_indexed_source() {
         let (_tmp, mut state) = create_state().await;
         let content = "Global temperatures are rising due to greenhouse gases.";
         let collection = create_collection(&state, "Research Papers").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Climate_Report.pdf",
@@ -982,15 +933,15 @@ mod tests {
             true,
         )
         .await;
-        index_document(&state, &collection, &document_id, "Climate_Report.pdf").await;
+        index_document(&state, &collection, &source_id, "Climate_Report.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "climate temperatures").await.unwrap();
 
         assert!(!out.hits.is_empty());
         let hit = &out.hits[0];
-        assert_eq!(hit.document_name, "Climate_Report.pdf");
-        assert_eq!(hit.document_id, document_id);
+        assert_eq!(hit.source_name, "Climate_Report.pdf");
+        assert_eq!(hit.source, source_ref(&source_id));
         assert!(!hit.partially_indexed);
         assert!(hit.score > 0.0);
         let excerpt = hit.excerpt.as_ref().expect("content match has an excerpt");
@@ -1009,6 +960,15 @@ mod tests {
             quote.offset + "temperatures".chars().count()
         );
         assert_eq!(quote.source_range, Some(SourceRange { start: 1, end: 1 }));
+
+        let output = read_source(&state, &hit.source, Some(excerpt.offset), None)
+            .await
+            .unwrap();
+        assert!(passage(&output)["content"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("temperatures"));
     }
 
     #[tokio::test]
@@ -1024,9 +984,9 @@ mod tests {
             content.len(),
         ];
         let collection = create_collection(&state, "Paged").await;
-        let document_id =
+        let source_id =
             add_document(&state, &collection, "Paged.pdf", &content, page_ends, true).await;
-        index_document(&state, &collection, &document_id, "Paged.pdf").await;
+        index_document(&state, &collection, &source_id, "Paged.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "needle").await.unwrap();
@@ -1054,7 +1014,7 @@ mod tests {
     async fn test_search_filename_only_hit_has_no_excerpt() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Names").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Budget_Report.pdf",
@@ -1063,7 +1023,7 @@ mod tests {
             true,
         )
         .await;
-        index_document(&state, &collection, &document_id, "Budget_Report.pdf").await;
+        index_document(&state, &collection, &source_id, "Budget_Report.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "Budget_Report").await.unwrap();
@@ -1103,7 +1063,7 @@ mod tests {
 
         let out = search(&state, "climate").await.unwrap();
 
-        let names: Vec<&str> = out.hits.iter().map(|h| h.document_name.as_str()).collect();
+        let names: Vec<&str> = out.hits.iter().map(|h| h.source_name.as_str()).collect();
         assert!(names.contains(&"Research_Paper.pdf"));
         assert!(!names.contains(&"Finance_Report.pdf"));
     }
@@ -1113,7 +1073,7 @@ mod tests {
         let (_tmp, mut state) = create_state().await;
         let long_content = "climate research findings ".repeat(30);
         let collection = create_collection(&state, "Long Docs").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Long.pdf",
@@ -1122,7 +1082,7 @@ mod tests {
             true,
         )
         .await;
-        index_document(&state, &collection, &document_id, "Long.pdf").await;
+        index_document(&state, &collection, &source_id, "Long.pdf").await;
         state.collection_id = scope(&collection);
 
         let out = search(&state, "climate").await.unwrap();
@@ -1137,11 +1097,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_document_success() {
+    async fn test_read_source_success() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Documents").await;
         let content = "This is the content of the document with important information.";
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Test_Document.pdf",
@@ -1152,73 +1112,109 @@ mod tests {
         .await;
         state.collection_id = scope(&collection);
 
-        let out = read(&state, &document_id, 0, None).await.unwrap();
+        let output = read_source(&state, &source_ref(&source_id), None, None)
+            .await
+            .unwrap();
+        let out = passage(&output);
 
-        assert_eq!(out.blob_id, document_id);
-        assert_eq!(out.content, content);
-        assert_eq!(out.offset, 0);
-        assert_eq!(out.next_offset, content.chars().count());
-        assert_eq!(out.total_length, content.chars().count());
-        assert!(!out.has_more_before);
-        assert!(!out.has_more_after);
-        assert_eq!(out.source_range.as_ref().unwrap().start, 1);
+        assert_eq!(out["source"], source_ref(&source_id));
+        assert_eq!(out["content"], content);
+        assert_eq!(out["offset"], 0);
+        assert_eq!(out["next_offset"], content.chars().count());
+        assert_eq!(out["total_length"], content.chars().count());
+        assert_eq!(out["has_more_before"], false);
+        assert_eq!(out["has_more_after"], false);
+        assert_eq!(out["source_range"]["start"], 1);
     }
 
     #[tokio::test]
-    async fn test_read_document_uses_latest_extraction() {
+    async fn test_read_source_opens_native_images_only_without_an_offset() {
+        let (_tmp, app) = create_app().await;
+        let mut state = ToolState::new(&app, String::new(), true);
+        let collection = create_collection(&state, "Images").await;
+        let bytes = b"\x89PNG\r\n\x1a\nnot-a-real-png";
+        let source_id = add_source(&state, &collection, "scan.png", "image/png", bytes).await;
+        let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
+        state
+            .storage
+            .read()
+            .await
+            .commit_extraction(
+                namespace_id,
+                &source_id,
+                &extraction("A scanned page transcript.", Vec::new()),
+            )
+            .await
+            .unwrap();
+        state.collection_id = scope(&collection);
+        let source = source_ref(&source_id);
+
+        let native = read_source(&state, &source, None, None).await.unwrap();
+        assert_eq!(image_bytes(&native), Some(bytes.as_slice()));
+
+        let passage_output = read_source(&state, &source, Some(0), None).await.unwrap();
+        assert!(image_bytes(&passage_output).is_none());
+        assert_eq!(
+            passage(&passage_output)["content"],
+            "A scanned page transcript."
+        );
+
+        let mut text_state = ToolState::new(&app, collection.clone(), false);
+        text_state.collection_id = scope(&collection);
+        let text_only = read_source(&text_state, &source, None, None).await.unwrap();
+        assert!(image_bytes(&text_only).is_none());
+        assert_eq!(passage(&text_only)["content"], "A scanned page transcript.");
+    }
+
+    #[tokio::test]
+    async fn test_read_source_uses_latest_extraction_and_search_hides_stale_revisions() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Latest").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Latest.pdf",
-            "older extraction",
-            vec![16],
+            "legacy needle",
+            vec![13],
             true,
         )
         .await;
+        index_document(&state, &collection, &source_id, "Latest.pdf").await;
         state.collection_id = scope(&collection);
-        let first = read(&state, &document_id, 0, Some(5)).await.unwrap();
+        let source = source_ref(&source_id);
+
+        let first = read_source(&state, &source, None, Some(5)).await.unwrap();
+        assert_eq!(passage(&first)["content"], "legac");
+
         let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
-        let latest = Extraction {
-            parser: ParserId {
-                name: "latest-parser".to_string(),
-            },
-            markdown: "latest extraction".to_string(),
-            units: Vec::new(),
-            resources: Default::default(),
-        };
-        {
-            let storage = state.storage.read().await;
-            storage
-                .write_extraction(namespace_id, &document_id, &latest)
-                .await
-                .unwrap();
-        }
-        let stale = ReadDocument::new(state.clone())
-            .call(
-                &mut ToolContext::new(),
-                ReadDocumentArgs {
-                    document_id: document_id.clone(),
-                    extraction_hash: Some(first.extraction_hash),
-                    offset: first.next_offset,
-                    max_chars: None,
-                },
+        state
+            .storage
+            .read()
+            .await
+            .commit_extraction(
+                namespace_id,
+                &source_id,
+                &extraction("updated needle", Vec::new()),
             )
             .await
-            .unwrap_err();
-        assert_eq!(stale.kind(), ToolErrorKind::InvalidArgs);
+            .unwrap();
 
-        let out = read(&state, &document_id, 0, None).await.unwrap();
-        assert_eq!(out.content, "latest extraction");
+        let stale = search(&state, "legacy").await.unwrap();
+        assert!(
+            stale.hits.is_empty(),
+            "an index record from an older revision is hidden"
+        );
+
+        let out = read_source(&state, &source, Some(0), None).await.unwrap();
+        assert_eq!(passage(&out)["content"], "updated needle");
     }
 
     #[tokio::test]
-    async fn test_read_document_honours_max_chars_and_char_offsets() {
+    async fn test_read_source_honours_max_chars_and_char_offsets() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Unicode").await;
         let content = "日本a語b";
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Unicode.pdf",
@@ -1229,21 +1225,24 @@ mod tests {
         .await;
         state.collection_id = scope(&collection);
 
-        let out = read(&state, &document_id, 2, Some(2)).await.unwrap();
+        let output = read_source(&state, &source_ref(&source_id), Some(2), Some(2))
+            .await
+            .unwrap();
+        let out = passage(&output);
 
-        assert_eq!(out.content, "a語");
-        assert_eq!(out.offset, 2);
-        assert_eq!(out.next_offset, 4);
-        assert_eq!(out.total_length, 5);
-        assert!(out.has_more_before);
-        assert!(out.has_more_after);
+        assert_eq!(out["content"], "a語");
+        assert_eq!(out["offset"], 2);
+        assert_eq!(out["next_offset"], 4);
+        assert_eq!(out["total_length"], 5);
+        assert_eq!(out["has_more_before"], true);
+        assert_eq!(out["has_more_after"], true);
     }
 
     #[tokio::test]
-    async fn test_read_document_reports_cross_page_range() {
+    async fn test_read_source_reports_cross_page_range() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Paged").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Paged.pdf",
@@ -1254,54 +1253,72 @@ mod tests {
         .await;
         state.collection_id = scope(&collection);
 
-        let out = read(&state, &document_id, 3, Some(3)).await.unwrap();
+        let output = read_source(&state, &source_ref(&source_id), Some(3), Some(3))
+            .await
+            .unwrap();
+        let out = passage(&output);
 
-        assert_eq!(out.content, "345");
-        let range = out.source_range.expect("cross-page source range");
-        assert_eq!((range.start, range.end), (1, 2));
+        assert_eq!(out["content"], "345");
+        assert_eq!(out["source_range"]["start"], 1);
+        assert_eq!(out["source_range"]["end"], 2);
     }
 
     #[tokio::test]
-    async fn test_read_document_rejects_invalid_arguments() {
+    async fn test_read_source_rejects_invalid_arguments() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Invalid").await;
-        let document_id =
+        let source_id =
             add_document(&state, &collection, "Short.pdf", "short", vec![5], true).await;
         state.collection_id = scope(&collection);
+        let source = source_ref(&source_id);
 
-        let err = read(&state, &document_id, 99, None).await.unwrap_err();
+        let err = read_source(&state, &source, Some(99), None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ToolErrorKind::InvalidArgs);
         assert!(err.to_string().contains("99"));
 
-        let err = read(&state, &document_id, 0, Some(0)).await.unwrap_err();
+        let err = read_source(&state, &source, Some(0), Some(0))
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ToolErrorKind::InvalidArgs);
 
-        let err = read(&state, &document_id, 0, Some(8001)).await.unwrap_err();
+        let err = read_source(&state, &source, Some(0), Some(8001))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ToolErrorKind::InvalidArgs);
+
+        let err = read_source(&state, "short.pdf", Some(0), None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ToolErrorKind::InvalidArgs);
     }
 
     #[tokio::test]
-    async fn test_read_document_empty_extraction() {
+    async fn test_read_source_empty_extraction() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Empty Extraction").await;
-        let document_id = add_document(&state, &collection, "Empty.pdf", "", vec![0], true).await;
+        let source_id = add_document(&state, &collection, "Empty.pdf", "", vec![0], true).await;
         state.collection_id = scope(&collection);
 
-        let out = read(&state, &document_id, 0, None).await.unwrap();
+        let output = read_source(&state, &source_ref(&source_id), None, None)
+            .await
+            .unwrap();
+        let out = passage(&output);
 
-        assert_eq!(out.content, "");
-        assert_eq!(out.total_length, 0);
-        assert_eq!(out.next_offset, 0);
-        assert!(!out.has_more_before);
-        assert!(!out.has_more_after);
-        assert!(out.source_range.is_none());
+        assert_eq!(out["content"], "");
+        assert_eq!(out["total_length"], 0);
+        assert_eq!(out["next_offset"], 0);
+        assert_eq!(out["has_more_before"], false);
+        assert_eq!(out["has_more_after"], false);
+        assert!(out["source_range"].is_null());
     }
 
     #[tokio::test]
-    async fn test_read_document_rejects_extraction_outside_scope() {
+    async fn test_read_source_rejects_source_outside_scope() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Owned").await;
-        let document_id = add_document(
+        let source_id = add_document(
             &state,
             &collection,
             "Owned.pdf",
@@ -1313,13 +1330,14 @@ mod tests {
         let other = create_collection(&state, "Other").await;
         state.collection_id = scope(&other);
 
-        let err = read(&state, &document_id, 0, None).await.unwrap_err();
+        let err = read_source(&state, &source_ref(&source_id), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ToolErrorKind::NotFound);
-        assert!(err.to_string().contains(&document_id));
     }
 
     #[tokio::test]
-    async fn test_deleted_documents_are_hidden_from_search_and_read_document() {
+    async fn test_deleted_sources_are_hidden_from_search_and_read() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Reversible").await;
         let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
@@ -1351,12 +1369,12 @@ mod tests {
             .storage
             .read()
             .await
-            .delete_document(namespace_id, &deleted_id)
+            .delete_root(namespace_id, &deleted_id)
             .await
             .unwrap();
 
-        // The deleted document's index record is still present here; the
-        // tools must hide it before reconciliation evicts it.
+        // The deleted source's index record is still present here; the tools
+        // must hide it before reconciliation evicts it.
         let deleted_record = search::document_external_id(&collection, &deleted_id);
         assert!(
             search::get_indexed_document_by_external_id(&state.search, &deleted_record)
@@ -1366,40 +1384,109 @@ mod tests {
 
         let out = search(&state, "climate").await.unwrap();
         assert_eq!(out.hits.len(), 1);
-        assert_eq!(out.hits[0].document_id, active_id);
-        assert!(!out.hits.iter().any(|hit| hit.document_id == deleted_id));
+        assert_eq!(out.hits[0].source, source_ref(&active_id));
+        assert!(!out
+            .hits
+            .iter()
+            .any(|hit| hit.source == source_ref(&deleted_id)));
 
-        let err = read(&state, &deleted_id, 0, None).await.unwrap_err();
+        let err = read_source(&state, &source_ref(&deleted_id), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ToolErrorKind::NotFound);
 
         state
             .storage
             .read()
             .await
-            .undelete_document(namespace_id, &deleted_id)
+            .restore_root(namespace_id, &deleted_id)
             .await
             .unwrap();
 
         let out = search(&state, "climate").await.unwrap();
         assert_eq!(out.total_hits, 2);
-        let ids: Vec<&str> = out
-            .hits
-            .iter()
-            .map(|hit| hit.document_id.as_str())
-            .collect();
-        assert!(ids.contains(&deleted_id.as_str()));
+        let sources: Vec<&str> = out.hits.iter().map(|hit| hit.source.as_str()).collect();
+        let deleted_source = source_ref(&deleted_id);
+        assert!(sources.contains(&deleted_source.as_str()));
 
-        let out = read(&state, &deleted_id, 0, None).await.unwrap();
-        assert!(out.content.contains("recorded at sea"));
+        let output = read_source(&state, &source_ref(&deleted_id), None, None)
+            .await
+            .unwrap();
+        assert!(passage(&output)["content"]
+            .as_str()
+            .unwrap()
+            .contains("recorded at sea"));
     }
 
     #[tokio::test]
-    async fn test_list_documents_rejects_invalid_collection_id() {
+    async fn test_linked_source_stays_readable_after_its_root_is_deleted() {
+        let (_tmp, mut state) = create_state().await;
+        let collection = create_collection(&state, "Linked").await;
+        let bytes = b"linked source bytes";
+        let namespace_id = collection.parse::<iroh_docs::NamespaceId>().unwrap();
+        let source_id =
+            add_source(&state, &collection, "Linked.pdf", "application/pdf", bytes).await;
+        state
+            .storage
+            .read()
+            .await
+            .commit_extraction(
+                namespace_id,
+                &source_id,
+                &extraction("linked source text", Vec::new()),
+            )
+            .await
+            .unwrap();
+        {
+            let storage = state.storage.read().await;
+            assert_eq!(
+                storage
+                    .register_link(namespace_id, bytes, "application/pdf")
+                    .await
+                    .unwrap()
+                    .to_hex(),
+                source_id
+            );
+        }
+        let other = create_collection(&state, "Other").await;
+        state.collection_id = scope(&other);
+        assert_eq!(
+            read_source(&state, &source_ref(&source_id), None, None)
+                .await
+                .unwrap_err()
+                .kind(),
+            ToolErrorKind::NotFound,
+            "a source cannot be read from a different collection"
+        );
+        state.collection_id = scope(&collection);
+
+        state
+            .storage
+            .read()
+            .await
+            .delete_root(namespace_id, &source_id)
+            .await
+            .unwrap();
+
+        let listed = ListSources::new(state.clone())
+            .call(&mut ToolContext::new(), ListSourcesArgs {})
+            .await
+            .unwrap();
+        assert!(listed.sources.is_empty());
+
+        let output = read_source(&state, &source_ref(&source_id), None, None)
+            .await
+            .unwrap();
+        assert_eq!(passage(&output)["content"], "linked source text");
+    }
+
+    #[tokio::test]
+    async fn test_list_sources_rejects_invalid_collection_id() {
         let (_tmp, mut state) = create_state().await;
         state.collection_id = scope("not-a-namespace-id");
 
-        let err = ListDocuments::new(state)
-            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+        let err = ListSources::new(state)
+            .call(&mut ToolContext::new(), ListSourcesArgs {})
             .await
             .unwrap_err();
 
@@ -1408,7 +1495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_documents_with_valid_scope() {
+    async fn test_list_sources_with_valid_scope() {
         let (_tmp, mut state) = create_state().await;
         let namespace_id = {
             let storage = state.storage.write().await;
@@ -1420,20 +1507,20 @@ mod tests {
         };
         state.collection_id = scope(&namespace_id.to_string());
 
-        let out = ListDocuments::new(state)
-            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+        let out = ListSources::new(state)
+            .call(&mut ToolContext::new(), ListSourcesArgs {})
             .await
             .unwrap();
 
         assert_eq!(out.total, 0);
-        assert!(out.documents.is_empty());
+        assert!(out.sources.is_empty());
     }
 
     #[tokio::test]
-    async fn test_list_documents_reports_page_counts() {
+    async fn test_list_sources_reports_page_counts_and_its_refs_are_readable() {
         let (_tmp, mut state) = create_state().await;
         let collection = create_collection(&state, "Paged").await;
-        add_document(
+        let paged_id = add_document(
             &state,
             &collection,
             "Paged.pdf",
@@ -1451,21 +1538,36 @@ mod tests {
             false,
         )
         .await;
+        index_document(&state, &collection, &paged_id, "Paged.pdf").await;
         state.collection_id = scope(&collection);
 
-        let out = ListDocuments::new(state)
-            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+        let out = ListSources::new(state.clone())
+            .call(&mut ToolContext::new(), ListSourcesArgs {})
             .await
             .unwrap();
 
         assert_eq!(out.total, 2);
         assert_eq!(out.total_pages, Some(3));
-        let documents = &out.documents;
-        assert_eq!(documents.len(), 2);
-        assert_eq!(documents[0].name, "Paged.pdf");
-        assert_eq!(documents[0].page_count, Some(3));
-        assert_eq!(documents[1].name, "Unknown.pdf");
-        assert_eq!(documents[1].page_count, None);
+        let sources = &out.sources;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].name, "Paged.pdf");
+        assert_eq!(sources[0].source, source_ref(&paged_id));
+        assert_eq!(sources[0].page_count, Some(3));
+        assert_eq!(sources[1].name, "Unknown.pdf");
+        assert_eq!(sources[1].page_count, None);
+
+        let output = read_source(&state, &sources[0].source, Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(passage(&output)["content"], "0123456789");
+
+        let results = search(&state, "0123456789").await.unwrap();
+        let hit = &results.hits[0];
+        assert_eq!(hit.source, sources[0].source);
+        let output = read_source(&state, &hit.source, Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(passage(&output)["content"], "0123456789");
     }
 
     #[tokio::test]
@@ -1477,8 +1579,10 @@ mod tests {
         );
 
         assert_eq!(
-            ReadDocument::new(state.clone()).parameters()["required"],
-            serde_json::json!(["document_id", "offset"])
+            Read::new(state.clone()).parameters()["required"],
+            serde_json::json!(["source"])
         );
+
+        assert_eq!(ListSources::NAME, "list_sources");
     }
 }
