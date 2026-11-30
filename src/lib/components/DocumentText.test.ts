@@ -20,7 +20,6 @@ function props(content: string, matches: DocumentSearchMatch[], activeHit = 0) {
 	return {
 		content,
 		error: null,
-		loading: false,
 		matches,
 		activeHit,
 	};
