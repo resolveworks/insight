@@ -6,7 +6,7 @@ use anyhow::Context;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::parsers::{ParsedExtraction, Registry};
+use crate::parsers::Registry;
 use crate::search::{document_external_id, DocumentToIndex, IndexWorkerHandle};
 use crate::storage::{CommitOutcome, Storage};
 
@@ -81,7 +81,7 @@ pub fn spawn_extract_workers(
 
                 progress.start(&collection_id, Stage::Extract).await;
 
-                match extract_source(
+                let result = extract_source(
                     &registry,
                     &storage,
                     &queue,
@@ -89,8 +89,14 @@ pub fn spawn_extract_workers(
                     job.namespace_id,
                     &job.source_id,
                 )
-                .await
-                {
+                .await;
+
+                // Release the running source and register any coalesced
+                // follow-up before settling this job, so progress never
+                // reports the stage idle with follow-up work left invisible.
+                queue.finish(&job).await;
+
+                match result {
                     Ok(()) => {
                         tracing::debug!(source_id = %job.source_id, "Extract job finished");
                         progress.finish_ok(&collection_id, Stage::Extract).await;
@@ -100,8 +106,6 @@ pub fn spawn_extract_workers(
                         progress.finish_err(&collection_id, Stage::Extract).await;
                     }
                 }
-
-                queue.finish(&job).await;
             }
 
             tracing::debug!(worker = i, "Extract worker stopped");
@@ -323,7 +327,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::parsers::{ExtractedSource, ExtractionBuilder, Format, Parser};
+    use crate::parsers::{ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser};
     use crate::pipeline::progress::ProgressTracker;
     use crate::text::{ParserId, SourceLocation, Unit};
 

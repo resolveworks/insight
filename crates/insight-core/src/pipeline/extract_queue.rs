@@ -2,15 +2,14 @@
 //!
 //! Every extraction producer — the local import, a parent extraction that
 //! emitted a linked source, the startup resume pass, and a restored root —
-//! enqueues through the same queue. Jobs are coalesced by `(namespace, source)`
-//! and the marker is held until the worker finishes, so a source has at most one
-//! queued or running job. A job ensures an extraction exists, so a duplicate
-//! while it is active is redundant rather than a needed follow-up; later
-//! enqueues find the committed extraction and become cheap no-ops. Holding the
-//! marker also prevents several workers from extracting the same source in
-//! parallel.
+//! enqueues through the same queue. Jobs are coalesced by `(namespace, source)`.
+//! A source has at most one queued job and one running job, and an enqueue while
+//! it runs registers at most one follow-up for after the run. That follow-up is
+//! what lets a restore arriving during an extraction that already judged the
+//! source deleted still re-run afterwards. Two workers never extract the same
+//! source concurrently.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use iroh_docs::NamespaceId;
@@ -20,12 +19,19 @@ use super::progress::ProgressTracker;
 use super::types::{ExtractJob, Stage};
 use super::workers::SharedReceiver;
 
+/// Per-source dispatch state: waiting in the channel or running with an
+/// optional coalesced follow-up.
+enum SourceState {
+    Queued,
+    Running { follow_up: bool },
+}
+
 /// Cloneable dispatcher shared by every extraction producer and the workers.
 #[derive(Clone)]
 pub struct ExtractQueue {
     tx: mpsc::UnboundedSender<ExtractJob>,
     rx: SharedReceiver<ExtractJob>,
-    queued: Arc<Mutex<HashSet<(NamespaceId, String)>>>,
+    states: Arc<Mutex<HashMap<(NamespaceId, String), SourceState>>>,
     progress: ProgressTracker,
 }
 
@@ -35,20 +41,37 @@ impl ExtractQueue {
         Self {
             tx,
             rx: SharedReceiver::new_unbounded(rx),
-            queued: Arc::new(Mutex::new(HashSet::new())),
+            states: Arc::new(Mutex::new(HashMap::new())),
             progress,
         }
     }
 
-    /// Queue a source for extraction unless one is already waiting. Progress
-    /// enqueues exactly the jobs actually sent; a coalesced duplicate sends
-    /// nothing and changes nothing.
+    /// Queue a source for extraction.
+    ///
+    /// A duplicate while it waits is redundant. A request while it runs is
+    /// coalesced into at most one follow-up; progress for that follow-up is
+    /// recorded when it is actually queued at finish, so the running job cannot
+    /// report the collection idle first.
     pub async fn enqueue(&self, namespace_id: NamespaceId, source_id: String) {
         let key = (namespace_id, source_id);
-        let mut queued = self.queued.lock().await;
-        if !queued.insert(key.clone()) {
+        let send = {
+            let mut states = self.states.lock().await;
+            match states.get_mut(&key) {
+                None => {
+                    states.insert(key.clone(), SourceState::Queued);
+                    true
+                }
+                Some(SourceState::Queued) => false,
+                Some(SourceState::Running { follow_up }) => {
+                    *follow_up = true;
+                    false
+                }
+            }
+        };
+        if !send {
             return;
         }
+
         self.progress
             .enqueue(&namespace_id.to_string(), Stage::Extract)
             .await;
@@ -58,20 +81,52 @@ impl ExtractQueue {
         });
     }
 
-    /// Receive the next queued job.
+    /// Receive the next queued job and mark its source running.
     ///
-    /// Its marker stays set until [`Self::finish`], so another producer cannot
-    /// enqueue the same source while this job runs.
+    /// While running, enqueues become a coalesced follow-up released by
+    /// [`Self::finish`], so no second worker receives the source concurrently.
     pub async fn recv(&self) -> Option<ExtractJob> {
-        self.rx.recv().await
+        let job = self.rx.recv().await?;
+        let mut states = self.states.lock().await;
+        let state = states
+            .get_mut(&(job.namespace_id, job.source_id.clone()))
+            .expect("extract job received with no queue state");
+        match state {
+            SourceState::Queued => *state = SourceState::Running { follow_up: false },
+            SourceState::Running { .. } => {
+                panic!("extract job received for an already running source")
+            }
+        }
+        Some(job)
     }
 
-    /// Release a job's marker after the worker has processed it.
+    /// Finish a running job and queue its coalesced follow-up, if any.
+    ///
+    /// The follow-up is queued before the completed job's progress is settled
+    /// by the worker, so a pending follow-up is visible before the stage can
+    /// report idle.
     pub async fn finish(&self, job: &ExtractJob) {
-        self.queued
-            .lock()
-            .await
-            .remove(&(job.namespace_id, job.source_id.clone()));
+        let key = (job.namespace_id, job.source_id.clone());
+        let follow_up = {
+            let mut states = self.states.lock().await;
+            match states.remove(&key) {
+                Some(SourceState::Running { follow_up }) => follow_up,
+                Some(SourceState::Queued) => {
+                    panic!("extract job finished while still queued")
+                }
+                None => panic!("extract job finished with no queue state"),
+            }
+            .then(|| states.insert(key.clone(), SourceState::Queued))
+            .is_some()
+        };
+        if !follow_up {
+            return;
+        }
+
+        self.progress
+            .enqueue(&job.namespace_id.to_string(), Stage::Extract)
+            .await;
+        let _ = self.tx.send(job.clone());
     }
 }
 
@@ -127,10 +182,10 @@ mod tests {
         assert_eq!(progress.extract.total(), 1);
     }
 
-    /// Receiving a job keeps its marker set, so the same source cannot run twice
-    /// in parallel. Releasing the marker after completion admits a later job.
+    /// A duplicate while the source runs is coalesced into exactly one trailing
+    /// job, released only after the running job finishes.
     #[tokio::test]
-    async fn holds_the_marker_until_the_worker_finishes() {
+    async fn coalesces_requests_while_running_to_one_follow_up() {
         let (progress, _events) = tracker();
         let queue = ExtractQueue::new(progress.clone());
         let namespace = NamespaceId::default();
@@ -144,15 +199,19 @@ mod tests {
         queue.enqueue(namespace, "source".to_string()).await;
         assert!(
             recv_within(&queue, QUIET).await.is_none(),
-            "a duplicate was queued while the source was active"
+            "a request while the source was running was dispatched immediately"
         );
 
         queue.finish(&job).await;
-        queue.enqueue(namespace, "source".to_string()).await;
         let next = recv_within(&queue, Duration::from_secs(1))
             .await
-            .expect("enqueue after completion was suppressed");
+            .expect("coalesced follow-up was not dispatched");
         assert_eq!(next.source_id, "source");
+        assert_eq!(next.namespace_id, namespace);
+        assert!(
+            recv_within(&queue, QUIET).await.is_none(),
+            "more than one follow-up was dispatched"
+        );
 
         let progress = progress
             .get(&namespace.to_string())
