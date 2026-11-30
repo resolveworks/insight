@@ -2,18 +2,17 @@
 //!
 //! Extracts per-page content as Markdown, one source unit per page. Text
 //! blocks become escape-safe prose and image blocks become Markdown images
-//! whose destination is the resource blob's hash. Non-paginated formats are
+//! whose destination is the source blob's hash. Non-paginated formats are
 //! reflowed by MuPDF onto pages.
 
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result};
-use iroh_blobs::Hash;
 use mupdf::{text_page::TextBlockType, Document, TextBlock, TextPageFlags};
 use rig::message::{ImageMediaType, MimeType};
 
-use super::{ExtractedResource, Format, ParsedExtraction, Parser};
-use crate::text::{Extraction, ParserId, SourceLocation, Unit};
+use super::{
+    escape_markdown, ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser,
+};
+use crate::text::{ParserId, SourceLocation, Unit};
 
 /// Parser name recorded on extractions produced by this module.
 const PARSER_NAME: &str = "mupdf";
@@ -87,10 +86,8 @@ impl Parser for MupdfParser {
         let page_count = usize::try_from(page_count)
             .with_context(|| format!("Source reported an invalid page count ({page_count})"))?;
 
-        let mut markdown = String::new();
+        let mut builder = ExtractionBuilder::new(self.id());
         let mut units = Vec::with_capacity(page_count);
-        let mut resources = BTreeSet::new();
-        let mut extracted_resources = Vec::new();
 
         for (index, page_number) in (0..page_count).enumerate() {
             let page_number = i32::try_from(page_number).context("Page index out of range")?;
@@ -101,33 +98,29 @@ impl Parser for MupdfParser {
                 .to_text_page(EXTRACT_FLAGS)
                 .with_context(|| format!("Failed to extract text from page {}", index + 1))?;
 
-            let page_start = markdown.len();
+            let page_start = builder.markdown_len();
             for block in text_page.blocks() {
                 match block.r#type() {
-                    TextBlockType::Text => append_text_block(&mut markdown, &block),
+                    TextBlockType::Text => append_text_block(&mut builder, &block),
                     TextBlockType::Image => {
                         let bytes = image_bytes(&block).with_context(|| {
                             format!("Failed to extract image on page {}", index + 1)
                         })?;
                         let mime = ImageMediaType::sniff(&bytes)
                             .map_or("application/octet-stream", |kind| kind.to_mime_type());
-                        let hash = Hash::new(&bytes);
-                        if resources.insert(hash) {
-                            extracted_resources.push(ExtractedResource { bytes, mime });
-                        }
-                        if !markdown.is_empty() && !markdown.ends_with("\n\n") {
-                            markdown.push('\n');
-                        }
-                        markdown.push_str("![](blob:");
-                        markdown.push_str(&hash.to_string());
-                        markdown.push_str(")\n\n");
+                        builder
+                            .image("", ExtractedSource { bytes, mime })
+                            .with_context(|| {
+                                format!("Failed to link image on page {}", index + 1)
+                            })?;
                     }
                     _ => {}
                 }
             }
+            let page_end = builder.markdown_len();
             let mut spans = Vec::new();
-            if markdown.len() > page_start {
-                spans.push(page_start..markdown.len());
+            if page_end > page_start {
+                spans.push(page_start..page_end);
             }
             units.push(Unit {
                 location: SourceLocation::Page(index + 1),
@@ -137,20 +130,12 @@ impl Parser for MupdfParser {
 
         tracing::debug!(page_count, "Text extraction complete");
 
-        Ok(ParsedExtraction {
-            extraction: Extraction {
-                parser: self.id(),
-                markdown,
-                units,
-                resources,
-            },
-            resources: extracted_resources,
-        })
+        Ok(builder.finish(units))
     }
 }
 
 /// Append escaped Markdown prose for one MuPDF text block.
-fn append_text_block(markdown: &mut String, block: &TextBlock) {
+fn append_text_block(builder: &mut ExtractionBuilder, block: &TextBlock) {
     let mut wrote_line = false;
     for line in block.lines() {
         let mut text = String::new();
@@ -163,38 +148,13 @@ fn append_text_block(markdown: &mut String, block: &TextBlock) {
         if text.is_empty() {
             continue;
         }
-        markdown.push_str(&escape_markdown(text));
-        markdown.push('\n');
+        builder.push_markdown(&escape_markdown(text));
+        builder.push_markdown("\n");
         wrote_line = true;
     }
     if wrote_line {
-        markdown.push('\n');
+        builder.push_markdown("\n");
     }
-}
-
-/// Escape a source line so its literal punctuation cannot create Markdown
-/// structure such as links, emphasis or headings.
-fn escape_markdown(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    let ordered_marker = (1..=9).contains(&digits)
-        && matches!(text.as_bytes().get(digits), Some(b'.' | b')'))
-        && text
-            .as_bytes()
-            .get(digits + 1)
-            .is_none_or(u8::is_ascii_whitespace);
-    for (offset, character) in text.char_indices() {
-        if matches!(
-            character,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '|' | '~'
-        ) || (offset == 0 && matches!(character, '#' | '-' | '+' | '='))
-            || (ordered_marker && offset == digits)
-        {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
 }
 
 /// Copy an image's original encoded bytes without decoding or re-encoding it.
@@ -234,6 +194,10 @@ fn image_bytes(block: &TextBlock) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    use iroh_blobs::Hash;
+
     use crate::text::SourceRange;
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -260,7 +224,7 @@ mod tests {
 
     #[test]
     fn extract_digital_text_pdf() {
-        let result = extract("application/pdf", TEXT_PDF).extraction;
+        let (result, _) = extract("application/pdf", TEXT_PDF).into_parts();
         assert_eq!(result.page_count(), Some(1));
         assert_eq!(result.parser.name, "mupdf");
         assert!(result.resources.is_empty());
@@ -277,34 +241,33 @@ mod tests {
 
     #[test]
     fn extract_blank_pdf() {
-        let result = extract("application/pdf", BLANK_PDF).extraction;
+        let (result, _) = extract("application/pdf", BLANK_PDF).into_parts();
         assert_eq!(result.page_count(), Some(1));
         assert!(result.project_text().text().is_empty());
     }
 
     #[test]
     fn extract_type3_custom_encoding_pdf() {
-        let result = extract("application/pdf", TYPE3_PDF).extraction;
+        let (result, _) = extract("application/pdf", TYPE3_PDF).into_parts();
         assert_eq!(result.project_text().text().trim(), "Search for evidence");
     }
 
     #[test]
-    fn extract_pdf_image_as_resource_link() {
-        let parsed = extract("application/pdf", RESOURCE_PDF);
-        let extraction = parsed.extraction;
+    fn extract_pdf_image_as_source_link() {
+        let (extraction, sources) = extract("application/pdf", RESOURCE_PDF).into_parts();
         assert_eq!(extraction.page_count(), Some(1));
-        assert_eq!(parsed.resources.len(), 1);
+        assert_eq!(sources.len(), 1);
 
-        let resource = &parsed.resources[0];
+        let source = &sources[0];
         let pdf = mupdf::pdf::PdfDocument::from_bytes(RESOURCE_PDF).unwrap();
         let page = mupdf::pdf::PdfPage::try_from(pdf.load_page(0).unwrap()).unwrap();
         let original = pdf
             .extract_image(page.images().unwrap()[0].xref)
             .unwrap()
             .encoded;
-        assert_eq!(resource.mime, "image/jpeg");
-        assert_eq!(resource.bytes, original);
-        let hash = Hash::new(&resource.bytes);
+        assert_eq!(source.mime, "image/jpeg");
+        assert_eq!(source.bytes, original);
+        let hash = Hash::new(&source.bytes);
         assert_eq!(extraction.resources, BTreeSet::from([hash]));
 
         let link_at = extraction.markdown.find("![](blob:").unwrap();
@@ -334,7 +297,7 @@ mod tests {
                 <p>Revenue grew across every region.</p>
             </body>
         </html>"#;
-        let result = extract("text/html", source).extraction;
+        let (result, _) = extract("text/html", source).into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("Quarterly review"),
@@ -358,7 +321,7 @@ mod tests {
     #[test]
     fn extract_plain_text_document() {
         let source = b"first line of the note\nsecond line of the note\n";
-        let result = extract("text/plain", source).extraction;
+        let (result, _) = extract("text/plain", source).into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("first line of the note"),
@@ -379,11 +342,11 @@ mod tests {
 
     #[test]
     fn extract_docx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             OFFICE_DOCX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         assert!(
             projection
@@ -402,11 +365,11 @@ mod tests {
 
     #[test]
     fn extract_xlsx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             OFFICE_XLSX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         for expected in ["Region", "Revenue", "North", "1250"] {
             assert!(
@@ -420,11 +383,11 @@ mod tests {
 
     #[test]
     fn extract_pptx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             OFFICE_PPTX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("Findings from the field"),

@@ -6,29 +6,165 @@
 
 mod mupdf;
 
-use std::collections::HashSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use iroh_blobs::Hash;
 
-use crate::text::{Extraction, ParserId};
+use crate::text::{Extraction, ParserId, Unit};
 
 pub use mupdf::MupdfParser;
 
-/// A resource blob produced by a parser and linked from its Markdown.
+/// A source blob produced by a parser and linked from its Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedResource {
-    /// The resource's bytes, stored as a blob.
+pub struct ExtractedSource {
+    /// The source's bytes, stored as a blob.
     pub bytes: Vec<u8>,
-    /// The resource's MIME type.
+    /// The source's MIME type.
     pub mime: &'static str,
 }
 
-/// What a parser returns: the extraction and the resource bytes it links to.
+/// What a parser returns: the extraction and the unique sources it links to.
+///
+/// The fields stay private so a parser can only produce this through
+/// [`ExtractionBuilder`], keeping the extraction's links and the source
+/// payloads consistent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedExtraction {
-    pub extraction: Extraction,
-    pub resources: Vec<ExtractedResource>,
+    extraction: Extraction,
+    sources: Vec<ExtractedSource>,
+}
+
+impl ParsedExtraction {
+    /// Split into the extraction and the unique source payloads.
+    pub fn into_parts(self) -> (Extraction, Vec<ExtractedSource>) {
+        (self.extraction, self.sources)
+    }
+}
+
+/// How one source occurrence appears in extraction Markdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourcePresentation {
+    Link,
+    Image,
+}
+
+/// Builds extraction Markdown and the unique sources it links to.
+///
+/// A source is registered by emitting its occurrence: the builder records the
+/// bytes and hash, so a source emitted more than once under different labels is
+/// stored once while every occurrence keeps its label and position. Markdown
+/// added with [`Self::push_markdown`] never registers a source, even when it
+/// happens to contain a `blob:` link.
+pub struct ExtractionBuilder {
+    parser: ParserId,
+    markdown: String,
+    sources: BTreeMap<Hash, ExtractedSource>,
+}
+
+impl ExtractionBuilder {
+    /// Start an extraction attributed to `parser`.
+    pub fn new(parser: ParserId) -> Self {
+        Self {
+            parser,
+            markdown: String::new(),
+            sources: BTreeMap::new(),
+        }
+    }
+
+    /// Append Markdown that does not itself link a source.
+    pub fn push_markdown(&mut self, markdown: &str) {
+        self.markdown.push_str(markdown);
+    }
+
+    /// The extraction Markdown's current byte length.
+    pub fn markdown_len(&self) -> usize {
+        self.markdown.len()
+    }
+
+    /// Append `label` as a plain link to `source`.
+    pub fn link(&mut self, label: &str, source: ExtractedSource) -> Result<()> {
+        self.append_source(SourcePresentation::Link, label, source)
+    }
+
+    /// Append `label` as an embedded image of `source`.
+    pub fn image(&mut self, label: &str, source: ExtractedSource) -> Result<()> {
+        self.append_source(SourcePresentation::Image, label, source)
+    }
+
+    /// Finish the extraction with its source units.
+    pub fn finish(self, units: Vec<Unit>) -> ParsedExtraction {
+        let resources = self.sources.keys().copied().collect();
+        ParsedExtraction {
+            extraction: Extraction {
+                parser: self.parser,
+                markdown: self.markdown,
+                units,
+                resources,
+            },
+            sources: self.sources.into_values().collect(),
+        }
+    }
+
+    fn append_source(
+        &mut self,
+        presentation: SourcePresentation,
+        label: &str,
+        source: ExtractedSource,
+    ) -> Result<()> {
+        let hash = Hash::new(&source.bytes);
+        match self.sources.entry(hash) {
+            Entry::Occupied(entry) => ensure!(
+                entry.get().mime == source.mime,
+                "source {hash} was emitted with MIME types '{}' and '{}'",
+                entry.get().mime,
+                source.mime
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(source);
+            }
+        }
+
+        if !self.markdown.is_empty() && !self.markdown.ends_with("\n\n") {
+            self.markdown.push('\n');
+        }
+        if presentation == SourcePresentation::Image {
+            self.markdown.push('!');
+        }
+        self.markdown.push('[');
+        self.markdown.push_str(&escape_markdown(label));
+        self.markdown.push_str("](blob:");
+        self.markdown.push_str(&hash.to_string());
+        self.markdown.push_str(")\n\n");
+        Ok(())
+    }
+}
+
+/// Escape a source line so its literal punctuation cannot create Markdown
+/// structure such as links, emphasis or headings.
+fn escape_markdown(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let ordered_marker = (1..=9).contains(&digits)
+        && matches!(text.as_bytes().get(digits), Some(b'.' | b')'))
+        && text
+            .as_bytes()
+            .get(digits + 1)
+            .is_none_or(u8::is_ascii_whitespace);
+    for (offset, character) in text.char_indices() {
+        if matches!(
+            character,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '|' | '~'
+        ) || (offset == 0 && matches!(character, '#' | '-' | '+' | '='))
+            || (ordered_marker && offset == digits)
+        {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// One input format a parser accepts.
@@ -135,7 +271,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    use crate::text::Extraction;
+    use crate::text::SourceLocation;
 
     struct StubParser;
 
@@ -154,15 +290,7 @@ mod tests {
         }
 
         fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
-            Ok(ParsedExtraction {
-                extraction: Extraction {
-                    parser: self.id(),
-                    markdown: String::new(),
-                    units: Vec::new(),
-                    resources: BTreeSet::new(),
-                },
-                resources: Vec::new(),
-            })
+            Ok(ExtractionBuilder::new(self.id()).finish(Vec::new()))
         }
     }
 
@@ -295,6 +423,167 @@ mod tests {
             .expect("unknown MIME types must be rejected");
         assert!(
             error.to_string().contains("application/x-unknown"),
+            "unexpected error: {error}"
+        );
+    }
+
+    const IMAGE_BYTES: &[u8] = b"original image bytes";
+    const ATTACHMENT_BYTES: &[u8] = b"attachment bytes";
+
+    fn test_parser() -> ParserId {
+        ParserId {
+            name: "test".to_string(),
+        }
+    }
+
+    fn linked_sources() -> (Extraction, Vec<ExtractedSource>) {
+        let unregistered = Hash::new(b"unregistered source");
+        let mut builder = ExtractionBuilder::new(test_parser());
+        builder.push_markdown(&format!(
+            "Literal \\*markup\\* and \\[link\\], with ![fake](blob:{unregistered}).\n\n"
+        ));
+        builder
+            .image(
+                "Chart *[draft]*",
+                ExtractedSource {
+                    bytes: IMAGE_BYTES.to_vec(),
+                    mime: "image/png",
+                },
+            )
+            .unwrap();
+        builder
+            .link(
+                "Attachment",
+                ExtractedSource {
+                    bytes: IMAGE_BYTES.to_vec(),
+                    mime: "image/png",
+                },
+            )
+            .unwrap();
+        builder
+            .link(
+                "Other",
+                ExtractedSource {
+                    bytes: ATTACHMENT_BYTES.to_vec(),
+                    mime: "text/plain",
+                },
+            )
+            .unwrap();
+        let markdown_len = builder.markdown_len();
+        builder
+            .finish(vec![Unit {
+                location: SourceLocation::Page(1),
+                spans: std::iter::once(0..markdown_len).collect(),
+            }])
+            .into_parts()
+    }
+
+    #[test]
+    fn repeated_source_occurrences_keep_labels_and_store_one_payload() {
+        let (extraction, sources) = linked_sources();
+        let image_hash = Hash::new(IMAGE_BYTES);
+        let attachment_hash = Hash::new(ATTACHMENT_BYTES);
+        assert_eq!(sources.len(), 2);
+        assert!(sources
+            .iter()
+            .any(|source| source.bytes == IMAGE_BYTES && source.mime == "image/png"));
+        assert!(sources
+            .iter()
+            .any(|source| source.bytes == ATTACHMENT_BYTES && source.mime == "text/plain"));
+        assert_eq!(
+            extraction.resources,
+            BTreeSet::from([image_hash, attachment_hash])
+        );
+
+        let image = format!(r"![Chart \*\[draft\]\*](blob:{image_hash})");
+        let link = format!("[Attachment](blob:{image_hash})");
+        let image_at = extraction.markdown.find(&image).unwrap();
+        let link_at = extraction.markdown.find(&link).unwrap();
+        assert!(
+            image_at < link_at,
+            "occurrences keep their emitted order: {:?}",
+            extraction.markdown
+        );
+        assert_eq!(
+            extraction.resource_links(image_at, image_at + image.len()),
+            vec![image_hash]
+        );
+        assert_eq!(
+            extraction.resource_links(link_at, link_at + link.len()),
+            vec![image_hash]
+        );
+    }
+
+    #[test]
+    fn prose_links_are_not_registered_sources() {
+        let (extraction, _) = linked_sources();
+        let unregistered = Hash::new(b"unregistered source");
+        let fake = format!("![fake](blob:{unregistered})");
+        let fake_at = extraction.markdown.find(&fake).unwrap();
+        assert!(!extraction.resources.contains(&unregistered));
+        assert!(extraction
+            .resource_links(fake_at, fake_at + fake.len())
+            .is_empty());
+        assert!(
+            extraction
+                .markdown
+                .contains(r"Literal \*markup\* and \[link\]"),
+            "escaped prose survives unchanged: {}",
+            extraction.markdown
+        );
+    }
+
+    #[test]
+    fn labels_keep_their_literal_markdown() {
+        let mut builder = ExtractionBuilder::new(test_parser());
+        builder
+            .link(
+                "Report *[draft]*",
+                ExtractedSource {
+                    bytes: b"label bytes".to_vec(),
+                    mime: "text/plain",
+                },
+            )
+            .unwrap();
+        let (extraction, _) = builder.finish(Vec::new()).into_parts();
+        let hash = Hash::new(b"label bytes");
+        assert!(
+            extraction
+                .markdown
+                .contains(&format!(r"[Report \*\[draft\]\*](blob:{hash})")),
+            "label is escaped in Markdown: {}",
+            extraction.markdown
+        );
+        assert_eq!(
+            extraction.project_text().text().trim(),
+            "Report *[draft]*",
+            "label renders literally"
+        );
+    }
+
+    #[test]
+    fn reusing_source_bytes_with_a_different_mime_type_is_an_error() {
+        let mut builder = ExtractionBuilder::new(test_parser());
+        builder
+            .link(
+                "first",
+                ExtractedSource {
+                    bytes: b"same bytes".to_vec(),
+                    mime: "image/png",
+                },
+            )
+            .unwrap();
+        let error = builder
+            .link(
+                "second",
+                ExtractedSource {
+                    bytes: b"same bytes".to_vec(),
+                    mime: "text/plain",
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("image/png") && error.to_string().contains("text/plain"),
             "unexpected error: {error}"
         );
     }
