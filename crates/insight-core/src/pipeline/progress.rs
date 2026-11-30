@@ -1,4 +1,4 @@
-//! Progress tracking for the document processing pipeline.
+//! Progress tracking for the source processing pipeline.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub struct StageProgress {
 }
 
 impl StageProgress {
-    /// Total documents that entered this stage.
+    /// Total jobs that entered this stage.
     pub fn total(&self) -> usize {
         self.pending + self.active + self.completed + self.failed
     }

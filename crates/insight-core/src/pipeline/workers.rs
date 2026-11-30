@@ -1,10 +1,8 @@
 //! Worker pools for pipeline stages.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Context;
-use iroh_blobs::Hash;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -44,11 +42,11 @@ impl<T> Clone for SharedReceiver<T> {
 
 /// Spawn extract workers.
 ///
-/// A job means "ensure this blob has an extraction". The parser is chosen from
-/// the MIME type registered for the blob, never from a local file name.
-/// Resources a parser emits are registered before the extraction that links
-/// them is published; extractable linked resources are queued as normal jobs
-/// on this same pool. A linked resource that no parser handles is stored but
+/// A job means "ensure this source has an extraction". The parser is chosen
+/// from the MIME type registered for the source, never from a local file name.
+/// Linked sources a parser emits are registered before the extraction that
+/// links them is published; extractable linked sources are queued as normal
+/// jobs on this same pool. A linked source that no parser handles is stored but
 /// not queued, so an image is not an extraction failure.
 pub fn spawn_extract_workers(
     count: usize,
@@ -83,22 +81,22 @@ pub fn spawn_extract_workers(
 
                 progress.start(&collection_id, Stage::Extract).await;
 
-                match extract_blob(
+                match extract_source(
                     &registry,
                     &storage,
                     &queue,
                     &index_queue,
                     job.namespace_id,
-                    &job.blob_id,
+                    &job.source_id,
                 )
                 .await
                 {
                     Ok(()) => {
-                        tracing::debug!(blob_id = %job.blob_id, "Extract job finished");
+                        tracing::debug!(source_id = %job.source_id, "Extract job finished");
                         progress.finish_ok(&collection_id, Stage::Extract).await;
                     }
                     Err(e) => {
-                        tracing::error!(blob_id = %job.blob_id, error = %e, "Extract failed");
+                        tracing::error!(source_id = %job.source_id, error = %e, "Extract failed");
                         progress.finish_err(&collection_id, Stage::Extract).await;
                     }
                 }
@@ -113,10 +111,10 @@ pub fn spawn_extract_workers(
 
 /// Spawn index worker.
 ///
-/// Single worker that reconciles a document's index record in milli with its
-/// latest extraction. A document that is gone or has no extraction loses its
-/// stale record. A resource-only blob has no active top-level document and
-/// reconciles to the same no-op.
+/// Single worker that reconciles an active root's index record in milli with
+/// its latest extraction. A root that is gone, deleted, or has no extraction
+/// loses its stale record. A linked source with no active root reconciles to
+/// the same no-op.
 pub fn spawn_index_worker(
     queue: IndexQueue,
     storage: Arc<RwLock<Storage>>,
@@ -140,22 +138,22 @@ pub fn spawn_index_worker(
 
             progress.start(&collection_id, Stage::Index).await;
 
-            let result = reconcile_document(
+            let result = reconcile_root(
                 &storage,
                 &index_worker,
                 job.namespace_id,
                 &collection_id,
-                &job.doc_id,
+                &job.root_id,
             )
             .await;
 
             match result {
                 Ok(()) => {
-                    tracing::debug!(doc_id = %job.doc_id, "Document reconciled");
+                    tracing::debug!(root_id = %job.root_id, "Root reconciled");
                     progress.finish_ok(&collection_id, Stage::Index).await;
                 }
                 Err(e) => {
-                    tracing::error!(doc_id = %job.doc_id, error = %e, "Index failed");
+                    tracing::error!(root_id = %job.root_id, error = %e, "Index failed");
                     progress.finish_err(&collection_id, Stage::Index).await;
                 }
             }
@@ -165,37 +163,39 @@ pub fn spawn_index_worker(
     });
 }
 
-/// Extract one blob and publish the result.
+/// Extract one source and publish the result.
 ///
-/// The registered resources are stored before the extraction entry that links
-/// them. Linked blobs a parser handles are queued for extraction, and only an
-/// active top-level document queues index reconciliation. Every path, including
-/// a deleted blob or an unsupported resource MIME, is a terminal success; the
+/// The registered linked sources are stored before the extraction entry that
+/// links them. Linked sources a parser handles are queued for extraction, and
+/// only an active root queues index reconciliation. Every path, including a
+/// deleted source or an unsupported linked MIME, is a terminal success; the
 /// caller owns progress accounting.
-async fn extract_blob(
+async fn extract_source(
     registry: &Arc<Registry>,
     storage: &RwLock<Storage>,
     extract_queue: &ExtractQueue,
     index_queue: &IndexQueue,
     namespace_id: iroh_docs::NamespaceId,
-    blob_id: &str,
+    source_id: &str,
 ) -> anyhow::Result<()> {
     let input = {
         let storage_guard = storage.read().await;
         storage_guard
-            .extraction_input(namespace_id, blob_id)
+            .extraction_input(namespace_id, source_id)
             .await?
     };
     let Some((mime, source)) = input else {
-        tracing::debug!(blob_id = %blob_id, "Extract has no work: blob gone or already extracted");
+        // A source that was extracted by another producer while this job waited
+        // still needs its new membership reconciled.
+        reconcile_extracted_root(storage, index_queue, namespace_id, source_id).await?;
         return Ok(());
     };
 
     if registry.parser_for(&mime).is_err() {
         tracing::debug!(
-            blob_id = %blob_id,
+            source_id = %source_id,
             mime = %mime,
-            "No parser handles this linked resource; stored without extraction"
+            "No parser handles this linked source; stored without extraction"
         );
         return Ok(());
     }
@@ -210,46 +210,34 @@ async fn extract_blob(
     .await
     .context("Extract task panicked")??;
 
-    let ParsedExtraction {
-        extraction,
-        resources,
-    } = parsed;
+    let (extraction, sources) = parsed.into_parts();
 
     let storage_guard = storage.read().await;
 
-    let mut registered = BTreeSet::<Hash>::new();
     let mut linked = Vec::new();
-    for resource in resources {
-        let extractable = registry.parser_for(resource.mime).is_ok();
+    for linked_source in sources {
+        let extractable = registry.parser_for(linked_source.mime).is_ok();
         let hash = storage_guard
-            .store_resource(namespace_id, &resource.bytes, resource.mime)
+            .register_link(namespace_id, &linked_source.bytes, linked_source.mime)
             .await?;
-        registered.insert(hash);
         if extractable {
             linked.push(hash);
         }
     }
 
-    if extraction.resources != registered {
-        anyhow::bail!(
-            "parser {} emitted resources that do not match the extraction's links",
-            extraction.parser.name
-        );
-    }
-
     match storage_guard
-        .commit_extraction(namespace_id, blob_id, &extraction)
+        .commit_extraction(namespace_id, source_id, &extraction)
         .await?
     {
         CommitOutcome::Written => {}
-        CommitOutcome::DocumentGone => {
-            tracing::debug!(blob_id = %blob_id, "Blob deleted during extract");
+        CommitOutcome::SourceGone => {
+            tracing::debug!(source_id = %source_id, "Source deleted during extract");
             return Ok(());
         }
     }
 
     let top_level = storage_guard
-        .get_document(namespace_id, blob_id)
+        .get_root(namespace_id, source_id)
         .await?
         .is_some();
     drop(storage_guard);
@@ -258,7 +246,9 @@ async fn extract_blob(
     // reports every stage idle between linked work. A child that already has
     // an extraction makes its job a cheap no-op.
     if top_level {
-        index_queue.enqueue(namespace_id, blob_id.to_string()).await;
+        index_queue
+            .enqueue(namespace_id, source_id.to_string())
+            .await;
     }
 
     for hash in linked {
@@ -268,54 +258,82 @@ async fn extract_blob(
     Ok(())
 }
 
-/// Bring one document's index record in one collection in line with storage.
+/// Queue index reconciliation for an active root that already has an
+/// extraction, so adding a membership for an extracted linked source does not
+/// re-extract it.
+async fn reconcile_extracted_root(
+    storage: &RwLock<Storage>,
+    index_queue: &IndexQueue,
+    namespace_id: iroh_docs::NamespaceId,
+    source_id: &str,
+) -> anyhow::Result<()> {
+    let storage_guard = storage.read().await;
+    let is_root = storage_guard
+        .get_root(namespace_id, source_id)
+        .await?
+        .is_some();
+    let has_extraction = is_root
+        && storage_guard
+            .latest_extraction(namespace_id, source_id)
+            .await?
+            .is_some();
+    drop(storage_guard);
+
+    if has_extraction {
+        index_queue
+            .enqueue(namespace_id, source_id.to_string())
+            .await;
+    }
+    Ok(())
+}
+
+/// Bring one active root's index record in one collection in line with storage.
 ///
-/// Missing documents and missing or not-yet-local extractions evict the
-/// record. A projection with no visible text evicts it too; non-empty text
-/// replaces it.
-async fn reconcile_document(
+/// Missing, deleted, or extraction-less roots evict the record. A projection
+/// with no visible text evicts it too; non-empty text replaces it.
+async fn reconcile_root(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
     namespace_id: iroh_docs::NamespaceId,
     collection_id: &str,
-    doc_id: &str,
+    root_id: &str,
 ) -> anyhow::Result<()> {
-    let (metadata, latest) = {
+    let (root, latest) = {
         let storage_guard = storage.read().await;
-        let metadata = storage_guard.get_document(namespace_id, doc_id).await?;
-        let latest = match metadata {
+        let root = storage_guard.get_root(namespace_id, root_id).await?;
+        let latest = match root {
             Some(_) => {
                 storage_guard
-                    .document_extraction(namespace_id, doc_id)
+                    .latest_extraction(namespace_id, root_id)
                     .await?
             }
             None => None,
         };
-        (metadata, latest)
+        (root, latest)
     };
 
     index_worker
-        .delete_document(collection_id.to_string(), doc_id.to_string())
+        .delete_document(collection_id.to_string(), root_id.to_string())
         .await?;
 
-    let (Some(metadata), Some(latest)) = (metadata, latest) else {
+    let (Some(root), Some(latest)) = (root, latest) else {
         tracing::debug!(
-            doc_id = %doc_id,
-            "Document gone or extraction unavailable; evicted stale index record"
+            root_id = %root_id,
+            "Root gone, deleted, or extraction unavailable; evicted stale index record"
         );
         return Ok(());
     };
 
     let content = latest.extraction.project_text().into_text();
     if content.trim().is_empty() {
-        tracing::debug!(doc_id = %doc_id, "Document has no visible text to index");
+        tracing::debug!(root_id = %root_id, "Root has no visible text to index");
         return Ok(());
     }
 
     let document = DocumentToIndex {
-        id: document_external_id(collection_id, &metadata.id),
-        document_id: metadata.id.clone(),
-        document_name: metadata.name.clone(),
+        id: document_external_id(collection_id, &root.id),
+        document_id: root.id.clone(),
+        document_name: root.name.clone(),
         content,
         extraction_hash: latest.hash.to_hex(),
         collection_id: collection_id.to_string(),
@@ -326,7 +344,6 @@ async fn reconcile_document(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use anyhow::Result;
@@ -334,15 +351,15 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::parsers::{ExtractedResource, Format, Parser};
+    use crate::parsers::{ExtractedSource, ExtractionBuilder, Format, Parser};
     use crate::pipeline::progress::ProgressTracker;
-    use crate::text::{Extraction, ParserId, SourceLocation, Unit};
+    use crate::text::{ParserId, SourceLocation, Unit};
 
-    /// A queued extract job whose blob was deleted before the worker picked it
-    /// up is still terminal: progress settles as completed instead of staying
-    /// active, and no document entries are recreated.
+    /// A queued extract job whose source was deleted before the worker picked
+    /// it up is still terminal: progress settles as completed instead of
+    /// staying active, and no source entries are recreated.
     #[tokio::test]
-    async fn queued_extract_for_deleted_blob_completes() {
+    async fn queued_extract_for_deleted_root_completes() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(RwLock::new(Storage::open(temp_dir.path()).await.unwrap()));
         let (namespace_id, _) = storage
@@ -351,17 +368,17 @@ mod tests {
             .create_collection("Progress Test")
             .await
             .unwrap();
-        let blob_id = storage
+        let root_id = storage
             .read()
             .await
-            .add_document(namespace_id, "gone.pdf", "application/pdf", b"gone")
+            .add_root(namespace_id, "gone.pdf", "application/pdf", b"gone")
             .await
             .unwrap()
             .id;
         storage
             .read()
             .await
-            .delete_document(namespace_id, &blob_id)
+            .delete_root(namespace_id, &root_id)
             .await
             .unwrap();
 
@@ -380,7 +397,7 @@ mod tests {
         );
 
         let collection_id = namespace_id.to_string();
-        extract_queue.enqueue(namespace_id, blob_id.clone()).await;
+        extract_queue.enqueue(namespace_id, root_id.clone()).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -404,12 +421,12 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(200), index_queue.recv())
                 .await
                 .is_err(),
-            "deleted blob was indexed"
+            "deleted root was indexed"
         );
 
         let storage = storage.read().await;
         assert!(storage
-            .get_document(namespace_id, &blob_id)
+            .get_root(namespace_id, &root_id)
             .await
             .unwrap()
             .is_none());
@@ -432,24 +449,27 @@ mod tests {
         }
 
         fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
-            let child = b"child text".to_vec();
-            let image = b"image bytes".to_vec();
-            let mut extraction = text_extraction(self.id(), "parent text");
-            extraction.resources.insert(Hash::new(&child));
-            extraction.resources.insert(Hash::new(&image));
-            Ok(ParsedExtraction {
-                extraction,
-                resources: vec![
-                    ExtractedResource {
-                        bytes: child,
-                        mime: "text/plain",
-                    },
-                    ExtractedResource {
-                        bytes: image,
-                        mime: "image/png",
-                    },
-                ],
-            })
+            let mut builder = ExtractionBuilder::new(self.id());
+            builder.push_markdown("parent text");
+            builder.link(
+                "child",
+                ExtractedSource {
+                    bytes: b"child text".to_vec(),
+                    mime: "text/plain",
+                },
+            )?;
+            builder.image(
+                "image",
+                ExtractedSource {
+                    bytes: b"image bytes".to_vec(),
+                    mime: "image/png",
+                },
+            )?;
+            let markdown_len = builder.markdown_len();
+            Ok(builder.finish(vec![Unit {
+                location: SourceLocation::Page(1),
+                spans: std::iter::once(0..markdown_len).collect(),
+            }]))
         }
     }
 
@@ -470,30 +490,22 @@ mod tests {
         }
 
         fn extract(&self, _format: &Format, _source: &[u8]) -> Result<ParsedExtraction> {
-            Ok(ParsedExtraction {
-                extraction: text_extraction(self.id(), "child text"),
-                resources: Vec::new(),
-            })
-        }
-    }
-
-    fn text_extraction(parser: ParserId, markdown: &str) -> Extraction {
-        Extraction {
-            parser,
-            markdown: markdown.to_string(),
-            units: vec![Unit {
+            let mut builder = ExtractionBuilder::new(self.id());
+            builder.push_markdown("child text");
+            let markdown_len = builder.markdown_len();
+            Ok(builder.finish(vec![Unit {
                 location: SourceLocation::Page(1),
-                spans: std::iter::once(0..markdown.len()).collect(),
-            }],
-            resources: BTreeSet::new(),
+                spans: std::iter::once(0..markdown_len).collect(),
+            }]))
         }
     }
 
-    /// A parent extraction registers every emitted resource before publishing
-    /// its links, queues extractable children as normal jobs, and leaves an
-    /// unsupported image stored without an extraction or a failed job.
+    /// A parent extraction registers every emitted linked source before
+    /// publishing its links, queues extractable children as normal jobs, and
+    /// leaves an unsupported image stored without an extraction or a failed
+    /// job.
     #[tokio::test]
-    async fn emits_register_resources_and_queue_extractable_children() {
+    async fn emits_register_links_and_queue_extractable_children() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(RwLock::new(Storage::open(temp_dir.path()).await.unwrap()));
         let (namespace_id, _) = storage
@@ -505,7 +517,7 @@ mod tests {
         let parent_id = storage
             .read()
             .await
-            .add_document(
+            .add_root(
                 namespace_id,
                 "parent.parent",
                 "application/x-parent",
@@ -578,22 +590,31 @@ mod tests {
             .is_none());
         assert_eq!(
             storage
-                .get_resource(namespace_id, image_hash)
+                .source(namespace_id, &image_hash.to_hex())
+                .await
+                .unwrap()
+                .unwrap()
+                .mime,
+            "image/png"
+        );
+        assert_eq!(
+            storage
+                .source_bytes(namespace_id, &image_hash.to_hex())
                 .await
                 .unwrap(),
-            Some(("image/png".to_string(), b"image bytes".to_vec()))
+            Some(b"image bytes".to_vec())
         );
 
         let indexed = tokio::time::timeout(Duration::from_secs(1), index_queue.recv())
             .await
-            .expect("top-level document was not queued for indexing")
+            .expect("top-level root was not queued for indexing")
             .expect("index job");
-        assert_eq!(indexed.doc_id, parent_id);
+        assert_eq!(indexed.root_id, parent_id);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), index_queue.recv())
                 .await
                 .is_err(),
-            "a linked resource was queued for document indexing"
+            "a linked source was queued for root indexing"
         );
     }
 }
