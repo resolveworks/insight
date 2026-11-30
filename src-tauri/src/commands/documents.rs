@@ -133,7 +133,10 @@ pub async fn start_import(
     }
 
     Ok(ImportOutcome {
-        documents: documents.into_iter().map(stored_document).collect(),
+        documents: documents
+            .into_iter()
+            .map(|root| document_info(root, None, None))
+            .collect(),
         failures: errors
             .into_iter()
             .map(|(path, message)| ImportFailure {
@@ -144,14 +147,20 @@ pub async fn start_import(
     })
 }
 
-/// A document that was just stored has no extraction yet, so no page count.
-fn stored_document(root: insight_core::storage::Root) -> DocumentInfo {
+/// Build a document response from root membership and any derived fields the
+/// caller already read. Import reports membership only and does not fetch
+/// page or index state.
+fn document_info(
+    root: insight_core::storage::Root,
+    page_count: Option<usize>,
+    partially_indexed: Option<bool>,
+) -> DocumentInfo {
     DocumentInfo {
         id: root.id,
         name: root.name,
         file_type: root.mime,
-        page_count: None,
-        partially_indexed: None,
+        page_count: page_count.map(|pages| pages as u32),
+        partially_indexed,
         tags: root.tags,
         created_at: root.created_at,
     }
@@ -188,15 +197,7 @@ pub async fn get_documents(
         let partially_indexed =
             insight_core::search::is_partially_indexed(&state.search, &collection_id, &root.id)
                 .storage_err()?;
-        infos.push(DocumentInfo {
-            page_count: page_count.map(|p| p as u32),
-            partially_indexed,
-            id: root.id,
-            name: root.name,
-            file_type: root.mime,
-            tags: root.tags,
-            created_at: root.created_at,
-        });
+        infos.push(document_info(root, page_count, partially_indexed));
     }
     Ok(infos)
 }
@@ -226,15 +227,7 @@ pub async fn get_document(
         insight_core::search::is_partially_indexed(&state.search, &collection_id, &root.id)
             .storage_err()?;
 
-    Ok(DocumentInfo {
-        page_count: page_count.map(|p| p as u32),
-        partially_indexed,
-        id: root.id,
-        name: root.name,
-        file_type: root.mime,
-        tags: root.tags,
-        created_at: root.created_at,
-    })
+    Ok(document_info(root, page_count, partially_indexed))
 }
 
 /// The visible text of an extraction and its identity for matching offsets.
