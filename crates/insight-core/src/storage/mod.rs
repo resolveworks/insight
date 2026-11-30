@@ -873,8 +873,14 @@ impl Storage {
             anyhow::bail!("Duplicate root: {name}");
         }
 
-        self.store_source_registration_inner(&doc, &root_id, source_hash, source_content, mime)
-            .await?;
+        self.store_source_registration_inner(
+            &doc,
+            &root_id,
+            source_hash,
+            source_content.len() as u64,
+            mime,
+        )
+        .await?;
         self.store_root_meta_inner(&doc, &root_id, &metadata)
             .await?;
         self.store_root_state_inner(&doc, &root_id, &RootState::Active)
@@ -1209,7 +1215,7 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        self.store_source_registration_inner(&doc, &source_id, hash, bytes, mime)
+        self.store_source_registration_inner(&doc, &source_id, hash, bytes.len() as u64, mime)
             .await?;
 
         let link_key = source_link_key(&source_id);
@@ -1217,15 +1223,8 @@ impl Storage {
             .get_one(Query::single_latest_per_key().key_exact(link_key.as_bytes()))
             .await?;
         if existing.is_none() {
-            let marker = b"linked";
-            let marker_hash = self.store_blob(marker).await?;
-            doc.set_hash(
-                self.author_id,
-                link_key.into_bytes(),
-                marker_hash,
-                marker.len() as u64,
-            )
-            .await?;
+            doc.set_bytes(self.author_id, link_key.into_bytes(), b"linked".to_vec())
+                .await?;
         }
 
         doc.close().await?;
@@ -1523,8 +1522,12 @@ impl Storage {
         Ok(CommitOutcome::Written)
     }
 
-    /// List `(source_id, mime)` pairs this node wrote that still need
-    /// extraction.
+    /// List `(source_id, mime)` pairs this node registered locally that still
+    /// need extraction.
+    ///
+    /// Local intent is the latest direct membership or link registration
+    /// written by this author. A source whose bytes and MIME arrived from a
+    /// peer is not extracted merely because this node has them.
     pub async fn pending_extractions(
         &self,
         namespace_id: NamespaceId,
@@ -1535,16 +1538,7 @@ impl Storage {
 
         let mut pending = Vec::new();
         for (source_id, entries) in &sources {
-            let Some(source) = entries.source.as_ref() else {
-                continue;
-            };
-            if source.author() != self.author_id || !entries.extractions.is_empty() {
-                continue;
-            }
-            let Some(mime) = entries.mime.as_ref() else {
-                continue;
-            };
-            if mime.author() != self.author_id {
+            if !entries.extractions.is_empty() || !self.registered_locally(entries) {
                 continue;
             }
             let Some(source) = self.resolve_source(source_id, entries).await? else {
@@ -1555,16 +1549,30 @@ impl Storage {
         Ok(pending)
     }
 
+    /// Whether this author wrote the source's direct membership or link
+    /// registration.
+    fn registered_locally(&self, entries: &SourceEntries) -> bool {
+        entries
+            .meta
+            .as_ref()
+            .is_some_and(|entry| entry.author() == self.author_id)
+            || entries
+                .link
+                .as_ref()
+                .is_some_and(|entry| entry.author() == self.author_id)
+    }
+
     /// Register a source's shared bytes and MIME type on an open doc handle.
     ///
-    /// The source entry's content hash must remain the id's hash. A source may
-    /// have only one MIME registration; a conflicting one throws.
+    /// The caller has already stored the source bytes. The source entry's
+    /// content hash must remain the id's hash. A source may have only one MIME
+    /// registration; a conflicting one throws.
     async fn store_source_registration_inner(
         &self,
         doc: &iroh_docs::api::Doc,
         source_id: &str,
         source_hash: Hash,
-        source_bytes: &[u8],
+        source_len: u64,
         mime: &str,
     ) -> Result<()> {
         let source_key = source_bytes_key(source_id);
@@ -1572,9 +1580,7 @@ impl Storage {
             .get_one(Query::single_latest_per_key().key_exact(source_key.as_bytes()))
             .await?;
         match existing {
-            Some(entry) if entry.content_hash() == source_hash => {
-                self.store_blob(source_bytes).await?;
-            }
+            Some(entry) if entry.content_hash() == source_hash => {}
             Some(entry) => anyhow::bail!(
                 "Source {source_id} points at content {}, expected {source_hash}",
                 entry.content_hash()
@@ -1584,7 +1590,7 @@ impl Storage {
                     self.author_id,
                     source_key.into_bytes(),
                     source_hash,
-                    source_bytes.len() as u64,
+                    source_len,
                 )
                 .await?;
             }
@@ -1831,6 +1837,38 @@ mod tests {
         .await
         .unwrap();
         doc.close().await.unwrap();
+    }
+
+    /// Write a source's bytes and MIME entries directly, as a synced peer
+    /// would have left them.
+    async fn write_remote_source(
+        storage: &Storage,
+        collection_id: NamespaceId,
+        author: AuthorId,
+        bytes: &[u8],
+        mime: &str,
+    ) -> String {
+        let hash = storage.store_blob(bytes).await.unwrap();
+        let source_id = hash.to_hex();
+        let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
+        doc.set_hash(
+            author,
+            source_bytes_key(&source_id).into_bytes(),
+            hash,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.set_hash(
+            author,
+            source_mime_key(&source_id).into_bytes(),
+            Hash::new(mime.as_bytes()),
+            mime.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+        source_id
     }
 
     #[tokio::test]
@@ -3135,20 +3173,24 @@ mod tests {
             .await
             .unwrap();
 
-        // A source written by a peer is not this node's pending work.
-        let peer_root = add_root(&storage, collection_id, "peer.pdf", b"peer source").await;
+        // A root whose source, MIME, metadata and state all came from a peer
+        // is not this node's pending work.
         let peer = storage.docs().author_create().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let doc = storage.docs().open(collection_id).await.unwrap().unwrap();
-        doc.set_hash(
+        let peer_id =
+            write_remote_source(&storage, collection_id, peer, b"peer source", PDF_MIME).await;
+        write_root_metadata_entry(
+            &storage,
+            collection_id,
             peer,
-            source_bytes_key(&peer_root.id).into_bytes(),
-            Hash::new(b"peer source"),
-            b"peer source".len() as u64,
+            &peer_id,
+            &RootMetadata {
+                name: "peer.pdf".to_string(),
+                tags: Vec::new(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            },
         )
-        .await
-        .unwrap();
-        doc.close().await.unwrap();
+        .await;
+        write_root_state_entry(&storage, collection_id, &peer_id, peer, &RootState::Active).await;
 
         let mut pending = storage.pending_extractions(collection_id).await.unwrap();
         pending.sort();
@@ -3180,5 +3222,43 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pending_extractions_follow_local_registration_on_remote_source() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(temp_dir.path()).await.unwrap();
+        let (collection_id, _) = storage.create_collection("Remote Sources").await.unwrap();
+        let peer = storage.docs().author_create().await.unwrap();
+
+        // A local root whose bytes and MIME arrived from a peer still counts
+        // as local work because this node wrote the direct membership.
+        let root_bytes = b"remote root source";
+        let remote_root_id =
+            write_remote_source(&storage, collection_id, peer, root_bytes, PDF_MIME).await;
+        let root = storage
+            .add_root(collection_id, "remote.pdf", PDF_MIME, root_bytes)
+            .await
+            .unwrap();
+        assert_eq!(root.id, remote_root_id);
+
+        // The same holds for a link this node registered locally.
+        let link_bytes = b"remote link source";
+        let remote_link_id =
+            write_remote_source(&storage, collection_id, peer, link_bytes, "image/png").await;
+        let link_hash = storage
+            .register_link(collection_id, link_bytes, "image/png")
+            .await
+            .unwrap();
+        assert_eq!(link_hash.to_hex(), remote_link_id);
+
+        let mut pending = storage.pending_extractions(collection_id).await.unwrap();
+        pending.sort();
+        let mut expected = vec![
+            (remote_root_id, PDF_MIME.to_string()),
+            (remote_link_id, "image/png".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(pending, expected);
     }
 }
