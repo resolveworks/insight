@@ -99,7 +99,7 @@ fn format_collection_terms(terms: &[TermFrequency]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "The most common terms in the collection by document frequency, each count followed by the terms found in that many documents. Use them to judge what the collection covers; this is a sample, not the full index.\n\n{lines}"
+        "The most common terms in the collection by source frequency, each count followed by the terms found in that many sources. Use them to judge what the collection covers; this is a sample, not the full index.\n\n{lines}"
     )
 }
 

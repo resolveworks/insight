@@ -94,16 +94,12 @@ fn source_ref(source_id: &str) -> String {
     format!("blob:{source_id}")
 }
 
-/// Whether a source's MIME type rules out it being a native image.
+/// Whether a source's MIME type is eligible to be a native image.
 ///
-/// Unknown and `image/*` types are still sniffed from bytes so a mislabelled
-/// image keeps opening natively; known document formats never load their
-/// bytes on the native path.
+/// Only image types and generic byte streams load their bytes for sniffing;
+/// text, audio, video and known document formats never do.
 fn may_be_native_image(mime: &str) -> bool {
-    !(mime.starts_with("text/")
-        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
-        || mime.starts_with("application/vnd.oasis.opendocument.")
-        || matches!(mime, "application/pdf" | "application/epub+zip"))
+    mime.starts_with("image/") || mime == "application/octet-stream"
 }
 
 // ==================== search ====================
@@ -217,8 +213,8 @@ impl Tool for Search {
         let mut hits = Vec::with_capacity(results.hits.len());
 
         for hit in results.hits {
-            let Some(source) = storage
-                .source(namespace_id, &hit.document_id)
+            let Some(root) = storage
+                .get_root(namespace_id, &hit.document_id)
                 .await
                 .map_err(infrastructure_error)?
             else {
@@ -273,8 +269,8 @@ impl Tool for Search {
             };
 
             hits.push(SearchHitResult {
-                source: source_ref(&source.id),
-                source_name: hit.document_name,
+                source: source_ref(&root.id),
+                source_name: root.name,
                 partially_indexed: hit.partially_indexed,
                 excerpt,
                 quote,
@@ -1164,6 +1160,57 @@ mod tests {
         let text_only = read_source(&text_state, &source, None, None).await.unwrap();
         assert!(image_bytes(&text_only).is_none());
         assert_eq!(passage(&text_only)["content"], "A scanned page transcript.");
+
+        let generic = b"\x89PNG\r\n\x1a\ngeneric-bytes";
+        let generic_id = add_source(
+            &state,
+            &collection,
+            "generic.bin",
+            "application/octet-stream",
+            generic,
+        )
+        .await;
+        let generic_output = read_source(&state, &source_ref(&generic_id), None, None)
+            .await
+            .unwrap();
+        assert_eq!(image_bytes(&generic_output), Some(generic.as_slice()));
+
+        for (name, mime, bytes) in [
+            (
+                "notes.txt",
+                "text/plain",
+                b"\x89PNG\r\n\x1a\ntext-bytes".as_slice(),
+            ),
+            (
+                "clip.mp3",
+                "audio/mpeg",
+                b"\x89PNG\r\n\x1a\naudio-bytes".as_slice(),
+            ),
+        ] {
+            let id = add_source(&state, &collection, name, mime, bytes).await;
+            state
+                .storage
+                .read()
+                .await
+                .commit_extraction(
+                    namespace_id,
+                    &id,
+                    &extraction(&format!("Content registered as {mime}."), Vec::new()),
+                )
+                .await
+                .unwrap();
+            let output = read_source(&state, &source_ref(&id), None, None)
+                .await
+                .unwrap();
+            assert!(
+                image_bytes(&output).is_none(),
+                "{mime} is not an image candidate"
+            );
+            assert_eq!(
+                passage(&output)["content"],
+                format!("Content registered as {mime}.")
+            );
+        }
     }
 
     #[tokio::test]
@@ -1327,6 +1374,7 @@ mod tests {
             false,
         )
         .await;
+
         let other = create_collection(&state, "Other").await;
         state.collection_id = scope(&other);
 
@@ -1448,6 +1496,15 @@ mod tests {
                 source_id
             );
         }
+        state.collection_id = scope(&collection);
+        index_document(&state, &collection, &source_id, "Stale index name").await;
+        let active = search(&state, "linked source text").await.unwrap();
+        assert_eq!(active.hits.len(), 1);
+        assert_eq!(
+            active.hits[0].source_name, "Linked.pdf",
+            "the source name comes from the active root, not the index row"
+        );
+
         let other = create_collection(&state, "Other").await;
         state.collection_id = scope(&other);
         assert_eq!(
@@ -1473,6 +1530,12 @@ mod tests {
             .await
             .unwrap();
         assert!(listed.sources.is_empty());
+
+        let stale = search(&state, "linked source text").await.unwrap();
+        assert!(
+            stale.hits.is_empty(),
+            "a deleted root is hidden from search even when its link keeps the source readable"
+        );
 
         let output = read_source(&state, &source_ref(&source_id), None, None)
             .await
