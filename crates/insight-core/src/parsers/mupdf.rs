@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use mupdf::{text_page::TextBlockType, Document, TextBlock, TextPageFlags};
 use rig::message::{ImageMediaType, MimeType};
 
-use super::{ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser};
+use super::{
+    escape_markdown, ExtractedSource, ExtractionBuilder, Format, ParsedExtraction, Parser,
+};
 use crate::text::{ParserId, SourceLocation, Unit};
 
 /// Parser name recorded on extractions produced by this module.
@@ -155,31 +157,6 @@ fn append_text_block(builder: &mut ExtractionBuilder, block: &TextBlock) {
     }
 }
 
-/// Escape a source line so its literal punctuation cannot create Markdown
-/// structure such as links, emphasis or headings.
-fn escape_markdown(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    let ordered_marker = (1..=9).contains(&digits)
-        && matches!(text.as_bytes().get(digits), Some(b'.' | b')'))
-        && text
-            .as_bytes()
-            .get(digits + 1)
-            .is_none_or(u8::is_ascii_whitespace);
-    for (offset, character) in text.char_indices() {
-        if matches!(
-            character,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '|' | '~'
-        ) || (offset == 0 && matches!(character, '#' | '-' | '+' | '='))
-            || (ordered_marker && offset == digits)
-        {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
-}
-
 /// Copy an image's original encoded bytes without decoding or re-encoding it.
 fn image_bytes(block: &TextBlock) -> Result<Vec<u8>> {
     let image = block.image().context("Image block has no image")?;
@@ -247,7 +224,7 @@ mod tests {
 
     #[test]
     fn extract_digital_text_pdf() {
-        let result = extract("application/pdf", TEXT_PDF).extraction;
+        let (result, _) = extract("application/pdf", TEXT_PDF).into_parts();
         assert_eq!(result.page_count(), Some(1));
         assert_eq!(result.parser.name, "mupdf");
         assert!(result.resources.is_empty());
@@ -264,25 +241,24 @@ mod tests {
 
     #[test]
     fn extract_blank_pdf() {
-        let result = extract("application/pdf", BLANK_PDF).extraction;
+        let (result, _) = extract("application/pdf", BLANK_PDF).into_parts();
         assert_eq!(result.page_count(), Some(1));
         assert!(result.project_text().text().is_empty());
     }
 
     #[test]
     fn extract_type3_custom_encoding_pdf() {
-        let result = extract("application/pdf", TYPE3_PDF).extraction;
+        let (result, _) = extract("application/pdf", TYPE3_PDF).into_parts();
         assert_eq!(result.project_text().text().trim(), "Search for evidence");
     }
 
     #[test]
     fn extract_pdf_image_as_source_link() {
-        let parsed = extract("application/pdf", RESOURCE_PDF);
-        let extraction = parsed.extraction;
+        let (extraction, sources) = extract("application/pdf", RESOURCE_PDF).into_parts();
         assert_eq!(extraction.page_count(), Some(1));
-        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(sources.len(), 1);
 
-        let source = &parsed.sources[0];
+        let source = &sources[0];
         let pdf = mupdf::pdf::PdfDocument::from_bytes(RESOURCE_PDF).unwrap();
         let page = mupdf::pdf::PdfPage::try_from(pdf.load_page(0).unwrap()).unwrap();
         let original = pdf
@@ -321,7 +297,7 @@ mod tests {
                 <p>Revenue grew across every region.</p>
             </body>
         </html>"#;
-        let result = extract("text/html", source).extraction;
+        let (result, _) = extract("text/html", source).into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("Quarterly review"),
@@ -345,7 +321,7 @@ mod tests {
     #[test]
     fn extract_plain_text_document() {
         let source = b"first line of the note\nsecond line of the note\n";
-        let result = extract("text/plain", source).extraction;
+        let (result, _) = extract("text/plain", source).into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("first line of the note"),
@@ -366,11 +342,11 @@ mod tests {
 
     #[test]
     fn extract_docx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             OFFICE_DOCX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         assert!(
             projection
@@ -389,11 +365,11 @@ mod tests {
 
     #[test]
     fn extract_xlsx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             OFFICE_XLSX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         for expected in ["Region", "Revenue", "North", "1250"] {
             assert!(
@@ -407,11 +383,11 @@ mod tests {
 
     #[test]
     fn extract_pptx_document() {
-        let result = extract(
+        let (result, _) = extract(
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             OFFICE_PPTX,
         )
-        .extraction;
+        .into_parts();
         let projection = result.project_text();
         assert!(
             projection.text().contains("Findings from the field"),
