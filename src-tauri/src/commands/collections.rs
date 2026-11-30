@@ -25,18 +25,12 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
     // Build CollectionInfo for each collection
     let mut result = Vec::with_capacity(collections.len());
     for (namespace_id, metadata) in collections {
-        let documents = storage.list_documents(namespace_id).await.storage_err()?;
-        let document_count = documents.len();
-        let mut page_counts = Vec::with_capacity(documents.len());
-        for document in &documents {
-            page_counts.push(
-                storage
-                    .page_count(namespace_id, &document.id)
-                    .await
-                    .storage_err()?,
-            );
-        }
-        let total_pages = sum_page_counts(page_counts);
+        let roots = storage
+            .list_roots_with_page_counts(namespace_id)
+            .await
+            .storage_err()?;
+        let document_count = roots.len();
+        let total_pages = sum_page_counts(roots.iter().map(|(_, pages)| *pages));
         let (name, created_at) = match metadata {
             Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
             None => (None, None),
