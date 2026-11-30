@@ -1,13 +1,14 @@
 //! App-owned dispatch queue for extraction jobs.
 //!
 //! Every extraction producer — the local import, a parent extraction that
-//! emitted a linked blob, and the startup resume pass — enqueues through the
-//! same queue. Jobs are coalesced by `(namespace, blob)` and the marker is held
-//! until the worker finishes, so a blob has at most one queued or running job.
-//! A job ensures an extraction exists, so a duplicate while it is active is
-//! redundant rather than a needed follow-up; later enqueues find the committed
-//! extraction and become cheap no-ops. Holding the marker also prevents several
-//! workers from extracting the same blob in parallel.
+//! emitted a linked source, the startup resume pass, and a restored root —
+//! enqueues through the same queue. Jobs are coalesced by `(namespace, source)`
+//! and the marker is held until the worker finishes, so a source has at most one
+//! queued or running job. A job ensures an extraction exists, so a duplicate
+//! while it is active is redundant rather than a needed follow-up; later
+//! enqueues find the committed extraction and become cheap no-ops. Holding the
+//! marker also prevents several workers from extracting the same source in
+//! parallel.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,11 +40,11 @@ impl ExtractQueue {
         }
     }
 
-    /// Queue a blob for extraction unless one is already waiting. Progress
+    /// Queue a source for extraction unless one is already waiting. Progress
     /// enqueues exactly the jobs actually sent; a coalesced duplicate sends
     /// nothing and changes nothing.
-    pub async fn enqueue(&self, namespace_id: NamespaceId, blob_id: String) {
-        let key = (namespace_id, blob_id);
+    pub async fn enqueue(&self, namespace_id: NamespaceId, source_id: String) {
+        let key = (namespace_id, source_id);
         let mut queued = self.queued.lock().await;
         if !queued.insert(key.clone()) {
             return;
@@ -53,14 +54,14 @@ impl ExtractQueue {
             .await;
         let _ = self.tx.send(ExtractJob {
             namespace_id: key.0,
-            blob_id: key.1,
+            source_id: key.1,
         });
     }
 
     /// Receive the next queued job.
     ///
     /// Its marker stays set until [`Self::finish`], so another producer cannot
-    /// enqueue the same blob while this job runs.
+    /// enqueue the same source while this job runs.
     pub async fn recv(&self) -> Option<ExtractJob> {
         self.rx.recv().await
     }
@@ -70,7 +71,7 @@ impl ExtractQueue {
         self.queued
             .lock()
             .await
-            .remove(&(job.namespace_id, job.blob_id.clone()));
+            .remove(&(job.namespace_id, job.source_id.clone()));
     }
 }
 
@@ -105,13 +106,13 @@ mod tests {
         let queue = ExtractQueue::new(progress.clone());
         let namespace = NamespaceId::default();
 
-        queue.enqueue(namespace, "blob".to_string()).await;
-        queue.enqueue(namespace, "blob".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
 
         let job = recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("queued job was not sent");
-        assert_eq!(job.blob_id, "blob");
+        assert_eq!(job.source_id, "source");
         assert_eq!(job.namespace_id, namespace);
         assert!(
             recv_within(&queue, QUIET).await.is_none(),
@@ -126,7 +127,7 @@ mod tests {
         assert_eq!(progress.extract.total(), 1);
     }
 
-    /// Receiving a job keeps its marker set, so the same blob cannot run twice
+    /// Receiving a job keeps its marker set, so the same source cannot run twice
     /// in parallel. Releasing the marker after completion admits a later job.
     #[tokio::test]
     async fn holds_the_marker_until_the_worker_finishes() {
@@ -134,24 +135,24 @@ mod tests {
         let queue = ExtractQueue::new(progress.clone());
         let namespace = NamespaceId::default();
 
-        queue.enqueue(namespace, "blob".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
         let job = recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("queued job was not sent");
 
-        queue.enqueue(namespace, "blob".to_string()).await;
-        queue.enqueue(namespace, "blob".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
         assert!(
             recv_within(&queue, QUIET).await.is_none(),
-            "a duplicate was queued while the blob was active"
+            "a duplicate was queued while the source was active"
         );
 
         queue.finish(&job).await;
-        queue.enqueue(namespace, "blob".to_string()).await;
+        queue.enqueue(namespace, "source".to_string()).await;
         let next = recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("enqueue after completion was suppressed");
-        assert_eq!(next.blob_id, "blob");
+        assert_eq!(next.source_id, "source");
 
         let progress = progress
             .get(&namespace.to_string())

@@ -64,7 +64,7 @@ pub use pipeline::{AppEvent, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};
-pub use storage::Storage;
+pub use storage::{Root, Storage};
 
 /// Application state shared across Tauri commands
 #[derive(Clone)]
@@ -491,11 +491,11 @@ mod tests {
         let reimported = target.import_collection(&ticket).await.unwrap();
         assert_eq!(reimported, collection);
 
-        let doc_id = source
+        let root_id = source
             .storage
             .read()
             .await
-            .add_document(
+            .add_root(
                 collection,
                 "after-delete.pdf",
                 "application/pdf",
@@ -507,21 +507,21 @@ mod tests {
 
         let synced = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let documents = target
+                let roots = target
                     .storage
                     .read()
                     .await
-                    .list_documents(collection)
+                    .list_roots(collection)
                     .await
                     .unwrap();
-                if let Some(document) = documents.iter().find(|document| document.id == doc_id) {
-                    break document.clone();
+                if let Some(root) = roots.iter().find(|root| root.id == root_id) {
+                    break root.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("the re-imported collection should receive the new document");
+        .expect("the re-imported collection should receive the new root");
 
         assert_eq!(synced.name, "after-delete.pdf");
     }

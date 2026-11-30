@@ -1,10 +1,10 @@
 //! Collection watcher for remote pipeline changes.
 //!
 //! Local imports and extraction commits hand work to the workers explicitly.
-//! The watcher only reacts to remote `files/` entries. Any entry under the
-//! document prefix means that blob changed, so the watcher queues index
-//! reconciliation for it. A resource-only entry has no active top-level
-//! document, so its reconciliation is a small no-op.
+//! The watcher only reacts to remote `files/` entries. Any entry that can change
+//! a root's listing, source resolution, or extraction means that root changed,
+//! so the watcher queues index reconciliation for it. A linked-source-only entry
+//! has no active root, so its reconciliation is a small no-op.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,10 +29,15 @@ pub struct JobSenders {
     pub sharing: SharingTracker,
 }
 
-/// Return the ID for a key whose contents can change the search index.
-fn indexed_document_id(key: &str) -> Option<&str> {
+/// Return the root ID for a key whose contents can change the search index.
+///
+/// Source and MIME entries count because an active root is only resolvable once
+/// both have arrived; a peer can deliver them after metadata and state.
+fn indexed_root_id(key: &str) -> Option<&str> {
     let (id, part) = key.strip_prefix("files/")?.split_once('/')?;
-    (matches!(part, "meta" | "state") || part.starts_with("extractions/")).then_some(id)
+    (matches!(part, "meta" | "state" | "source" | "mime" | "link")
+        || part.starts_with("extractions/"))
+    .then_some(id)
 }
 
 /// Watches a collection for iroh events and dispatches to worker pools.
@@ -46,7 +51,7 @@ impl CollectionWatcher {
     ///
     /// Subscribes to iroh-docs events before returning, so a caller that
     /// starts sync afterwards cannot miss the first neighbor or sync events.
-    /// Remote metadata, state, and extraction entries queue index reconciliation.
+    /// Remote root and source facts queue index reconciliation.
     pub async fn spawn(
         namespace_id: NamespaceId,
         storage: Arc<RwLock<Storage>>,
@@ -71,7 +76,7 @@ impl CollectionWatcher {
                 }
             }
             // The watcher holds the replica open for as long as it consumes
-            // the document's events.
+            // its events.
             if let Err(e) = doc.close().await {
                 tracing::warn!(
                     namespace = %namespace_id,
@@ -86,7 +91,7 @@ impl CollectionWatcher {
 
     /// Stop the watcher and wait for its task to finish.
     ///
-    /// Returns once the task has closed the document replica it holds open.
+    /// Returns once the task has closed the replica it holds open.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         self.cancel.cancel();
         self.task.await.context("CollectionWatcher task failed")?;
@@ -197,9 +202,9 @@ async fn handle_event(
             ..
         } => (entry.key(), *content_status, entry.content_hash()),
         LiveEvent::ContentReady { hash } => {
-            if let Some(doc_ids) = pending_content.remove(hash) {
-                for doc_id in doc_ids {
-                    queue_index(namespace_id, &doc_id, senders).await;
+            if let Some(root_ids) = pending_content.remove(hash) {
+                for root_id in root_ids {
+                    queue_index(namespace_id, &root_id, senders).await;
                 }
             }
             return;
@@ -208,32 +213,32 @@ async fn handle_event(
     };
 
     let key = String::from_utf8_lossy(key_bytes);
-    let Some(doc_id) = indexed_document_id(&key) else {
+    let Some(root_id) = indexed_root_id(&key) else {
         return;
     };
-    let doc_id = doc_id.to_string();
+    let root_id = root_id.to_string();
 
     if content_status != ContentStatus::Complete {
         // The entry arrived before its content blob. Wait for the matching
         // ContentReady before re-queueing the index job.
         tracing::debug!(
-            doc_id = %doc_id,
+            root_id = %root_id,
             "Remote entry pending content; waiting for ContentReady"
         );
         pending_content
             .entry(content_hash)
             .or_default()
-            .insert(doc_id);
+            .insert(root_id);
     } else {
-        queue_index(namespace_id, &doc_id, senders).await;
+        queue_index(namespace_id, &root_id, senders).await;
     }
 }
 
-async fn queue_index(namespace_id: NamespaceId, doc_id: &str, senders: &JobSenders) {
-    tracing::debug!(doc_id = %doc_id, "Queuing index");
+async fn queue_index(namespace_id: NamespaceId, root_id: &str, senders: &JobSenders) {
+    tracing::debug!(root_id = %root_id, "Queuing index");
     senders
         .index
-        .enqueue(namespace_id, doc_id.to_string())
+        .enqueue(namespace_id, root_id.to_string())
         .await;
 }
 
@@ -383,9 +388,12 @@ mod tests {
         let mut pending = HashMap::new();
 
         for key in [
-            "files/doc1/source",
-            "files/doc1/meta",
-            "files/doc1/extractions/test",
+            "files/root1/source",
+            "files/root1/mime",
+            "files/root1/link",
+            "files/root1/meta",
+            "files/root1/state",
+            "files/root1/extractions/test",
             "_collection",
         ] {
             handle_event(
@@ -410,9 +418,12 @@ mod tests {
         let mut pending = HashMap::new();
 
         for key in [
-            "files/doc1/meta",
-            "files/doc1/state",
-            "files/doc1/extractions/test",
+            "files/root1/meta",
+            "files/root1/state",
+            "files/root1/source",
+            "files/root1/mime",
+            "files/root1/link",
+            "files/root1/extractions/test",
         ] {
             handle_event(
                 &insert_remote(namespace, key, ContentStatus::Complete),
@@ -424,11 +435,11 @@ mod tests {
             let job = recv_job(&queue, Duration::from_secs(1))
                 .await
                 .expect("remote files entry was not queued for indexing");
-            assert_eq!(job.doc_id, "doc1");
+            assert_eq!(job.root_id, "root1");
             assert_eq!(job.namespace_id, namespace);
         }
 
-        for key in ["_collection", "files/blob/source", "files/blob/mime"] {
+        for key in ["_collection", "files/source/unknown"] {
             handle_event(
                 &insert_remote(namespace, key, ContentStatus::Complete),
                 namespace,
@@ -496,7 +507,7 @@ mod tests {
         let event = LiveEvent::InsertRemote {
             from: SecretKey::generate().public(),
             entry: Entry::new(
-                RecordIdentifier::new(namespace, AuthorId::default(), b"files/doc1/extractions/p"),
+                RecordIdentifier::new(namespace, AuthorId::default(), b"files/root1/extractions/p"),
                 Record::new(content_hash, 17, 0),
             ),
             content_status: ContentStatus::Missing,
@@ -508,7 +519,9 @@ mod tests {
         handle_event(&event, namespace, &senders, &mut pending).await;
 
         assert_eq!(
-            pending.get(&content_hash).map(|docs| docs.contains("doc1")),
+            pending
+                .get(&content_hash)
+                .map(|roots| roots.contains("root1")),
             Some(true)
         );
         assert!(recv_job(&queue, Duration::from_millis(200)).await.is_none());
@@ -524,21 +537,21 @@ mod tests {
         let job = recv_job(&queue, Duration::from_secs(1))
             .await
             .expect("content-ready entry was not queued for indexing");
-        assert_eq!(job.doc_id, "doc1");
+        assert_eq!(job.root_id, "root1");
         assert_eq!(job.namespace_id, namespace);
         assert!(pending.is_empty());
     }
 
-    /// Several documents can share one missing content hash; the ContentReady
-    /// event releases every document waiting on it, not just the last one.
+    /// Several roots can share one missing content hash; the ContentReady event
+    /// releases every root waiting on it, not just the last one.
     #[tokio::test]
-    async fn content_ready_releases_every_document_waiting_on_the_hash() {
+    async fn content_ready_releases_every_root_waiting_on_the_hash() {
         let namespace = NamespaceId::default();
         let content_hash = Hash::new(b"shared remote content");
         let (senders, queue, _progress, _events_rx) = dispatch();
         let mut pending = HashMap::new();
 
-        for key in ["files/doc1/extractions/p", "files/doc2/extractions/p"] {
+        for key in ["files/root1/extractions/p", "files/root2/extractions/p"] {
             handle_event(
                 &insert_remote_with_hash(namespace, key, content_hash),
                 namespace,
@@ -557,17 +570,17 @@ mod tests {
         )
         .await;
 
-        let mut doc_ids = Vec::new();
+        let mut root_ids = Vec::new();
         for _ in 0..2 {
-            doc_ids.push(
+            root_ids.push(
                 recv_job(&queue, Duration::from_secs(1))
                     .await
-                    .expect("document waiting on the content hash was not queued")
-                    .doc_id,
+                    .expect("root waiting on the content hash was not queued")
+                    .root_id,
             );
         }
-        doc_ids.sort();
-        assert_eq!(doc_ids, ["doc1", "doc2"]);
+        root_ids.sort();
+        assert_eq!(root_ids, ["root1", "root2"]);
         assert!(recv_job(&queue, Duration::from_millis(200)).await.is_none());
         assert!(pending.is_empty());
     }
