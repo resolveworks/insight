@@ -224,7 +224,6 @@
 	<DocumentText
 		content={data.content?.content ?? null}
 		error={data.contentError}
-		loading={false}
 		matches={visibleMatches}
 		{activeHit}
 	/>

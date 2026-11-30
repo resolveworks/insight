@@ -1,13 +1,11 @@
 <script lang="ts">
 	import Alert from './Alert.svelte';
 	import Card from './Card.svelte';
-	import LoadingSpinner from './LoadingSpinner.svelte';
 	import type { DocumentSearchMatch } from '#lib/types/documents.js';
 
 	interface Props {
 		content: string | null;
 		error: string | null;
-		loading: boolean;
 		matches: DocumentSearchMatch[];
 		activeHit: number;
 	}
@@ -18,7 +16,7 @@
 		active: boolean;
 	}
 
-	let { content, error, loading, matches, activeHit }: Props = $props();
+	let { content, error, matches, activeHit }: Props = $props();
 
 	let activeMark = $state<HTMLElement | null>(null);
 
@@ -110,9 +108,7 @@
 	});
 </script>
 
-{#if loading}
-	<LoadingSpinner size="sm" ariaLabel="Loading content" />
-{:else if error}
+{#if error}
 	<Alert variant="warning">{error}</Alert>
 {:else if content}
 	<Card>
