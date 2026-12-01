@@ -453,7 +453,7 @@ mod tests {
             MockStreamEvent::reasoning_delta("I should search the collection."),
             MockStreamEvent::tool_call_name_delta("call-1", "search"),
             MockStreamEvent::tool_call_arguments_delta("call-1", "{\"query\":"),
-            MockStreamEvent::tool_call_arguments_delta("call-1", &format!("\"{query}\"")),
+            MockStreamEvent::tool_call_arguments_delta("call-1", format!("\"{query}\"")),
             MockStreamEvent::tool_call_arguments_delta("call-1", "}"),
             MockStreamEvent::tool_call_end("call-1"),
             MockStreamEvent::FinalResponse(mock_final(Usage::new())),
