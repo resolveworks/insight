@@ -67,6 +67,18 @@ impl IndexQueue {
             .remove(&(job.namespace_id, job.document_id.clone()));
         Some(job)
     }
+
+    /// Take the next queued job without waiting, for batching work already
+    /// queued. Returns `None` when nothing is waiting or a receive is in
+    /// progress.
+    pub async fn try_recv(&self) -> Option<IndexJob> {
+        let job = self.rx.try_recv().await?;
+        self.queued
+            .lock()
+            .await
+            .remove(&(job.namespace_id, job.document_id.clone()));
+        Some(job)
+    }
 }
 
 #[cfg(test)]

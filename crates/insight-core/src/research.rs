@@ -23,9 +23,7 @@ use tokio::sync::RwLock;
 
 use crate::extraction::{Diagnostics, FailureKind, Location, UnitKind, UnitSet};
 use crate::search::{self, SearchParams};
-use crate::storage::{
-    DocumentHead, Evidence, Membership, ResultState, Storage,
-};
+use crate::storage::{DocumentHead, DocumentHeadPage, Evidence, Membership, ResultState, Storage};
 
 /// The collection, document, revision and byte range one passage came from.
 ///
@@ -356,6 +354,17 @@ pub struct Research {
 /// Largest window a single read returns.
 pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
 
+/// Largest context a citation or a literal find adds on either side of the
+/// cited text. A caller asking for more is clamped: one conversation turn never
+/// carries an unbounded slice of a document.
+pub const MAX_CONTEXT_BYTES: usize = 4 * 1024;
+
+/// Largest number of literal occurrences one find returns.
+pub const MAX_FIND_MATCHES: usize = 100;
+
+/// Largest number of ranked hits one search returns.
+pub const MAX_SEARCH_HITS: usize = 50;
+
 impl Research {
     /// Build the operations over a search index and storage.
     pub fn new(index: Arc<milli::Index>, storage: Arc<RwLock<Storage>>) -> Self {
@@ -368,8 +377,14 @@ impl Research {
 
     /// One page of a collection's documents, sorted by name.
     ///
-    /// Reads only membership and result records: no evidence text, no image
-    /// bytes.
+    /// The page is built from the collection's lightweight entries: membership
+    /// records for ordering and one result entry per listed document. No
+    /// evidence text and no image bytes are read, and index coverage is read
+    /// for the returned page in one transaction.
+    ///
+    /// A document whose membership record has not synced yet is listed as
+    /// waiting for content: its entry is durable, so the collection knows the
+    /// document, and hiding it would make a known document disappear.
     pub async fn documents(
         &self,
         collection: NamespaceId,
@@ -377,33 +392,37 @@ impl Research {
         offset: usize,
         limit: usize,
     ) -> Result<DocumentPage, ResearchError> {
-        let heads = {
+        let collection_id = collection.to_string();
+        let DocumentHeadPage { total, heads } = {
             let storage = self.storage.read().await;
-            storage.document_heads(collection).await?
+            storage
+                .document_page(collection, include_trashed, offset, limit)
+                .await?
         };
 
+        let indexed = search::partially_indexed_documents(
+            &self.index,
+            &collection_id,
+            heads.iter().map(|head| head.id.as_str()),
+        )?;
+
         let mut documents = Vec::with_capacity(heads.len());
-        for head in heads {
-            let summary = self.summarize(collection, head, include_trashed).await?;
-            if let Some(summary) = summary {
-                documents.push(summary);
+        {
+            let storage = self.storage.read().await;
+            for head in heads {
+                let evidence_available = match head.evidence() {
+                    Some(evidence) => storage.blob_available(evidence).await?,
+                    None => false,
+                };
+                documents.push(summary_of(
+                    &head,
+                    evidence_available,
+                    indexed.get(&head.id).copied(),
+                ));
             }
         }
-        documents.sort_by(|a, b| {
-            a.name
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase()
-                .cmp(&b.name.as_deref().unwrap_or_default().to_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
 
-        let total = documents.len();
-        let page = documents.into_iter().skip(offset).take(limit).collect();
-        Ok(DocumentPage {
-            total,
-            documents: page,
-        })
+        Ok(DocumentPage { total, documents })
     }
 
     /// One document's summary, or `None` when the collection does not record it.
@@ -419,70 +438,22 @@ impl Research {
         let Some(head) = head else {
             return Ok(None);
         };
-        self.summarize(collection, head, true).await
-    }
 
-    /// Build a summary from a head, or `None` when a trashed document is
-    /// excluded from the listing.
-    async fn summarize(
-        &self,
-        collection: NamespaceId,
-        head: DocumentHead,
-        include_trashed: bool,
-    ) -> Result<Option<DocumentSummary>, ResearchError> {
         let collection_id = collection.to_string();
-        let membership = head
-            .record
-            .as_ref()
-            .map(|record| MembershipView::from(&record.membership));
-        if !include_trashed && !matches!(membership, Some(MembershipView::Active)) {
-            return Ok(None);
-        }
-
-        let status = match (&head.record, &head.result) {
-            (None, _) | (_, ResultState::Unknown { .. }) => DocumentStatus::WaitingForContent,
-            (_, ResultState::Pending) => DocumentStatus::Pending,
-            (
-                _,
-                ResultState::Ready {
-                    revision,
-                    evidence,
-                    mime,
-                    units,
-                },
-            ) => {
-                let _ = revision;
-                let available = {
-                    let storage = self.storage.read().await;
-                    storage.blob_available(evidence).await?
-                };
-                if available {
-                    DocumentStatus::Ready {
-                        mime: mime.clone(),
-                        units: *units,
-                    }
-                } else {
-                    DocumentStatus::WaitingForEvidence
-                }
+        let evidence_available = match head.evidence() {
+            Some(evidence) => {
+                let storage = self.storage.read().await;
+                storage.blob_available(evidence).await?
             }
-            (_, ResultState::Failed { kind, message, .. }) => DocumentStatus::Failed {
-                kind: *kind,
-                message: message.clone(),
-            },
+            None => false,
         };
-
         let partially_indexed =
             search::is_partially_indexed(&self.index, &collection_id, &head.id)?;
-
-        Ok(Some(DocumentSummary {
-            id: head.id.clone(),
-            name: head.record.as_ref().map(|record| record.name.clone()),
-            membership,
-            imported_by: head.record.as_ref().map(|record| record.imported_by.to_string()),
-            imported_at: head.record.as_ref().map(|record| record.imported_at.clone()),
-            status,
+        Ok(Some(summary_of(
+            &head,
+            evidence_available,
             partially_indexed,
-        }))
+        )))
     }
 
     // =====================================================================
@@ -504,7 +475,7 @@ impl Research {
             &self.index,
             SearchParams {
                 query,
-                limit,
+                limit: limit.clamp(1, MAX_SEARCH_HITS),
                 offset: 0,
                 collection_id: &collection_id,
             },
@@ -512,11 +483,20 @@ impl Research {
 
         let mut hits = Vec::with_capacity(results.hits.len());
         for hit in results.hits {
-            let Ok((head, evidence)) = self
+            let (head, evidence) = match self
                 .ready_document(collection, &hit.document_id, Some(&hit.result_revision))
                 .await
-            else {
-                continue;
+            {
+                Ok(resolved) => resolved,
+                // A stale or hidden document is not disclosed; a storage
+                // failure is not a verdict about the query.
+                Err(
+                    ResearchError::NotFound { .. }
+                    | ResearchError::NotExtracted { .. }
+                    | ResearchError::WaitingForContent { .. }
+                    | ResearchError::StaleRevision { .. },
+                ) => continue,
+                Err(error) => return Err(error),
             };
             let Some(record) = head.record.as_ref() else {
                 continue;
@@ -586,7 +566,9 @@ impl Research {
         start_byte: usize,
         max_bytes: usize,
     ) -> Result<Passage, ResearchError> {
-        let (head, evidence) = self.ready_document(collection, document_id, revision).await?;
+        let (head, evidence) = self
+            .ready_document(collection, document_id, revision)
+            .await?;
         let record = head
             .record
             .as_ref()
@@ -652,18 +634,17 @@ impl Research {
                 ),
             });
         }
+        let cited = citation.start_byte..citation.end_byte;
+        if cited.len() > MAX_PASSAGE_BYTES {
+            return Err(ResearchError::InvalidRange {
+                message: format!(
+                    "the citation is {} bytes, larger than the {MAX_PASSAGE_BYTES}-byte maximum passage",
+                    cited.len()
+                ),
+            });
+        }
 
-        let start = floor_boundary(
-            &evidence.text,
-            citation.start_byte.saturating_sub(context_bytes),
-        );
-        let end = floor_boundary(
-            &evidence.text,
-            citation
-                .end_byte
-                .saturating_add(context_bytes)
-                .min(evidence.text.len()),
-        );
+        let span = context_window(&evidence.text, cited.clone(), context_bytes);
 
         window(
             &evidence,
@@ -671,9 +652,9 @@ impl Research {
             &citation.collection_id,
             &head.id,
             &citation.revision,
-            start,
-            end.max(start),
-            Some(citation.start_byte..citation.end_byte),
+            span.start,
+            span.end,
+            Some(cited),
         )
     }
 
@@ -702,20 +683,16 @@ impl Research {
         let collection_id = collection.to_string();
 
         let mut passages = Vec::new();
-        for range in literal_matches(&evidence.text, query, limit) {
-            let start = floor_boundary(&evidence.text, range.start.saturating_sub(context_bytes));
-            let end = floor_boundary(
-                &evidence.text,
-                range.end.saturating_add(context_bytes).min(evidence.text.len()),
-            );
+        for range in literal_matches(&evidence.text, query, limit.min(MAX_FIND_MATCHES)) {
+            let span = context_window(&evidence.text, range.clone(), context_bytes);
             passages.push(window(
                 &evidence,
                 &record.name,
                 &collection_id,
                 &head.id,
                 &revision,
-                start,
-                end.max(start),
+                span.start,
+                span.end,
                 Some(range),
             )?);
         }
@@ -789,37 +766,58 @@ impl Research {
                 unit: figure.unit,
                 bytes: figure.bytes,
             }),
-            None => Err(self.figure_error(collection, document_id, revision).await),
+            None => Err(self
+                .figure_error(collection, document_id, revision, occurrence)
+                .await),
         }
     }
 
     /// Explain why a figure could not be served.
+    ///
+    /// A document that is current and readable but has no such occurrence is
+    /// told so as an out-of-range request, not as content that is still
+    /// arriving.
     async fn figure_error(
         &self,
         collection: NamespaceId,
         document_id: &str,
         revision: &str,
+        occurrence: usize,
     ) -> ResearchError {
         let storage = self.storage.read().await;
-        match storage.document_head(collection, document_id).await {
-            Err(error) => ResearchError::Storage(error),
-            Ok(None) => ResearchError::NotFound {
+        let head = match storage.document_head(collection, document_id).await {
+            Err(error) => return ResearchError::Storage(error),
+            Ok(None) => {
+                return ResearchError::NotFound {
+                    document_id: document_id.to_string(),
+                }
+            }
+            Ok(Some(head)) if !head.is_active() => {
+                return ResearchError::NotFound {
+                    document_id: document_id.to_string(),
+                }
+            }
+            Ok(Some(head)) => head,
+        };
+        match head.revision() {
+            None => ResearchError::NotExtracted {
                 document_id: document_id.to_string(),
+                message: "no extraction result".to_string(),
             },
-            Ok(Some(head)) if !head.is_active() => ResearchError::NotFound {
+            Some(current) if current != revision => ResearchError::StaleRevision {
                 document_id: document_id.to_string(),
+                revision: revision.to_string(),
             },
-            Ok(Some(head)) => match head.revision() {
-                None => ResearchError::NotExtracted {
+            Some(_) => match storage.evidence(collection, &head).await {
+                Err(error) => ResearchError::Storage(error),
+                Ok(None) => ResearchError::WaitingForContent {
                     document_id: document_id.to_string(),
-                    message: "no extraction result".to_string(),
                 },
-                Some(current) if current != revision => ResearchError::StaleRevision {
-                    document_id: document_id.to_string(),
-                    revision: revision.to_string(),
-                },
-                Some(_) => ResearchError::WaitingForContent {
-                    document_id: document_id.to_string(),
+                Ok(Some(evidence)) => ResearchError::InvalidRange {
+                    message: format!(
+                        "document {document_id} has {} figure(s); occurrence {occurrence} is not one",
+                        evidence.figures.len()
+                    ),
                 },
             },
         }
@@ -886,14 +884,79 @@ impl Research {
             }
         }
 
-        let evidence = storage
-            .evidence(collection, &head)
-            .await?
-            .ok_or_else(|| ResearchError::WaitingForContent {
+        let evidence = storage.evidence(collection, &head).await?.ok_or_else(|| {
+            ResearchError::WaitingForContent {
                 document_id: document_id.to_string(),
-            })?;
+            }
+        })?;
         Ok((head, evidence))
     }
+}
+
+/// Build one document's listing summary.
+///
+/// `evidence_available` is whether the evidence blob is complete locally, and
+/// `partially_indexed` is whether the document has an index record with partial
+/// coverage (`None` when it has no index record).
+fn summary_of(
+    head: &DocumentHead,
+    evidence_available: bool,
+    partially_indexed: Option<bool>,
+) -> DocumentSummary {
+    let membership = head
+        .record
+        .as_ref()
+        .map(|record| MembershipView::from(&record.membership));
+
+    let status = match (&head.record, &head.result) {
+        (None, _) | (_, ResultState::Unknown { .. }) => DocumentStatus::WaitingForContent,
+        (_, ResultState::Pending) => DocumentStatus::Pending,
+        (_, ResultState::Ready { mime, units, .. }) => {
+            if evidence_available {
+                DocumentStatus::Ready {
+                    mime: mime.clone(),
+                    units: *units,
+                }
+            } else {
+                DocumentStatus::WaitingForEvidence
+            }
+        }
+        (_, ResultState::Failed { kind, message, .. }) => DocumentStatus::Failed {
+            kind: *kind,
+            message: message.clone(),
+        },
+    };
+
+    DocumentSummary {
+        id: head.id.clone(),
+        name: head.record.as_ref().map(|record| record.name.clone()),
+        membership,
+        imported_by: head
+            .record
+            .as_ref()
+            .map(|record| record.imported_by.to_string()),
+        imported_at: head
+            .record
+            .as_ref()
+            .map(|record| record.imported_at.clone()),
+        status,
+        partially_indexed,
+    }
+}
+
+/// The byte window one passage keeps around `quoted`, with `context` bytes on
+/// either side, clamped to [`MAX_CONTEXT_BYTES`] and [`MAX_PASSAGE_BYTES`].
+///
+/// The window always contains the quoted range, and both of its ends are
+/// character boundaries of `text`.
+fn context_window(text: &str, quoted: Range<usize>, context: usize) -> Range<usize> {
+    let context = context.min(MAX_CONTEXT_BYTES);
+    let start = floor_boundary(text, quoted.start.saturating_sub(context));
+    let end = floor_boundary(text, quoted.end.saturating_add(context));
+    // Keep the quoted text inside the window while bounding the window: the
+    // quote is at most MAX_PASSAGE_BYTES, so raising the start cannot cut it.
+    let start = start.max(end.saturating_sub(MAX_PASSAGE_BYTES));
+    start.min(quoted.start)..end.max(start)
 }
 
 /// Build a passage for the byte window `[start, end)` of `evidence`.
@@ -1065,21 +1128,30 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
 /// Every case-insensitive literal occurrence of `needle` in `haystack`, as
 /// UTF-8 byte ranges.
 ///
-/// Matching is literal: no query syntax is interpreted. Positions are found in
-/// the lowercased text and mapped back to the original bytes, so offsets are
-/// always slices of the stored text.
+/// Matching is literal: no query syntax is interpreted. Both sides are folded
+/// one character at a time, and the folded text carries one entry per original
+/// character, so every position found in it maps back to a whole original
+/// character: a match can never start or end inside the bytes of one, and a
+/// query that folds to a different length than it lowercases in place still
+/// finds its text.
 pub fn literal_matches(haystack: &str, needle: &str, limit: usize) -> Vec<Range<usize>> {
-    if needle.is_empty() || limit == 0 || haystack.len() < needle.len() {
+    if limit == 0 {
         return Vec::new();
     }
-    let needle_lower = needle.to_lowercase();
-    let lower = haystack.to_lowercase();
+    let needle_folded = fold(needle);
+    if needle_folded.is_empty() {
+        return Vec::new();
+    }
+    let folded = fold(haystack);
+    if folded.len() < needle_folded.len() {
+        return Vec::new();
+    }
 
     // Both ends of every match are needed to map back to original bytes.
     let mut wanted: Vec<usize> = Vec::new();
-    for (offset, _) in lower.match_indices(&needle_lower) {
+    for (offset, _) in folded.match_indices(&needle_folded) {
         wanted.push(offset);
-        wanted.push(offset + needle_lower.len());
+        wanted.push(offset + needle_folded.len());
         if wanted.len() / 2 > limit {
             break;
         }
@@ -1090,9 +1162,9 @@ pub fn literal_matches(haystack: &str, needle: &str, limit: usize) -> Vec<Range<
 
     let mapped = map_offsets(haystack, &wanted);
     let mut matches = Vec::new();
-    for pair in mapped.chunks_exact(2) {
+    for pair in mapped.as_chunks::<2>().0 {
         let (start, end) = (pair[0], pair[1]);
-        if start < end {
+        if start < end && haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
             matches.push(start..end);
         }
         if matches.len() == limit {
@@ -1102,22 +1174,53 @@ pub fn literal_matches(haystack: &str, needle: &str, limit: usize) -> Vec<Range<
     matches
 }
 
-/// Map byte offsets in `text.to_lowercase()` back to byte offsets in `text`.
+/// Fold one character for case-insensitive comparison.
+///
+/// This is simple per-character lowercasing with the Greek final sigma folded
+/// to the medial form, so both spellings of a word match. It is deliberately
+/// not full Unicode case folding (`ß` does not fold to `ss`), because every
+/// folded character maps back to exactly one original character and that is
+/// what keeps [`literal_matches`] offsets whole.
+fn fold_char(character: char) -> impl Iterator<Item = char> {
+    character.to_lowercase().map(|folded| {
+        if folded == '\u{3c2}' {
+            '\u{3c3}'
+        } else {
+            folded
+        }
+    })
+}
+
+/// Lowercase `text` one character at a time.
+///
+/// `str::to_lowercase` applies context rules (Greek final sigma depends on the
+/// word's position) that differ from per-character folding, which would
+/// desynchronize the folded text from the original character boundaries
+/// [`map_offsets`] walks.
+fn fold(text: &str) -> String {
+    text.chars().flat_map(fold_char).collect()
+}
+
+/// Map byte offsets in `fold(text)` back to byte offsets in `text`.
+///
+/// Each original character contributes exactly one folded span, so an offset
+/// inside a folded span becomes the offset of the whole original character.
+/// Offsets past the end of the text map to its length.
 fn map_offsets(text: &str, wanted: &[usize]) -> Vec<usize> {
     let mut mapped = Vec::with_capacity(wanted.len());
     let mut next = 0;
-    let mut lower_byte = 0;
+    let mut folded_byte = 0;
 
     for (original_byte, character) in text.char_indices() {
         if next == wanted.len() {
             break;
         }
-        let expanded: usize = character.to_lowercase().map(char::len_utf8).sum();
-        while next < wanted.len() && wanted[next] < lower_byte + expanded {
+        let folded_len: usize = fold_char(character).map(char::len_utf8).sum();
+        while next < wanted.len() && wanted[next] < folded_byte + folded_len {
             mapped.push(original_byte);
             next += 1;
         }
-        lower_byte += expanded;
+        folded_byte += folded_len;
     }
     let text_len = text.len();
     while next < wanted.len() {
@@ -1220,5 +1323,340 @@ mod tests {
             }]
         );
         assert_eq!(passage.quote(), "aa");
+    }
+
+    /// A query that lowercases to a different number of bytes than it occupies
+    /// still finds its text, and never yields a range that is not whole
+    /// characters of the original.
+    #[test]
+    fn literal_matches_handle_case_folding_that_changes_length() {
+        // 'İ' (U+0130) lowercases to "i" plus a combining dot: two characters,
+        // three bytes, from one two-byte character.
+        let text = "aİb";
+        let matches = literal_matches(text, "i\u{307}", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].clone()], "İ");
+
+        // 'ẞ' (U+1E9E) lowercases to 'ß', three bytes to two.
+        let text = "Straße";
+        let matches = literal_matches(text, "ẞ", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].clone()], "ß");
+
+        // A short haystack whose folded form is longer than its bytes still
+        // matches.
+        let text = "İ";
+        let matches = literal_matches(text, "i\u{307}", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].clone()], "İ");
+    }
+
+    /// Every reported match is a slice of the original text and lowercases to
+    /// the folded query, including for repeated and multi-byte text.
+    #[test]
+    fn literal_matches_are_always_whole_characters() {
+        let text = "Repeated line: the café figures agree. Repeated line: the café figures agree.";
+        let matches = literal_matches(text, "REPEATED LINE", 10);
+        assert_eq!(matches.len(), 2, "repeated phrases are separate matches");
+        for range in &matches {
+            assert_eq!(&text[range.clone()], "Repeated line");
+        }
+
+        let matches = literal_matches(text, "CAFÉ", 10);
+        assert_eq!(matches.len(), 2);
+        for range in &matches {
+            assert_eq!(&text[range.clone()], "café");
+        }
+
+        // The Greek final-sigma rule is contextual in `str::to_lowercase`;
+        // folding one character at a time keeps offsets aligned.
+        let text = "ΟΔΟΣ";
+        let matches = literal_matches(text, "οδος", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].clone()], "ΟΔΟΣ");
+    }
+
+    // =================================================================
+    // Scoped operations over a real collection
+    // =================================================================
+
+    use crate::extraction::{Extraction, UnitKind, UnitSet};
+    use crate::storage::Storage;
+    use std::sync::Arc;
+
+    /// A research over one temporary collection holding one ready document
+    /// with `text`.
+    async fn research_with_document(
+        text: &str,
+    ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&temp.path().join("iroh")).await.unwrap(),
+        ));
+        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
+        let (namespace, _) = storage
+            .write()
+            .await
+            .create_collection("Research")
+            .await
+            .unwrap();
+
+        let path = temp.path().join("note.txt");
+        std::fs::write(&path, text).unwrap();
+        let document_id = storage
+            .write()
+            .await
+            .import_original(namespace, &path)
+            .await
+            .unwrap()
+            .document
+            .id;
+        storage
+            .write()
+            .await
+            .commit_extraction(
+                namespace,
+                &document_id,
+                Extraction {
+                    mime: "text/plain".into(),
+                    text: text.to_string(),
+                    units: Some(UnitSet {
+                        kind: UnitKind::Page,
+                        total: 1,
+                    }),
+                    locations: vec![Location {
+                        number: 1,
+                        start: 0,
+                        end: text.len(),
+                        sheet: None,
+                    }],
+                    figures: Vec::new(),
+                    diagnostics: Diagnostics::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let research = Research::new(index, storage);
+        (temp, research, namespace, document_id)
+    }
+
+    async fn outline_revision(
+        research: &Research,
+        namespace: iroh_docs::NamespaceId,
+        id: &str,
+    ) -> String {
+        research.outline(namespace, id).await.unwrap().revision
+    }
+
+    /// A citation resolves to exactly the bytes it names, with its context
+    /// bounded, whatever context the caller asks for.
+    #[tokio::test]
+    async fn citation_context_is_bounded_and_exact() {
+        let text = format!("{} needle {}", "x".repeat(1_000), "y".repeat(100_000));
+        let (_temp, research, namespace, document_id) = research_with_document(&text).await;
+        let revision = outline_revision(&research, namespace, &document_id).await;
+
+        let needle = text.find("needle").unwrap();
+        let citation = Citation {
+            collection_id: namespace.to_string(),
+            document_id: document_id.clone(),
+            document_name: "note.txt".into(),
+            revision: revision.clone(),
+            start_byte: needle,
+            end_byte: needle + "needle".len(),
+        };
+
+        let passage = research
+            .citation(namespace, &citation, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(passage.quote(), "needle");
+        let window = passage.citation.end_byte - passage.citation.start_byte;
+        assert!(
+            window <= MAX_PASSAGE_BYTES,
+            "an unbounded context stays inside one passage, got {window}"
+        );
+        assert!(
+            window <= "needle".len() + 2 * MAX_CONTEXT_BYTES,
+            "context is clamped on both sides"
+        );
+        assert!(passage.citation.start_byte < needle);
+        assert!(passage.citation.end_byte > needle + "needle".len());
+        assert!(passage.has_more_after);
+
+        // A cited range larger than one passage is refused, not truncated.
+        let huge = Citation {
+            start_byte: 0,
+            end_byte: MAX_PASSAGE_BYTES + 1,
+            ..citation.clone()
+        };
+        let error = research.citation(namespace, &huge, 0).await.unwrap_err();
+        assert!(
+            matches!(error, ResearchError::InvalidRange { .. }),
+            "{error}"
+        );
+
+        // A citation naming another revision is refused.
+        let stale = Citation {
+            revision: "not-the-revision".into(),
+            ..citation
+        };
+        let error = research.citation(namespace, &stale, 100).await.unwrap_err();
+        assert!(
+            matches!(error, ResearchError::StaleRevision { .. }),
+            "{error}"
+        );
+    }
+
+    /// A literal find covers the whole text, is bounded, and keeps whole
+    /// characters around its matches.
+    #[tokio::test]
+    async fn find_is_bounded_and_keeps_whole_characters() {
+        let text = format!("{}é needle {}", "ü".repeat(20_000), "z".repeat(20_000));
+        let (_temp, research, namespace, document_id) = research_with_document(&text).await;
+
+        let found = research
+            .find(namespace, &document_id, "NEEDLE", usize::MAX, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].quote(), "needle");
+        let window = found[0].citation.end_byte - found[0].citation.start_byte;
+        assert!(
+            window <= MAX_PASSAGE_BYTES,
+            "an unbounded context stays inside one passage, got {window}"
+        );
+        let passage_text = found[0].text();
+        assert!(passage_text.starts_with('ü') || passage_text.starts_with('é'));
+    }
+
+    /// The listing pages without reading evidence bodies, counts every match,
+    /// and shows a known document that is still waiting for its content.
+    #[tokio::test]
+    async fn listing_pages_counts_and_shows_waiting_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&temp.path().join("iroh")).await.unwrap(),
+        ));
+        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
+        let (namespace, _) = storage
+            .write()
+            .await
+            .create_collection("Listing")
+            .await
+            .unwrap();
+
+        for (name, bytes) in [
+            ("b.txt", b"b".to_vec()),
+            ("a.txt", b"a".to_vec()),
+            ("c.txt", b"c".to_vec()),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            storage
+                .write()
+                .await
+                .import_original(namespace, &path)
+                .await
+                .unwrap();
+        }
+
+        // A peer's membership entry whose record content has not arrived.
+        let missing_record = iroh_blobs::Hash::new(b"arriving record");
+        let waiting_id = iroh_blobs::Hash::new(b"arriving document").to_hex();
+        {
+            let storage = storage.write().await;
+            let doc = storage.docs().open(namespace).await.unwrap().unwrap();
+            doc.set_hash(
+                storage.author_id(),
+                crate::storage::doc_key(&waiting_id).into_bytes(),
+                missing_record,
+                32,
+            )
+            .await
+            .unwrap();
+            doc.close().await.unwrap();
+        }
+
+        let research = Research::new(index, storage);
+        let first = research.documents(namespace, false, 0, 2).await.unwrap();
+        assert_eq!(first.total, 4, "the waiting document is a member");
+        assert_eq!(
+            first
+                .documents
+                .iter()
+                .map(|document| document.name.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("a.txt".to_string()), Some("b.txt".to_string())],
+            "named documents lead; a document with no name yet sorts after them"
+        );
+
+        let all = research.documents(namespace, false, 0, 10).await.unwrap();
+        let waiting = all
+            .documents
+            .iter()
+            .find(|document| document.id == waiting_id)
+            .expect("a known document is never hidden while it waits");
+        assert_eq!(waiting.status, DocumentStatus::WaitingForContent);
+        assert!(waiting.name.is_none());
+        assert!(!waiting.is_active());
+
+        let page = research.documents(namespace, false, 2, 2).await.unwrap();
+        assert_eq!(page.total, 4);
+        assert_eq!(page.documents.len(), 2);
+    }
+
+    /// A trashed document is not served by any scoped read.
+    #[tokio::test]
+    async fn trashed_documents_are_not_listed_or_read() {
+        let (_temp, research, namespace, document_id) =
+            research_with_document("some searchable text").await;
+        let revision = outline_revision(&research, namespace, &document_id).await;
+
+        research
+            .storage
+            .read()
+            .await
+            .trash_document(namespace, &document_id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            research
+                .documents(namespace, false, 0, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(
+            research
+                .documents(namespace, true, 0, 10)
+                .await
+                .unwrap()
+                .total,
+            1
+        );
+        assert!(matches!(
+            research
+                .read(namespace, &document_id, None, 0, 100)
+                .await
+                .unwrap_err(),
+            ResearchError::NotFound { .. }
+        ));
+        assert!(matches!(
+            research
+                .figure(namespace, &document_id, &revision, 0)
+                .await
+                .unwrap_err(),
+            ResearchError::NotFound { .. }
+        ));
+        assert!(research
+            .search(namespace, "searchable", 10)
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
     }
 }

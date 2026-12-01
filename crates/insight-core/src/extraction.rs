@@ -10,6 +10,27 @@
 //! The evidence is an input to storage, not a second database: the text, the
 //! extractor's byte ranges into it, the figures it returned and what could not
 //! be read.
+//!
+//! # What this build accepts
+//!
+//! - The supported import surface is what the pinned Xberg feature set can
+//!   extract: PDF, Office and Excel documents, plain text and images, with the
+//!   embedded English OCR model. Scanned documents in other languages are not
+//!   OCR'd, and a source Xberg cannot handle is reported as a `Failed` result
+//!   for that file rather than as an empty document.
+//! - [`MAX_ORIGINAL_BYTES`] bounds one original. The bound is checked from the
+//!   stored length before any bytes are materialized for the extractor, and an
+//!   over-large original is a visible per-file outcome, never a truncated
+//!   success.
+//! - Xberg's own output can be incomplete in ways this build reports instead of
+//!   repairing: a unit with no reported range keeps no location (a blank page,
+//!   or a spreadsheet that supplies no per-sheet range), and the unit total
+//!   comes from Xberg's page structure rather than from the number of ranges.
+//!   A passage that no reported range covers is still citable by document and
+//!   excerpt.
+//! - milli indexes at most 65,536 token positions per field. That caps *search
+//!   coverage*, not what is stored or read: a document's whole evidence text
+//!   stays readable and findable, and is reported as partially indexed.
 
 use std::ops::Range;
 
@@ -272,9 +293,8 @@ impl ExtractionError {
     pub fn failure_kind(&self) -> FailureKind {
         match self {
             Self::Failed { source, .. } => match source {
-                xberg::XbergError::UnsupportedFormat(_) | xberg::XbergError::MissingDependency(_) => {
-                    FailureKind::Unsupported
-                }
+                xberg::XbergError::UnsupportedFormat(_)
+                | xberg::XbergError::MissingDependency(_) => FailureKind::Unsupported,
                 xberg::XbergError::Parsing { .. }
                 | xberg::XbergError::Validation { .. }
                 | xberg::XbergError::ImageProcessing { .. }
@@ -312,12 +332,13 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
         ..Default::default()
     };
 
-    let envelope = xberg::extract(input, &profile())
-        .await
-        .map_err(|source| ExtractionError::Failed {
-            basename: basename.to_owned(),
-            source,
-        })?;
+    let envelope =
+        xberg::extract(input, &profile())
+            .await
+            .map_err(|source| ExtractionError::Failed {
+                basename: basename.to_owned(),
+                source,
+            })?;
 
     if !envelope.errors.is_empty() {
         return Err(ExtractionError::Reported {

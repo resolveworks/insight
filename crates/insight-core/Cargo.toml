@@ -31,7 +31,6 @@ milli = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0
 http-client = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0", package = "http-client" }
 bumpalo = "3"
 fst = "0.4.7"
-roaring = "0.11.5"
 # milli serializes SmartString but relies on rhai's feature flags to enable
 # smartstring/serde; declare it explicitly so it doesn't depend on unification
 smartstring = { version = "1", features = ["serde"] }
@@ -41,9 +40,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 time = "0.3"
-
-# Random
-rand = "0.10"
 
 # Remote LLM providers — rig (LLM framework: providers, agent runtime, tools, memory)
 # Tracks released crates.io versions. The corresponding tag in the local
@@ -59,7 +55,6 @@ anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 dirs = "7"
-uuid = { version = "1", features = ["v4"] }
 tokio-util = "0.7"
 
 [dev-dependencies]

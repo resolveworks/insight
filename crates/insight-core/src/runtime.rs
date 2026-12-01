@@ -444,11 +444,16 @@ mod tests {
     /// A streaming mock turn with reasoning and a tool call whose arguments
     /// arrive over several deltas.
     fn tool_call_stream_turn() -> Vec<MockStreamEvent> {
+        tool_call_stream_turn_for("climate")
+    }
+
+    /// A streaming mock turn that asks `search` for `query`.
+    fn tool_call_stream_turn_for(query: &str) -> Vec<MockStreamEvent> {
         vec![
             MockStreamEvent::reasoning_delta("I should search the collection."),
             MockStreamEvent::tool_call_name_delta("call-1", "search"),
             MockStreamEvent::tool_call_arguments_delta("call-1", "{\"query\":"),
-            MockStreamEvent::tool_call_arguments_delta("call-1", "\"climate\""),
+            MockStreamEvent::tool_call_arguments_delta("call-1", &format!("\"{query}\"")),
             MockStreamEvent::tool_call_arguments_delta("call-1", "}"),
             MockStreamEvent::tool_call_end("call-1"),
             MockStreamEvent::FinalResponse(mock_final(Usage::new())),
@@ -755,6 +760,96 @@ mod tests {
             .expect("assistant answer");
         assert_eq!(answer.key, "3-0");
         assert_eq!(answer.text, "The collection has no matching passages.");
+    }
+
+    /// Evidence a tool returned is part of the transcript the run streams and
+    /// part of the transcript rebuilt from memory: a citation stays openable
+    /// after the conversation is reopened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evidence_references_restore_from_the_stored_transcript() {
+        const TEXT_PDF: &[u8] = include_bytes!("../tests/fixtures/text.pdf");
+
+        let (temp, state) = test_state().await;
+        let id = "conv-evidence";
+        let (collection_id, name) = setup_conversation(&state, id, "Documents").await;
+        let namespace: NamespaceId = collection_id.parse().unwrap();
+
+        let path = temp.path().join("text.pdf");
+        std::fs::write(&path, TEXT_PDF).unwrap();
+        let report = state.pipeline.import_files(namespace, vec![path]).await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let document_id = report.imported[0].document_id.clone();
+
+        let research = state.research();
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                if !research
+                    .search(namespace, "digital", 10)
+                    .await
+                    .unwrap()
+                    .hits
+                    .is_empty()
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the imported document never became searchable");
+
+        let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let model = handle(MockCompletionModel::from_stream_turns([
+            tool_call_stream_turn_for("digital"),
+            text_stream_turn("The document mentions digital counting."),
+        ]));
+
+        run_agent(
+            &state,
+            &collection_id,
+            id,
+            &name,
+            false,
+            "What does the document say?".into(),
+            model,
+            false,
+            move |event| sink.lock().unwrap().push(event),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let events = events.lock().unwrap().clone();
+        let live = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                ChatEvent::RunFinished { items } => Some(items.clone()),
+                _ => None,
+            })
+            .expect("the run finishes with its transcript");
+
+        let stored = from_messages(&load_history(&state, &collection_id, id).await.unwrap(), 0);
+        assert_eq!(live, stored, "stored and live transcripts agree");
+
+        let result = stored
+            .iter()
+            .find(|item| item.kind == TranscriptKind::ToolResult)
+            .expect("the tool result is in the transcript");
+        assert_eq!(result.evidence.len(), 1, "{:?}", result.evidence);
+        let reference = &result.evidence[0];
+        assert_eq!(reference.citation.document_id, document_id);
+        assert_eq!(reference.citation.collection_id, collection_id);
+        assert_eq!(reference.quote.as_deref(), Some("digital"));
+
+        // The reference opens the exact passage it names.
+        let passage = research
+            .citation(namespace, &reference.citation, 64)
+            .await
+            .unwrap();
+        assert_eq!(passage.quote(), "digital");
     }
 
     #[tokio::test]

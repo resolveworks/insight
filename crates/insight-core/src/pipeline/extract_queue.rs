@@ -67,7 +67,9 @@ impl ExtractQueue {
                     states.insert(key.clone(), DocumentState::Queued { retry_failed });
                     true
                 }
-                Some(DocumentState::Queued { retry_failed: queued }) => {
+                Some(DocumentState::Queued {
+                    retry_failed: queued,
+                }) => {
                     *queued |= retry_failed;
                     false
                 }

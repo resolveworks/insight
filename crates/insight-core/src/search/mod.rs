@@ -578,7 +578,10 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
         end_byte: first.start + first.length,
     };
 
-    let mut start = floor_boundary(text, quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE));
+    let mut start = floor_boundary(
+        text,
+        quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE),
+    );
     let mut end = ceil_boundary(text, (start + EXCERPT_BYTES).min(text.len()));
     if end - start < EXCERPT_BYTES && text.len() >= EXCERPT_BYTES {
         start = floor_boundary(text, end.saturating_sub(EXCERPT_BYTES));
@@ -651,27 +654,61 @@ pub fn is_partially_indexed(
     collection_id: &str,
     document_id: &str,
 ) -> Result<Option<bool>> {
-    let external_id = document_external_id(collection_id, document_id);
+    Ok(partially_indexed_documents(index, collection_id, [document_id])?.remove(document_id))
+}
+
+/// Whether each of `document_ids` has partial search coverage, in one
+/// transaction.
+///
+/// Documents with no index record are absent from the map. One read
+/// transaction serves a whole listing page, so reading coverage does not cost
+/// one transaction per document.
+pub fn partially_indexed_documents<'a>(
+    index: &Index,
+    collection_id: &str,
+    document_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashMap<String, bool>> {
+    let ids: Vec<&str> = document_ids.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
     let rtxn = index.read_txn()?;
     let external_ids = index.external_documents_ids();
-    let Some(doc_id) = external_ids.get(&rtxn, &external_id)? else {
-        return Ok(None);
-    };
+
+    let mut internal: Vec<u32> = Vec::with_capacity(ids.len());
+    let mut by_internal: HashMap<u32, &str> = HashMap::with_capacity(ids.len());
+    for document_id in ids {
+        let external_id = document_external_id(collection_id, document_id);
+        if let Some(doc_id) = external_ids.get(&rtxn, &external_id)? {
+            internal.push(doc_id);
+            by_internal.insert(doc_id, document_id);
+        }
+    }
+    if internal.is_empty() {
+        return Ok(HashMap::new());
+    }
 
     let fields_ids_map = index.fields_ids_map(&rtxn)?;
     let field_id = fields_ids_map
         .id("partially_indexed")
         .context("indexed documents have no partially_indexed field")?;
-    let documents = index.documents(&rtxn, [doc_id])?;
-    let Some((_id, obkv)) = documents.first() else {
-        return Ok(None);
-    };
-    let value = obkv
-        .get(field_id)
-        .context("indexed document has no partially_indexed value")?;
-    let partially_indexed = serde_json::from_slice(value)
-        .context("indexed document has an invalid partially_indexed value")?;
-    Ok(Some(partially_indexed))
+
+    let mut statuses = HashMap::with_capacity(internal.len());
+    for (doc_id, obkv) in index.documents(&rtxn, internal)? {
+        let document_id = by_internal
+            .get(&doc_id)
+            .context("index returned a document that was not asked for")?;
+        let value = obkv
+            .get(field_id)
+            .context("indexed document has no partially_indexed value")?;
+        statuses.insert(
+            (*document_id).to_string(),
+            serde_json::from_slice(value)
+                .context("indexed document has an invalid partially_indexed value")?,
+        );
+    }
+    Ok(statuses)
 }
 
 /// Internal IDs of every indexed document in exactly `collection_id`.
@@ -721,6 +758,69 @@ pub fn indexed_revisions(index: &Index, collection_id: &str) -> Result<HashMap<S
             ))
         })
         .collect()
+}
+
+/// The revision and filename an index record currently holds for one document.
+///
+/// Reads only the two fields the reconciliation compares, not the content, so
+/// deciding that a record is already current never reads a document body.
+pub fn indexed_identity(
+    index: &Index,
+    collection_id: &str,
+    document_id: &str,
+) -> Result<Option<(String, String)>> {
+    let external_id = document_external_id(collection_id, document_id);
+    let rtxn = index.read_txn()?;
+    let external_ids = index.external_documents_ids();
+    let Some(doc_id) = external_ids.get(&rtxn, &external_id)? else {
+        return Ok(None);
+    };
+
+    let fields_ids_map = index.fields_ids_map(&rtxn)?;
+    let name = fields_ids_map
+        .id("document_name")
+        .context("indexed documents have no document_name field")?;
+    let revision = fields_ids_map
+        .id("result_revision")
+        .context("indexed documents have no result_revision field")?;
+    let documents = index.documents(&rtxn, [doc_id])?;
+    let Some((_id, obkv)) = documents.first() else {
+        return Ok(None);
+    };
+    Ok(Some((
+        serde_json::from_slice(
+            obkv.get(revision)
+                .context("indexed document has no revision")?,
+        )?,
+        serde_json::from_slice(obkv.get(name).context("indexed document has no name")?)?,
+    )))
+}
+
+/// Delete several documents' index records from one collection.
+///
+/// Deleting a record that is not there is not an error: the caller asks for the
+/// collection to hold no record for these documents.
+pub fn delete_documents(
+    index: &Index,
+    indexer_config: &IndexerConfig,
+    collection_id: &str,
+    document_ids: &[String],
+) -> Result<()> {
+    let mut external_ids: Vec<String> = Vec::with_capacity(document_ids.len());
+    {
+        let rtxn = index.read_txn()?;
+        let external_documents_ids = index.external_documents_ids();
+        for document_id in document_ids {
+            let external_id = document_external_id(collection_id, document_id);
+            if external_documents_ids.get(&rtxn, &external_id)?.is_some() {
+                external_ids.push(external_id);
+            }
+        }
+    }
+    if external_ids.is_empty() {
+        return Ok(());
+    }
+    delete_documents_by_id(index, indexer_config, &external_ids).map(|_| ())
 }
 
 /// Delete one document's index record in one collection.
