@@ -21,6 +21,17 @@ iroh-gossip = "0.101"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts", "html", "epub"] }
 mupdf-sys = { version = "0.8", default-features = false }
 
+# Xberg is the candidate extractor for the qualification milestone: native PDF,
+# Office/Excel, and local English Tesseract OCR with the trained data embedded.
+# Its `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
+# remote OCR, layout models, embeddings and LLM extraction stay out.
+#
+# Pinned to the upstream `v1.5.5` tag rather than crates.io: 1.5.5 is tagged but
+# not published yet (the registry's newest release is 1.5.4). Cargo.lock records
+# the tag's commit. Switch to `version = "=1.5.5"` once the release is on
+# crates.io; the API and types are identical.
+xberg = { git = "https://github.com/xberg-io/xberg.git", tag = "v1.5.5", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
+
 # milli from meilisearch — full-text keyword search
 milli = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0" }
 # milli's Settings::execute / indexer::index take &IpPolicy even without embedders
