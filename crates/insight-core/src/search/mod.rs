@@ -24,7 +24,7 @@ use milli::documents::mmap_from_objects;
 use milli::heed::EnvOpenOptions;
 use milli::progress::{EmbedderStats, Progress};
 use milli::score_details::ScoringStrategy;
-use milli::tokenizer::{SeparatorKind, TokenKind};
+use milli::tokenizer::{SeparatorKind, TokenKind, Tokenizer};
 use milli::update::new::indexer::{self, IndexOperations};
 use milli::update::new::tokenizer_builder;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
@@ -489,19 +489,26 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     let dictionary: Option<Vec<_>> = dictionary
         .as_ref()
         .map(|dictionary| dictionary.iter().map(String::as_str).collect());
-    let mut tokenizer_builder = tokenizer_builder(
+    // The matcher owns the tokenizer it analyzes the text with; reading the
+    // lemmas a match ended in needs a second one with the same settings.
+    let mut matcher_settings = tokenizer_builder(
         stop_words.as_ref(),
         separators.as_deref(),
         dictionary.as_deref(),
     );
-    let tokenizer = tokenizer_builder.build();
-    let matcher_builder = MatcherBuilder::new(result.matching_words, tokenizer);
+    let matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
+    let mut match_settings = tokenizer_builder(
+        stop_words.as_ref(),
+        separators.as_deref(),
+        dictionary.as_deref(),
+    );
+    let match_tokenizer = match_settings.build();
 
     let mut hits = Vec::with_capacity(result.documents_ids.len());
     for (doc_id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
         let document = get_indexed_document(index, &rtxn, doc_id)?
             .with_context(|| format!("search hit references missing indexed document {doc_id}"))?;
-        let excerpt = excerpt_around_match(&matcher_builder, &document.content);
+        let excerpt = excerpt_around_match(&matcher_builder, &match_tokenizer, &document.content);
 
         hits.push(SearchHit {
             doc_id,
@@ -565,17 +572,61 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
     index
 }
 
+/// The end of the match milli reported at `start`.
+///
+/// milli's match bounds are two different measures: `start` is a byte offset
+/// of this text, the first byte of the first matched token, while `length` is
+/// the byte length of the matched characters of the *normalized* lemma the
+/// tokenizer produced. With diacritics stripped and the text lowercased, `café`
+/// is five bytes here and four there, so adding `length` to `start` ends inside
+/// `é`: milli's own highlighting has to map a character count back onto the
+/// text for the same reason. The character count is recovered by walking the
+/// tokenizer's lemmas from `start` until they have covered `length` bytes — the
+/// prefix sum milli built the length from — and the end is then that many
+/// characters of this text, so it is always a character boundary.
+fn match_end(text: &str, tokenizer: &Tokenizer<'_>, start: usize, length: usize) -> Option<usize> {
+    let remaining = text.get(start..)?;
+    let mut covered = 0;
+    let mut characters = 0;
+    'tokens: for token in tokenizer.tokenize(remaining) {
+        for character in token.lemma().chars() {
+            if covered >= length {
+                break 'tokens;
+            }
+            covered += character.len_utf8();
+            characters += 1;
+        }
+    }
+
+    let end = remaining
+        .char_indices()
+        .nth(characters)
+        .map_or(text.len(), |(index, _)| start + index);
+    (end > start).then_some(end)
+}
+
 /// A bounded excerpt around the first content match, or `None` when the
 /// document matched only by its name.
-fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<SearchExcerpt> {
+fn excerpt_around_match(
+    builder: &MatcherBuilder<'_>,
+    tokenizer: &Tokenizer<'_>,
+    text: &str,
+) -> Option<SearchExcerpt> {
     let mut matcher = builder.build(text, None);
     let bounds = matcher.matches(&[]);
     let first = bounds.first()?;
 
+    let start_byte = first.start;
+    // A match longer than one excerpt is quoted up to the excerpt's reach: the
+    // passage stays bounded and the quote stays bytes of this text.
+    let end_byte = match_end(text, tokenizer, start_byte, first.length)?.min(floor_boundary(
+        text,
+        start_byte.saturating_add(EXCERPT_BYTES),
+    ));
     let quote = SearchQuote {
-        text: text[first.start..first.start + first.length].to_string(),
-        start_byte: first.start,
-        end_byte: first.start + first.length,
+        text: text[start_byte..end_byte].to_string(),
+        start_byte,
+        end_byte,
     };
 
     let mut start = floor_boundary(
@@ -583,6 +634,9 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
         quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE),
     );
     let mut end = ceil_boundary(text, (start + EXCERPT_BYTES).min(text.len()));
+    // The quote is always inside its own excerpt, even when the context before
+    // it already fills the excerpt.
+    end = end.max(quote.end_byte);
     if end - start < EXCERPT_BYTES && text.len() >= EXCERPT_BYTES {
         start = floor_boundary(text, end.saturating_sub(EXCERPT_BYTES));
     }
@@ -1245,6 +1299,63 @@ mod tests {
             content[..content.find("needle").unwrap()].chars().count(),
             "offsets count bytes, not characters"
         );
+    }
+
+    /// A match on text whose normalized form differs from the stored bytes is
+    /// quoted in the stored bytes: `café` is five bytes here and four in the
+    /// tokenizer's lemma, so a length taken from the index would end inside
+    /// `é`.
+    #[test]
+    fn test_excerpt_quote_is_exact_in_the_stored_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = open_index(temp_dir.path()).unwrap();
+        let config = test_indexer_config();
+
+        let content = "Résumé: les données provisoires.\n\
+                       Repeated line: the café figures agree. The café again.";
+        let document = make_document("doc1", "unicode.pdf", content, "col1");
+        index_documents_batch(&index, &config, vec![document]).unwrap();
+
+        // A word with diacritics, preceded by other multi-byte text.
+        let needle = content.find("café").unwrap();
+        let excerpt = search(&index, "col1", "café").hits[0]
+            .excerpt
+            .clone()
+            .expect("the body matched");
+        assert_eq!(excerpt.quote.text, "café");
+        assert_eq!(excerpt.quote.start_byte, needle);
+        assert_eq!(excerpt.quote.end_byte, needle + "café".len());
+
+        // The query's last word is a prefix: the quote stops at the prefix.
+        let excerpt = search(&index, "col1", "caf").hits[0]
+            .excerpt
+            .clone()
+            .expect("the body matched");
+        assert_eq!(excerpt.quote.text, "caf");
+
+        // A multi-word query quotes its first match, which is a word like any
+        // other: the excerpt reports one match, not a span of the document.
+        let excerpt = search(&index, "col1", "café figures").hits[0]
+            .excerpt
+            .clone()
+            .expect("the body matched");
+        assert_eq!(excerpt.quote.text, "café");
+
+        // Every quote is a slice of the stored text, and inside its excerpt.
+        for query in ["café", "caf", "données", "Résumé", "provisoires"] {
+            let hit = &search(&index, "col1", query).hits[0];
+            let excerpt = hit.excerpt.as_ref().expect("the body matched");
+            assert_eq!(
+                excerpt.quote.text,
+                content[excerpt.quote.start_byte..excerpt.quote.end_byte],
+                "{query}"
+            );
+            assert!(
+                excerpt.start_byte <= excerpt.quote.start_byte
+                    && excerpt.quote.end_byte <= excerpt.end_byte,
+                "{query}: the quote is inside the excerpt"
+            );
+        }
     }
 
     #[test]
