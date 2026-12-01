@@ -208,8 +208,14 @@ PRESENTATION = (
 def build_pptx(path):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", CONTENT_TYPES)
-        archive.writestr(
+
+        def write(name, content):
+            info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, content)
+
+        write("[Content_Types].xml", CONTENT_TYPES)
+        write(
             "_rels/.rels",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
@@ -217,8 +223,8 @@ def build_pptx(path):
             '2006/relationships/officeDocument" Target="ppt/presentation.xml"/>\n'
             "</Relationships>\n",
         )
-        archive.writestr("ppt/presentation.xml", PRESENTATION)
-        archive.writestr(
+        write("ppt/presentation.xml", PRESENTATION)
+        write(
             "ppt/_rels/presentation.xml.rels",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
@@ -231,14 +237,14 @@ def build_pptx(path):
             + "</Relationships>\n",
         )
         for index, (first, second) in enumerate(PPTX_SLIDES, start=1):
-            archive.writestr(
+            write(
                 "ppt/slides/slide%d.xml" % index,
                 SLIDE.format(
                     first=first, second=second, picture=PICTURE if index > 1 else ""
                 ),
             )
             if index > 1:
-                archive.writestr(
+                write(
                     "ppt/slides/_rels/slide%d.xml.rels" % index,
                     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
@@ -246,7 +252,7 @@ def build_pptx(path):
                     'officeDocument/2006/relationships/image" Target="../media/image1.png"/>\n'
                     "</Relationships>\n",
                 )
-        archive.writestr("ppt/media/image1.png", PNG)
+        write("ppt/media/image1.png", PNG)
     path.write_bytes(buffer.getvalue())
 
 

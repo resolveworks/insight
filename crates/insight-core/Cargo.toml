@@ -26,11 +26,10 @@ mupdf-sys = { version = "0.8", default-features = false }
 # Its `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
 # remote OCR, layout models, embeddings and LLM extraction stay out.
 #
-# Pinned to the upstream `v1.5.5` tag rather than crates.io: 1.5.5 is tagged but
-# not published yet (the registry's newest release is 1.5.4). Cargo.lock records
-# the tag's commit. Switch to `version = "=1.5.5"` once the release is on
-# crates.io; the API and types are identical.
-xberg = { git = "https://github.com/xberg-io/xberg.git", tag = "v1.5.5", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
+# 1.5.5 is tagged but not published (the registry's newest release is 1.5.4).
+# Pin the qualified commit: upstream has moved the `v1.5.5` tag, so the tag alone
+# does not identify the source we tested.
+xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
 
 # milli from meilisearch — full-text keyword search
 milli = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0" }

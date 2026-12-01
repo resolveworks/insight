@@ -14928,7 +14928,7 @@ dependencies = [
 [[package]]
 name = "xberg"
 version = "1.5.5"
-source = "git+https://github.com/xberg-io/xberg.git?tag=v1.5.5#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
+source = "git+https://github.com/xberg-io/xberg.git?rev=a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -15011,7 +15011,7 @@ dependencies = [
 [[package]]
 name = "xberg-native-pdf"
 version = "1.5.5"
-source = "git+https://github.com/xberg-io/xberg.git?tag=v1.5.5#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
+source = "git+https://github.com/xberg-io/xberg.git?rev=a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
 dependencies = [
  "aes 0.9.4",
  "ahash",
@@ -15059,7 +15059,7 @@ dependencies = [
 [[package]]
 name = "xberg-tesseract"
 version = "1.5.5"
-source = "git+https://github.com/xberg-io/xberg.git?tag=v1.5.5#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
+source = "git+https://github.com/xberg-io/xberg.git?rev=a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1#a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1"
 dependencies = [
  "cc",
  "cmake",
