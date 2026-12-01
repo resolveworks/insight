@@ -4,6 +4,8 @@
 //! - Document storage (iroh P2P)
 //! - Full-text search (milli)
 //! - Document text extraction (MuPDF), routed through the [`parsers`] registry
+//! - Xberg extraction of one document's bytes ([`xberg_extraction`]), the
+//!   extractor qualification path that no pipeline stage uses yet
 //! - Remote inference providers via the [`rig`] framework: the provider
 //!   registry ([`providers`]), typed document tools ([`tools`]), file-backed
 //!   conversation memory ([`memory`]), and the agent [`runtime`]
@@ -20,6 +22,7 @@ pub mod runtime;
 pub mod search;
 pub mod storage;
 pub mod tools;
+pub mod xberg_extraction;
 
 use anyhow::Context;
 use std::sync::Arc;
