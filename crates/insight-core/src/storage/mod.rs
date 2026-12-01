@@ -412,6 +412,18 @@ impl Storage {
         }
     }
 
+    /// A blob's complete size in bytes, or `None` when its content is not
+    /// local yet.
+    ///
+    /// This is the cheap form of [`Self::blob`]: it asks the blob store for the
+    /// blob's status and reads no bytes, so a caller that only needs to know
+    /// whether (and how large) a blob is never materializes it. A partially
+    /// downloaded blob reports `None`, exactly as it is not readable.
+    pub async fn blob_len(&self, hash_hex: &str) -> Result<Option<u64>> {
+        let hash = parse_blob_hash(hash_hex)?;
+        self.blob_size(hash).await
+    }
+
     /// A blob's bytes, when its content is complete locally.
     pub async fn blob(&self, hash_hex: &str) -> Result<Option<Vec<u8>>> {
         let hash = parse_blob_hash(hash_hex)?;
