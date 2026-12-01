@@ -1,14 +1,15 @@
 //! Scoped research tools for the Insight agent.
 //!
-//! Each tool implements rig's [`Tool`](rig::tool::Tool) trait with typed
+//! Each tool implements rig's [`Tool`] trait with typed
 //! arguments and model-facing JSON schemas. Every tool is fixed to the
 //! conversation's collection and calls the same operations the desktop reader
 //! uses ([`crate::research`]): documents are addressed by their id and evidence
 //! by its revision, never by a blob hash, path or URL.
 //!
 //! Outputs are the app's own serializable types — [`SearchResponse`],
-//! [`Passage`] and [`DocumentPage`] — so a citation the model quotes is a
-//! citation the reader can open, and the transcript keeps the same references.
+//! [`crate::research::Passage`] and [`DocumentPage`] — so a citation the model
+//! quotes is a citation the reader can open, and the transcript keeps the same
+//! references.
 
 use rig::message::{ImageMediaType, ToolResultContent};
 use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};

@@ -4,13 +4,13 @@
 //! the collection operations built on top of them: import an original, trash
 //! and restore membership, publish and read an extraction result, and read a
 //! document's original, evidence and figures. The key layout and the stored
-//! record shapes live in [`records`].
+//! record shapes live in the `records` module.
 //!
 //! Listing a collection is a read of its lightweight entries: membership and
 //! result records are small, [`Storage::document_page`] selects one bounded
-//! page of them without reading an evidence body, and [`cache`] keeps the
-//! records already parsed keyed by the content hash that produced them, so an
-//! unchanged collection entry costs nothing to list again.
+//! page of them without reading an evidence body, and the record cache keeps
+//! the records already parsed keyed by the content hash that produced them, so
+//! an unchanged collection entry costs nothing to list again.
 
 mod cache;
 mod records;
