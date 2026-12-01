@@ -3,13 +3,16 @@ import {
 	argumentLines,
 	formatResult,
 	reasoningPreview,
-	resultHint,
 	sentenceCase,
 	toolLabel,
 	transcriptBlocks,
 	transcriptTurns,
 } from './activity.js';
-import type { TranscriptItem, TranscriptKind } from '#lib/types/chat.js';
+import type {
+	EvidenceRef,
+	TranscriptItem,
+	TranscriptKind,
+} from '#lib/types/chat.js';
 
 function item(
 	key: string,
@@ -25,7 +28,23 @@ function item(
 		is_error: false,
 		executing: false,
 		streaming: false,
+		evidence: [],
 		...fields,
+	};
+}
+
+/** One typed evidence reference, as the backend attaches to a tool result. */
+function evidence(number: number, quote?: string): EvidenceRef {
+	return {
+		citation: {
+			collection_id: 'col1',
+			document_id: `doc-${number}`,
+			document_name: `report-${number}.pdf`,
+			revision: 'rev-1',
+			start_byte: number * 100,
+			end_byte: number * 100 + 42,
+		},
+		...(quote === undefined ? {} : { quote }),
 	};
 }
 
@@ -36,10 +55,11 @@ const searchCall = (key: string, query = 'climate') =>
 		executing: true,
 	});
 
-const searchResult = (key: string, hits: unknown[], isError = false) =>
+const searchResult = (key: string, refs: EvidenceRef[], isError = false) =>
 	item(key, 'tool_result', {
 		name: 'search',
-		text: JSON.stringify({ total_hits: hits.length, hits }),
+		text: JSON.stringify({ total_hits: refs.length }),
+		evidence: refs,
 		is_error: isError,
 	});
 
@@ -48,7 +68,7 @@ describe('transcriptBlocks', () => {
 		const blocks = transcriptBlocks([
 			item('0-0', 'user_text', { text: 'Question' }),
 			searchCall('1-0'),
-			searchResult('2-0', [{}, {}]),
+			searchResult('2-0', [evidence(1), evidence(2)]),
 		]);
 
 		expect(blocks.map((block) => block.kind)).toEqual(['item', 'activity']);
@@ -59,7 +79,7 @@ describe('transcriptBlocks', () => {
 			kind: 'tool',
 			key: '1-0',
 			label: 'Search “climate”',
-			hint: '2 documents',
+			hint: '2 references',
 			executing: false,
 			isError: false,
 		});
@@ -69,8 +89,8 @@ describe('transcriptBlocks', () => {
 		const blocks = transcriptBlocks([
 			searchCall('1-0', 'first'),
 			searchCall('1-1', 'second'),
-			searchResult('2-0', [{}]),
-			searchResult('2-1', [{}, {}, {}]),
+			searchResult('2-0', [evidence(1)]),
+			searchResult('2-1', [evidence(1), evidence(2), evidence(3)]),
 		]);
 
 		const activity = blocks[0];
@@ -78,11 +98,11 @@ describe('transcriptBlocks', () => {
 		expect(activity.steps).toHaveLength(2);
 		expect(activity.steps[0]).toMatchObject({
 			label: 'Search “first”',
-			hint: '1 document',
+			hint: '1 reference',
 		});
 		expect(activity.steps[1]).toMatchObject({
 			label: 'Search “second”',
-			hint: '3 documents',
+			hint: '3 references',
 		});
 	});
 
@@ -95,14 +115,80 @@ describe('transcriptBlocks', () => {
 			executing: true,
 			resultText: null,
 			hint: null,
+			evidence: [],
 		});
+	});
+
+	it('carries the result’s typed evidence onto its step', () => {
+		const blocks = transcriptBlocks([
+			item('1-0', 'tool_call', {
+				name: 'read',
+				text: JSON.stringify({ document_id: 'doc-1' }, null, 2),
+				executing: true,
+			}),
+			item('2-0', 'tool_result', {
+				name: 'read',
+				text: JSON.stringify({ citation: {} }),
+				evidence: [evidence(1, 'naïve café')],
+			}),
+		]);
+
+		const activity = blocks[0];
+		if (activity.kind !== 'activity') throw new Error('expected activity');
+		expect(activity.steps[0]).toMatchObject({
+			hint: '1 reference',
+			evidence: [evidence(1, 'naïve café')],
+		});
+	});
+
+	it('does not infer references or counts from the result text', () => {
+		const blocks = transcriptBlocks([
+			item('1-0', 'tool_call', {
+				name: 'search',
+				text: JSON.stringify({ query: 'climate' }, null, 2),
+				executing: true,
+			}),
+			item('2-0', 'tool_result', {
+				name: 'search',
+				// An output that looks exactly like a citation, with no typed
+				// evidence attached: nothing is derived from its text.
+				text: JSON.stringify({
+					total_hits: 1,
+					hits: [
+						{
+							document_id: 'doc-1',
+							document_name: 'report.pdf',
+							revision: 'rev-1',
+							start_byte: 40,
+							end_byte: 55,
+							quote: 'needle & thread',
+						},
+					],
+				}),
+			}),
+		]);
+
+		const activity = blocks[0];
+		if (activity.kind !== 'activity') throw new Error('expected activity');
+		expect(activity.steps[0]).toMatchObject({ hint: null, evidence: [] });
+	});
+
+	it('gives a failed result no hint even when it carries references', () => {
+		const blocks = transcriptBlocks([
+			searchCall('1-0'),
+			searchResult('2-0', [evidence(1)], true),
+		]);
+
+		const activity = blocks[0];
+		if (activity.kind !== 'activity') throw new Error('expected activity');
+		expect(activity.steps[0]).toMatchObject({ hint: null, isError: true });
 	});
 
 	it('groups a contiguous reasoning and tool run into one trail', () => {
 		const blocks = transcriptBlocks([
 			item('1-0', 'reasoning', { text: 'Looking around', streaming: true }),
 			searchCall('1-1'),
-			searchResult('2-0', [{}]),
+			searchResult('2-0', [evidence(1)]),
 			item('3-0', 'assistant_text', { text: 'Answer' }),
 		]);
 
@@ -141,7 +227,7 @@ describe('transcriptTurns', () => {
 		const blocks = transcriptBlocks([
 			item('0-0', 'user_text', { text: 'Question' }),
 			searchCall('1-0'),
-			searchResult('2-0', [{}]),
+			searchResult('2-0', [evidence(1)]),
 			item('3-0', 'assistant_text', { text: 'Answer' }),
 		]);
 
@@ -159,7 +245,7 @@ describe('transcriptTurns', () => {
 		const blocks = transcriptBlocks([
 			item('0-0', 'assistant_text', { text: 'First' }),
 			searchCall('1-0'),
-			searchResult('2-0', [{}]),
+			searchResult('2-0', [evidence(1)]),
 			item('3-0', 'assistant_text', { text: 'Second' }),
 		]);
 
@@ -175,7 +261,7 @@ describe('transcriptTurns', () => {
 			item('0-0', 'user_text', { text: 'First question' }),
 			item('1-0', 'user_text', { text: 'Second question' }),
 			searchCall('2-0'),
-			searchResult('3-0', [{}]),
+			searchResult('3-0', [evidence(1)]),
 			item('4-0', 'assistant_text', { text: 'Answer' }),
 		]);
 
@@ -210,7 +296,7 @@ describe('transcriptTurns', () => {
 			item('0-0', 'user_text', { text: 'Question' }),
 			item('1-0', 'reasoning', { text: 'Thinking' }),
 			searchCall('1-1'),
-			searchResult('2-0', [{}]),
+			searchResult('2-0', [evidence(1)]),
 			item('3-0', 'assistant_text', { text: 'Answer' }),
 			item('4-0', 'user_text', { text: 'Follow-up' }),
 			item('5-0', 'assistant_text', { text: 'Reply' }),
@@ -230,13 +316,13 @@ describe('toolLabel', () => {
 	});
 
 	it('labels a source read generically', () => {
-		expect(toolLabel('read', '{"source":"blob:doc1","offset":400}')).toBe(
+		expect(toolLabel('read', '{"document_id":"doc1","start_byte":400}')).toBe(
 			'Read source',
 		);
 	});
 
-	it('labels the source listing', () => {
-		expect(toolLabel('list_sources', '{}')).toBe('List sources');
+	it('labels the document listing', () => {
+		expect(toolLabel('list_documents', '{}')).toBe('List documents');
 	});
 
 	it('sentence-cases an unknown tool and renders its arguments as pairs', () => {
@@ -247,28 +333,6 @@ describe('toolLabel', () => {
 
 	it('renders unparseable arguments verbatim after the tool name', () => {
 		expect(toolLabel('ask_model', 'not json')).toBe('Ask model: not json');
-	});
-});
-
-describe('resultHint', () => {
-	it('counts search hits as documents', () => {
-		expect(resultHint('search', '{"hits":[{},{}]}', false)).toBe('2 documents');
-		expect(resultHint('search', '{"hits":[{}]}', false)).toBe('1 document');
-	});
-
-	it('counts the documents known to list_sources', () => {
-		expect(resultHint('list_sources', '{"total":12}', false)).toBe(
-			'12 documents',
-		);
-	});
-
-	it('gives no hint for read or a failed result', () => {
-		expect(resultHint('read', '{"content":"text"}', false)).toBeNull();
-		expect(resultHint('search', '{"hits":[{}]}', true)).toBeNull();
-	});
-
-	it('gives no hint when the output has no known count', () => {
-		expect(resultHint('search', 'search unavailable', false)).toBeNull();
 	});
 });
 

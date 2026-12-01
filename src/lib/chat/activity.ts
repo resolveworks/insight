@@ -2,7 +2,7 @@
  * Presentation derivations over the stored transcript: pair tool calls with
  * their results and turn activity items into labelled, summarised steps.
  */
-import type { TranscriptItem } from '#lib/types/chat.js';
+import type { EvidenceRef, TranscriptItem } from '#lib/types/chat.js';
 
 /** One reasoning step of an activity trail. */
 export interface ReasoningStep {
@@ -21,8 +21,10 @@ export interface ToolStep {
 	name: string;
 	/** Verb and human-readable arguments, e.g. `Search “climate budget”`. */
 	label: string;
-	/** Short output summary when the tool's output shape provides one. */
+	/** Short summary of the passages the result carried, when it carried any. */
 	hint: string | null;
+	/** Passages the result cited, as the backend typed them. */
+	evidence: EvidenceRef[];
 	/** Raw argument text, shown when it does not parse as a JSON object. */
 	argsText: string;
 	argsParseable: boolean;
@@ -61,6 +63,7 @@ interface ToolDraft {
 	argsText: string;
 	resultText: string | null;
 	isError: boolean;
+	evidence: EvidenceRef[];
 }
 
 interface ActivityBlockDraft {
@@ -84,7 +87,7 @@ export function reasoningPreview(text: string): string {
 	return text.replace(/\s+/g, ' ').trim();
 }
 
-/** `list_sources` → `List sources`: capitalise the first word, lower the rest. */
+/** `list_documents` → `List documents`: capitalise the first word, lower the rest. */
 export function sentenceCase(name: string): string {
 	return name
 		.split('_')
@@ -147,8 +150,8 @@ export function toolLabel(name: string, argsText: string): string {
 			case 'read':
 				return 'Read source';
 
-			case 'list_sources':
-				return 'List sources';
+			case 'list_documents':
+				return 'List documents';
 		}
 		return pairsLabel(name, args);
 	}
@@ -161,24 +164,16 @@ function plural(count: number, noun: string): string {
 	return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
-/** A muted output summary, only when the tool's output shape gives one. */
-export function resultHint(
-	name: string,
-	resultText: string,
+/**
+ * A muted summary of what a completed tool returned, from the references the
+ * backend attached to it. The output text is never inspected for counts.
+ */
+function evidenceHint(
+	evidence: EvidenceRef[],
 	isError: boolean,
 ): string | null {
 	if (isError) return null;
-
-	const result = asObject(parseJson(resultText));
-	if (result === null) return null;
-
-	if (name === 'search' && Array.isArray(result.hits)) {
-		return plural(result.hits.length, 'document');
-	}
-	if (name === 'list_sources' && typeof result.total === 'number') {
-		return plural(result.total, 'document');
-	}
-	return null;
+	return evidence.length === 0 ? null : plural(evidence.length, 'reference');
 }
 
 /**
@@ -223,10 +218,8 @@ function toolStep(draft: ToolDraft): ToolStep {
 		key: draft.key,
 		name: draft.name,
 		label: toolLabel(draft.name, draft.argsText),
-		hint:
-			draft.resultText === null
-				? null
-				: resultHint(draft.name, draft.resultText, draft.isError),
+		hint: evidenceHint(draft.evidence, draft.isError),
+		evidence: draft.evidence,
 		argsText: draft.argsText,
 		argsParseable: args.parseable,
 		argsLines: args.lines,
@@ -299,6 +292,7 @@ export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 					argsText: item.text,
 					resultText: null,
 					isError: false,
+					evidence: [],
 				};
 				trail(item.key).entries.push(draft);
 				const queue = pending.get(item.name) ?? [];
@@ -316,6 +310,7 @@ export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 				}
 				draft.resultText = item.text;
 				draft.isError = item.is_error;
+				draft.evidence = item.evidence;
 				break;
 			}
 		}

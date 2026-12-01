@@ -3,12 +3,12 @@
 	import Disclosure from './Disclosure.svelte';
 	import Icon from './Icon.svelte';
 	import LoadingSpinner from './LoadingSpinner.svelte';
-	import ResearchSearchResults from './ResearchSearchResults.svelte';
+	import EvidenceReferences from './EvidenceReferences.svelte';
 	import { formatResult, type ActivityStep } from '#lib/chat/activity.js';
 
-	type Props = { step: ActivityStep; collectionId: string };
+	type Props = { step: ActivityStep };
 
-	let { step, collectionId }: Props = $props();
+	let { step }: Props = $props();
 </script>
 
 {#if step.kind === 'reasoning'}
@@ -64,8 +64,10 @@
 			{/if}
 
 			{#if step.resultText !== null}
-				{#if step.name === 'search' && !step.isError}
-					<ResearchSearchResults {collectionId} resultText={step.resultText} />
+				{#if step.evidence.length > 0 && !step.isError}
+					<!-- The tool's cited passages, as the backend typed them. A result
+					     without references has no listed passages to open. -->
+					<EvidenceReferences evidence={step.evidence} />
 				{:else}
 					<CodeBlock text={formatResult(step.resultText)} />
 				{/if}
