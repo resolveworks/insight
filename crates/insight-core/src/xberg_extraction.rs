@@ -62,8 +62,12 @@ pub struct Figure {
     pub format: String,
     /// The 1-based page, slide or sheet the extractor places the image on.
     ///
+    /// The placement is the extractor's own: the unit whose page content lists
+    /// this image in its image indices, or, for the presentations that leave
+    /// those indices empty, the page number the image itself carries.
+    ///
     /// `None` is a document-level image: an input that is itself an image, an
-    /// image the extractor does not place, or the EPUB cover it numbers `0`.
+    /// image the extractor places nowhere, or the EPUB cover it numbers `0`.
     pub unit: Option<u32>,
 }
 
@@ -128,6 +132,9 @@ pub struct Evidence {
     /// such a unit's text is never guessed.
     pub locations: Vec<Location>,
     /// The images the extractor returned, in document order.
+    ///
+    /// One entry per occurrence: bytes that appear on two pages are two
+    /// figures, each with the unit it appears on.
     pub figures: Vec<Figure>,
     /// How the text was produced and what could not be read.
     pub diagnostics: Diagnostics,
@@ -190,6 +197,15 @@ pub enum ExtractionError {
         end: usize,
         /// The extracted text's length in bytes.
         len: usize,
+    },
+
+    /// A page content names an image the document's images do not have.
+    #[error("extractor placed an image at index {index} of the {count} it returned")]
+    Figure {
+        /// The index the page content names.
+        index: u32,
+        /// How many images the document returned.
+        count: usize,
     },
 }
 
@@ -278,7 +294,7 @@ fn profile() -> ExtractionConfig {
 fn evidence(document: xberg::ExtractedDocument) -> Result<Evidence, ExtractionError> {
     let mime = document.mime_type.to_string();
     let (units, locations) = units_and_locations(&document, &document.content)?;
-    let figures = figures(&document);
+    let figures = figures(&document)?;
     let diagnostics = Diagnostics {
         method: document.extraction_method.map(method),
         warnings: document
@@ -347,22 +363,42 @@ fn units_and_locations(
     Ok((Some(units), locations))
 }
 
-/// The images the extractor returned, with the unit each belongs to.
+/// The images the extractor returned, as ordered occurrences with their unit.
+///
+/// One entry per image the extractor returned, in the order it returned them:
+/// bytes that appear on two units are two entries, not one. An occurrence is
+/// placed on the unit whose page content lists it in `image_indices`, which is
+/// the extractor's own per-unit statement of what that unit holds; a
+/// presentation's page contents leave those indices empty and only number the
+/// image itself, so that page number places it. An occurrence neither places is
+/// document-level.
 ///
 /// Units are 1-based, so the `0` the EPUB extractor numbers its cover image
 /// with is a document-level placement, not a page.
-fn figures(document: &xberg::ExtractedDocument) -> Vec<Figure> {
-    document
-        .images
-        .as_deref()
-        .unwrap_or_default()
+fn figures(document: &xberg::ExtractedDocument) -> Result<Vec<Figure>, ExtractionError> {
+    let images = document.images.as_deref().unwrap_or_default();
+    let mut listed = vec![None; images.len()];
+    for page in document.pages.as_deref().unwrap_or_default() {
+        for &index in &page.image_indices {
+            let Some(unit) = listed.get_mut(index as usize) else {
+                return Err(ExtractionError::Figure {
+                    index,
+                    count: images.len(),
+                });
+            };
+            *unit = Some(page.page_number);
+        }
+    }
+
+    Ok(images
         .iter()
-        .map(|image| Figure {
+        .zip(listed)
+        .map(|(image, listed)| Figure {
             bytes: image.data.to_vec(),
             format: image.format.to_string(),
-            unit: image.page_number.filter(|unit| *unit > 0),
+            unit: listed.or(image.page_number).filter(|unit| *unit > 0),
         })
-        .collect()
+        .collect())
 }
 
 /// The unit kind of a paginated document.

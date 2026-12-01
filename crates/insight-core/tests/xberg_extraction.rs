@@ -4,13 +4,15 @@
 //! Every assertion is about what a caller receives: the text, the byte ranges
 //! into it, the image bytes and their units, and the diagnostics. The fixtures
 //! are the ones the MuPDF parser already uses, plus a scan, a mixed native/scan
-//! document, a plain text file and an image.
+//! document, a plain text file, an image, a three-page PDF and a three-slide
+//! presentation of multi-byte text.
 //!
 //! `scanned.pdf` is a US letter page holding one rendered line of text and no
 //! text layer; `mixed.pdf` is `text.pdf`'s page followed by `scanned.pdf`'s;
 //! `image.png` is the same line rendered straight to a PNG. They were generated
 //! with PIL, `img2pdf` and `qpdf`, so they carry no authorship or service of
-//! their own.
+//! their own. `unicode.pdf` and `unicode.pptx` are the multi-byte fixtures,
+//! built by `fixtures/generate_unicode_fixtures.py`.
 
 use insight_core::xberg_extraction::{
     extract, ExtractionError, Location, Method, UnitKind, UnitSet,
@@ -33,6 +35,24 @@ const MIXED_PDF: &[u8] = include_bytes!("fixtures/mixed.pdf");
 const NOTE_TXT: &[u8] = include_bytes!("fixtures/note.txt");
 /// The same scan-like line of text as `scanned.pdf`, as a standalone PNG.
 const IMAGE_PNG: &[u8] = include_bytes!("fixtures/image.png");
+/// Three native-text pages of accented Latin, the same JPEG drawn on pages 1
+/// and 2, and one sentence repeated at the end of every page.
+const UNICODE_PDF: &[u8] = include_bytes!("fixtures/unicode.pdf");
+/// Three slides: CJK text on slide 1, the same PNG drawn on slides 2 and 3, and
+/// one accented sentence repeated on every slide.
+const UNICODE_PPTX: &[u8] = include_bytes!("fixtures/unicode.pptx");
+
+const UNICODE_PDF_PAGES: [&str; 3] = [
+    "Résumé de l'enquête: la façade est en travaux.\nRepeated line: the café figures agree.",
+    "Deuxième page: les données provisoires.\nRepeated line: the café figures agree.",
+    "Troisième page: le coût total est 1 250 euros.\nRepeated line: the café figures agree.",
+];
+
+const UNICODE_PPTX_SLIDES: [&str; 3] = [
+    "報告: 東京の売上は前年比で増加した。 Repeated phrase: données vérifiées.",
+    "Deuxième diapositive. Repeated phrase: données vérifiées.",
+    "Troisième diapositive. Repeated phrase: données vérifiées.",
+];
 
 /// The text one location selects.
 fn text_at<'a>(text: &'a str, location: &Location) -> &'a str {
@@ -194,9 +214,11 @@ async fn spreadsheet_text_arrives_without_inventing_a_sheet_location() {
         assert!(evidence.text.contains(expected), "{}", evidence.text);
     }
 
-    // Xberg names the sheet on the page content but describes no page
-    // structure for a workbook, so there is no unit and no byte range to
-    // report. The cell text is retained; the sheet label is not invented.
+    // Xberg names the sheet on the page content (this workbook's sheet is
+    // `Sheet1`) but never builds a sheet unit: the pinned extractor has no
+    // producer for `PageUnitType::Sheet`, so there is no unit and no byte range
+    // the name could be attached to. The cell text is retained; the sheet label
+    // is not invented and not reported.
     assert_eq!(evidence.units, None);
     assert!(evidence.locations.is_empty());
 }
@@ -290,6 +312,179 @@ async fn mixed_pdf_keeps_the_native_and_the_ocr_page_apart() {
         evidence.figures[0].unit,
         Some(2),
         "the scan's image belongs to the OCR'd page"
+    );
+}
+
+#[tokio::test]
+async fn unicode_pdf_keeps_exact_utf8_ranges_for_every_page() {
+    let evidence = extract(UNICODE_PDF.to_vec(), "unicode.pdf").await.unwrap();
+
+    assert_eq!(evidence.diagnostics.method, Some(Method::Native));
+    assert_eq!(
+        evidence.units,
+        Some(UnitSet {
+            kind: UnitKind::Page,
+            total: 3,
+        })
+    );
+    assert_eq!(evidence.locations.len(), 3, "one range per page");
+
+    // The accented words are one byte each in the PDF's font encoding and two
+    // bytes in the content: these offsets count UTF-8 bytes, not characters.
+    assert!(
+        evidence.text.len() > evidence.text.chars().count(),
+        "the text is multi-byte: {}",
+        evidence.text
+    );
+
+    for (location, expected) in evidence.locations.iter().zip(UNICODE_PDF_PAGES) {
+        assert_eq!(
+            text_at(&evidence.text, location),
+            expected,
+            "page {} selects its own text exactly",
+            location.number
+        );
+        assert_eq!(
+            location.byte_range.len(),
+            expected.len(),
+            "page {}'s range is the UTF-8 length of its text, not its character count",
+            location.number
+        );
+        assert!(
+            expected.len() > expected.chars().count(),
+            "page {}'s text holds multi-byte characters",
+            location.number
+        );
+        assert!(
+            expected.contains("Repeated line: the café figures agree."),
+            "every page carries the repeated sentence"
+        );
+        assert!(
+            location.byte_range.start < location.byte_range.end,
+            "page {} keeps a non-empty range",
+            location.number
+        );
+    }
+
+    // Every page repeats the same sentence, so ranges that were invented by
+    // finding the text again would collapse onto page 1.
+    assert_eq!(evidence.text.matches("Repeated line").count(), 3);
+    let numbers: Vec<u32> = evidence.locations.iter().map(|page| page.number).collect();
+    assert_eq!(numbers, vec![1, 2, 3]);
+    for pages in evidence.locations.windows(2) {
+        assert_eq!(
+            &evidence.text[pages[0].byte_range.end..pages[1].byte_range.start],
+            "\n\n",
+            "the half-open ranges leave only the separator between pages"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unicode_pdf_returns_each_repeated_image_as_its_own_figure() {
+    let evidence = extract(UNICODE_PDF.to_vec(), "unicode.pdf").await.unwrap();
+
+    assert_eq!(
+        evidence.figures.len(),
+        2,
+        "the same JPEG on pages 1 and 2 is two occurrences, not one"
+    );
+    let [first, second] = evidence.figures.as_slice() else {
+        panic!("two occurrences");
+    };
+    assert_eq!(first.unit, Some(1));
+    assert_eq!(second.unit, Some(2));
+    assert_eq!(
+        first.bytes, second.bytes,
+        "both occurrences carry the same encoded bytes"
+    );
+    assert_eq!(first.format, "jpeg");
+    assert!(
+        UNICODE_PDF
+            .windows(first.bytes.len())
+            .any(|window| window == first.bytes),
+        "the figure's bytes are the source's encoded image, not a re-encode"
+    );
+}
+
+#[tokio::test]
+async fn unicode_pptx_keeps_exact_utf8_ranges_for_every_slide() {
+    let evidence = extract(UNICODE_PPTX.to_vec(), "unicode.pptx")
+        .await
+        .unwrap();
+
+    assert_eq!(evidence.diagnostics.method, Some(Method::Native));
+    assert_eq!(
+        evidence.units,
+        Some(UnitSet {
+            kind: UnitKind::Slide,
+            total: 3,
+        })
+    );
+    assert_eq!(evidence.locations.len(), 3, "one range per slide");
+
+    for (location, expected) in evidence.locations.iter().zip(UNICODE_PPTX_SLIDES) {
+        assert_eq!(
+            text_at(&evidence.text, location),
+            expected,
+            "slide {} selects its own text exactly",
+            location.number
+        );
+        assert_eq!(
+            location.byte_range.len(),
+            expected.len(),
+            "slide {}'s range is a byte range into UTF-8 text",
+            location.number
+        );
+    }
+
+    let first = &evidence.locations[0];
+    assert_eq!(
+        &evidence.text[..first.byte_range.start],
+        "  ",
+        "the first range starts after the separator the extractor wrote before it"
+    );
+    assert!(
+        text_at(&evidence.text, first).starts_with("報告"),
+        "the CJK text is inside the first slide's range"
+    );
+    assert!(
+        first.byte_range.len() > UNICODE_PPTX_SLIDES[0].chars().count(),
+        "three-byte CJK characters widen the slide's byte range"
+    );
+
+    assert_eq!(evidence.text.matches("Repeated phrase").count(), 3);
+    let numbers: Vec<u32> = evidence
+        .locations
+        .iter()
+        .map(|slide| slide.number)
+        .collect();
+    assert_eq!(numbers, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn unicode_pptx_places_each_repeated_image_on_its_own_slide() {
+    let evidence = extract(UNICODE_PPTX.to_vec(), "unicode.pptx")
+        .await
+        .unwrap();
+
+    // The extractor's page contents for a presentation carry no image indices,
+    // so a slide comes from the page number the image itself carries.
+    assert_eq!(
+        evidence.figures.len(),
+        2,
+        "the same PNG on slides 2 and 3 is two occurrences, not one"
+    );
+    let [first, second] = evidence.figures.as_slice() else {
+        panic!("two occurrences");
+    };
+    assert_eq!(first.unit, Some(2));
+    assert_eq!(second.unit, Some(3));
+    assert_eq!(first.format, "png");
+    assert_eq!(first.bytes, second.bytes);
+    assert!(
+        first.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+        "the figure is a PNG container"
     );
 }
 
