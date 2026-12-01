@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub mod commands;
 pub mod core;
 pub mod error;
@@ -94,14 +95,20 @@ pub fn run() {
             commands::collections::import_collection,
             commands::documents::get_documents,
             commands::documents::get_document,
-            commands::documents::get_document_text,
-            commands::documents::search_document,
+            commands::documents::get_document_outline,
+            commands::documents::read_document,
+            commands::documents::resolve_citation,
+            commands::documents::find_in_document,
+            commands::documents::search_documents,
+            commands::documents::get_document_figure,
             commands::documents::open_document_original,
             commands::documents::start_import,
+            commands::documents::get_import_capabilities,
             commands::documents::get_pipeline_progress,
-            commands::documents::delete_document,
-            commands::documents::undelete_document,
-            commands::documents::get_deleted_documents,
+            commands::documents::retry_extraction,
+            commands::documents::process_pending,
+            commands::documents::trash_document,
+            commands::documents::restore_document,
             // Conversation commands
             commands::conversations::list_conversations,
             commands::conversations::load_conversation,
