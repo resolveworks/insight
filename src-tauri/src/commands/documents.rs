@@ -15,7 +15,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use iroh_docs::store::Query;
 use iroh_docs::NamespaceId;
 use serde::Serialize;
 use tauri::ipc::Response;
@@ -23,10 +22,9 @@ use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use super::CollectionId;
-use crate::capabilities;
-use crate::core::extraction::MAX_ORIGINAL_BYTES;
+use crate::core::extraction::{supported_extensions, MAX_ORIGINAL_BYTES};
 use crate::core::research::MAX_PASSAGE_BYTES;
-use crate::core::storage::blob_key;
+use crate::core::storage::ResultState;
 use crate::core::{
     AppState, Citation, DocumentOutline, DocumentPage, DocumentSummary, Passage, PipelineProgress,
     SearchResponse,
@@ -46,6 +44,11 @@ pub const MAX_FIND_MATCHES: usize = 100;
 pub const MAX_CONTEXT_BYTES: usize = 2 * 1024;
 
 /// Largest figure a single `get_document_figure` response carries.
+///
+/// The scoped figure read materialises the image before the boundary sees it,
+/// so this bound decides what a response carries, not what is read: an
+/// over-sized figure is refused instead of sent, and a pre-read bound would
+/// need the core figure read to report a size first.
 pub const MAX_FIGURE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a staged copy of an original is kept for the OS viewer.
@@ -272,9 +275,9 @@ pub async fn get_document_figure(
 ///
 /// An accepted original is openable whether its extraction is pending, ready or
 /// failed: membership and the stored bytes are the only requirements. The bytes
-/// are streamed from the blob store into a staging copy named after the
-/// imported basename, so a large original is never buffered and a name without
-/// an extension is opened as it is.
+/// are streamed from the collection's validated blob entry into a staging copy
+/// named after the imported basename, so a large original is never buffered and
+/// a name without an extension is opened as it is.
 #[tauri::command]
 pub async fn open_document_original<R: tauri::Runtime>(
     collection_id: CollectionId,
@@ -284,14 +287,14 @@ pub async fn open_document_original<R: tauri::Runtime>(
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
 
-    let (blobs, name, hash) = {
+    let (name, len, mut original) = {
         let storage = state.storage.read().await;
         let head = storage
             .document_head(namespace_id, &document_id)
             .await
             .storage_err()?
             .ok_or_else(|| CommandError::document_not_found(&document_id))?;
-        let record = head.record.as_ref().ok_or_else(|| {
+        let record = head.record.ok_or_else(|| {
             CommandError::waiting_for_content(
                 &document_id,
                 format!("document {document_id}'s membership has not downloaded yet"),
@@ -300,55 +303,51 @@ pub async fn open_document_original<R: tauri::Runtime>(
         if !record.is_active() {
             return Err(CommandError::document_not_found(&document_id));
         }
-        if !storage.blob_available(&document_id).await.storage_err()? {
-            return Err(CommandError::waiting_for_content(
-                &document_id,
-                format!("document {document_id}'s original has not downloaded yet"),
-            ));
-        }
 
-        // The original is the blob its `blob/<hash>` entry points at. Reading
-        // the entry's content hash (rather than parsing the id) keeps the hash
-        // type out of this crate and lets the store stream the bytes below.
-        let entry = {
-            let doc = storage
-                .docs()
-                .open(namespace_id)
-                .await
-                .storage_err()?
-                .ok_or_else(CommandError::collection_not_found)?;
-            let entry = doc
-                .get_one(
-                    Query::single_latest_per_key().key_exact(blob_key(&document_id).into_bytes()),
+        // The collection's `blob/` entry is what makes the bytes this
+        // document's; the core read validates that the entry points at the
+        // document's own hash, so a broken record is refused here instead of
+        // staged. The reader then streams the blob store, never a copy.
+        let len = storage
+            .original_len(namespace_id, &document_id)
+            .await
+            .storage_err()?
+            .ok_or_else(|| {
+                CommandError::waiting_for_content(
+                    &document_id,
+                    format!("document {document_id} has no published original entry"),
                 )
-                .await
-                .storage_err()?;
-            doc.close().await.storage_err()?;
-            entry
-        };
-        let entry = entry.ok_or_else(|| {
-            CommandError::waiting_for_content(
-                &document_id,
-                format!("document {document_id} has no published original entry"),
-            )
-        })?;
-        (
-            storage.blobs.clone(),
-            record.name.clone(),
-            entry.content_hash(),
-        )
+            })?;
+        let original = storage
+            .original_reader(namespace_id, &document_id)
+            .await
+            .storage_err()?
+            .ok_or_else(|| {
+                CommandError::waiting_for_content(
+                    &document_id,
+                    format!("document {document_id}'s original has not downloaded yet"),
+                )
+            })?;
+        (record.name, len, original)
     };
 
     let path = stage_original(&app, &document_id, &name).await?;
-    if let Err(error) = blobs.export(hash, &path).await {
-        // A partially written copy is useless; drop it rather than leave the
-        // OS opener a truncated file to find later.
-        if let Some(directory) = path.parent() {
-            let _ = std::fs::remove_dir_all(directory);
+    match stream_original(&mut original, &path).await {
+        Ok(written) => tracing::debug!(
+            document_id = %document_id,
+            bytes = written,
+            expected = len,
+            path = %path.display(),
+            "Staged original"
+        ),
+        Err(error) => {
+            // A partially written copy is useless; drop it rather than leave
+            // the OS opener a truncated file to find later.
+            remove_staged(&path);
+            return Err(CommandError::external(format!(
+                "failed to stage the original: {error}"
+            )));
         }
-        return Err(CommandError::storage(format!(
-            "failed to stage the original: {error}"
-        )));
     }
 
     app.opener()
@@ -360,6 +359,26 @@ pub async fn open_document_original<R: tauri::Runtime>(
             ))
         })?;
     Ok(())
+}
+
+/// Stream an original's bytes into its staging copy.
+async fn stream_original<R: tokio::io::AsyncRead + Unpin>(
+    original: &mut R,
+    path: &Path,
+) -> std::io::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::File::create(path).await?;
+    let written = tokio::io::copy(original, &mut file).await?;
+    file.flush().await?;
+    Ok(written)
+}
+
+/// Remove a staged copy whose bytes could not be written completely.
+fn remove_staged(path: &Path) {
+    if let Some(directory) = path.parent() {
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }
 
 /// Stage a copy of an original under the cache directory and return its path.
@@ -588,13 +607,14 @@ pub struct ImportCapabilities {
 }
 
 /// The extractor's actual import surface, not a website's format list.
+///
+/// Both halves are the linked build's: the extensions are the ones Xberg's
+/// registered extractors claim, and the size bound is the one storage and the
+/// extractor enforce.
 #[tauri::command]
 pub fn get_import_capabilities() -> ImportCapabilities {
     ImportCapabilities {
-        extensions: capabilities::SUPPORTED_EXTENSIONS
-            .iter()
-            .map(|extension| extension.to_string())
-            .collect(),
+        extensions: supported_extensions(),
         max_original_bytes: MAX_ORIGINAL_BYTES,
     }
 }
@@ -630,7 +650,14 @@ pub async fn retry_extraction(
         .retry_extraction(namespace_id, &document_id)
         .await
     {
-        return Err(action_error(&state, namespace_id, &document_id, error).await);
+        return Err(action_error(
+            &state,
+            namespace_id,
+            &document_id,
+            ActionNeeds::Original,
+            error,
+        )
+        .await);
     }
     Ok(())
 }
@@ -649,7 +676,14 @@ pub async fn process_pending(
         .process_pending(namespace_id, &document_id)
         .await
     {
-        return Err(action_error(&state, namespace_id, &document_id, error).await);
+        return Err(action_error(
+            &state,
+            namespace_id,
+            &document_id,
+            ActionNeeds::Original,
+            error,
+        )
+        .await);
     }
     Ok(())
 }
@@ -669,7 +703,14 @@ pub async fn trash_document(
         .trash_document(namespace_id, &document_id)
         .await
     {
-        return Err(action_error(&state, namespace_id, &document_id, error).await);
+        return Err(action_error(
+            &state,
+            namespace_id,
+            &document_id,
+            ActionNeeds::Membership,
+            error,
+        )
+        .await);
     }
     Ok(())
 }
@@ -689,9 +730,25 @@ pub async fn restore_document(
         .restore_document(namespace_id, &document_id)
         .await
     {
-        return Err(action_error(&state, namespace_id, &document_id, error).await);
+        return Err(action_error(
+            &state,
+            namespace_id,
+            &document_id,
+            ActionNeeds::Membership,
+            error,
+        )
+        .await);
     }
     Ok(())
+}
+
+/// What a pipeline action needs from a document besides its membership record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionNeeds {
+    /// Only the membership record changes.
+    Membership,
+    /// The action reads the stored original.
+    Original,
 }
 
 /// Classify a refused pipeline action by the document's current state.
@@ -699,27 +756,63 @@ pub async fn restore_document(
 /// The pipeline is the authority on what work it will accept; this only turns a
 /// refusal into the same structured states the reads use, so the caller can say
 /// "not in this collection" or "content has not downloaded" instead of showing
-/// an operation message.
+/// an operation message. A document that is missing, trashed, still downloading
+/// its membership, or — for an action that reads the bytes — waiting for an
+/// original the pipeline would otherwise accept is a state of the document.
+/// Everything else is an operational failure of the action itself, never a
+/// verdict about the file.
 async fn action_error(
     state: &AppState,
     namespace_id: NamespaceId,
     document_id: &str,
+    needs: ActionNeeds,
     error: anyhow::Error,
 ) -> CommandError {
-    let head = {
-        let storage = state.storage.read().await;
-        storage.document_head(namespace_id, document_id).await
+    let storage = state.storage.read().await;
+    let head = match storage.document_head(namespace_id, document_id).await {
+        Ok(head) => head,
+        Err(read_error) => {
+            return CommandError::storage(format!(
+                "{error:#}; reading its state failed: {read_error:#}"
+            ))
+        }
     };
-    match head {
-        Ok(None) => CommandError::document_not_found(document_id),
-        Ok(Some(head)) if head.record.is_none() => CommandError::waiting_for_content(
+    let Some(head) = head else {
+        return CommandError::document_not_found(document_id);
+    };
+    if head.record.is_none() {
+        return CommandError::waiting_for_content(
             document_id,
             format!("document {document_id}'s membership has not downloaded yet"),
-        ),
-        Ok(Some(head)) if !head.is_active() => CommandError::document_not_found(document_id),
-        Ok(Some(_)) => CommandError::storage(format!("{error:#}")),
-        Err(read_error) => CommandError::storage(format!(
-            "{error:#}; reading its state failed: {read_error:#}"
-        )),
+        );
     }
+    if !head.is_active() {
+        return CommandError::document_not_found(document_id);
+    }
+
+    // An action that reads the original is refused for missing content only
+    // when that is the one thing missing: the result state has to accept the
+    // action anyway, or the refusal is about the document's extraction state.
+    let accepted_state = matches!(
+        head.result,
+        ResultState::Pending | ResultState::Failed { .. }
+    );
+    if needs == ActionNeeds::Original && accepted_state {
+        match storage.blob_available(document_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return CommandError::waiting_for_content(
+                    document_id,
+                    format!("document {document_id}'s original has not downloaded yet"),
+                )
+            }
+            Err(read_error) => {
+                return CommandError::storage(format!(
+                    "{error:#}; reading its state failed: {read_error:#}"
+                ))
+            }
+        }
+    }
+
+    CommandError::storage(format!("{error:#}"))
 }
