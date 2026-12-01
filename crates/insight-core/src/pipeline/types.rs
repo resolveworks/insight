@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
+    /// Storing an imported original and publishing its membership.
     Store,
+    /// Extracting an accepted original's bytes.
     Extract,
+    /// Bringing the search index in line with storage.
     Index,
 }
 
@@ -22,19 +25,26 @@ impl std::fmt::Display for Stage {
     }
 }
 
-/// Job for the extract worker pool.
+/// Job for the extract worker.
 ///
-/// `source_id` is a root's source hash or a linked source's registered hash;
-/// both use the same `files/{source_id}/` entry layout.
+/// A job means "ensure this document's extraction result exists". A document
+/// that already has a result is a no-op unless the job is an explicit retry.
 #[derive(Debug, Clone)]
 pub struct ExtractJob {
+    /// The collection the document belongs to.
     pub namespace_id: NamespaceId,
-    pub source_id: String,
+    /// The document's original hash.
+    pub document_id: String,
+    /// Whether a previously recorded `Failed` result may be replaced.
+    pub retry_failed: bool,
 }
 
-/// Job for the index worker.
+/// Job for the index worker: bring one document's index record in line with
+/// storage.
 #[derive(Debug, Clone)]
 pub struct IndexJob {
+    /// The collection the document belongs to.
     pub namespace_id: NamespaceId,
-    pub root_id: String,
+    /// The document's original hash.
+    pub document_id: String,
 }

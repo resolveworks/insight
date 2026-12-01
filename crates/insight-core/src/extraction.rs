@@ -1,577 +1,568 @@
-//! Canonical extraction of a document's immutable source: Markdown referencing
-//! any linked source blobs, plus the source units those bytes came from.
+//! The one extraction profile: stored bytes plus the imported basename in,
+//! app-owned evidence out.
+//!
+//! [`extract`] calls Xberg directly with the profile the app ships. There is no
+//! subprocess, no format router and no second extraction path: a document's
+//! stored bytes are handed over exactly as they were stored, together with the
+//! basename it was imported under, and the result is projected onto the small
+//! evidence projection the rest of the app stores and reads.
+//!
+//! The evidence is an input to storage, not a second database: the text, the
+//! extractor's byte ranges into it, the figures it returned and what could not
+//! be read.
 
-use std::{
-    collections::{BTreeSet, HashSet},
-    ops::Range,
-    str::FromStr,
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+use xberg::{
+    ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionMethod, ImageExtractionConfig,
+    OcrStrategy, OutputFormat, PageConfig, PageUnitType,
 };
 
-use iroh_blobs::Hash;
-use pulldown_cmark::{Event, Options, Parser as MarkdownParser, Tag, TagEnd};
-use serde::{Deserialize, Serialize};
-
-/// Options for reading extraction Markdown.
+/// Largest original, in bytes, this build stores and hands to the extractor.
 ///
-/// Extractions are plain CommonMark written by parsers; the GFM extensions
-/// are enabled so a source Markdown file keeps the tables, task lists and
-/// strike-through a reader expects.
-const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS);
+/// The bound is checked before any bytes are materialized: an import reports a
+/// per-file outcome for a larger file, and an extraction of an already-stored
+/// larger original records a visible `Failed` result instead of running.
+pub const MAX_ORIGINAL_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Identifies the parser that produced an extraction.
-///
-/// `name` must not contain `/`; it is part of an iroh-docs key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParserId {
-    pub name: String,
-}
-
-/// Where a piece of an extraction's Markdown came from in the source.
+/// The kind of unit a paginated document is divided into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SourceLocation {
-    /// A 1-based page of a paginated source.
-    Page(usize),
+pub enum UnitKind {
+    /// A document page.
+    Page,
+    /// A presentation slide.
+    Slide,
+    /// A spreadsheet sheet.
+    Sheet,
 }
 
-/// One addressable unit of a source, with the Markdown bytes it produced.
-///
-/// A unit stays in the list even when it produced no text, so blank pages
-/// still count. Spans are byte ranges into the exact Markdown revision the
-/// unit belongs to.
+impl UnitKind {
+    /// The unit's name, for messages and display.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Slide => "slide",
+            Self::Sheet => "sheet",
+        }
+    }
+}
+
+/// The units a document is divided into, as the extractor reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitSet {
+    /// What the units are.
+    pub kind: UnitKind,
+    /// How many units the document has, whether or not each kept a text range.
+    pub total: u32,
+}
+
+/// One unit's text, as a half-open UTF-8 byte range of the extracted text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Unit {
-    pub location: SourceLocation,
-    pub spans: Vec<Range<usize>>,
-}
-
-/// What one parser extracted from a document's source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Extraction {
-    /// The parser that produced this extraction.
-    pub parser: ParserId,
-    /// The extracted content as Markdown.
-    pub markdown: String,
-    /// Source locations mapped onto `markdown`.
-    pub units: Vec<Unit>,
-    /// Hashes of the linked source blobs referenced from `markdown`.
-    pub links: BTreeSet<Hash>,
-}
-
-impl Extraction {
-    /// Number of pages in the source, when its units are pages.
-    pub fn page_count(&self) -> Option<usize> {
-        let mut count = None;
-        for unit in &self.units {
-            let SourceLocation::Page(page) = unit.location;
-            count = Some(count.map_or(page, |current: usize| current.max(page)));
-        }
-        count
-    }
-
-    /// Project the extraction to its visible plain text.
-    pub fn project_text(&self) -> TextProjection {
-        TextProjection::new(&self.markdown, &self.units)
-    }
-
-    /// Inclusive source pages covering the Markdown byte range `[start, end)`.
-    ///
-    /// Returns `None` when the range is empty or no unit span overlaps it.
-    pub fn source_range(&self, start_byte: usize, end_byte: usize) -> Option<SourceRange> {
-        if end_byte <= start_byte {
-            return None;
-        }
-        unit_source_range(&self.units, start_byte..end_byte)
-    }
-
-    /// Linked sources with a Markdown link overlapping `[start, end)`.
-    /// Results are distinct and ordered by first occurrence.
-    pub fn links_in(&self, start_byte: usize, end_byte: usize) -> Vec<Hash> {
-        if self.links.is_empty() || end_byte <= start_byte {
-            return Vec::new();
-        }
-        let mut links = Vec::new();
-        let mut seen = HashSet::new();
-        for (event, range) in
-            MarkdownParser::new_ext(&self.markdown, MARKDOWN_OPTIONS).into_offset_iter()
-        {
-            let destination = match event {
-                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
-                _ => continue,
-            };
-            if range.end <= start_byte || range.start >= end_byte {
-                continue;
-            }
-            let Some(hash) = link_hash(&destination) else {
-                continue;
-            };
-            if self.links.contains(&hash) && seen.insert(hash) {
-                links.push(hash);
-            }
-        }
-        links
-    }
-}
-
-/// Parse a `blob:{hash}` Markdown destination.
-fn link_hash(destination: &str) -> Option<Hash> {
-    Hash::from_str(destination.strip_prefix("blob:")?).ok()
-}
-
-/// Inclusive first and last source pages overlapping a Markdown byte range.
-fn unit_source_range(units: &[Unit], markdown: Range<usize>) -> Option<SourceRange> {
-    let mut range: Option<SourceRange> = None;
-    for unit in units {
-        let SourceLocation::Page(page) = unit.location;
-        if !unit
-            .spans
-            .iter()
-            .any(|span| span.start < markdown.end && span.end > markdown.start)
-        {
-            continue;
-        }
-        match &mut range {
-            Some(range) => {
-                range.start = range.start.min(page);
-                range.end = range.end.max(page);
-            }
-            None => {
-                range = Some(SourceRange {
-                    start: page,
-                    end: page,
-                })
-            }
-        }
-    }
-    range
-}
-
-/// One run of projected text and the Markdown bytes it came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectedSegment {
-    text: Range<usize>,
-    markdown: Range<usize>,
-    mapping: OffsetMapping,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OffsetMapping {
-    Direct,
-    Escaped(Vec<usize>),
-    WholeEvent,
-}
-
-impl ProjectedSegment {
-    fn markdown_span(&self, start: usize, end: usize) -> Range<usize> {
-        let base = self.markdown.start;
-        match &self.mapping {
-            OffsetMapping::Direct => base + start..base + end,
-            OffsetMapping::Escaped(offsets) => base + offsets[start]..base + offsets[end],
-            OffsetMapping::WholeEvent => self.markdown.clone(),
-        }
-    }
-}
-
-/// Plain text projected from an extraction, with its Markdown mapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextProjection {
-    text: String,
-    segments: Vec<ProjectedSegment>,
-    units: Vec<Unit>,
-}
-
-impl TextProjection {
-    fn new(markdown: &str, units: &[Unit]) -> Self {
-        let mut text = String::new();
-        let mut segments = Vec::new();
-        let mut pending_break = None;
-        for (event, range) in MarkdownParser::new_ext(markdown, MARKDOWN_OPTIONS).into_offset_iter()
-        {
-            match event {
-                Event::Text(value)
-                | Event::Code(value)
-                | Event::InlineMath(value)
-                | Event::DisplayMath(value) => {
-                    flush_break(&mut text, &mut segments, markdown, &mut pending_break);
-                    push_markdown_segment(&mut text, &mut segments, markdown, range, &value);
-                }
-                Event::SoftBreak | Event::HardBreak => {
-                    pending_break = None;
-                    let range = trailing_character(markdown, range);
-                    push_markdown_segment(&mut text, &mut segments, markdown, range, "\n");
-                }
-                Event::Rule => {
-                    flush_break(&mut text, &mut segments, markdown, &mut pending_break);
-                    let range = trailing_character(markdown, range);
-                    push_markdown_segment(&mut text, &mut segments, markdown, range, "\n");
-                }
-                Event::End(
-                    TagEnd::Paragraph
-                    | TagEnd::Heading(_)
-                    | TagEnd::Item
-                    | TagEnd::CodeBlock
-                    | TagEnd::FootnoteDefinition
-                    | TagEnd::DefinitionListDefinition
-                    | TagEnd::DefinitionListTitle,
-                ) => {
-                    if !text.ends_with('\n') {
-                        pending_break = Some(trailing_character(markdown, range));
-                    }
-                }
-                Event::End(TagEnd::TableCell) => {
-                    flush_break(&mut text, &mut segments, markdown, &mut pending_break);
-                    if !text.ends_with(['\n', '\t']) {
-                        let range = trailing_character(markdown, range);
-                        push_markdown_segment(&mut text, &mut segments, markdown, range, "\t");
-                    }
-                }
-                Event::End(TagEnd::TableRow) if !text.ends_with('\n') => {
-                    pending_break = Some(trailing_character(markdown, range));
-                }
-                _ => {}
-            }
-        }
-        Self {
-            text,
-            segments,
-            units: units.to_vec(),
-        }
-    }
-
-    /// The projected text.
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// Consume the projection and return its text.
-    pub fn into_text(self) -> String {
-        self.text
-    }
-
-    /// Inclusive source page numbers covering the visible-text byte range
-    /// `[start, end)`.
-    ///
-    /// Returns `None` when the range is empty or no page span overlaps it.
-    pub fn source_range(&self, start_byte: usize, end_byte: usize) -> Option<SourceRange> {
-        let markdown = self.markdown_range(start_byte, end_byte)?;
-        unit_source_range(&self.units, markdown)
-    }
-
-    /// The Markdown byte range that produced the visible-text byte range
-    /// `[start, end)`.
-    ///
-    /// Returns `None` when the range is empty or outside the projection.
-    pub fn markdown_range(&self, start_byte: usize, end_byte: usize) -> Option<Range<usize>> {
-        if end_byte <= start_byte || end_byte > self.text.len() {
-            return None;
-        }
-        let mut range: Option<Range<usize>> = None;
-        let first = self
-            .segments
-            .partition_point(|segment| segment.text.end <= start_byte);
-        for segment in &self.segments[first..] {
-            if segment.text.start >= end_byte {
-                break;
-            }
-            let start = start_byte.saturating_sub(segment.text.start);
-            let end = end_byte
-                .saturating_sub(segment.text.start)
-                .min(segment.text.len());
-            let segment_range = segment.markdown_span(start, end);
-            match &mut range {
-                Some(range) => {
-                    range.start = range.start.min(segment_range.start);
-                    range.end = range.end.max(segment_range.end);
-                }
-                None => range = Some(segment_range),
-            }
-        }
-        range.filter(|range| range.start < range.end)
-    }
-}
-
-/// Emit a pending block separator before the next visible text.
-fn flush_break(
-    text: &mut String,
-    segments: &mut Vec<ProjectedSegment>,
-    markdown: &str,
-    pending_break: &mut Option<Range<usize>>,
-) {
-    if let Some(range) = pending_break.take() {
-        if !text.ends_with('\n') {
-            push_markdown_segment(text, segments, markdown, range, "\n");
-        }
-    }
-}
-
-fn trailing_character(markdown: &str, range: Range<usize>) -> Range<usize> {
-    let start = markdown[range.clone()]
-        .char_indices()
-        .next_back()
-        .map_or(range.end, |(offset, _)| range.start + offset);
-    start..range.end
-}
-
-fn push_markdown_segment(
-    text: &mut String,
-    segments: &mut Vec<ProjectedSegment>,
-    markdown: &str,
-    mut source: Range<usize>,
-    value: &str,
-) {
-    if value.is_empty() {
-        return;
-    }
-    // Pulldown reports an escaped character's range without its backslash.
-    // Include the escape so a Markdown read returns the same literal text.
-    if source.start > 0
-        && markdown.as_bytes()[source.start - 1] == b'\\'
-        && markdown[source.start..]
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_punctuation())
-    {
-        source.start -= 1;
-    }
-    let start = text.len();
-    text.push_str(value);
-    let raw = &markdown[source.clone()];
-    let mapping = if raw == value {
-        OffsetMapping::Direct
-    } else if let Some(offsets) = source_offsets(raw, value) {
-        OffsetMapping::Escaped(offsets)
-    } else {
-        // Entities and synthetic separators need not have a one-to-one offset.
-        OffsetMapping::WholeEvent
-    };
-    segments.push(ProjectedSegment {
-        text: start..text.len(),
-        markdown: source,
-        mapping,
-    });
-}
-
-/// Map visible-text byte boundaries to offsets in the Markdown source that
-/// produced them, accounting for backslash escapes.
-fn source_offsets(source: &str, visible: &str) -> Option<Vec<usize>> {
-    let mut offsets = vec![0; visible.len() + 1];
-    let mut source_at = 0;
-    let mut visible_at = 0;
-    while visible_at < visible.len() {
-        if source[source_at..].starts_with('\\') {
-            let escaped = source[source_at + 1..].chars().next()?;
-            if escaped.is_ascii_punctuation() && visible[visible_at..].starts_with(escaped) {
-                let length = escaped.len_utf8();
-                offsets[visible_at] = source_at;
-                for offset in 1..=length {
-                    offsets[visible_at + offset] = source_at + 1 + offset;
-                }
-                source_at += 1 + length;
-                visible_at += length;
-                continue;
-            }
-        }
-        let character = source[source_at..].chars().next()?;
-        if !visible[visible_at..].starts_with(character) {
-            return None;
-        }
-        let length = character.len_utf8();
-        for offset in 0..length {
-            offsets[visible_at + offset] = source_at + offset;
-        }
-        offsets[visible_at + length] = source_at + length;
-        source_at += length;
-        visible_at += length;
-    }
-    offsets[visible.len()] = source.len();
-    Some(offsets)
-}
-
-/// Convert a zero-based character offset to a UTF-8 byte offset.
-///
-/// Returns `Some(text.len())` for an offset equal to the character count.
-pub(crate) fn char_to_byte(text: &str, char_offset: usize) -> Option<usize> {
-    if char_offset == 0 {
-        return Some(0);
-    }
-    if let Some((byte, _)) = text.char_indices().nth(char_offset) {
-        return Some(byte);
-    }
-    (char_offset == text.chars().count()).then_some(text.len())
-}
-
-/// An inclusive range of source unit numbers (pages) in an extraction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SourceRange {
-    /// First source unit number.
+pub struct Location {
+    /// 1-based unit number.
+    pub number: u32,
+    /// Start byte of the unit's text (inclusive).
     pub start: usize,
-    /// Last source unit number.
+    /// End byte of the unit's text (exclusive).
     pub end: usize,
+    /// The sheet's display name, when the extractor supplies one.
+    pub sheet: Option<String>,
+}
+
+impl Location {
+    /// The unit's byte range.
+    pub fn byte_range(&self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    /// The unit's text within `text`.
+    ///
+    /// The extractor's ranges are validated when the evidence is built, so a
+    /// range that is not a slice of `text` is a broken evidence record.
+    pub fn text<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.byte_range()]
+    }
+}
+
+/// One image the extractor returned, before it is stored as a blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFigure {
+    /// The encoded image, exactly as the extractor produced it.
+    pub bytes: Vec<u8>,
+    /// The image's media type (for example `image/png`).
+    pub mime: String,
+    /// The 1-based unit the image is on, or `None` for a document-level image.
+    pub unit: Option<u32>,
+}
+
+/// A non-fatal warning raised while extracting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warning {
+    /// The pipeline stage or feature that raised the warning.
+    pub source: String,
+    /// What went wrong.
+    pub message: String,
+}
+
+/// One unit whose OCR failed while the rest of the document was extracted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrFailure {
+    /// 1-based unit number.
+    pub unit: u32,
+    /// The OCR backend's error text.
+    pub error: String,
+    /// Whether the unit's content was retained or recovered another way.
+    pub recovered: bool,
+}
+
+/// How the extracted text was produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// The source format carried its own text.
+    Native,
+    /// The text came from OCR.
+    Ocr,
+    /// Some units came from native text extraction, others from OCR.
+    Mixed,
+}
+
+/// What the extractor reported about the evidence it produced.
+///
+/// These describe the document's extraction, not the state of a local job: a
+/// readable passage and a warning that other units could not be read are both
+/// true at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostics {
+    /// How the text was produced, when the extractor can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<Method>,
+    /// Non-fatal warnings from the extraction pipeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
+    /// Units whose OCR failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr_failures: Vec<OcrFailure>,
+}
+
+/// What one document's stored bytes yield, before the figures are stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extraction {
+    /// The MIME type the extractor detected for the bytes.
+    pub mime: String,
+    /// The document's text, verbatim.
+    pub text: String,
+    /// The units the document is divided into, when it is paginated at all.
+    pub units: Option<UnitSet>,
+    /// The units that kept a text range, in unit order.
+    ///
+    /// A unit can be counted by [`UnitSet::total`] and still have no location;
+    /// such a unit's text is never guessed.
+    pub locations: Vec<Location>,
+    /// The images the extractor returned, in document order, one per
+    /// occurrence: bytes that appear on two units are two figures.
+    pub figures: Vec<ExtractedFigure>,
+    /// How the text was produced and what could not be read.
+    pub diagnostics: Diagnostics,
+}
+
+/// One per-input failure the extractor recorded in its envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedError {
+    /// The extractor's stable numeric error code.
+    pub code: u32,
+    /// The extractor's stable error kind.
+    pub kind: String,
+    /// Human-readable description of the failure.
+    pub message: String,
+}
+
+/// Why an input could not be extracted.
+///
+/// This is a verdict about the file, not about the local job that ran it: a
+/// storage failure is an operational error and is never recorded as one of
+/// these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The input is larger than [`MAX_ORIGINAL_BYTES`].
+    TooLarge,
+    /// The extractor does not handle this input.
+    Unsupported,
+    /// The input could not be read as a document.
+    Corrupt,
+    /// Extraction failed for another reason.
+    Extractor,
+}
+
+impl FailureKind {
+    /// The failure's name, for messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::Unsupported => "unsupported",
+            Self::Corrupt => "corrupt",
+            Self::Extractor => "extractor",
+        }
+    }
+}
+
+/// Errors from [`extract`].
+#[derive(Debug, thiserror::Error)]
+pub enum ExtractionError {
+    /// The extraction operation itself could not run or failed the input.
+    #[error("extracting {basename} failed: {source}")]
+    Failed {
+        /// The imported basename of the document being extracted.
+        basename: String,
+        /// The extractor's error.
+        #[source]
+        source: xberg::XbergError,
+    },
+
+    /// The extractor reported per-input errors instead of a document.
+    #[error("extracting {basename} reported {} error(s)", .errors.len())]
+    Reported {
+        /// The imported basename of the document being extracted.
+        basename: String,
+        /// The failures the envelope carried.
+        errors: Vec<ReportedError>,
+    },
+
+    /// The envelope did not carry exactly one document.
+    #[error("extracting {basename} produced {found} documents, expected exactly 1")]
+    Documents {
+        /// The imported basename of the document being extracted.
+        basename: String,
+        /// How many documents the envelope carried.
+        found: usize,
+    },
+
+    /// A reported location is not a byte range of the extracted text.
+    #[error(
+        "extractor reported {unit} {number} as bytes {start}..{end}, which is not a range of the {len}-byte text"
+    )]
+    Location {
+        /// The kind of unit whose range is invalid.
+        unit: &'static str,
+        /// The invalid unit's number.
+        number: u32,
+        /// The reported start byte.
+        start: usize,
+        /// The reported end byte.
+        end: usize,
+        /// The extracted text's length in bytes.
+        len: usize,
+    },
+
+    /// A page content names an image the document's images do not have.
+    #[error("extractor placed an image at index {index} of the {count} it returned")]
+    Figure {
+        /// The index the page content names.
+        index: u32,
+        /// How many images the document returned.
+        count: usize,
+    },
+}
+
+impl ExtractionError {
+    /// The verdict this error is about the input.
+    pub fn failure_kind(&self) -> FailureKind {
+        match self {
+            Self::Failed { source, .. } => match source {
+                xberg::XbergError::UnsupportedFormat(_) | xberg::XbergError::MissingDependency(_) => {
+                    FailureKind::Unsupported
+                }
+                xberg::XbergError::Parsing { .. }
+                | xberg::XbergError::Validation { .. }
+                | xberg::XbergError::ImageProcessing { .. }
+                | xberg::XbergError::Security { .. } => FailureKind::Corrupt,
+                _ => FailureKind::Extractor,
+            },
+            Self::Reported { .. } | Self::Documents { .. } | Self::Location { .. } => {
+                FailureKind::Extractor
+            }
+            Self::Figure { .. } => FailureKind::Extractor,
+        }
+    }
+}
+
+/// Extract `source`, the stored bytes of a document imported as `basename`.
+///
+/// `source` is moved into the extractor rather than copied, so a caller holding
+/// a document's bytes hands them over once.
+///
+/// `basename` only names the file: the extractor detects the format from the
+/// bytes and the name, and never reads a path or a URL.
+///
+/// The profile requests plain text, per-unit tracking, automatic local OCR with
+/// the embedded English model, and image bytes without Markdown placeholders,
+/// base64 copies or full-page rasters. Extraction is uncached and strict.
+///
+/// One input must yield exactly one document, and a document with no text is a
+/// successful extraction of a blank source, not a failure. Any per-input error
+/// the extractor records in its envelope is returned as an error.
+pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, ExtractionError> {
+    let input = ExtractInput {
+        kind: ExtractInputKind::Bytes,
+        bytes: Some(source),
+        filename: Some(basename.to_owned()),
+        ..Default::default()
+    };
+
+    let envelope = xberg::extract(input, &profile())
+        .await
+        .map_err(|source| ExtractionError::Failed {
+            basename: basename.to_owned(),
+            source,
+        })?;
+
+    if !envelope.errors.is_empty() {
+        return Err(ExtractionError::Reported {
+            basename: basename.to_owned(),
+            errors: envelope
+                .errors
+                .iter()
+                .map(|error| ReportedError {
+                    code: error.code,
+                    kind: error.error_type.clone(),
+                    message: error.message.clone(),
+                })
+                .collect(),
+        });
+    }
+
+    let mut documents = envelope.results;
+    if documents.len() != 1 {
+        return Err(ExtractionError::Documents {
+            basename: basename.to_owned(),
+            found: documents.len(),
+        });
+    }
+
+    project(documents.remove(0))
+}
+
+/// The extraction profile this build ships.
+fn profile() -> ExtractionConfig {
+    ExtractionConfig {
+        use_cache: false,
+        strict_parse: true,
+        output_format: OutputFormat::Plain,
+        // An `ocr` block opts scanned units into OCR and keeps its thresholds;
+        // `Auto` sends only units whose native text fails the quality gate.
+        ocr: Some(xberg::OcrConfig::default()),
+        ocr_strategy: OcrStrategy::Auto,
+        pages: Some(PageConfig {
+            extract_pages: true,
+            ..Default::default()
+        }),
+        images: Some(ImageExtractionConfig {
+            inject_placeholders: false,
+            include_data_base64: false,
+            include_page_rasters: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Project one extracted document onto the app-owned evidence.
+fn project(document: xberg::ExtractedDocument) -> Result<Extraction, ExtractionError> {
+    let mime = document.mime_type.to_string();
+    let (units, locations) = units_and_locations(&document, &document.content)?;
+    let figures = figures(&document)?;
+    let diagnostics = Diagnostics {
+        method: document.extraction_method.map(method),
+        warnings: document
+            .processing_warnings
+            .iter()
+            .map(|warning| Warning {
+                source: warning.source.to_string(),
+                message: warning.message.to_string(),
+            })
+            .collect(),
+        ocr_failures: document
+            .ocr_page_failures
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|failure| OcrFailure {
+                unit: failure.page,
+                error: failure.error.clone(),
+                recovered: failure.recovered,
+            })
+            .collect(),
+    };
+    Ok(Extraction {
+        mime,
+        text: document.content,
+        units,
+        locations,
+        figures,
+        diagnostics,
+    })
+}
+
+/// The document's units and the text range of each unit that kept one.
+fn units_and_locations(
+    document: &xberg::ExtractedDocument,
+    text: &str,
+) -> Result<(Option<UnitSet>, Vec<Location>), ExtractionError> {
+    let Some(structure) = document.metadata.pages.as_ref() else {
+        return Ok((None, Vec::new()));
+    };
+    let units = UnitSet {
+        kind: unit_kind(structure.unit_type),
+        total: structure.total_count,
+    };
+    let boundaries = structure.boundaries.as_deref().unwrap_or_default();
+    let mut locations = Vec::with_capacity(boundaries.len());
+    for boundary in boundaries {
+        let range = boundary.byte_start..boundary.byte_end;
+        if range.start > range.end
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return Err(ExtractionError::Location {
+                unit: units.kind.label(),
+                number: boundary.page_number,
+                start: range.start,
+                end: range.end,
+                len: text.len(),
+            });
+        }
+        locations.push(Location {
+            number: boundary.page_number,
+            start: range.start,
+            end: range.end,
+            sheet: sheet_name(document, boundary.page_number),
+        });
+    }
+    Ok((Some(units), locations))
+}
+
+/// The sheet name the extractor supplies for a unit, when it supplies one.
+fn sheet_name(document: &xberg::ExtractedDocument, unit: u32) -> Option<String> {
+    document
+        .pages
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|page| page.page_number == unit)
+        .and_then(|page| page.sheet_name.clone())
+}
+
+/// The images the extractor returned, as ordered occurrences with their unit.
+///
+/// One entry per image the extractor returned, in the order it returned them:
+/// bytes that appear on two units are two entries, not one. An occurrence is
+/// placed on the unit whose page content lists it in `image_indices`, which is
+/// the extractor's own per-unit statement of what that unit holds; a
+/// presentation's page contents leave those indices empty and only number the
+/// image itself, so that page number places it. An occurrence neither places is
+/// document-level.
+///
+/// Units are 1-based, so the `0` the EPUB extractor numbers its cover image
+/// with is a document-level placement, not a page.
+fn figures(document: &xberg::ExtractedDocument) -> Result<Vec<ExtractedFigure>, ExtractionError> {
+    let images = document.images.as_deref().unwrap_or_default();
+    let mut listed = vec![None; images.len()];
+    for page in document.pages.as_deref().unwrap_or_default() {
+        for &index in &page.image_indices {
+            let Some(unit) = listed.get_mut(index as usize) else {
+                return Err(ExtractionError::Figure {
+                    index,
+                    count: images.len(),
+                });
+            };
+            *unit = Some(page.page_number);
+        }
+    }
+
+    Ok(images
+        .iter()
+        .zip(listed)
+        .map(|(image, listed)| ExtractedFigure {
+            bytes: image.data.to_vec(),
+            mime: media_type(&image.format),
+            unit: listed.or(image.page_number).filter(|unit| *unit > 0),
+        })
+        .collect())
+}
+
+/// The media type of an image the extractor returned.
+///
+/// The extractor reports the container it found; a format this build does not
+/// name is still an image, so its type is not guessed any further than that.
+fn media_type(format: &str) -> String {
+    match format.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => "image/jpeg".to_string(),
+        "png" => "image/png".to_string(),
+        "gif" => "image/gif".to_string(),
+        "webp" => "image/webp".to_string(),
+        "bmp" => "image/bmp".to_string(),
+        "tiff" | "tif" => "image/tiff".to_string(),
+        "jp2" | "jpeg2000" => "image/jp2".to_string(),
+        "svg" => "image/svg+xml".to_string(),
+        other => format!("image/{other}"),
+    }
+}
+
+/// The unit kind of a paginated document.
+fn unit_kind(unit_type: PageUnitType) -> UnitKind {
+    match unit_type {
+        PageUnitType::Page => UnitKind::Page,
+        PageUnitType::Slide => UnitKind::Slide,
+        PageUnitType::Sheet => UnitKind::Sheet,
+    }
+}
+
+/// The extraction method of a document.
+fn method(extraction_method: ExtractionMethod) -> Method {
+    match extraction_method {
+        ExtractionMethod::Native => Method::Native,
+        ExtractionMethod::Ocr => Method::Ocr,
+        ExtractionMethod::Mixed => Method::Mixed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parser() -> ParserId {
-        ParserId {
-            name: "test".to_string(),
-        }
-    }
+    #[test]
+    fn failure_kinds_name_the_input_verdict() {
+        let unsupported = ExtractionError::Failed {
+            basename: "file.xyz".into(),
+            source: xberg::XbergError::UnsupportedFormat("xyz".into()),
+        };
+        assert_eq!(unsupported.failure_kind(), FailureKind::Unsupported);
 
-    fn extraction(markdown: &str, units: Vec<Unit>, links: BTreeSet<Hash>) -> Extraction {
-        Extraction {
-            parser: parser(),
-            markdown: markdown.to_string(),
-            units,
-            links,
-        }
+        let corrupt = ExtractionError::Failed {
+            basename: "file.pdf".into(),
+            source: xberg::XbergError::Parsing {
+                message: "bad header".into(),
+                source: None,
+            },
+        };
+        assert_eq!(corrupt.failure_kind(), FailureKind::Corrupt);
+
+        let reported = ExtractionError::Reported {
+            basename: "file.pdf".into(),
+            errors: Vec::new(),
+        };
+        assert_eq!(reported.failure_kind(), FailureKind::Extractor);
     }
 
     #[test]
-    fn projects_visible_markdown_and_locates_bytes_by_page() {
-        let extraction = extraction(
-            "one\n\nthree **bold** and [four](https://example.com)\n",
-            vec![
-                Unit {
-                    location: SourceLocation::Page(1),
-                    spans: std::iter::once(0..4).collect(),
-                },
-                Unit {
-                    location: SourceLocation::Page(2),
-                    spans: Vec::new(),
-                },
-                Unit {
-                    location: SourceLocation::Page(3),
-                    spans: std::iter::once(4..extraction_len()).collect(),
-                },
-            ],
-            BTreeSet::new(),
-        );
-
-        assert_eq!(extraction.page_count(), Some(3));
-        let projection = extraction.project_text();
-        assert_eq!(
-            projection.text(),
-            "one\nthree bold and four",
-            "Markdown syntax and link destinations are not visible text"
-        );
-        assert_eq!(
-            projection.source_range(0, 4),
-            Some(SourceRange { start: 1, end: 1 })
-        );
-        assert_eq!(
-            projection.source_range(3, 9),
-            Some(SourceRange { start: 1, end: 3 })
-        );
-        assert_eq!(
-            projection.source_range(4, 20),
-            Some(SourceRange { start: 3, end: 3 })
-        );
-        assert_eq!(projection.source_range(4, 4), None);
-        assert_eq!(projection.source_range(50, 51), None);
-        assert_eq!(projection.into_text(), "one\nthree bold and four");
-    }
-
-    fn extraction_len() -> usize {
-        "one\n\nthree **bold** and [four](https://example.com)\n".len()
-    }
-
-    #[test]
-    fn maps_visible_text_back_to_exact_markdown_offsets() {
-        let markdown = "one\n\nthree **bold** and [four](https://example.com)\n";
-        let extraction = extraction(markdown, Vec::new(), BTreeSet::new());
-        let projection = extraction.project_text();
-
-        let first = projection.text().find("one").unwrap();
-        assert_eq!(projection.markdown_range(first, first + 3), Some(0..3));
-        let bold = projection.text().find("bold").unwrap();
-        assert_eq!(
-            projection.markdown_range(bold, bold + 4),
-            Some(markdown.find("bold").unwrap()..markdown.find("bold").unwrap() + 4)
-        );
-        let four = projection.text().find("four").unwrap();
-        assert_eq!(
-            projection.markdown_range(four, four + 4),
-            Some(markdown.find("four").unwrap()..markdown.find("four").unwrap() + 4)
-        );
-    }
-
-    #[test]
-    fn maps_escaped_text_back_to_markdown() {
-        let markdown = r"literal \*markup\* and \[link\]";
-        let extraction = extraction(markdown, Vec::new(), BTreeSet::new());
-        let projection = extraction.project_text();
-        assert_eq!(projection.text(), "literal *markup* and [link]");
-        let start = projection.text().find("*markup*").unwrap();
-        assert_eq!(
-            projection.markdown_range(start, start + "*markup*".len()),
-            Some(
-                markdown.find(r"\*markup\*").unwrap()
-                    ..markdown.find(r"\*markup\*").unwrap() + r"\*markup\*".len()
-            )
-        );
-    }
-
-    #[test]
-    fn keeps_blank_pages_in_the_page_count() {
-        let extraction = extraction(
-            "",
-            vec![
-                Unit {
-                    location: SourceLocation::Page(1),
-                    spans: Vec::new(),
-                },
-                Unit {
-                    location: SourceLocation::Page(2),
-                    spans: Vec::new(),
-                },
-            ],
-            BTreeSet::new(),
-        );
-
-        assert_eq!(extraction.page_count(), Some(2));
-        assert_eq!(extraction.project_text().text(), "");
-    }
-
-    #[test]
-    fn projects_unpaginated_content_without_page_attribution() {
-        let extraction = extraction("alphabeta", Vec::new(), BTreeSet::new());
-
-        assert_eq!(extraction.page_count(), None);
-        let projection = extraction.project_text();
-        assert_eq!(projection.text(), "alphabeta");
-        assert_eq!(projection.source_range(0, 10), None);
-        assert_eq!(projection.into_text(), "alphabeta");
-    }
-
-    #[test]
-    fn reports_registered_links_overlapping_the_range() {
-        let first = Hash::new(b"first linked source");
-        let second = Hash::new(b"second linked source");
-        let unregistered = Hash::new(b"not registered");
-        let markdown = format!(
-            "![chart](blob:{first}) and [sheet](blob:{second}).\n\
-             ![unknown](blob:{unregistered})\n"
-        );
-        let links = BTreeSet::from([first, second]);
-        let extraction = extraction(&markdown, Vec::new(), links);
-
-        assert_eq!(
-            extraction.links_in(0, markdown.len()),
-            vec![first, second],
-            "links keep occurrence order and omit unregistered destinations"
-        );
-        assert_eq!(
-            extraction.links_in(0, "![chart".len()),
-            vec![first],
-            "a link remains followable when a bounded read cuts through it"
-        );
-        assert!(extraction
-            .links_in(markdown.find(" and").unwrap(), markdown.len())
-            .contains(&second));
-        assert!(extraction.links_in(0, 0).is_empty());
+    fn figure_media_types_name_the_container() {
+        assert_eq!(media_type("jpeg"), "image/jpeg");
+        assert_eq!(media_type("PNG"), "image/png");
+        assert_eq!(media_type("webp"), "image/webp");
+        assert_eq!(media_type("jxl"), "image/jxl");
     }
 }

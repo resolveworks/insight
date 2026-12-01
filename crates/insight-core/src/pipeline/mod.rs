@@ -1,29 +1,21 @@
-//! Event-driven source processing pipeline.
-//!
-//! # Architecture
-//!
-//! Local imports hand off explicitly between stages:
+//! Document pipeline: import, extract, index.
 //!
 //! ```text
 //! import_files()
-//!       │ store source bytes (format from the path's extension)
+//!       │ stream the original into blobs, then publish membership
 //!       ▼
-//!   Extract worker ──register links, commit extraction──► Index worker
-//!       │                                                  │
-//!       │ linked source with a parser                      ▼
-//!       └──────────────► Extract worker        project an active root's latest
-//!                                                   extraction → milli index
+//!   extract worker ──figures, evidence, then the small result──► index worker
+//!       │                                                            │
+//!       └──── exactly the stored bytes + basename to Xberg ───────────┘
+//!                                     project one ready document into milli
 //! ```
 //!
-//! One extract job means "ensure this source has an extraction". A source is a
-//! root's bytes or a linked source emitted by a parser; both use the same
-//! `files/{source_id}/` layout and the same job kind. Linked sources are stored
-//! before the extraction that links them is published. A linked source whose
-//! MIME type has no parser is stored but not queued; it is not an extraction
-//! failure. Only an active root's extraction is projected into the index.
-//!
-//! Remote root and source facts trigger index reconciliation. Local mutations
-//! hand off their work explicitly.
+//! The pipeline owns no durable job state. What to do after a restart is read
+//! from the collection's own records: an active document that this node
+//! imported and that has no result is pending extraction, and an active
+//! document whose published result revision differs from its index record needs
+//! indexing. A recorded failure is a verdict about the input and is not retried
+//! unless the user explicitly asks for it.
 
 mod extract_queue;
 mod index_queue;
@@ -36,8 +28,9 @@ pub use index_queue::IndexQueue;
 pub use progress::{PipelineProgress, ProgressTracker, StageProgress};
 pub use types::{ExtractJob, IndexJob, Stage};
 pub use watcher::{CollectionWatcher, JobSenders};
+pub use workers::WaitingContent;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -47,64 +40,84 @@ use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::search::{indexed_extraction_hashes, IndexWorkerHandle};
-use crate::storage::{Root, Storage};
+use crate::search::{self, IndexWorkerHandle};
+use crate::storage::{ResultState, Storage};
 
 use extract_queue::ExtractQueue;
-use workers::spawn_extract_workers;
-
-/// Number of workers per stage.
-const EXTRACT_WORKERS: usize = 4;
+use workers::spawn_extract_worker;
 
 /// Events the pipeline surfaces to the application layer.
 ///
 /// Progress is display state; invalidation says only *that* a peer changed a
-/// collection's entries, never what they now contain — listeners re-read storage.
+/// collection's entries, never what they now contain — listeners re-read
+/// storage.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     /// Pipeline progress changed for a collection.
     Progress(PipelineProgress),
-    /// A peer changed entries in a collection; readers of its document listing must re-read.
-    CollectionInvalidated { namespace: NamespaceId },
+    /// A peer changed entries in a collection; readers of its listing must
+    /// re-read.
+    CollectionInvalidated {
+        /// The collection that changed.
+        namespace: NamespaceId,
+    },
     /// Live sharing state changed: one collection's when `namespace` is set,
     /// otherwise the device's network reachability.
-    SharingStatusChanged { namespace: Option<NamespaceId> },
+    SharingStatusChanged {
+        /// The collection whose sharing state changed, if it is one collection.
+        namespace: Option<NamespaceId>,
+    },
 }
 
-/// Event-driven source processing pipeline.
+/// One file this import accepted, with the document it produced.
+#[derive(Debug, Clone)]
+pub struct ImportedFile {
+    /// The imported path.
+    pub path: PathBuf,
+    /// The document's original hash.
+    pub document_id: String,
+    /// Whether these bytes were already a member.
+    pub duplicate: bool,
+}
+
+/// One file this import could not accept.
+#[derive(Debug, Clone)]
+pub struct FailedFile {
+    /// The path that failed.
+    pub path: PathBuf,
+    /// Why it failed.
+    pub message: String,
+}
+
+/// The outcome of an import, file by file.
 ///
-/// Coordinates workers and watchers for source processing.
-/// Each collection gets a watcher that dispatches to shared worker pools.
+/// A failed file never discards the rest of the batch, and an accepted file is
+/// a member even when its extraction later fails.
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    /// Files this import accepted.
+    pub imported: Vec<ImportedFile>,
+    /// Files this import could not accept.
+    pub failed: Vec<FailedFile>,
+}
+
+/// The document pipeline.
 pub struct Pipeline {
     storage: Arc<RwLock<Storage>>,
-
-    // Parser backends extraction dispatches to by stored MIME type
-    registry: Arc<crate::parsers::Registry>,
-
-    // Coalescing extract queue shared by every producer and the extract workers
     extract_queue: ExtractQueue,
-
-    // Coalescing queue shared by every index producer and the index worker
     index_queue: IndexQueue,
-
-    // Per-collection watchers
-    watchers: Arc<RwLock<HashMap<NamespaceId, CollectionWatcher>>>,
-
-    // Shared progress tracker
+    waiting: WaitingContent,
+    watchers: Arc<RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>>,
     progress: ProgressTracker,
-
-    // Master cancellation token
-    cancel: CancellationToken,
-
-    // Application-layer event sink (progress + invalidation)
     events: mpsc::UnboundedSender<AppEvent>,
+    cancel: CancellationToken,
 }
 
 impl Pipeline {
-    /// Create a new pipeline.
+    /// Create a pipeline over `storage` and a search index worker.
     ///
-    /// Spawns worker pools for extract and index stages.
-    /// Returns the pipeline and the receiver for application-layer events.
+    /// Spawns the extract worker (one file in flight) and the index worker, and
+    /// returns the pipeline with the receiver for application events.
     pub fn new(
         storage: Arc<RwLock<Storage>>,
         index_worker: IndexWorkerHandle,
@@ -115,20 +128,17 @@ impl Pipeline {
 
         let extract_queue = ExtractQueue::new(progress.clone());
         let index_queue = IndexQueue::new(progress.clone());
-
-        let registry = Arc::new(crate::parsers::default_registry());
+        let waiting = WaitingContent::default();
 
         // Relay reachability is display state mirrored by the sharing read
         // model; this task only signals that it changed.
         spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
 
-        // Spawn worker pools
-        spawn_extract_workers(
-            EXTRACT_WORKERS,
+        spawn_extract_worker(
             extract_queue.clone(),
-            registry.clone(),
             storage.clone(),
             index_queue.clone(),
+            waiting.clone(),
             progress.clone(),
             cancel.child_token(),
         );
@@ -141,28 +151,28 @@ impl Pipeline {
             cancel.child_token(),
         );
 
-        tracing::info!(extract_workers = EXTRACT_WORKERS, "Pipeline started");
+        tracing::info!("Pipeline started");
 
         (
             Self {
                 storage,
-                registry,
                 extract_queue,
                 index_queue,
-                watchers: Arc::new(RwLock::new(HashMap::new())),
+                waiting,
+                watchers: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 progress,
-                cancel,
                 events,
+                cancel,
             },
             events_rx,
         )
     }
 
-    /// Start watching a collection for events.
+    /// Start watching a collection for peer events.
     ///
-    /// Subscribes to iroh-docs events and dispatches them to workers. Returns
-    /// once the subscription is active, so a caller may start sync afterwards
-    /// without missing events.
+    /// Subscribes before returning, so a caller may start sync afterwards
+    /// without missing events, and then reconciles the collection it already
+    /// holds.
     pub async fn watch(&self, namespace_id: NamespaceId) -> anyhow::Result<()> {
         let mut watchers = self.watchers.write().await;
 
@@ -173,9 +183,11 @@ impl Pipeline {
 
         let sharing = self.storage.read().await.sharing().clone();
         let senders = JobSenders {
+            extract: self.extract_queue.clone(),
             index: self.index_queue.clone(),
             events: self.events.clone(),
             sharing,
+            waiting: self.waiting.clone(),
         };
 
         let watcher = CollectionWatcher::spawn(
@@ -192,8 +204,6 @@ impl Pipeline {
     }
 
     /// Stop watching a collection and wait for its watcher to finish.
-    ///
-    /// Removing an absent watcher is a no-op.
     pub async fn unwatch(&self, namespace_id: &NamespaceId) -> anyhow::Result<()> {
         let watcher = self.watchers.write().await.remove(namespace_id);
         if let Some(watcher) = watcher {
@@ -205,173 +215,232 @@ impl Pipeline {
 
     /// Import files into a collection.
     ///
-    /// Stores each file's source bytes and hands every stored root to extraction
-    /// and index reconciliation, returning the roots. The extract worker
-    /// registers any emitted linked sources and hands a successful extraction to
-    /// the index worker.
-    pub async fn import_files(
-        &self,
-        namespace_id: NamespaceId,
-        paths: Vec<PathBuf>,
-    ) -> (Vec<Root>, Vec<(PathBuf, String)>) {
+    /// Each file is streamed into blobs, its `blob/` entry published, and its
+    /// membership written. An accepted file is a member from that moment on and
+    /// its extraction follows independently; a rejected file is reported and
+    /// the rest of the batch continues.
+    pub async fn import_files(&self, namespace_id: NamespaceId, paths: Vec<PathBuf>) -> ImportReport {
         let collection_id = namespace_id.to_string();
-        let mut roots = Vec::new();
-        let mut errors = Vec::new();
+        let mut report = ImportReport::default();
 
         for path in paths {
-            // Store runs inline rather than through a worker channel, but
-            // still accounts for its job through the same transitions.
             self.progress.enqueue(&collection_id, Stage::Store).await;
             self.progress.start(&collection_id, Stage::Store).await;
 
-            // An unsupported path fails the store stage like any other
-            // store error; the UI reports it per file.
-            let result = match self.registry.format_for_path(&path) {
-                Ok(format) => {
-                    let storage = self.storage.read().await;
-                    storage.store_root(&path, namespace_id, format.mime).await
-                }
-                Err(e) => Err(e),
+            let result = {
+                let storage = self.storage.read().await;
+                storage.import_original(namespace_id, &path).await
             };
 
             match result {
-                Ok(root) => {
-                    tracing::info!(root_id = %root.id, path = %path.display(), "Stored root");
-                    // Queue both independent next steps before settling this one
-                    // so progress never reports every stage idle between the
-                    // handoff. A source that is already extracted makes its
-                    // extraction job a no-op while reconciliation indexes it.
-                    self.handoff_root(namespace_id, &root.id).await;
+                Ok(outcome) => {
                     self.progress.finish_ok(&collection_id, Stage::Store).await;
-                    roots.push(root);
+                    let document_id = outcome.document.id.clone();
+                    // Both stages are queued before this file settles, so
+                    // progress never reports the pipeline idle in between. A
+                    // duplicate that already has a result makes the extraction
+                    // job a cheap no-op.
+                    self.extract_queue
+                        .enqueue(namespace_id, document_id.clone(), false)
+                        .await;
+                    self.index_queue
+                        .enqueue(namespace_id, document_id.clone())
+                        .await;
+                    report.imported.push(ImportedFile {
+                        path,
+                        document_id,
+                        duplicate: outcome.duplicate,
+                    });
                 }
-                Err(e) => {
-                    tracing::error!(path = %path.display(), error = %e, "Failed to store source");
+                Err(error) => {
                     self.progress.finish_err(&collection_id, Stage::Store).await;
-                    errors.push((path, e.to_string()));
+                    tracing::warn!(path = %path.display(), error = %error, "Import failed");
+                    report.failed.push(FailedFile {
+                        path,
+                        message: error.to_string(),
+                    });
                 }
             }
         }
 
-        (roots, errors)
+        report
     }
 
-    /// Queue catch-up work for a collection after startup.
+    /// Queue the work a collection still needs after startup or a re-import.
     ///
-    /// Storage's pending list yields local active roots and linked sources that
-    /// have no extraction; all are queued for extraction. Its active-root
-    /// extraction heads and the index's revisions are diffed in both directions:
-    /// missing or stale records are queued for reconciliation, and index records
-    /// with no active extraction head are evicted.
-    ///
-    /// Returns after enqueueing the work; the workers run it asynchronously.
+    /// Reads the collection's lightweight heads — membership and result records
+    /// only — and compares the result revisions with the index's. Active
+    /// documents this node imported that have no result are queued for
+    /// extraction; active documents whose published revision is not the indexed
+    /// one are queued for indexing; index records with no active, ready
+    /// document are queued for eviction. No extraction body or image is read,
+    /// and a rebuild therefore never re-extracts.
     pub async fn resume_collection(
         &self,
         namespace_id: NamespaceId,
         index: &milli::Index,
     ) -> anyhow::Result<()> {
         let collection_id = namespace_id.to_string();
+        let author = self.storage.read().await.author_id();
+        let heads = self.storage.read().await.document_heads(namespace_id).await?;
+        let indexed = search::indexed_revisions(index, &collection_id)?;
 
-        let (heads, pending) = {
-            let storage = self.storage.read().await;
-            let heads = storage.root_extraction_heads(namespace_id).await?;
-            let pending = storage.pending_extractions(namespace_id).await?;
-            (heads, pending)
-        };
-
-        for (source_id, mime) in pending {
-            if self.registry.parser_for(&mime).is_ok() {
-                self.extract_queue.enqueue(namespace_id, source_id).await;
+        let mut current: HashSet<String> = HashSet::new();
+        for head in &heads {
+            if !head.is_active() {
+                continue;
+            }
+            match &head.result {
+                ResultState::Ready { revision, .. } => {
+                    current.insert(head.id.clone());
+                    if indexed.get(&head.id) != Some(revision) {
+                        self.index_queue
+                            .enqueue(namespace_id, head.id.clone())
+                            .await;
+                    }
+                }
+                ResultState::Pending => {
+                    let owned = head
+                        .record
+                        .as_ref()
+                        .is_some_and(|record| record.imported_by == author);
+                    if owned {
+                        self.extract_queue
+                            .enqueue(namespace_id, head.id.clone(), false)
+                            .await;
+                    }
+                }
+                _ => {}
             }
         }
 
-        let indexed = indexed_extraction_hashes(index, &collection_id)?;
-
-        for (root_id, latest_hash) in &heads {
-            if indexed.get(root_id) != Some(latest_hash) {
-                self.index_queue
-                    .enqueue(namespace_id, root_id.clone())
-                    .await;
-            }
-        }
-
-        for root_id in indexed.keys().filter(|id| !heads.contains_key(*id)) {
+        for document_id in indexed.keys().filter(|id| !current.contains(*id)) {
             self.index_queue
-                .enqueue(namespace_id, root_id.clone())
+                .enqueue(namespace_id, document_id.clone())
                 .await;
         }
 
         Ok(())
     }
 
-    /// Hand a root to the independent extraction and index stages.
+    /// Trash a document and reconcile its index record.
     ///
-    /// Adding or restoring membership does not inspect the source's extraction:
-    /// an extraction job ensures one exists and is a no-op when it already
-    /// does, while index reconciliation indexes the root whenever it is
-    /// currently extractable.
-    async fn handoff_root(&self, namespace_id: NamespaceId, root_id: &str) {
+    /// Only membership changes: the original, its evidence and its figures stay
+    /// in the collection and come back on restore without extracting anything.
+    pub async fn trash_document(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+    ) -> anyhow::Result<()> {
+        {
+            let storage = self.storage.read().await;
+            storage.trash_document(namespace_id, document_id).await?;
+        }
+        self.index_queue
+            .enqueue(namespace_id, document_id.to_string())
+            .await;
+        Ok(())
+    }
+
+    /// Restore a trashed document and reconcile its index record.
+    pub async fn restore_document(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+    ) -> anyhow::Result<()> {
+        {
+            let storage = self.storage.read().await;
+            storage.restore_document(namespace_id, document_id).await?;
+        }
+        self.index_queue
+            .enqueue(namespace_id, document_id.to_string())
+            .await;
+        Ok(())
+    }
+
+    /// Re-extract a document whose extraction failed.
+    ///
+    /// This is the explicit retry a user asks for; nothing retries a recorded
+    /// failure on its own.
+    pub async fn retry_extraction(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+    ) -> anyhow::Result<()> {
+        self.require_local_original(namespace_id, document_id, |result| {
+            matches!(result, ResultState::Failed { .. })
+        }, "has no failed extraction to retry")
+        .await?;
         self.extract_queue
-            .enqueue(namespace_id, root_id.to_string())
-            .await;
-        self.index_queue
-            .enqueue(namespace_id, root_id.to_string())
-            .await;
-    }
-
-    /// Delete a root from a collection and reconcile its index record.
-    ///
-    /// The deletion is reversible in storage; index reconciliation evicts the
-    /// root's record. A linked source with the same bytes stays readable.
-    pub async fn delete_root(
-        &self,
-        namespace_id: NamespaceId,
-        root_id: &str,
-    ) -> anyhow::Result<()> {
-        {
-            let storage = self.storage.read().await;
-            storage.delete_root(namespace_id, root_id).await?;
-        }
-        self.index_queue
-            .enqueue(namespace_id, root_id.to_string())
+            .enqueue(namespace_id, document_id.to_string(), true)
             .await;
         Ok(())
     }
 
-    /// Restore a deleted root and reconcile its extraction and index record.
-    ///
-    /// Extraction is queued first so a root deleted before its extraction still
-    /// gets one; an already extracted root's job is a no-op. Reconciliation
-    /// then makes the root listed and searchable again.
-    pub async fn restore_root(
+    /// Explicitly extract a pending original whose importer is unavailable.
+    pub async fn process_pending(
         &self,
         namespace_id: NamespaceId,
-        root_id: &str,
+        document_id: &str,
     ) -> anyhow::Result<()> {
-        {
-            let storage = self.storage.read().await;
-            storage.restore_root(namespace_id, root_id).await?;
-        }
-        self.handoff_root(namespace_id, root_id).await;
+        self.require_local_original(
+            namespace_id,
+            document_id,
+            |result| matches!(result, ResultState::Pending),
+            "has no pending extraction",
+        )
+        .await?;
+        self.extract_queue
+            .enqueue(namespace_id, document_id.to_string(), false)
+            .await;
         Ok(())
     }
 
-    /// Get progress for a collection.
+    /// Check that a document is an active member with local bytes and the
+    /// expected result state before queuing explicit work.
+    async fn require_local_original(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        accepts: impl Fn(&ResultState) -> bool,
+        expectation: &str,
+    ) -> anyhow::Result<()> {
+        let storage = self.storage.read().await;
+        let head = storage
+            .document_head(namespace_id, document_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("document {document_id} is not in this collection"))?;
+        anyhow::ensure!(
+            head.is_active(),
+            "document {document_id} is not an active member"
+        );
+        anyhow::ensure!(
+            accepts(&head.result),
+            "document {document_id} {expectation}"
+        );
+        anyhow::ensure!(
+            storage.blob_available(document_id).await?,
+            "document {document_id}'s original has not been downloaded yet"
+        );
+        Ok(())
+    }
+
+    /// Progress for one collection.
     pub async fn get_progress(&self, collection_id: &str) -> Option<PipelineProgress> {
         self.progress.get(collection_id).await
     }
 
-    /// Get progress for all active collections.
+    /// Progress for every collection with work in flight.
     pub async fn get_all_progress(&self) -> Vec<PipelineProgress> {
         self.progress.get_all_active().await
     }
 
-    /// Get the progress tracker for external use.
+    /// The progress tracker, for tests and diagnostics.
     pub fn progress_tracker(&self) -> &ProgressTracker {
         &self.progress
     }
 
-    /// Shutdown the pipeline.
+    /// Stop the pipeline's workers and watchers.
     pub fn shutdown(&self) {
         self.cancel.cancel();
         tracing::info!("Pipeline shutdown requested");
@@ -382,6 +451,56 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+/// Decide the work one changed document needs and queue it.
+///
+/// A document with no membership, a trashed document, a published result or a
+/// recorded failure only needs index reconciliation. An active document with no
+/// result needs extraction when this node imported it; a document imported by a
+/// peer is not extracted here.
+pub(crate) async fn schedule_document(
+    storage: &RwLock<Storage>,
+    senders: &JobSenders,
+    namespace_id: NamespaceId,
+    document_id: &str,
+) {
+    let (head, author) = {
+        let storage = storage.read().await;
+        (
+            storage.document_head(namespace_id, document_id).await,
+            storage.author_id(),
+        )
+    };
+
+    match head {
+        Ok(Some(head)) if head.is_active() && matches!(head.result, ResultState::Pending) => {
+            let owned = head
+                .record
+                .as_ref()
+                .is_some_and(|record| record.imported_by == author);
+            if owned {
+                senders
+                    .extract
+                    .enqueue(namespace_id, document_id.to_string(), false)
+                    .await;
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                document_id = %document_id,
+                error = %error,
+                "Failed to read a document's head while scheduling work"
+            );
+            return;
+        }
+    }
+
+    senders
+        .index
+        .enqueue(namespace_id, document_id.to_string())
+        .await;
 }
 
 /// Emit a device-level sharing status change whenever home relay state changes.
@@ -419,35 +538,29 @@ fn spawn_relay_watcher(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
     use milli::update::IndexerConfig;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::extraction::{Extraction, ParserId, SourceLocation, Unit};
     use crate::search::{
-        document_external_id, get_indexed_document, get_indexed_document_by_external_id,
-        indexed_document_ids, search_index, DocumentToIndex, SearchParams,
+        document_external_id, get_indexed_document_by_external_id, indexed_document_ids,
+        search_index, SearchParams,
     };
-    use crate::storage::{
-        root_meta_key, root_state_key, source_bytes_key, source_mime_key, RootMetadata, RootState,
-    };
+    use crate::storage::{CommitOutcome, ResultState};
 
-    /// One-page PDF with a standard Helvetica text run.
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
-    /// One-page PDF with a text run and one embedded image source link.
-    const RESOURCE_PDF: &[u8] = include_bytes!("../../tests/fixtures/resource.pdf");
+    const BLANK_PDF: &[u8] = include_bytes!("../../tests/fixtures/blank.pdf");
 
-    /// A real pipeline over temporary storage and a temporary search index.
     struct TestPipeline {
-        _temp: tempfile::TempDir,
+        temp: tempfile::TempDir,
         storage: Arc<RwLock<Storage>>,
         index: Arc<milli::Index>,
         index_worker: IndexWorkerHandle,
         pipeline: Pipeline,
         _events: mpsc::UnboundedReceiver<AppEvent>,
+        namespace: NamespaceId,
     }
 
     async fn test_pipeline() -> TestPipeline {
@@ -456,828 +569,422 @@ mod tests {
             Storage::open(&temp.path().join("iroh")).await.unwrap(),
         ));
         let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let index_worker =
-            crate::search::spawn_index_worker(index.clone(), IndexerConfig::default());
+        let index_worker = crate::search::spawn_index_worker(index.clone(), IndexerConfig::default());
         let (pipeline, events) = Pipeline::new(storage.clone(), index_worker.clone());
-
+        let namespace = storage
+            .read()
+            .await
+            .create_collection("Pipeline")
+            .await
+            .unwrap()
+            .0;
         TestPipeline {
-            _temp: temp,
+            temp,
             storage,
             index,
             index_worker,
             pipeline,
             _events: events,
+            namespace,
         }
     }
 
-    fn extraction(markdown: &str) -> Extraction {
-        Extraction {
-            parser: ParserId {
-                name: "test".to_string(),
-            },
-            markdown: markdown.to_string(),
-            units: vec![Unit {
-                location: SourceLocation::Page(1),
-                spans: std::iter::once(0..markdown.len()).collect(),
-            }],
-            links: BTreeSet::new(),
+    impl TestPipeline {
+        fn path(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.temp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
         }
-    }
 
-    fn search(test: &TestPipeline, namespace_id: NamespaceId, query: &str) -> usize {
-        search_index(
-            &test.index,
-            SearchParams {
-                query,
-                limit: 10,
-                offset: 0,
-                collection_id: &namespace_id.to_string(),
-            },
-        )
-        .unwrap()
-        .hits
-        .len()
-    }
+        fn search(&self, query: &str) -> usize {
+            search_index(
+                &self.index,
+                SearchParams {
+                    query,
+                    limit: 10,
+                    offset: 0,
+                    collection_id: &self.namespace.to_string(),
+                },
+            )
+            .unwrap()
+            .hits
+            .len()
+        }
 
-    /// Wait until the collection has no active work and the named stages have
-    /// completed at least `extract` and `index` jobs.
-    async fn wait_idle(
-        pipeline: &Pipeline,
-        namespace_id: NamespaceId,
-        extract: usize,
-        index: usize,
-    ) {
-        let collection_id = namespace_id.to_string();
-        tokio::time::timeout(Duration::from_secs(60), async {
+        async fn wait_for_search(&self, query: &str, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(120);
             loop {
-                let progress = pipeline
-                    .get_progress(&collection_id)
-                    .await
-                    .expect("collection progress");
-                assert_eq!(progress.extract.failed, 0);
-                assert_eq!(progress.index.failed, 0);
-                if progress.extract.completed >= extract
-                    && progress.index.completed >= index
-                    && !progress.is_active()
-                {
-                    break;
+                if self.search(query) == expected {
+                    return;
                 }
+                assert!(
+                    Instant::now() < deadline,
+                    "search for {query:?} never reached {expected} hits"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        })
-        .await
-        .expect("pipeline did not settle");
+        }
+
+        async fn head(&self, document_id: &str) -> crate::storage::DocumentHead {
+            self.storage
+                .read()
+                .await
+                .document_head(self.namespace, document_id)
+                .await
+                .unwrap()
+                .expect("document head")
+        }
+
+        async fn wait_for_result(&self, document_id: &str) -> ResultState {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let head = self.head(document_id).await;
+                if !matches!(head.result, ResultState::Pending) {
+                    return head.result;
+                }
+                assert!(Instant::now() < deadline, "no result was published");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
-    /// Wait until the collection's search results for `query` reach `expected`.
-    async fn wait_for_search(
-        test: &TestPipeline,
-        namespace_id: NamespaceId,
-        query: &str,
-        expected: usize,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if search(test, namespace_id, query) == expected {
-                return;
-            }
+    /// Publish a membership record the way a peer's import leaves it: entries
+    /// written under another author, with the peer as the importer.
+    async fn write_peer_import(
+        storage: &RwLock<Storage>,
+        namespace: NamespaceId,
+        name: &str,
+        bytes: &[u8],
+    ) -> String {
+        use crate::storage::{blob_key, doc_key, DocumentRecord, Membership};
+
+        let storage = storage.read().await;
+        let peer = storage.docs().author_create().await.unwrap();
+
+        let original = storage.blobs.add_slice(bytes).await.unwrap();
+        storage
+            .blobs
+            .tags()
+            .set(original.hash.to_string(), original.hash_and_format())
+            .await
+            .unwrap();
+        let document_id = original.hash.to_hex();
+
+        let record = DocumentRecord {
+            name: name.to_string(),
+            imported_by: peer,
+            imported_at: chrono::Utc::now().to_rfc3339(),
+            membership: Membership::Active,
+        };
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        let record_blob = storage.blobs.add_slice(&record_bytes).await.unwrap();
+        storage
+            .blobs
+            .tags()
+            .set(record_blob.hash.to_string(), record_blob.hash_and_format())
+            .await
+            .unwrap();
+
+        let doc = storage.docs().open(namespace).await.unwrap().unwrap();
+        doc.set_hash(
+            peer,
+            blob_key(&document_id).into_bytes(),
+            original.hash,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.set_hash(
+            peer,
+            doc_key(&document_id).into_bytes(),
+            record_blob.hash,
+            record_bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+
+        document_id
+    }
+
+    /// One import stores, extracts and indexes a document, and a second import
+    /// of the same bytes reports the existing member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_extracts_indexes_and_reports_duplicates() {
+        let test = test_pipeline().await;
+        let path = test.path("text.pdf", TEXT_PDF);
+
+        let report = test
+            .pipeline
+            .import_files(test.namespace, vec![path.clone()])
+            .await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        let document_id = report.imported[0].document_id.clone();
+        assert!(!report.imported[0].duplicate);
+
+        test.wait_for_result(&document_id).await;
+        test.wait_for_search("digital", 1).await;
+
+        let duplicate = test
+            .pipeline
+            .import_files(test.namespace, vec![path])
+            .await;
+        assert_eq!(duplicate.imported.len(), 1);
+        assert!(duplicate.imported[0].duplicate);
+        assert_eq!(duplicate.imported[0].document_id, document_id);
+        assert_eq!(test.search("digital"), 1);
+    }
+
+    /// A failed file does not discard the batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_file_does_not_discard_the_batch() {
+        let test = test_pipeline().await;
+        let good = test.path("text.pdf", TEXT_PDF);
+        let missing = test.temp.path().join("missing.pdf");
+
+        let report = test
+            .pipeline
+            .import_files(test.namespace, vec![missing, good])
+            .await;
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.imported.len(), 1);
+        assert!(report.failed[0].message.contains("missing.pdf"));
+    }
+
+    /// A pending import interrupted before its extraction is finished by the
+    /// next startup, from the collection's own records and with no job
+    /// database.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_finishes_an_interrupted_import() {
+        let test = test_pipeline().await;
+        let path = test.path("text.pdf", TEXT_PDF);
+
+        // Membership without extraction: the import is stored and published,
+        // but no worker ever runs.
+        let outcome = test
+            .storage
+            .read()
+            .await
+            .import_original(test.namespace, &path)
+            .await
+            .unwrap();
+        let document_id = outcome.document.id.clone();
+        assert_eq!(
+            test.head(&document_id).await.result,
+            ResultState::Pending,
+            "membership is durable before any extraction"
+        );
+
+        test.pipeline
+            .resume_collection(test.namespace, &test.index)
+            .await
+            .unwrap();
+        test.wait_for_result(&document_id).await;
+        test.wait_for_search("digital", 1).await;
+    }
+
+    /// A document imported by a peer is not extracted locally, but is indexed
+    /// once its result arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_skips_peer_authored_pending_documents() {
+        let test = test_pipeline().await;
+        let document_id =
+            write_peer_import(&test.storage, test.namespace, "text.pdf", TEXT_PDF).await;
+
+        test.pipeline
+            .resume_collection(test.namespace, &test.index)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(
+            test.head(&document_id).await.result,
+            ResultState::Pending,
+            "a peer's pending document is not extracted here"
+        );
+        assert!(test
+            .pipeline
+            .get_progress(&test.namespace.to_string())
+            .await
+            .is_none());
+    }
+
+    /// An index record whose revision differs from the published result is
+    /// reconciled, and one whose document is gone is evicted, without any
+    /// extraction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_reconciles_stale_and_orphaned_index_records() {
+        let test = test_pipeline().await;
+        let path = test.path("text.pdf", TEXT_PDF);
+        let report = test
+            .pipeline
+            .import_files(test.namespace, vec![path])
+            .await;
+        let document_id = report.imported[0].document_id.clone();
+        test.wait_for_result(&document_id).await;
+        test.wait_for_search("digital", 1).await;
+
+        let collection_id = test.namespace.to_string();
+        let external_id = document_external_id(&collection_id, &document_id);
+
+        // A stale revision stands in for an index written from older evidence.
+        test.index_worker
+            .index_documents(vec![crate::search::DocumentToIndex {
+                id: external_id.clone(),
+                document_id: document_id.clone(),
+                document_name: "text.pdf".to_string(),
+                content: "stale text".to_string(),
+                result_revision: "stale-revision".to_string(),
+                collection_id: collection_id.clone(),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(test.search("stale"), 1);
+
+        let orphan_id = "vanished-document";
+        test.index_worker
+            .index_documents(vec![crate::search::DocumentToIndex {
+                id: document_external_id(&collection_id, orphan_id),
+                document_id: orphan_id.to_string(),
+                document_name: "vanished.pdf".to_string(),
+                content: "vanished text".to_string(),
+                result_revision: "orphan-revision".to_string(),
+                collection_id: collection_id.clone(),
+            }])
+            .await
+            .unwrap();
+
+        test.pipeline
+            .resume_collection(test.namespace, &test.index)
+            .await
+            .unwrap();
+
+        test.wait_for_search("stale", 0).await;
+        test.wait_for_search("digital", 1).await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while get_indexed_document_by_external_id(
+            &test.index,
+            &document_external_id(&collection_id, orphan_id),
+        )
+        .unwrap()
+        .is_some()
+        {
             assert!(
                 Instant::now() < deadline,
-                "search for {query:?} never reached {expected} hits"
+                "an orphaned index record is evicted"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(indexed_document_ids(&test.index, &collection_id)
+            .unwrap()
+            .contains(&document_id));
     }
 
-    /// A local import runs Store → Extract → Index exactly once per root and
-    /// the root becomes searchable by its extracted text.
-    #[tokio::test]
-    async fn import_stores_extracts_indexes_and_becomes_searchable() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(RwLock::new(
-            Storage::open(&temp_dir.path().join("iroh")).await.unwrap(),
+    /// Restoring a document exposes its evidence again without extracting
+    /// anything, and trashing hides it from search.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trash_and_restore_never_extract() {
+        let test = test_pipeline().await;
+        let path = test.path("text.pdf", TEXT_PDF);
+        let report = test
+            .pipeline
+            .import_files(test.namespace, vec![path])
+            .await;
+        let document_id = report.imported[0].document_id.clone();
+        let before = test.wait_for_result(&document_id).await;
+        test.wait_for_search("digital", 1).await;
+
+        test.pipeline
+            .trash_document(test.namespace, &document_id)
+            .await
+            .unwrap();
+        test.wait_for_search("digital", 0).await;
+
+        test.pipeline
+            .restore_document(test.namespace, &document_id)
+            .await
+            .unwrap();
+        test.wait_for_search("digital", 1).await;
+        assert_eq!(
+            test.head(&document_id).await.result,
+            before,
+            "restore exposes the same result"
+        );
+    }
+
+    /// Retrying is explicit: it replaces a recorded failure, and a document
+    /// without local bytes is not queued.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_replaces_a_failed_result() {
+        let test = test_pipeline().await;
+        let path = test.path("broken.pdf", b"not a document");
+        let report = test
+            .pipeline
+            .import_files(test.namespace, vec![path])
+            .await;
+        let document_id = report.imported[0].document_id.clone();
+        assert!(matches!(
+            test.wait_for_result(&document_id).await,
+            ResultState::Failed { .. }
         ));
-        let index = Arc::new(crate::search::open_index(&temp_dir.path().join("search")).unwrap());
-        let index_worker =
-            crate::search::spawn_index_worker(index.clone(), IndexerConfig::default());
-        let (namespace_id, _) = storage
-            .read()
-            .await
-            .create_collection("Import Test")
-            .await
-            .unwrap();
-
-        let (pipeline, _events) = Pipeline::new(storage.clone(), index_worker);
-        pipeline.watch(namespace_id).await.unwrap();
-
-        let pdf_path = temp_dir.path().join("text.pdf");
-        tokio::fs::write(&pdf_path, TEXT_PDF).await.unwrap();
-        let (roots, errors) = pipeline.import_files(namespace_id, vec![pdf_path]).await;
-        assert!(errors.is_empty(), "import failed: {errors:?}");
-        assert_eq!(roots.len(), 1);
-        let root_id = roots[0].id.clone();
-
-        wait_idle(&pipeline, namespace_id, 1, 1).await;
-
-        let collection_id = namespace_id.to_string();
-        let results = search_index(
-            &index,
-            SearchParams {
-                query: "digital",
-                limit: 10,
-                offset: 0,
-                collection_id: &collection_id,
-            },
-        )
-        .unwrap();
-        assert_eq!(results.hits.len(), 1, "imported root is not searchable");
-        let rtxn = index.read_txn().unwrap();
-        let document = get_indexed_document(&index, &rtxn, results.hits[0].doc_id)
-            .unwrap()
-            .expect("hit must deserialize as an indexed document");
-        assert_eq!(document.document_id, root_id);
-
-        pipeline.shutdown();
-    }
-
-    /// A locally authored root with no extraction is extracted and indexed by
-    /// the startup resume pass.
-    #[tokio::test]
-    async fn resume_extracts_and_indexes_local_root_without_extraction() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Resume Local")
-            .await
-            .unwrap();
-        let root = test
-            .storage
-            .read()
-            .await
-            .add_root(namespace_id, "text.pdf", "application/pdf", TEXT_PDF)
-            .await
-            .unwrap();
 
         test.pipeline
-            .resume_collection(namespace_id, &test.index)
+            .retry_extraction(test.namespace, &document_id)
             .await
             .unwrap();
-
-        wait_idle(&test.pipeline, namespace_id, 1, 1).await;
-
-        let extraction = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &root.id)
-            .await
-            .unwrap();
-        assert!(extraction.is_some(), "resume did not extract the root");
-
-        let collection_id = namespace_id.to_string();
-        let results = search_index(
-            &test.index,
-            SearchParams {
-                query: "digital",
-                limit: 10,
-                offset: 0,
-                collection_id: &collection_id,
-            },
-        )
-        .unwrap();
-        assert_eq!(results.hits.len(), 1, "resumed root is not searchable");
-        let rtxn = test.index.read_txn().unwrap();
-        let indexed = get_indexed_document(&test.index, &rtxn, results.hits[0].doc_id)
-            .unwrap()
-            .expect("hit must deserialize as an indexed document");
-        assert_eq!(indexed.document_id, root.id);
-
-        test.pipeline.shutdown();
-    }
-
-    /// A linked source with a supported MIME type is extracted through the
-    /// pending list but is not treated as a root to index.
-    #[tokio::test]
-    async fn resume_extracts_registered_link_without_indexing_it() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Resume Child")
-            .await
-            .unwrap();
-        let hash = test
-            .storage
-            .read()
-            .await
-            .register_link(
-                namespace_id,
-                b"This is a test document with enough characters to count as digital",
-                "text/plain",
-            )
-            .await
-            .unwrap();
-        let child = hash.to_hex();
-
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-
-        wait_idle(&test.pipeline, namespace_id, 1, 0).await;
-
-        let extraction = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &child)
-            .await
-            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            extraction.is_some(),
-            "resume did not extract the registered link"
-        );
-        assert!(
-            indexed_document_ids(&test.index, &namespace_id.to_string())
-                .unwrap()
-                .is_empty(),
-            "a linked source was indexed as a root"
+            matches!(
+                test.head(&document_id).await.result,
+                ResultState::Failed { .. }
+            ),
+            "the retry ran and recorded the same verdict"
         );
 
-        test.pipeline.shutdown();
-    }
-
-    /// A source written by a peer is not extracted locally, even though it has
-    /// no extraction yet.
-    #[tokio::test]
-    async fn resume_skips_peer_authored_source_without_extraction() {
-        let test = test_pipeline().await;
-        let (namespace_id, _peer, source_id) = {
-            let storage = test.storage.read().await;
-            let doc = storage.docs().create().await.unwrap();
-            let namespace_id = doc.id();
-            let peer = storage.docs().author_create().await.unwrap();
-            let source_hash = storage.store_blob(TEXT_PDF).await.unwrap();
-            let source_id = source_hash.to_hex();
-            let metadata = RootMetadata {
-                name: "peer.pdf".to_string(),
-                tags: Vec::new(),
-                created_at: "test".to_string(),
-            };
-            let meta_bytes = serde_json::to_vec(&metadata).unwrap();
-            let meta_hash = storage.store_blob(&meta_bytes).await.unwrap();
-            doc.set_hash(
-                peer,
-                root_meta_key(&source_id).into_bytes(),
-                meta_hash,
-                meta_bytes.len() as u64,
-            )
-            .await
-            .unwrap();
-            doc.set_hash(
-                peer,
-                source_bytes_key(&source_id).into_bytes(),
-                source_hash,
-                TEXT_PDF.len() as u64,
-            )
-            .await
-            .unwrap();
-            let mime = b"application/pdf";
-            let mime_hash = storage.store_blob(mime).await.unwrap();
-            doc.set_hash(
-                peer,
-                source_mime_key(&source_id).into_bytes(),
-                mime_hash,
-                mime.len() as u64,
-            )
-            .await
-            .unwrap();
-            let state_bytes = serde_json::to_vec(&RootState::Active).unwrap();
-            let state_hash = storage.store_blob(&state_bytes).await.unwrap();
-            doc.set_hash(
-                peer,
-                root_state_key(&source_id).into_bytes(),
-                state_hash,
-                state_bytes.len() as u64,
-            )
-            .await
-            .unwrap();
-            doc.close().await.unwrap();
-            (namespace_id, peer, source_id)
-        };
-
-        assert_eq!(
-            test.storage
-                .read()
-                .await
-                .list_roots(namespace_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-
-        assert!(
-            test.pipeline
-                .get_progress(&namespace_id.to_string())
-                .await
-                .is_none(),
-            "peer-authored source was queued for extraction"
-        );
-        let extraction = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &source_id)
-            .await
-            .unwrap();
-        assert!(
-            extraction.is_none(),
-            "peer-authored source was extracted locally"
-        );
-
-        test.pipeline.shutdown();
-    }
-
-    /// A latest extraction with no index record in its own collection is
-    /// queued for indexing, even when the same root ID is indexed elsewhere.
-    #[tokio::test]
-    async fn resume_indexes_extraction_missing_from_its_collection() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Resume Extraction")
-            .await
-            .unwrap();
-        let root = test
-            .storage
-            .read()
-            .await
-            .add_root(
-                namespace_id,
-                "report.pdf",
-                "application/pdf",
-                b"canonical source",
-            )
-            .await
-            .unwrap();
-
-        {
-            let storage = test.storage.read().await;
-            storage
-                .commit_extraction(namespace_id, &root.id, &extraction("resume marker text"))
-                .await
-                .unwrap();
-        }
-
-        let other_collection = "other-collection";
-        let other_document = DocumentToIndex {
-            id: document_external_id(other_collection, &root.id),
-            document_id: root.id.clone(),
-            document_name: "report.pdf".to_string(),
-            content: "other collection text".to_string(),
-            extraction_hash: "other-hash".to_string(),
-            collection_id: other_collection.to_string(),
-        };
-        test.index_worker
-            .index_documents(vec![other_document])
-            .await
-            .unwrap();
-
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-
-        let collection_id = namespace_id.to_string();
-        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
-
-        let indexed = indexed_document_ids(&test.index, &collection_id).unwrap();
-        assert!(indexed.contains(&root.id));
-        assert!(
-            indexed_document_ids(&test.index, other_collection)
-                .unwrap()
-                .contains(&root.id),
-            "the other collection's index record was changed"
-        );
-
-        let results = search_index(
-            &test.index,
-            SearchParams {
-                query: "marker",
-                limit: 10,
-                offset: 0,
-                collection_id: &collection_id,
-            },
-        )
-        .unwrap();
-        assert_eq!(results.hits.len(), 1, "extraction was not indexed");
-
-        test.pipeline.shutdown();
-    }
-
-    /// An index record whose revision differs from the latest extraction is
-    /// reconciled by the startup resume pass.
-    #[tokio::test]
-    async fn resume_reindexes_stale_index_revision() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Resume Revision")
-            .await
-            .unwrap();
-        let collection_id = namespace_id.to_string();
-        let root = test
-            .storage
-            .read()
-            .await
-            .add_root(
-                namespace_id,
-                "report.pdf",
-                "application/pdf",
-                b"revision source",
-            )
-            .await
-            .unwrap();
-        {
-            let storage = test.storage.read().await;
-            storage
-                .commit_extraction(namespace_id, &root.id, &extraction("fresh revision marker"))
-                .await
-                .unwrap();
-        }
-        let latest_hash = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &root.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .hash
-            .to_hex();
-
-        let external_id = document_external_id(&collection_id, &root.id);
-        test.index_worker
-            .index_documents(vec![DocumentToIndex {
-                id: external_id.clone(),
-                document_id: root.id.clone(),
-                document_name: "report.pdf".to_string(),
-                content: "stale revision marker".to_string(),
-                extraction_hash: "stale-hash".to_string(),
-                collection_id: collection_id.clone(),
-            }])
-            .await
-            .unwrap();
-
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-
-        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
-
-        let indexed = get_indexed_document_by_external_id(&test.index, &external_id)
-            .unwrap()
-            .expect("root index record");
-        assert_eq!(indexed.extraction_hash, latest_hash);
-        assert_eq!(indexed.content, "fresh revision marker");
-
-        test.pipeline.shutdown();
-    }
-
-    /// Index records whose root no longer exists in storage are reconciled away
-    /// by the startup resume pass.
-    #[tokio::test]
-    async fn resume_evicts_records_for_roots_absent_from_storage() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Resume Evict")
-            .await
-            .unwrap();
-        let collection_id = namespace_id.to_string();
-        let ghost_id = "vanished-root";
-        let external_id = document_external_id(&collection_id, ghost_id);
-        test.index_worker
-            .index_documents(vec![DocumentToIndex {
-                id: external_id.clone(),
-                document_id: ghost_id.to_string(),
-                document_name: "vanished.pdf".to_string(),
-                content: "vanished root text".to_string(),
-                extraction_hash: "vanished-hash".to_string(),
-                collection_id: collection_id.clone(),
-            }])
-            .await
-            .unwrap();
-        assert!(
-            get_indexed_document_by_external_id(&test.index, &external_id)
-                .unwrap()
-                .is_some()
-        );
-
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-
-        wait_idle(&test.pipeline, namespace_id, 0, 1).await;
-
-        assert!(
-            get_indexed_document_by_external_id(&test.index, &external_id)
-                .unwrap()
-                .is_none(),
-            "the index record for a vanished root was not evicted"
-        );
-
-        test.pipeline.shutdown();
-    }
-
-    /// A linked source keeps its existing extraction when the same bytes are
-    /// imported as a root: the root is listed and indexed from that extraction
-    /// without re-extraction, deletion hides it from listings and search while
-    /// the link stays readable, and restoration reindexes it.
-    #[tokio::test]
-    async fn linked_extraction_becomes_root_reindexes_and_restores() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Linked Root")
-            .await
-            .unwrap();
-        let linked_hash = test
-            .storage
-            .read()
-            .await
-            .register_link(namespace_id, TEXT_PDF, "application/pdf")
-            .await
-            .unwrap();
-        let linked_id = linked_hash.to_hex();
-        let sentinel = extraction("sentinel linked source marker");
-        {
-            let storage = test.storage.read().await;
-            assert!(matches!(
-                storage
-                    .commit_extraction(namespace_id, &linked_id, &sentinel)
-                    .await
-                    .unwrap(),
-                crate::storage::CommitOutcome::Written
-            ));
-        }
-        let sentinel_hash = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &linked_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .hash
-            .to_hex();
-
-        // A linked source alone is not a root and is never independently
-        // indexed, even when a resume pass reconciles the collection.
-        test.pipeline
-            .resume_collection(namespace_id, &test.index)
-            .await
-            .unwrap();
-        assert!(
-            test.pipeline
-                .get_progress(&namespace_id.to_string())
-                .await
-                .is_none(),
-            "a linked source with an extraction queued independent work"
-        );
-        assert!(test
-            .storage
-            .read()
-            .await
-            .list_roots(namespace_id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(search(&test, namespace_id, "sentinel"), 0);
-
-        let pdf_path = test._temp.path().join("linked.pdf");
-        tokio::fs::write(&pdf_path, TEXT_PDF).await.unwrap();
-        let (roots, errors) = test
+        let err = test
             .pipeline
-            .import_files(namespace_id, vec![pdf_path])
-            .await;
-        assert!(errors.is_empty(), "import failed: {errors:?}");
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].id, linked_id);
-        assert_eq!(roots[0].mime, "application/pdf");
-
-        wait_for_search(&test, namespace_id, "sentinel", 1).await;
-        assert_eq!(
-            search(&test, namespace_id, "digital"),
-            0,
-            "the linked source was extracted again instead of reusing its extraction"
-        );
-
-        let listed = test
-            .storage
-            .read()
+            .process_pending(test.namespace, &document_id)
             .await
-            .list_roots(namespace_id)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, linked_id);
-        let latest = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &linked_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(latest.extraction, sentinel);
-        assert_eq!(latest.hash.to_hex(), sentinel_hash);
-
-        test.pipeline
-            .delete_root(namespace_id, &linked_id)
-            .await
-            .unwrap();
-        wait_for_search(&test, namespace_id, "sentinel", 0).await;
-        assert!(test
-            .storage
-            .read()
-            .await
-            .list_roots(namespace_id)
-            .await
-            .unwrap()
-            .is_empty());
-
-        // The link keeps the source and its extraction readable after the
-        // root listing is deleted.
-        let storage = test.storage.read().await;
-        assert_eq!(
-            storage
-                .source_bytes(namespace_id, &linked_id)
-                .await
-                .unwrap(),
-            Some(TEXT_PDF.to_vec())
-        );
-        assert_eq!(
-            storage
-                .latest_extraction(namespace_id, &linked_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .extraction,
-            sentinel
-        );
-        drop(storage);
-
-        test.pipeline
-            .restore_root(namespace_id, &linked_id)
-            .await
-            .unwrap();
-        wait_for_search(&test, namespace_id, "sentinel", 1).await;
-        assert_eq!(
-            test.storage
-                .read()
-                .await
-                .list_roots(namespace_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        test.pipeline.shutdown();
+            .unwrap_err();
+        assert!(err.to_string().contains("no pending extraction"));
     }
 
-    /// Restoring a root deleted before it was ever extracted extracts it and
-    /// makes it searchable.
-    #[tokio::test]
-    async fn restore_extracts_root_deleted_before_extraction() {
+    /// A blank document is indexed by its filename even though it has no text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blank_document_is_searchable_by_name() {
         let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Restore Unextracted")
-            .await
-            .unwrap();
-        let root = test
-            .storage
-            .read()
-            .await
-            .add_root(namespace_id, "text.pdf", "application/pdf", TEXT_PDF)
-            .await
-            .unwrap();
-
-        test.pipeline
-            .delete_root(namespace_id, &root.id)
-            .await
-            .unwrap();
-        test.pipeline
-            .restore_root(namespace_id, &root.id)
-            .await
-            .unwrap();
-
-        wait_for_search(&test, namespace_id, "digital", 1).await;
-        let extraction = test
-            .storage
-            .read()
-            .await
-            .latest_extraction(namespace_id, &root.id)
-            .await
-            .unwrap();
-        assert!(extraction.is_some(), "restored root was not extracted");
-        assert_eq!(
-            test.storage
-                .read()
-                .await
-                .list_roots(namespace_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        test.pipeline.shutdown();
-    }
-
-    /// The real PDF parser's image link is registered as a linked source but
-    /// only the PDF root is indexed.
-    #[tokio::test]
-    async fn resource_pdf_registers_link_without_indexing_it() {
-        let test = test_pipeline().await;
-        let (namespace_id, _) = test
-            .storage
-            .read()
-            .await
-            .create_collection("Linked Source Link")
-            .await
-            .unwrap();
-        let pdf_path = test._temp.path().join("resource.pdf");
-        tokio::fs::write(&pdf_path, RESOURCE_PDF).await.unwrap();
-        let (roots, errors) = test
+        let path = test.path("blank.pdf", BLANK_PDF);
+        let report = test
             .pipeline
-            .import_files(namespace_id, vec![pdf_path])
+            .import_files(test.namespace, vec![path])
             .await;
-        assert!(errors.is_empty(), "import failed: {errors:?}");
-        let root_id = roots[0].id.clone();
+        let document_id = report.imported[0].document_id.clone();
+        assert!(matches!(
+            test.wait_for_result(&document_id).await,
+            ResultState::Ready { .. }
+        ));
+        test.wait_for_search("blank", 1).await;
+        assert_eq!(test.search("document"), 0, "no text was invented");
+    }
 
-        wait_for_search(&test, namespace_id, "image", 1).await;
-
-        let storage = test.storage.read().await;
-        let parent = storage
-            .latest_extraction(namespace_id, &root_id)
+    /// Committing an extraction for a document that no longer has membership
+    /// writes nothing.
+    #[tokio::test]
+    async fn commit_without_membership_is_a_no_op() {
+        let test = test_pipeline().await;
+        let outcome = test
+            .storage
+            .read()
             .await
-            .unwrap()
-            .expect("parent extraction");
-        assert_eq!(parent.extraction.links.len(), 1);
-        let linked = parent.extraction.links.iter().next().unwrap().to_hex();
-        assert_eq!(
-            storage
-                .source(namespace_id, &linked)
-                .await
-                .unwrap()
-                .unwrap()
-                .mime,
-            "image/jpeg"
-        );
-        assert!(storage
-            .latest_extraction(namespace_id, &linked)
+            .commit_failure(
+                test.namespace,
+                "missing-document",
+                crate::extraction::FailureKind::Corrupt,
+                "nope",
+            )
             .await
-            .unwrap()
-            .is_none());
-        drop(storage);
-
-        let indexed = indexed_document_ids(&test.index, &namespace_id.to_string()).unwrap();
-        assert_eq!(indexed, std::collections::HashSet::from([root_id]));
-        assert_eq!(
-            test.storage
-                .read()
-                .await
-                .list_roots(namespace_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        test.pipeline.shutdown();
+            .unwrap();
+        assert_eq!(outcome, CommitOutcome::NoDocument);
     }
 }

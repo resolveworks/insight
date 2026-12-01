@@ -12,7 +12,9 @@ use rig::agent::MultiTurnStreamItem;
 use rig::completion::{AssistantContent, Message};
 use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig::streaming::{Item, PartKind, StreamEvent};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::research::{Citation, Passage, SearchResponse};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -28,6 +30,20 @@ pub enum TranscriptKind {
     ToolCall,
     /// A tool result answering a [`TranscriptKind::ToolCall`].
     ToolResult,
+}
+
+/// A passage a tool returned during the conversation.
+///
+/// The reference carries the collection, document, evidence revision and byte
+/// range the passage came from, so a reader can open the exact text later
+/// without searching for a filename the model happened to print.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRef {
+    /// Where the passage is.
+    pub citation: Citation,
+    /// The exact quoted text, when the tool quoted one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 /// One block of a conversation transcript.
@@ -51,6 +67,9 @@ pub struct TranscriptItem {
     pub executing: bool,
     /// Whether an assistant text item is currently receiving deltas.
     pub streaming: bool,
+    /// Passages this block's tool returned, for opening them from the
+    /// conversation.
+    pub evidence: Vec<EvidenceRef>,
 }
 
 /// One change to a conversation transcript.
@@ -107,6 +126,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: false,
                             executing: false,
                             streaming: false,
+                            evidence: Vec::new(),
                         },
                         UserContent::ToolResult(result) => TranscriptItem {
                             key: block_key(message_key, block_index),
@@ -117,6 +137,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: result.is_error,
                             executing: false,
                             streaming: false,
+                            evidence: evidence_in(&result.name.to_string(), &result.content),
                         },
                         _ => continue,
                     };
@@ -135,6 +156,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: false,
                             executing: false,
                             streaming: false,
+                            evidence: Vec::new(),
                         },
                         AssistantContent::Reasoning(reasoning) => TranscriptItem {
                             key: block_key(message_key, block_index),
@@ -145,6 +167,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: false,
                             executing: false,
                             streaming: false,
+                            evidence: Vec::new(),
                         },
                         AssistantContent::ToolCall(call) => TranscriptItem {
                             key: block_key(message_key, block_index),
@@ -155,6 +178,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: false,
                             executing: false,
                             streaming: false,
+                            evidence: Vec::new(),
                         },
                         _ => continue,
                     };
@@ -411,6 +435,7 @@ impl RunTranscript {
             is_error: result.is_error,
             executing: false,
             streaming: false,
+            evidence: evidence_in(&result.name.to_string(), &result.content),
         };
         events.push(self.upsert(item));
         events
@@ -500,6 +525,7 @@ impl RunTranscript {
             is_error: false,
             executing: false,
             streaming: false,
+            evidence: Vec::new(),
         }
     }
 
@@ -530,6 +556,40 @@ fn tool_call_text(call: &ToolCall) -> String {
     match &call.function.invalid_arguments {
         Some(raw) => raw.clone(),
         None => pretty_json(&serde_json::Value::Object(call.function.arguments.clone())),
+    }
+}
+
+/// The passages a tool result points at.
+///
+/// The tools that return evidence — `search` and `read` — serialize
+/// [`SearchResponse`] and [`Passage`], so the references are recovered from the
+/// same JSON a reader displays, for live results and for stored history alike.
+fn evidence_in(name: &str, content: &[ToolResultContent]) -> Vec<EvidenceRef> {
+    let text = tool_result_text(content);
+
+    match name {
+        "search" => serde_json::from_str::<SearchResponse>(&text)
+            .map(|response| {
+                response
+                    .hits
+                    .into_iter()
+                    .map(|hit| EvidenceRef {
+                        quote: hit.quote.as_ref().map(|_| hit.passage.quote()),
+                        citation: hit.quote.unwrap_or(hit.passage.citation),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "read" => serde_json::from_str::<Passage>(&text)
+            .map(|passage| {
+                let quote = passage.quote();
+                vec![EvidenceRef {
+                    citation: passage.citation,
+                    quote: (!quote.is_empty()).then_some(quote),
+                }]
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -578,6 +638,7 @@ mod tests {
             is_error: false,
             executing: true,
             streaming: false,
+            evidence: Vec::new(),
         };
         let item_json = json!({
             "key": "1-0",
@@ -588,6 +649,7 @@ mod tests {
             "is_error": false,
             "executing": true,
             "streaming": false,
+            "evidence": [],
         });
         assert_eq!(serde_json::to_value(&item).unwrap(), item_json);
 

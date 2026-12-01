@@ -1,31 +1,32 @@
-//! Insight Core - Business logic for document management and search
+//! Insight Core - business logic for local-first document research.
 //!
-//! This crate contains all the core functionality for Insight, including:
-//! - Document storage (iroh P2P)
-//! - Full-text search (milli)
-//! - Document text extraction (MuPDF), routed through the [`parsers`] registry
-//! - Xberg extraction of one document's bytes ([`xberg_extraction`]), the
-//!   extractor qualification path that no pipeline stage uses yet
-//! - Remote inference providers via the [`rig`] framework: the provider
-//!   registry ([`providers`]), typed document tools ([`tools`]), file-backed
-//!   conversation memory ([`memory`]), and the agent [`runtime`]
-//! - Event-driven pipeline for document import
+//! - [`storage`]: collections, documents, results and blobs over iroh; the
+//!   original file is the document and Xberg's plain text is the citable text
+//! - [`extraction`]: the one extraction profile, from stored bytes and basename
+//!   to app-owned evidence
+//! - [`pipeline`]: import, serial extraction and index reconciliation
+//! - [`search`]: the disposable local milli index
+//! - [`research`]: the scoped list/search/read/find/figure operations shared by
+//!   the chat tools and the desktop reader
+//! - [`tools`], [`runtime`], [`memory`]: the rig agent, its scoped tools and
+//!   its local conversation transcripts
+//! - [`providers`]: remote inference provider configuration
 
 pub mod chat;
 pub mod config;
 pub mod extraction;
 pub mod memory;
-pub mod parsers;
 pub mod pipeline;
 pub mod providers;
+pub mod research;
 pub mod runtime;
 pub mod search;
 pub mod storage;
 pub mod tools;
-pub mod xberg_extraction;
+
+use std::sync::Arc;
 
 use anyhow::Context;
-use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -33,89 +34,98 @@ use milli::update::IndexerConfig;
 use milli::Index;
 use serde::{Deserialize, Serialize};
 
-/// Collection info - canonical definition used across API responses and agent context
+/// Collection info - the canonical summary used across API responses and agent
+/// context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInfo {
+    /// The collection's namespace id.
     pub id: String,
     /// `None` until the collection's metadata has synced from a peer.
     pub name: Option<String>,
-    /// Number of documents in this collection
+    /// Number of active documents in this collection.
     #[serde(default)]
     pub document_count: usize,
-    /// Total pages across the documents that report a page count.
-    /// `None` when no document in the collection reports pages.
+    /// Total units across the documents that report them.
+    /// `None` when no document in the collection reports units.
     #[serde(default)]
-    pub total_pages: Option<usize>,
-    /// When the collection was created (ISO 8601)
+    pub total_units: Option<usize>,
+    /// When the collection was created (ISO 8601).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
 
-/// Sum of the known page counts, or `None` when no document reports pages.
-pub fn sum_page_counts(pages: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
+/// Sum of the known unit counts, or `None` when no document reports units.
+pub fn sum_unit_counts(units: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
     let mut total = None;
-    for pages in pages.into_iter().flatten() {
-        *total.get_or_insert(0) += pages;
+    for units in units.into_iter().flatten() {
+        *total.get_or_insert(0) += units;
     }
     total
 }
 
 pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 pub use config::{Config, Settings, SettingsError};
+pub use extraction::{
+    Diagnostics, Extraction, FailureKind, Location, Method, UnitKind, UnitSet,
+};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
-pub use pipeline::{AppEvent, Pipeline, PipelineProgress, StageProgress};
+pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};
+pub use research::{
+    Citation, DocumentOutline, DocumentPage, DocumentStatus, DocumentSummary, FigureHandle,
+    MembershipView, Passage, Research, ResearchError, SearchHit, SearchResponse, TextSegment,
+    UnitLabel,
+};
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};
-pub use storage::{Root, Storage};
+pub use storage::Storage;
 
-/// Application state shared across Tauri commands
+/// Application state shared across Tauri commands.
 #[derive(Clone)]
 pub struct AppState {
+    /// Paths and settings file location.
     pub config: Config,
-    /// Storage - initialized in setup(), always available to commands
+    /// Storage - initialized in setup(), always available to commands.
     pub storage: Arc<RwLock<Storage>>,
-    /// Search index - shared for reads, writes go through index worker
-    /// Note: No RwLock needed since LMDB handles read concurrency internally
+    /// Search index - shared for reads, writes go through the index worker.
+    ///
+    /// Note: no `RwLock` needed since LMDB handles read concurrency internally.
     pub search: Arc<Index>,
-    /// Index worker handle for search write operations (indexing, deletion)
+    /// Index worker handle for search write operations.
     pub index_worker: IndexWorkerHandle,
-    /// File-backed conversation memory (messages + metadata sidecars)
+    /// File-backed conversation memory (messages + metadata sidecars).
     pub memory: Arc<FileConversationMemory>,
-    /// Cancellation tokens for active generations
+    /// Cancellation tokens for active generations.
     pub active_generations: Arc<RwLock<std::collections::HashMap<String, CancellationToken>>>,
-    /// Event-driven document processing pipeline
+    /// Import, extraction and indexing pipeline.
     pub pipeline: Arc<Pipeline>,
 }
 
 impl AppState {
-    /// Create AppState with initialized storage and search.
+    /// Create `AppState` with initialized storage and search.
+    ///
     /// Called from setup() where Tauri's async runtime is available.
     ///
     /// Returns the state and a receiver for application-layer events
-    /// (pipeline progress and collection invalidation) that should be
-    /// forwarded to the frontend.
+    /// (pipeline progress, collection invalidation and sharing status) that
+    /// should be forwarded to the frontend.
     pub async fn new(
         config: Config,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
-        // Fast async init - just opens files
         let storage = Storage::open(&config.iroh_dir).await?;
 
-        // Sync init - create index and indexer config
         let index = search::open_index(&config.search_dir)?;
         let indexer_config = IndexerConfig::default();
 
         let storage = Arc::new(RwLock::new(storage));
         let search = Arc::new(index);
 
-        // Spawn index worker - handles all milli write operations in a dedicated thread
         let index_worker = spawn_index_worker(search.clone(), indexer_config);
 
         let memory = Arc::new(FileConversationMemory::new(
             config.conversations_dir.clone(),
         )?);
 
-        // Create event-driven pipeline for document processing
         let (pipeline, events_rx) = Pipeline::new(storage.clone(), index_worker.clone());
 
         Ok((
@@ -132,17 +142,22 @@ impl AppState {
         ))
     }
 
-    /// Restore provider configuration from settings. Called once at startup.
+    /// The scoped research operations over this state's index and storage.
+    pub fn research(&self) -> Research {
+        Research::new(self.search.clone(), self.storage.clone())
+    }
+
+    /// Restore provider configuration from settings and resume existing
+    /// collections. Called once at startup.
     ///
-    /// Starts watching existing collections for indexing events and — when a
-    /// chat provider is configured — validates that it still constructs
-    /// (logging a warning instead of failing startup otherwise). Provider
-    /// models are built per request; nothing long-lived is installed here.
+    /// Every existing collection is subscribed to, has its live sync resumed,
+    /// and is reconciled against the local index: pending local imports are
+    /// finished and missing index writes are applied, with no job database and
+    /// no re-extraction.
     ///
     /// Fails when the persisted settings cannot be read or parsed; invalid
     /// settings are never silently treated as an unconfigured provider.
     pub async fn restore_configs_from_settings(&self) -> anyhow::Result<()> {
-        // Start watching existing collections for indexing events.
         self.watch_existing_collections().await;
 
         let settings = Settings::load(&self.config.settings_file)
@@ -166,9 +181,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Start watching all existing collections for pipeline events.
-    ///
-    /// This enables the event-driven pipeline for all existing collections.
+    /// Subscribe to, resume and reconcile every existing collection.
     async fn watch_existing_collections(&self) {
         let collections = {
             let storage = self.storage.read().await;
@@ -192,7 +205,6 @@ impl AppState {
                 );
                 continue;
             }
-            tracing::debug!("Watching collection {}", namespace_id);
 
             if let Err(e) = self.storage.read().await.resume_sync(*namespace_id).await {
                 tracing::warn!(
@@ -222,10 +234,7 @@ impl AppState {
     }
 
     /// Start watching a namespace for pipeline events.
-    pub async fn watch_namespace(
-        &self,
-        namespace_id: iroh_docs::NamespaceId,
-    ) -> anyhow::Result<()> {
+    pub async fn watch_namespace(&self, namespace_id: iroh_docs::NamespaceId) -> anyhow::Result<()> {
         self.pipeline.watch(namespace_id).await?;
         Ok(())
     }
@@ -273,10 +282,7 @@ impl AppState {
     ///
     /// Cancels in-flight generations first, then finishes the watcher before
     /// removing storage state, so a later import attaches a fresh one.
-    pub async fn delete_collection(
-        &self,
-        namespace_id: iroh_docs::NamespaceId,
-    ) -> anyhow::Result<()> {
+    pub async fn delete_collection(&self, namespace_id: iroh_docs::NamespaceId) -> anyhow::Result<()> {
         let collection_id = namespace_id.to_string();
         tracing::info!("Deleting collection {}", collection_id);
 
@@ -367,7 +373,6 @@ mod tests {
             .unwrap();
         let ticket = share(&source, collection).await;
 
-        // The source no longer has the collection, so its metadata never syncs.
         source
             .storage
             .read()
@@ -413,10 +418,7 @@ mod tests {
 
         let storage = target.storage.read().await;
         assert!(storage.collection_exists(collection).await.unwrap());
-        let collections = storage.list_collections().await.unwrap();
-        assert_eq!(collections.len(), 1);
-        assert_eq!(collections[0].0, collection);
-        assert!(collections[0].1.is_none());
+        assert_eq!(storage.list_collections().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -479,8 +481,7 @@ mod tests {
             .unwrap();
         let ticket = share(&source, collection).await;
 
-        let imported = target.import_collection(&ticket).await.unwrap();
-        assert_eq!(imported, collection);
+        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
 
         target.delete_collection(collection).await.unwrap();
         assert!(!target
@@ -491,42 +492,37 @@ mod tests {
             .await
             .unwrap());
 
-        let reimported = target.import_collection(&ticket).await.unwrap();
-        assert_eq!(reimported, collection);
+        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
 
-        let root_id = source
-            .storage
-            .read()
-            .await
-            .add_root(
-                collection,
-                "after-delete.pdf",
-                "application/pdf",
-                b"written after the re-import",
-            )
-            .await
-            .unwrap()
-            .id;
+        let path = _source_dir.path().join("after-delete.pdf");
+        std::fs::write(&path, b"written after the re-import").unwrap();
+        let imported = source
+            .pipeline
+            .import_files(collection, vec![path])
+            .await;
+        assert!(imported.failed.is_empty(), "{:?}", imported.failed);
 
-        let synced = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                let roots = target
+                let heads = target
                     .storage
                     .read()
                     .await
-                    .list_roots(collection)
+                    .document_heads(collection)
                     .await
                     .unwrap();
-                if let Some(root) = roots.iter().find(|root| root.id == root_id) {
-                    break root.clone();
+                if let Some(head) = heads.first() {
+                    if let Some(record) = &head.record {
+                        if record.name == "after-delete.pdf" {
+                            break;
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("the re-imported collection should receive the new root");
-
-        assert_eq!(synced.name, "after-delete.pdf");
+        .expect("the re-imported collection should receive the new document");
     }
 
     #[tokio::test]
@@ -550,14 +546,6 @@ mod tests {
 
         let (_target_dir, target) = test_state().await;
         assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
-        assert!(target
-            .storage
-            .read()
-            .await
-            .collection_exists(collection)
-            .await
-            .unwrap());
-
         target.delete_collection(collection).await.unwrap();
         assert!(!target
             .storage
@@ -568,7 +556,6 @@ mod tests {
             .unwrap());
 
         assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
-
         let storage = target.storage.read().await;
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);

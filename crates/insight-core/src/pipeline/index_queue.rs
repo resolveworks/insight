@@ -1,11 +1,12 @@
-//! App-owned dispatch queue for index jobs.
+//! App-owned dispatch queue for index reconciliation jobs.
 //!
-//! Every index producer — the explicit local extraction handoff and the
-//! remote watcher — enqueues through the same queue. Jobs are coalesced by
-//! `(namespace, root)`: while one job for a root waits in the channel, further
-//! enqueues are no-ops. The marker is released when the worker receives the job,
-//! so a change arriving during the run queues one follow-up. A root therefore
-//! has at most one queued and one running job.
+//! Every index producer — the extract worker, an explicit trash or restore, the
+//! collection watcher and the startup resume pass — enqueues through the same
+//! queue. Jobs are coalesced by `(namespace, document)`: while one job for a
+//! document waits in the channel, further enqueues are no-ops. The marker is
+//! released when the worker receives the job, so a change arriving during the
+//! run queues one follow-up. A document therefore has at most one queued and
+//! one running job.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ pub struct IndexQueue {
 }
 
 impl IndexQueue {
+    /// Build a queue that reports to `progress`.
     pub fn new(progress: ProgressTracker) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
@@ -37,11 +39,11 @@ impl IndexQueue {
         }
     }
 
-    /// Queue a root for index reconciliation unless one is already waiting.
-    /// Progress enqueues exactly the jobs actually sent; a coalesced duplicate
-    /// sends nothing and changes nothing.
-    pub async fn enqueue(&self, namespace_id: NamespaceId, root_id: String) {
-        let key = (namespace_id, root_id);
+    /// Queue a document for index reconciliation unless one is already
+    /// waiting. Progress enqueues exactly the jobs actually sent; a coalesced
+    /// duplicate sends nothing and changes nothing.
+    pub async fn enqueue(&self, namespace_id: NamespaceId, document_id: String) {
+        let key = (namespace_id, document_id);
         let mut queued = self.queued.lock().await;
         if !queued.insert(key.clone()) {
             return;
@@ -51,7 +53,7 @@ impl IndexQueue {
             .await;
         let _ = self.tx.send(IndexJob {
             namespace_id: key.0,
-            root_id: key.1,
+            document_id: key.1,
         });
     }
 
@@ -62,7 +64,7 @@ impl IndexQueue {
         self.queued
             .lock()
             .await
-            .remove(&(job.namespace_id, job.root_id.clone()));
+            .remove(&(job.namespace_id, job.document_id.clone()));
         Some(job)
     }
 }
@@ -98,13 +100,13 @@ mod tests {
         let queue = IndexQueue::new(progress.clone());
         let namespace = NamespaceId::default();
 
-        queue.enqueue(namespace, "root".to_string()).await;
-        queue.enqueue(namespace, "root".to_string()).await;
+        queue.enqueue(namespace, "doc".to_string()).await;
+        queue.enqueue(namespace, "doc".to_string()).await;
 
         let job = recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("queued job was not sent");
-        assert_eq!(job.root_id, "root");
+        assert_eq!(job.document_id, "doc");
         assert_eq!(job.namespace_id, namespace);
         assert!(
             recv_within(&queue, QUIET).await.is_none(),
@@ -119,18 +121,18 @@ mod tests {
         assert_eq!(progress.index.total(), 1);
     }
 
-    /// Source-hash IDs can repeat across collections; the queued marker is per
-    /// `(namespace, root)`.
+    /// Original hashes repeat across collections; the queued marker is per
+    /// `(namespace, document)`.
     #[tokio::test]
-    async fn keeps_namespaces_independent_for_the_same_root_id() {
+    async fn keeps_namespaces_independent_for_the_same_document_id() {
         let (progress, _events) = tracker();
         let queue = IndexQueue::new(progress.clone());
         let first = NamespaceId::from([1u8; 32]);
         let second = NamespaceId::from([2u8; 32]);
 
-        queue.enqueue(first, "root".to_string()).await;
-        queue.enqueue(second, "root".to_string()).await;
-        queue.enqueue(first, "root".to_string()).await;
+        queue.enqueue(first, "doc".to_string()).await;
+        queue.enqueue(second, "doc".to_string()).await;
+        queue.enqueue(first, "doc".to_string()).await;
 
         let mut namespaces = Vec::new();
         for _ in 0..2 {
@@ -162,17 +164,17 @@ mod tests {
         let queue = IndexQueue::new(progress.clone());
         let namespace = NamespaceId::default();
 
-        queue.enqueue(namespace, "root".to_string()).await;
+        queue.enqueue(namespace, "doc".to_string()).await;
         recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("queued job was not sent");
 
-        queue.enqueue(namespace, "root".to_string()).await;
-        queue.enqueue(namespace, "root".to_string()).await;
+        queue.enqueue(namespace, "doc".to_string()).await;
+        queue.enqueue(namespace, "doc".to_string()).await;
         let follow_up = recv_within(&queue, Duration::from_secs(1))
             .await
             .expect("change during the run did not queue a follow-up");
-        assert_eq!(follow_up.root_id, "root");
+        assert_eq!(follow_up.document_id, "doc");
         assert!(recv_within(&queue, QUIET).await.is_none());
 
         let progress = progress

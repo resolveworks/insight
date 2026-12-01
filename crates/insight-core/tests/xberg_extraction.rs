@@ -1,5 +1,5 @@
-//! Xberg extractor qualification: the evidence the pinned extractor returns for
-//! a document's stored bytes, through [`insight_core::xberg_extraction`].
+//! The extraction profile: what the pinned extractor returns for a document's
+//! stored bytes, through [`insight_core::extraction::extract`].
 //!
 //! Every assertion is about what a caller receives: the text, the byte ranges
 //! into it, the image bytes and their units, and the diagnostics. The fixtures
@@ -14,9 +14,7 @@
 //! their own. `unicode.pdf` and `unicode.pptx` are the multi-byte fixtures,
 //! built by `fixtures/generate_unicode_fixtures.py`.
 
-use insight_core::xberg_extraction::{
-    extract, ExtractionError, Location, Method, UnitKind, UnitSet,
-};
+use insight_core::extraction::{extract, ExtractionError, Location, Method, UnitKind, UnitSet};
 
 const TEXT_PDF: &[u8] = include_bytes!("fixtures/text.pdf");
 const BLANK_PDF: &[u8] = include_bytes!("fixtures/blank.pdf");
@@ -56,7 +54,7 @@ const UNICODE_PPTX_SLIDES: [&str; 3] = [
 
 /// The text one location selects.
 fn text_at<'a>(text: &'a str, location: &Location) -> &'a str {
-    &text[location.byte_range.clone()]
+    &text[location.byte_range()]
 }
 
 #[tokio::test]
@@ -108,7 +106,9 @@ async fn blank_pdf_succeeds_without_inventing_content_or_locations() {
         evidence.locations,
         vec![Location {
             number: 1,
-            byte_range: 0..0,
+            start: 0,
+            end: 0,
+            sheet: None,
         }],
         "the blank page keeps an empty range, not a invented passage"
     );
@@ -147,7 +147,7 @@ async fn resource_pdf_returns_the_embedded_image_verbatim() {
 
     assert_eq!(evidence.figures.len(), 1);
     let figure = &evidence.figures[0];
-    assert_eq!(figure.format, "jpeg");
+    assert_eq!(figure.mime, "image/jpeg");
     assert_eq!(figure.unit, Some(1), "the image belongs to the one page");
     assert!(
         figure.bytes.starts_with(&[0xff, 0xd8, 0xff]),
@@ -345,7 +345,7 @@ async fn unicode_pdf_keeps_exact_utf8_ranges_for_every_page() {
             location.number
         );
         assert_eq!(
-            location.byte_range.len(),
+            location.byte_range().len(),
             expected.len(),
             "page {}'s range is the UTF-8 length of its text, not its character count",
             location.number
@@ -360,7 +360,7 @@ async fn unicode_pdf_keeps_exact_utf8_ranges_for_every_page() {
             "every page carries the repeated sentence"
         );
         assert!(
-            location.byte_range.start < location.byte_range.end,
+            location.start < location.end,
             "page {} keeps a non-empty range",
             location.number
         );
@@ -373,7 +373,7 @@ async fn unicode_pdf_keeps_exact_utf8_ranges_for_every_page() {
     assert_eq!(numbers, vec![1, 2, 3]);
     for pages in evidence.locations.windows(2) {
         assert_eq!(
-            &evidence.text[pages[0].byte_range.end..pages[1].byte_range.start],
+            &evidence.text[pages[0].end..pages[1].start],
             "\n\n",
             "the half-open ranges leave only the separator between pages"
         );
@@ -398,7 +398,7 @@ async fn unicode_pdf_returns_each_repeated_image_as_its_own_figure() {
         first.bytes, second.bytes,
         "both occurrences carry the same encoded bytes"
     );
-    assert_eq!(first.format, "jpeg");
+    assert_eq!(first.mime, "image/jpeg");
     assert!(
         UNICODE_PDF
             .windows(first.bytes.len())
@@ -431,7 +431,7 @@ async fn unicode_pptx_keeps_exact_utf8_ranges_for_every_slide() {
             location.number
         );
         assert_eq!(
-            location.byte_range.len(),
+            location.byte_range().len(),
             expected.len(),
             "slide {}'s range is a byte range into UTF-8 text",
             location.number
@@ -440,7 +440,7 @@ async fn unicode_pptx_keeps_exact_utf8_ranges_for_every_slide() {
 
     let first = &evidence.locations[0];
     assert_eq!(
-        &evidence.text[..first.byte_range.start],
+        &evidence.text[..first.start],
         "  ",
         "the first range starts after the separator the extractor wrote before it"
     );
@@ -449,7 +449,7 @@ async fn unicode_pptx_keeps_exact_utf8_ranges_for_every_slide() {
         "the CJK text is inside the first slide's range"
     );
     assert!(
-        first.byte_range.len() > UNICODE_PPTX_SLIDES[0].chars().count(),
+        first.byte_range().len() > UNICODE_PPTX_SLIDES[0].chars().count(),
         "three-byte CJK characters widen the slide's byte range"
     );
 
@@ -480,7 +480,7 @@ async fn unicode_pptx_places_each_repeated_image_on_its_own_slide() {
     };
     assert_eq!(first.unit, Some(2));
     assert_eq!(second.unit, Some(3));
-    assert_eq!(first.format, "png");
+    assert_eq!(first.mime, "image/png");
     assert_eq!(first.bytes, second.bytes);
     assert!(
         first.bytes.starts_with(&[0x89, b'P', b'N', b'G']),

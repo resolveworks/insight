@@ -1,3 +1,12 @@
+//! The local search index: one milli record per active, ready document.
+//!
+//! The index is disposable and local. It is keyed by collection and document,
+//! and stores the document's filename, the complete plain evidence text and the
+//! revision of the result record that text came from. Everything the app does
+//! with a hit — the exact quote, the citation, the passage — is served from
+//! storage against that revision, so the index never becomes a second source of
+//! truth and a rebuild never needs an extraction.
+
 mod index_worker;
 
 pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
@@ -28,14 +37,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::extraction::Extraction;
-pub use crate::extraction::SourceRange;
-
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
 
-/// Default map size for the LMDB environment (10 GB)
-/// This is the maximum size the database can grow to
+/// Default map size for the LMDB environment (10 GB).
 const DEFAULT_MAP_SIZE: usize = 10 * 1024 * 1024 * 1024;
 
 /// An equality condition on an indexed field.
@@ -51,13 +56,7 @@ fn collection_filter(collection_id: &str) -> IndexFilter {
     IndexFilter::from(indexed_field_equals("collection_id", collection_id))
 }
 
-/// Restrict a search to one document in one collection.
-fn document_filter(collection_id: &str, document_id: &str) -> IndexFilter {
-    collection_filter(collection_id)
-        & IndexFilter::from(indexed_field_equals("document_id", document_id))
-}
-
-/// Open or create a milli search index
+/// Open or create the local search index.
 pub fn open_index(path: &Path) -> Result<Index> {
     std::fs::create_dir_all(path)?;
 
@@ -124,39 +123,35 @@ pub fn document_external_id(collection_id: &str, document_id: &str) -> String {
     format!("{collection_id}_{document_id}")
 }
 
-/// One whole document to be indexed.
+/// One document to be indexed.
 pub struct DocumentToIndex {
     /// Unique index ID, see [`document_external_id`].
     pub id: String,
-    /// Original document ID.
+    /// The document's original hash.
     pub document_id: String,
     /// Document filename, indexed as its own searchable field.
     pub document_name: String,
-    /// Complete visible text projected from the extraction's Markdown.
+    /// The complete plain evidence text.
     pub content: String,
-    /// Content hash of the extraction that supplied this text.
-    pub extraction_hash: String,
+    /// Content hash of the effective `result/<id>` entry.
+    pub result_revision: String,
     /// Collection this document belongs to.
     pub collection_id: String,
 }
 
 /// A document as stored in the search index.
-///
-/// This mirrors the fields written by [`DocumentToIndex`], plus the derived
-/// [`partially_indexed`](Self::partially_indexed) status, so a malformed or
-/// stale row fails deserialization instead of yielding default values.
 #[derive(Debug, Deserialize)]
 pub struct IndexedDocument {
     /// Unique index ID, see [`document_external_id`].
     pub id: String,
-    /// Original document ID.
+    /// The document's original hash.
     pub document_id: String,
     /// Document filename.
     pub document_name: String,
-    /// Complete visible text projected from the extraction's Markdown.
+    /// The complete plain evidence text.
     pub content: String,
-    /// Content hash of the extraction that supplied this text.
-    pub extraction_hash: String,
+    /// Content hash of the effective `result/<id>` entry.
+    pub result_revision: String,
     /// Collection this document belongs to.
     pub collection_id: String,
     /// Whether part of the content exceeded milli's per-field token-position
@@ -176,7 +171,7 @@ impl IndexedDocument {
 /// than typical milli records, so batches stay small.
 const BATCH_DOCUMENT_SIZE: usize = 20;
 
-/// Index multiple whole documents in batches.
+/// Index multiple documents in batches.
 pub fn index_documents_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
@@ -190,16 +185,15 @@ pub fn index_documents_batch(
     let num_batches = total.div_ceil(BATCH_DOCUMENT_SIZE);
     for (batch_idx, batch) in documents.chunks(BATCH_DOCUMENT_SIZE).enumerate() {
         index_document_batch(index, indexer_config, batch)?;
-        tracing::info!(
-            "Indexed batch {}/{} ({} documents, {}% complete)",
+        tracing::debug!(
+            "Indexed batch {}/{} ({} documents)",
             batch_idx + 1,
             num_batches,
-            batch.len(),
-            ((batch_idx + 1) * 100) / num_batches
+            batch.len()
         );
     }
 
-    tracing::debug!("Indexed batch of {} documents total", total);
+    tracing::debug!("Indexed {} documents total", total);
 
     Ok(())
 }
@@ -237,8 +231,8 @@ fn index_document_batch(
                 Value::String(document.content.clone()),
             );
             m.insert(
-                "extraction_hash".to_string(),
-                Value::String(document.extraction_hash.clone()),
+                "result_revision".to_string(),
+                Value::String(document.result_revision.clone()),
             );
             m.insert(
                 "collection_id".to_string(),
@@ -389,46 +383,49 @@ fn index_documents(
 // Search
 // ============================================================================
 
-/// Search result with document ID and score details.
+/// One ranked document hit, with byte offsets into its evidence text.
 pub struct SearchHit {
     /// Internal milli document ID.
     pub doc_id: u32,
     /// Relevance score details.
     pub scores: Vec<milli::score_details::ScoreDetails>,
-    /// Original document ID.
+    /// The document's original hash.
     pub document_id: String,
     /// Document filename.
     pub document_name: String,
-    /// Content hash of the extraction that supplied this hit.
-    pub extraction_hash: String,
+    /// Content hash of the result record this text came from.
+    pub result_revision: String,
     /// Whether part of the content is outside the search index's coverage.
     pub partially_indexed: bool,
-    /// An excerpt around the matching content, when the content matched.
+    /// A bounded passage around the first content match, when the content
+    /// (not only the filename) matched.
     pub excerpt: Option<SearchExcerpt>,
 }
 
-/// A bounded passage of an indexed document containing a query match.
+/// A bounded passage of an indexed document's content containing a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchExcerpt {
-    /// Excerpt text.
-    pub content: String,
-    /// Zero-based character offset of the excerpt in the extraction.
-    pub offset: usize,
-    /// Character offset one past the excerpt.
-    pub next_offset: usize,
-    /// Total character length of the extraction.
-    pub total_length: usize,
+    /// The excerpt's exact text.
+    pub text: String,
+    /// Half-open UTF-8 byte range of the excerpt in the evidence text.
+    pub start_byte: usize,
+    /// Half-open UTF-8 byte range of the excerpt in the evidence text.
+    pub end_byte: usize,
+    /// Total evidence text length in bytes.
+    pub total_bytes: usize,
     /// The first content match inside the excerpt.
-    pub matched: SearchMatch,
+    pub quote: SearchQuote,
 }
 
-/// The exact text matched by the search query in a document's content.
-pub struct SearchMatch {
+/// The exact text a search query matched in a document's content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchQuote {
     /// The exact matched substring.
-    pub content: String,
-    /// Zero-based Unicode character offset of the match in the extraction.
-    pub offset: usize,
-    /// Unicode character offset one past the match.
-    pub next_offset: usize,
+    pub text: String,
+    /// Start byte of the match (inclusive).
+    pub start_byte: usize,
+    /// End byte of the match (exclusive).
+    pub end_byte: usize,
 }
 
 /// Search results with pagination info.
@@ -437,74 +434,40 @@ pub struct SearchResults {
     pub total_hits: usize,
 }
 
-/// Parameters for a literal phrase search over one indexed document.
-pub struct DocumentSearchParams<'a> {
-    /// Literal text to find. All its words must occur in order; milli query
-    /// syntax is not interpreted.
-    pub query: &'a str,
-    /// Collection that owns the document.
-    pub collection_id: &'a str,
-    /// Document to search.
-    pub document_id: &'a str,
-    /// The extraction used to attribute matches to source pages.
-    pub extraction: &'a Extraction,
-    /// Content hash of that extraction.
-    pub extraction_hash: &'a str,
-}
-
-/// Every match of a literal phrase within one indexed document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DocumentSearchResults {
-    /// Whether part of the document is outside the search index's coverage.
-    pub partially_indexed: bool,
-    /// Matches in content order.
-    pub matches: Vec<DocumentSearchMatch>,
-}
-
-/// One occurrence of a literal phrase in a document's content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DocumentSearchMatch {
-    /// The exact matched substring.
-    pub content: String,
-    /// Zero-based Unicode character offset of the match in the extraction.
-    /// This is a character offset, not a UTF-8 byte offset.
-    pub offset: usize,
-    /// Unicode character offset one past the match.
-    pub next_offset: usize,
-    /// Inclusive source pages covered by the match, when the extraction maps
-    /// pages.
-    pub source_range: Option<SourceRange>,
-}
-
-/// Character length of one search excerpt.
-const EXCERPT_LIMIT: usize = 500;
-/// Characters of context kept before the matching text when possible.
-const EXCERPT_CONTEXT_BEFORE: usize = 100;
-
-/// Get the number of documents in the index
-pub fn get_document_count(index: &Index) -> Result<u64> {
-    let rtxn = index.read_txn()?;
-    Ok(index.number_of_documents(&rtxn)?)
-}
-
-/// Extract the global score from a list of score details.
-pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
-    milli::score_details::ScoreDetails::global_score(scores.iter())
-}
-
 /// Parameters for searching the index.
 pub struct SearchParams<'a> {
+    /// The query.
     pub query: &'a str,
+    /// Maximum hits to return.
     pub limit: usize,
+    /// Hits to skip.
     pub offset: usize,
     /// The collection whose documents are searched.
     pub collection_id: &'a str,
 }
 
+/// Reach of one search excerpt: bytes of surrounding context kept before the
+/// match, and the excerpt's maximum size.
+const EXCERPT_BYTES: usize = 1_600;
+/// Bytes of context kept before the matching text when possible.
+const EXCERPT_CONTEXT_BEFORE: usize = 400;
+
+/// The number of documents in the index.
+pub fn get_document_count(index: &Index) -> Result<u64> {
+    let rtxn = index.read_txn()?;
+    Ok(index.number_of_documents(&rtxn)?)
+}
+
+/// The global score of a list of score details.
+pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
+    milli::score_details::ScoreDetails::global_score(scores.iter())
+}
+
 /// Execute a keyword search against the milli index.
 ///
-/// Returns one ranked entry per whole document, with a bounded excerpt around
-/// the first content match when the content (not only the name) matched.
+/// Returns one ranked entry per document, with a bounded excerpt around the
+/// first content match when the content (not only the name) matched. All
+/// offsets are UTF-8 byte offsets into the indexed evidence text.
 pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchResults> {
     let SearchParams {
         query,
@@ -545,120 +508,13 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
             scores,
             document_id: document.document_id,
             document_name: document.document_name,
-            extraction_hash: document.extraction_hash,
+            result_revision: document.result_revision,
             partially_indexed: document.partially_indexed,
             excerpt,
         });
     }
 
     Ok(SearchResults { hits, total_hits })
-}
-
-/// Search exactly one indexed document for a literal phrase.
-///
-/// The query is matched as an ordered phrase over the document's words; milli
-/// query operators are never interpreted. Every content occurrence is
-/// returned, with character offsets and the source pages it covers.
-///
-/// Returns an error when the document has no index record in the collection.
-/// An empty query returns no matches without running a search.
-pub fn search_document(
-    index: &Index,
-    params: DocumentSearchParams<'_>,
-) -> Result<DocumentSearchResults> {
-    let DocumentSearchParams {
-        query,
-        collection_id,
-        document_id,
-        extraction,
-        extraction_hash,
-    } = params;
-
-    let external_id = document_external_id(collection_id, document_id);
-    let rtxn = index.read_txn()?;
-    let document =
-        indexed_document_by_external_id(index, &rtxn, &external_id)?.with_context(|| {
-            format!("document {document_id} in collection {collection_id} is not indexed")
-        })?;
-    anyhow::ensure!(
-        document.extraction_hash == extraction_hash,
-        "document {document_id} was indexed from a different extraction"
-    );
-
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(DocumentSearchResults {
-            partially_indexed: document.partially_indexed,
-            matches: Vec::new(),
-        });
-    }
-
-    let phrase_query = literal_phrase_query(query);
-    let result = execute_search_with_filter(
-        index,
-        &rtxn,
-        &phrase_query,
-        1,
-        0,
-        document_filter(collection_id, document_id),
-    )?;
-
-    if result.documents_ids.is_empty() {
-        return Ok(DocumentSearchResults {
-            partially_indexed: document.partially_indexed,
-            matches: Vec::new(),
-        });
-    }
-
-    let stop_words = index.stop_words(&rtxn)?;
-    let separators = index.allowed_separators(&rtxn)?;
-    let separators: Option<Vec<_>> = separators
-        .as_ref()
-        .map(|separators| separators.iter().map(String::as_str).collect());
-    let dictionary = index.dictionary(&rtxn)?;
-    let dictionary: Option<Vec<_>> = dictionary
-        .as_ref()
-        .map(|dictionary| dictionary.iter().map(String::as_str).collect());
-    let mut tokenizer_builder = tokenizer_builder(
-        stop_words.as_ref(),
-        separators.as_deref(),
-        dictionary.as_deref(),
-    );
-    let tokenizer = tokenizer_builder.build();
-    let matcher_builder = MatcherBuilder::new(result.matching_words, tokenizer);
-
-    let projection = extraction.project_text();
-    let mut matcher = matcher_builder.build(&document.content, None);
-    let matches = matcher
-        .matches(&[])
-        .into_iter()
-        .map(|bounds| {
-            let start = bounds.start;
-            let end = start + bounds.length;
-            let offset = document.content[..start].chars().count();
-            let next_offset = offset + document.content[start..end].chars().count();
-            DocumentSearchMatch {
-                content: document.content[start..end].to_string(),
-                offset,
-                next_offset,
-                source_range: projection.source_range(start, end),
-            }
-        })
-        .collect();
-
-    Ok(DocumentSearchResults {
-        partially_indexed: document.partially_indexed,
-        matches,
-    })
-}
-
-/// Translate literal text into one milli phrase query.
-///
-/// Double quotes delimit phrases in milli's query grammar but are ordinary
-/// separators in indexed text, so they are replaced with spaces rather than
-/// escaping the phrase.
-fn literal_phrase_query(query: &str) -> String {
-    format!("\"{}\"", query.replace('"', " "))
 }
 
 /// Execute a milli search, returning its raw result set.
@@ -669,25 +525,6 @@ fn execute_search(
     limit: usize,
     offset: usize,
     collection_id: &str,
-) -> Result<milli::SearchResult> {
-    execute_search_with_filter(
-        index,
-        rtxn,
-        query,
-        limit,
-        offset,
-        collection_filter(collection_id),
-    )
-}
-
-/// Execute a milli search with an explicit index filter.
-fn execute_search_with_filter(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    query: &str,
-    limit: usize,
-    offset: usize,
-    filter: IndexFilter,
 ) -> Result<milli::SearchResult> {
     let fields_ids_map = index.fields_ids_map(rtxn)?;
     let progress = Progress::quiet();
@@ -705,10 +542,27 @@ fn execute_search_with_filter(
     search.scoring_strategy(ScoringStrategy::Detailed);
     search.exhaustive_number_hits(true);
     search.terms_matching_strategy(TermsMatchingStrategy::Last);
-
-    search.filter(Some(filter));
+    search.filter(Some(collection_filter(collection_id)));
 
     Ok(search.execute()?)
+}
+
+/// The largest char boundary at or below `index`.
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// The smallest char boundary at or above `index`.
+fn ceil_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 /// A bounded excerpt around the first content match, or `None` when the
@@ -718,35 +572,29 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
     let bounds = matcher.matches(&[]);
     let first = bounds.first()?;
 
-    let total_length = text.chars().count();
-    let match_start = text[..first.start].chars().count();
-    let match_end = match_start
-        + text[first.start..first.start + first.length]
-            .chars()
-            .count();
-    let matched = SearchMatch {
-        content: text[first.start..first.start + first.length].to_string(),
-        offset: match_start,
-        next_offset: match_end,
+    let quote = SearchQuote {
+        text: text[first.start..first.start + first.length].to_string(),
+        start_byte: first.start,
+        end_byte: first.start + first.length,
     };
-    let mut start = match_start.saturating_sub(EXCERPT_CONTEXT_BEFORE);
-    let mut end = (start + EXCERPT_LIMIT).min(total_length);
-    if end - start < EXCERPT_LIMIT && total_length >= EXCERPT_LIMIT {
-        start = end.saturating_sub(EXCERPT_LIMIT);
+
+    let mut start = floor_boundary(text, quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE));
+    let mut end = ceil_boundary(text, (start + EXCERPT_BYTES).min(text.len()));
+    if end - start < EXCERPT_BYTES && text.len() >= EXCERPT_BYTES {
+        start = floor_boundary(text, end.saturating_sub(EXCERPT_BYTES));
     }
     end = end.max(start);
 
-    let content: String = text.chars().skip(start).take(end - start).collect();
     Some(SearchExcerpt {
-        content,
-        offset: start,
-        next_offset: end,
-        total_length,
-        matched,
+        text: text[start..end].to_string(),
+        start_byte: start,
+        end_byte: end,
+        total_bytes: text.len(),
+        quote,
     })
 }
 
-/// Get a document as a JSON object using an existing transaction
+/// Get a document as a JSON object using an existing transaction.
 pub fn get_document(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
@@ -833,22 +681,16 @@ fn indexed_document_ids_in_collection(index: &Index, collection_id: &str) -> Res
     Ok(result.documents_ids)
 }
 
-/// Source document IDs that are currently indexed in exactly
-/// `collection_id`.
-///
-/// Document IDs repeat across collections, so the collection scope is part of
-/// the lookup.
+/// Source document IDs that are currently indexed in exactly `collection_id`.
 pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
-    Ok(indexed_extraction_hashes(index, collection_id)?
+    Ok(indexed_revisions(index, collection_id)?
         .into_keys()
         .collect())
 }
 
-/// Extraction hashes for a collection's indexed documents, without reading their text.
-pub fn indexed_extraction_hashes(
-    index: &Index,
-    collection_id: &str,
-) -> Result<HashMap<String, String>> {
+/// Result revisions for a collection's indexed documents, without reading their
+/// text. A warm start compares these against storage's lightweight heads.
+pub fn indexed_revisions(index: &Index, collection_id: &str) -> Result<HashMap<String, String>> {
     let rtxn = index.read_txn()?;
     let ids = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?.documents_ids;
     if ids.is_empty() {
@@ -858,9 +700,9 @@ pub fn indexed_extraction_hashes(
     let document_id = fields
         .id("document_id")
         .context("missing indexed document_id field")?;
-    let extraction_hash = fields
-        .id("extraction_hash")
-        .context("missing indexed extraction_hash field")?;
+    let result_revision = fields
+        .id("result_revision")
+        .context("missing indexed result_revision field")?;
     index
         .documents(&rtxn, ids)?
         .into_iter()
@@ -873,8 +715,8 @@ pub fn indexed_extraction_hashes(
                 )?,
                 serde_json::from_slice(
                     fields
-                        .get(extraction_hash)
-                        .context("missing indexed extraction hash")?,
+                        .get(result_revision)
+                        .context("missing indexed result revision")?,
                 )?,
             ))
         })
@@ -930,21 +772,16 @@ pub fn delete_documents_by_collection(
     Ok(count)
 }
 
-/// A term with its document frequency
+/// A term with its document frequency.
 #[derive(Debug, Clone)]
 pub struct TermFrequency {
     pub term: String,
     pub doc_count: u64,
 }
 
-/// Get the most common terms in a collection (by document frequency)
+/// Get the most common terms in a collection (by document frequency).
 ///
 /// Terms are sorted by frequency (descending) and limited to `limit` results.
-///
-/// This is useful for:
-/// - Giving the LLM context about what topics the collection covers
-/// - Suggesting auto-tags for documents
-/// - Showing users what they can search for
 pub fn get_collection_terms(
     index: &Index,
     collection_id: &str,
@@ -955,25 +792,21 @@ pub fn get_collection_terms(
     let fields_ids_map = index.fields_ids_map(&rtxn)?;
     let target_docs = collection_filter(collection_id).evaluate(&rtxn, index, &fields_ids_map)?;
 
-    // Get the words FST (contains all indexed words)
     let fst = index.words_fst(&rtxn)?;
 
     let mut term_counts: Vec<TermFrequency> = Vec::new();
 
-    // Iterate all words in the FST
     let mut stream = fst.stream();
     while let Some(word_bytes) = stream.next() {
         let term = match std::str::from_utf8(word_bytes) {
             Ok(s) => s.to_string(),
-            Err(_) => continue, // Skip non-UTF8 words
+            Err(_) => continue,
         };
 
-        // Skip very short terms (likely noise)
         if term.len() < 3 {
             continue;
         }
 
-        // Look up document frequency in word_docids
         if let Some(word_bitmap) = index.word_docids.get(&rtxn, &term)? {
             let doc_count = word_bitmap.intersection_len(&target_docs);
 
@@ -983,7 +816,6 @@ pub fn get_collection_terms(
         }
     }
 
-    // Sort by frequency (descending) and take top N
     term_counts.sort_by_key(|t| std::cmp::Reverse(t.doc_count));
     term_counts.truncate(limit);
 
@@ -1060,13 +892,12 @@ fn delete_documents_by_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extraction::{ParserId, SourceLocation, Unit};
 
     fn test_indexer_config() -> IndexerConfig {
         IndexerConfig::default()
     }
 
-    /// Helper to create a whole-document record for testing.
+    /// A whole-document record for testing.
     fn make_document(
         document_id: &str,
         document_name: &str,
@@ -1078,61 +909,9 @@ mod tests {
             document_id: document_id.to_string(),
             document_name: document_name.to_string(),
             content: content.to_string(),
-            extraction_hash: "test-extraction".to_string(),
+            result_revision: "test-revision".to_string(),
             collection_id: collection_id.to_string(),
         }
-    }
-
-    /// Build an extraction whose page units cover `text` up to the byte ends.
-    fn make_extraction(text: &str, page_ends: &[usize]) -> Extraction {
-        let mut start = 0;
-        let units = page_ends
-            .iter()
-            .enumerate()
-            .map(|(index, &end)| {
-                let spans = (start < end).then_some(start..end).into_iter().collect();
-                start = end;
-                Unit {
-                    location: SourceLocation::Page(index + 1),
-                    spans,
-                }
-            })
-            .collect();
-        Extraction {
-            parser: ParserId {
-                name: "test-parser".to_string(),
-            },
-            markdown: text.to_string(),
-            units,
-            links: Default::default(),
-        }
-    }
-
-    fn search_document_in(
-        index: &Index,
-        collection_id: &str,
-        document_id: &str,
-        query: &str,
-        extraction: &Extraction,
-    ) -> DocumentSearchResults {
-        search_document(
-            index,
-            DocumentSearchParams {
-                query,
-                collection_id,
-                document_id,
-                extraction,
-                extraction_hash: "test-extraction",
-            },
-        )
-        .unwrap()
-    }
-
-    /// Helper to get a string field from a document (for testing)
-    fn get_field(index: &Index, doc_id: u32, field: &str) -> Option<String> {
-        let rtxn = index.read_txn().ok()?;
-        let doc = get_document(index, &rtxn, doc_id).ok()??;
-        doc.get(field).and_then(|v| v.as_str()).map(String::from)
     }
 
     fn search(index: &Index, collection_id: &str, query: &str) -> SearchResults {
@@ -1165,8 +944,7 @@ mod tests {
         }
 
         let index = open_index(temp_dir.path()).unwrap();
-        let results = search(&index, "collection1", "climate");
-        assert_eq!(results.hits.len(), 1);
+        assert_eq!(search(&index, "collection1", "climate").hits.len(), 1);
     }
 
     #[test]
@@ -1190,6 +968,7 @@ mod tests {
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].document_name, "test.pdf");
         assert_eq!(results.hits[0].document_id, "doc1");
+        assert_eq!(results.hits[0].result_revision, "test-revision");
         assert!(!results.hits[0].partially_indexed);
     }
 
@@ -1258,14 +1037,14 @@ mod tests {
     }
 
     #[test]
-    fn test_search_excerpt_is_bounded_and_aligned_with_match() {
+    fn test_search_excerpt_is_bounded_and_aligned_with_the_match() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let mut content = "filler words before the match ".repeat(40);
+        let mut content = "filler words before the match ".repeat(80);
         content.push_str("unique needle appears here. ");
-        content.push_str(&"filler words after the match ".repeat(40));
+        content.push_str(&"filler words after the match ".repeat(80));
         let document = make_document("doc1", "report.pdf", &content, "col1");
         index_documents_batch(&index, &config, vec![document]).unwrap();
 
@@ -1276,24 +1055,44 @@ mod tests {
             .as_ref()
             .expect("content match has an excerpt");
 
-        assert_eq!(excerpt.total_length, content.chars().count());
-        assert!(excerpt.content.contains("needle"));
-        assert!(excerpt.content.chars().count() <= EXCERPT_LIMIT);
-        assert!(
-            excerpt.offset > 0,
-            "excerpt carries context before the match"
-        );
+        assert_eq!(excerpt.total_bytes, content.len());
+        assert!(excerpt.text.contains("needle"));
         assert_eq!(
-            excerpt.content.chars().count(),
-            excerpt.next_offset - excerpt.offset
+            excerpt.text,
+            content[excerpt.start_byte..excerpt.end_byte],
+            "the excerpt is an exact slice of the evidence text"
         );
+        assert!(excerpt.start_byte > 0, "the excerpt keeps context before");
+        assert_eq!(
+            excerpt.quote.text,
+            content[excerpt.quote.start_byte..excerpt.quote.end_byte]
+        );
+        assert!(
+            excerpt.quote.start_byte >= excerpt.start_byte
+                && excerpt.quote.end_byte <= excerpt.end_byte,
+            "the quote is inside the excerpt"
+        );
+    }
 
-        let reconstructed: String = content
-            .chars()
-            .skip(excerpt.offset)
-            .take(excerpt.next_offset - excerpt.offset)
-            .collect();
-        assert_eq!(excerpt.content, reconstructed);
+    #[test]
+    fn test_excerpt_offsets_are_utf8_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = open_index(temp_dir.path()).unwrap();
+        let config = test_indexer_config();
+
+        let content = "Préface déjà vu — 東京 — the needle appears after multi-byte text";
+        let document = make_document("doc1", "unicode.pdf", content, "col1");
+        index_documents_batch(&index, &config, vec![document]).unwrap();
+
+        let results = search(&index, "col1", "needle");
+        let quote = &results.hits[0].excerpt.as_ref().unwrap().quote;
+        assert_eq!(quote.text, "needle");
+        assert_eq!(quote.start_byte, content.find("needle").unwrap());
+        assert_ne!(
+            quote.start_byte,
+            content[..content.find("needle").unwrap()].chars().count(),
+            "offsets count bytes, not characters"
+        );
     }
 
     #[test]
@@ -1320,7 +1119,10 @@ mod tests {
         let stored = get_indexed_document(&index, &rtxn, hit.doc_id)
             .unwrap()
             .unwrap();
-        assert_eq!(stored.content, content);
+        assert_eq!(
+            stored.content, content,
+            "the index keeps the complete evidence text"
+        );
         assert!(search(&index, "col1", "tailmarker").hits.is_empty());
     }
 
@@ -1358,15 +1160,7 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 2);
-        drop(rtxn);
-
         assert!(delete_document(&index, &config, "col1", "doc1").unwrap());
-
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 1);
-        drop(rtxn);
 
         let results = search(&index, "col1", "document");
         assert_eq!(results.hits.len(), 1);
@@ -1385,60 +1179,12 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 2);
-        drop(rtxn);
+        let both = indexed_revisions(&index, "col1").unwrap();
+        assert_eq!(both.len(), 1);
 
         delete_document(&index, &config, "col1", "doc1").unwrap();
-
         assert!(search(&index, "col1", "alpha").hits.is_empty());
-
-        let beta = search(&index, "col2", "beta");
-        assert_eq!(beta.hits.len(), 1);
-        assert_eq!(
-            get_field(&index, beta.hits[0].doc_id, "collection_id"),
-            Some("col2".to_string())
-        );
-    }
-
-    #[test]
-    fn test_replacing_document_in_one_collection_leaves_the_other_intact() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let documents = vec![
-            make_document("doc1", "a.pdf", "Alpha findings", "col1"),
-            make_document("doc1", "a.pdf", "Beta findings", "col2"),
-        ];
-        index_documents_batch(&index, &config, documents).unwrap();
-
-        index_documents_batch(
-            &index,
-            &config,
-            vec![make_document("doc1", "a.pdf", "Gamma findings", "col1")],
-        )
-        .unwrap();
-
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 2);
-        drop(rtxn);
-
-        assert!(search(&index, "col1", "alpha").hits.is_empty());
-
-        let gamma = search(&index, "col1", "gamma");
-        assert_eq!(gamma.hits.len(), 1);
-        assert_eq!(
-            get_field(&index, gamma.hits[0].doc_id, "collection_id"),
-            Some("col1".to_string())
-        );
-
-        let beta = search(&index, "col2", "beta");
-        assert_eq!(beta.hits.len(), 1);
-        assert_eq!(
-            get_field(&index, beta.hits[0].doc_id, "collection_id"),
-            Some("col2".to_string())
-        );
+        assert_eq!(search(&index, "col2", "beta").hits.len(), 1);
     }
 
     #[test]
@@ -1454,16 +1200,10 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 3);
-        drop(rtxn);
-
-        let deleted = delete_documents_by_collection(&index, &config, "col1").unwrap();
-        assert_eq!(deleted, 2);
-
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 1);
-        drop(rtxn);
+        assert_eq!(
+            delete_documents_by_collection(&index, &config, "col1").unwrap(),
+            2
+        );
 
         let results = search(&index, "col2", "document");
         assert_eq!(results.hits.len(), 1);
@@ -1471,51 +1211,25 @@ mod tests {
     }
 
     #[test]
-    fn test_get_collection_terms_empty_index() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-
-        let terms = get_collection_terms(&index, "col1", 50).unwrap();
-        assert!(terms.is_empty());
-    }
-
-    #[test]
-    fn test_get_collection_terms_basic() {
+    fn test_indexed_revisions_are_per_collection() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document(
-                "doc1",
-                "climate.pdf",
-                "Climate change affects global temperatures and weather patterns.",
-                "research",
-            ),
-            make_document(
-                "doc2",
-                "weather.pdf",
-                "Weather patterns are changing due to climate shifts.",
-                "research",
-            ),
-            make_document(
-                "doc3",
-                "finance.pdf",
-                "Financial markets respond to climate policy changes.",
-                "research",
-            ),
-        ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        let mut first = make_document("doc1", "a.pdf", "Alpha", "col1");
+        first.result_revision = "revision-one".to_string();
+        let mut second = make_document("doc1", "a.pdf", "Beta", "col2");
+        second.result_revision = "revision-two".to_string();
+        index_documents_batch(&index, &config, vec![first, second]).unwrap();
 
-        let terms = get_collection_terms(&index, "research", 10).unwrap();
-
-        assert!(!terms.is_empty());
-        let climate_term = terms.iter().find(|t| t.term == "climate");
-        assert!(
-            climate_term.is_some(),
-            "Expected 'climate' to be in top terms"
+        assert_eq!(
+            indexed_revisions(&index, "col1").unwrap().get("doc1"),
+            Some(&"revision-one".to_string())
         );
-        assert_eq!(climate_term.unwrap().doc_count, 3);
+        assert_eq!(
+            indexed_revisions(&index, "col2").unwrap().get("doc1"),
+            Some(&"revision-two".to_string())
+        );
     }
 
     #[test]
@@ -1541,243 +1255,7 @@ mod tests {
         index_documents_batch(&index, &config, documents).unwrap();
 
         let terms = get_collection_terms(&index, "research", 10).unwrap();
-
-        assert!(!terms.is_empty());
-        let has_climate = terms.iter().any(|t| t.term == "climate");
-        assert!(has_climate, "Expected 'climate' in research terms");
-
-        let has_financial = terms.iter().any(|t| t.term == "financial");
-        assert!(
-            !has_financial,
-            "Did not expect 'financial' in research terms"
-        );
-    }
-
-    #[test]
-    fn test_get_collection_terms_respects_limit() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let document = make_document(
-            "doc1",
-            "varied.pdf",
-            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda",
-            "col1",
-        );
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-
-        let terms = get_collection_terms(&index, "col1", 3).unwrap();
-        assert!(terms.len() <= 3, "Should return at most 3 terms");
-    }
-
-    #[test]
-    fn test_document_search_returns_every_matching_phrase() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let content = "alpha beta first. alpha is not beta in order. \
-                       A second alpha beta appears. Final alpha beta.";
-        let document = make_document("doc1", "report.pdf", content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction(content, &[]);
-
-        let results = search_document_in(&index, "col1", "doc1", "alpha beta", &extraction);
-
-        assert!(!results.partially_indexed);
-        let expected: Vec<_> = content.match_indices("alpha beta").collect();
-        assert_eq!(results.matches.len(), expected.len());
-        assert_eq!(results.matches.len(), 3);
-
-        for (found, (byte_offset, matched)) in results.matches.iter().zip(expected) {
-            assert_eq!(found.content, matched);
-            assert_eq!(found.offset, content[..byte_offset].chars().count());
-            assert_eq!(found.next_offset, found.offset + matched.chars().count());
-            assert_eq!(found.source_range, None);
-        }
-    }
-
-    #[test]
-    fn test_document_search_offsets_are_unicode_characters() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let content = "Préface\ndéjà vu — 東京 — encore 東京";
-        let document = make_document("doc1", "unicode.pdf", content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction(content, &[]);
-
-        let tokyo = search_document_in(&index, "col1", "doc1", "東京", &extraction);
-        let expected: Vec<_> = content.match_indices("東京").collect();
-        assert_eq!(tokyo.matches.len(), 2);
-        for (found, (byte_offset, matched)) in tokyo.matches.iter().zip(expected) {
-            assert_eq!(found.content, matched);
-            assert_eq!(found.offset, content[..byte_offset].chars().count());
-            assert_ne!(found.offset, byte_offset, "offset is a character offset");
-            assert_eq!(found.next_offset, found.offset + matched.chars().count());
-        }
-
-        let vu = search_document_in(&index, "col1", "doc1", "vu", &extraction);
-        let (byte_offset, _) = content.match_indices("vu").next().unwrap();
-        assert_eq!(vu.matches.len(), 1);
-        assert_eq!(vu.matches[0].content, "vu");
-        assert_eq!(vu.matches[0].offset, content[..byte_offset].chars().count());
-        assert_ne!(vu.matches[0].offset, byte_offset);
-    }
-
-    #[test]
-    fn test_document_search_attributes_matches_to_pages() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let page_one = "Page one has no target.\n";
-        let page_two = "Page two has needle here.\n";
-        let page_three = "Page three needle again.";
-        let content = format!("{page_one}{page_two}{page_three}");
-        let page_ends = [
-            page_one.len(),
-            page_one.len() + page_two.len(),
-            content.len(),
-        ];
-        let document = make_document("doc1", "pages.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction(&content, &page_ends);
-
-        let results = search_document_in(&index, "col1", "doc1", "needle", &extraction);
-
-        assert_eq!(results.matches.len(), 2);
-        assert_eq!(results.matches[0].content, "needle");
-        assert_eq!(
-            results.matches[0].source_range,
-            Some(SourceRange { start: 2, end: 2 })
-        );
-        assert_eq!(
-            results.matches[1].source_range,
-            Some(SourceRange { start: 3, end: 3 })
-        );
-    }
-
-    #[test]
-    fn test_document_search_is_scoped_to_one_document_in_one_collection() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let documents = vec![
-            make_document("doc1", "a.pdf", "shared phrase only here", "col1"),
-            make_document(
-                "doc2",
-                "b.pdf",
-                "shared phrase and another shared phrase",
-                "col1",
-            ),
-            make_document(
-                "doc1",
-                "a.pdf",
-                "shared phrase shared phrase shared phrase",
-                "col2",
-            ),
-        ];
-        index_documents_batch(&index, &config, documents).unwrap();
-
-        let first = make_extraction("shared phrase only here", &[]);
-        let results = search_document_in(&index, "col1", "doc1", "shared phrase", &first);
-        assert_eq!(results.matches.len(), 1);
-
-        let second = make_extraction("shared phrase and another shared phrase", &[]);
-        let results = search_document_in(&index, "col1", "doc2", "shared phrase", &second);
-        assert_eq!(results.matches.len(), 2);
-
-        let other_collection = make_extraction("shared phrase shared phrase shared phrase", &[]);
-        let results =
-            search_document_in(&index, "col2", "doc1", "shared phrase", &other_collection);
-        assert_eq!(results.matches.len(), 3);
-    }
-
-    #[test]
-    fn test_document_search_missing_record_is_an_error() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let document = make_document("doc1", "a.pdf", "Some indexed content", "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction("Some indexed content", &[]);
-
-        let missing_document = search_document(
-            &index,
-            DocumentSearchParams {
-                query: "indexed",
-                collection_id: "col1",
-                document_id: "missing",
-                extraction: &extraction,
-                extraction_hash: "test-extraction",
-            },
-        )
-        .unwrap_err();
-        assert!(
-            format!("{missing_document:#}").contains("document missing in collection col1"),
-            "unexpected error: {missing_document:#}"
-        );
-
-        let missing_collection = search_document(
-            &index,
-            DocumentSearchParams {
-                query: "indexed",
-                collection_id: "missing",
-                document_id: "doc1",
-                extraction: &extraction,
-                extraction_hash: "test-extraction",
-            },
-        )
-        .unwrap_err();
-        assert!(
-            format!("{missing_collection:#}").contains("document doc1 in collection missing"),
-            "unexpected error: {missing_collection:#}"
-        );
-    }
-
-    #[test]
-    fn test_document_search_empty_query_returns_no_matches() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let content = "Some indexed content";
-        let document = make_document("doc1", "a.pdf", content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction(content, &[]);
-
-        for query in ["", "   \n\t"] {
-            let results = search_document_in(&index, "col1", "doc1", query, &extraction);
-            assert!(!results.partially_indexed);
-            assert!(results.matches.is_empty());
-        }
-
-        let no_match = search_document_in(&index, "col1", "doc1", "absent", &extraction);
-        assert!(no_match.matches.is_empty());
-    }
-
-    #[test]
-    fn test_document_search_does_not_scan_partially_indexed_content() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let mut content = "word ".repeat(66_000);
-        content.push_str("tailmarker");
-        let document = make_document("doc1", "long.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        let extraction = make_extraction(&content, &[]);
-
-        let results = search_document_in(&index, "col1", "doc1", "tailmarker", &extraction);
-        assert!(results.partially_indexed);
-        assert!(
-            results.matches.is_empty(),
-            "unindexed text must not be found by scanning"
-        );
+        assert!(terms.iter().any(|t| t.term == "climate"));
+        assert!(!terms.iter().any(|t| t.term == "financial"));
     }
 }

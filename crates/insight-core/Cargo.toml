@@ -15,20 +15,14 @@ iroh-blobs = "0.103"
 iroh-docs = "0.101"
 iroh-gossip = "0.101"
 
-# Document text extraction. Default features off: `html` builds MuPDF's HTML,
-# plain-text and Office (docx/xlsx/pptx) handlers, `epub` its EPUB handler. JS,
-# barcode and OCR support stay out of the build.
-mupdf = { version = "0.8", default-features = false, features = ["base14-fonts", "html", "epub"] }
-mupdf-sys = { version = "0.8", default-features = false }
-
-# Xberg is the candidate extractor for the qualification milestone: native PDF,
-# Office/Excel, and local English Tesseract OCR with the trained data embedded.
-# Its `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
+# Xberg is the only document text extractor: native PDF, Office/Excel, and
+# local English Tesseract OCR with the trained data embedded. Its
+# `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
 # remote OCR, layout models, embeddings and LLM extraction stay out.
 #
 # 1.5.5 is tagged but not published (the registry's newest release is 1.5.4).
-# Pin the qualified commit: upstream has moved the `v1.5.5` tag, so the tag alone
-# does not identify the source we tested.
+# Pin the source commit: upstream has moved the `v1.5.5` tag, so the tag alone
+# does not identify the source we build.
 xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
 
 # milli from meilisearch — full-text keyword search
@@ -42,8 +36,6 @@ roaring = "0.11.5"
 # smartstring/serde; declare it explicitly so it doesn't depend on unification
 smartstring = { version = "1", features = ["serde"] }
 
-# Markdown parsing for extractions (visible-text projection and resource links)
-pulldown-cmark = "0.13"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

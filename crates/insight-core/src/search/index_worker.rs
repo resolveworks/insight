@@ -256,7 +256,7 @@ mod tests {
             document_id: document_id.to_string(),
             document_name: "test.pdf".to_string(),
             content: content.to_string(),
-            extraction_hash: "test-extraction".to_string(),
+            result_revision: "test-revision".to_string(),
             collection_id: collection_id.to_string(),
         }
     }

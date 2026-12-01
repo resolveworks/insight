@@ -30,14 +30,14 @@ use crate::AppState;
 /// not baked into the preamble.
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
 
-Your search, list and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Sources outside that collection do not exist for you.
+Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
 
-Be concise. Answer in 2-4 sentences unless the user asks for more detail. Cite source names so findings are verifiable.
+Be concise. Answer in 2-4 sentences unless the user asks for more detail. Cite document names and passages so findings are verifiable.
 
 When answering questions:
-1. Search to find relevant sources
-2. Read sources to extract specific details
-3. Cite sources (source name)
+1. Search to find relevant documents
+2. Read a hit's document and revision to extract exact passages
+3. Quote the exact text you rely on, and say when a document is only partially indexed or its extraction failed
 4. Note any gaps or contradictions worth pursuing"#;
 
 /// Prompt used to summarize a conversation into a short title.
@@ -130,14 +130,16 @@ pub async fn send_message(
 
     let namespace_id = NamespaceId::from_str(collection_id)
         .map_err(|_| anyhow!("invalid collection id: {collection_id}"))?;
-    let collection_name = state
-        .storage
-        .read()
-        .await
-        .get_collection_metadata(namespace_id)
-        .await
-        .context("failed to read collection metadata")?
-        .map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
+    let (exists, metadata) = {
+        let storage = state.storage.read().await;
+        (
+            storage.collection_exists(namespace_id).await?,
+            storage.get_collection_metadata(namespace_id).await?,
+        )
+    };
+    anyhow::ensure!(exists, "collection not found: {collection_id}");
+    let collection_name =
+        metadata.map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
 
     let configured = build_configured_model(state)?;
     run_agent(
@@ -183,7 +185,7 @@ fn build_agent(
         .preamble(BASE_SYSTEM_PROMPT)
         .tool(tools::Search::new(tool_state.clone()))
         .tool(tools::Read::new(tool_state.clone()))
-        .tool(tools::ListSources::new(tool_state))
+        .tool(tools::ListDocuments::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
         .default_max_turns(MAX_TURNS)
@@ -313,6 +315,7 @@ fn user_item(base: usize, text: &str) -> TranscriptItem {
         is_error: false,
         executing: false,
         streaming: false,
+        evidence: Vec::new(),
     }
 }
 
@@ -929,7 +932,7 @@ mod tests {
             document_id: document_id.to_string(),
             document_name: format!("{document_id}.pdf"),
             content: content.to_string(),
-            extraction_hash: format!("{document_id}-extraction"),
+            result_revision: format!("{document_id}-revision"),
             collection_id: collection_id.clone(),
         };
         state
@@ -1090,9 +1093,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        // Storage reports a missing namespace rather than `Ok(None)`, so the
-        // lookup fails instead of reaching the explicit not-found branch.
-        assert!(err.to_string().contains("collection metadata"), "{err:#}");
+        assert!(err.to_string().contains("collection not found"), "{err:#}");
     }
 
     /// A recorded turn whose tool result carries an image.
