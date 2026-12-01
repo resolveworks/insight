@@ -475,7 +475,7 @@ impl Research {
             &self.index,
             SearchParams {
                 query,
-                limit: limit.clamp(1, MAX_SEARCH_HITS),
+                limit: limit.min(MAX_SEARCH_HITS),
                 offset: 0,
                 collection_id: &collection_id,
             },
@@ -1140,7 +1140,7 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
 }
 
 /// Every case-insensitive literal occurrence of `needle` in `haystack`, as
-/// UTF-8 byte ranges.
+/// UTF-8 byte ranges. Occurrences do not overlap.
 ///
 /// Matching is literal: no query syntax is interpreted. Both sides are folded
 /// one character at a time, and the folded text carries one entry per original
