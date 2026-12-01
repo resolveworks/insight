@@ -1,519 +1,867 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
 	render,
-	screen,
 	cleanup,
+	screen,
 	fireEvent,
 	waitFor,
 } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { page } from '$app/state';
-import { replaceState } from '$app/navigation';
-import { load as documentLoad } from './+page';
+import { goto } from '$app/navigation';
+import { load } from './+page';
 import DocumentPage from './+page.svelte';
 import type { PageProps } from './$types';
-import { formatTimestamp } from '#lib/format.js';
-import type { Document, DocumentText } from '#lib/types/documents.js';
+import { FIND_DEBOUNCE_MS } from '#lib/components/document-reader.js';
+import { CONTEXT_BYTES, FIND_LIMIT, WINDOW_BYTES } from './reader-request.js';
+import type { Citation } from '#lib/types/chat.js';
+import type {
+	DocumentOutline,
+	DocumentSummary,
+	Passage,
+} from '#lib/types/documents.js';
 
 vi.mock('@tauri-apps/api/event', () => ({
 	listen: vi.fn(async () => () => {}),
 }));
 
-const collection = {
-	id: 'col1',
-	name: 'Climate Research',
-	document_count: 1,
-	total_pages: 12,
-};
+const params = { collectionId: 'col1', documentId: 'doc1' };
 
-const documentMeta: Document = {
-	id: 'doc1',
-	name: 'report.pdf',
-	file_type: 'application/pdf',
-	page_count: 12,
-	partially_indexed: null,
-	tags: [],
-	created_at: '2024-01-15T10:30:00Z',
-};
+// =============================================================================
+// Backend fixtures
+// =============================================================================
 
-const extractedText: DocumentText = {
-	content: 'Extracted text',
-	extraction_hash: 'extraction',
-};
-
-interface PageOptions {
-	document?: Partial<Document>;
-	content?: DocumentText | null;
-	contentError?: string | null;
-}
-
-function pageProps(options: PageOptions = {}): PageProps {
-	const pageDocument = { ...documentMeta, ...options.document };
+function activeSummary(
+	overrides: Partial<DocumentSummary> = {},
+): DocumentSummary {
 	return {
-		data: {
-			collections: [collection],
-			collection,
-			documents: [pageDocument],
-			document: pageDocument,
-			content: options.content === undefined ? extractedText : options.content,
-			contentError: options.contentError ?? null,
-			provider: null,
-			providerError: null,
-		} as PageProps['data'],
-		params: { collectionId: 'col1', documentId: 'doc1' },
+		id: 'doc1',
+		name: 'field-notes.pdf',
+		membership: { state: 'active' },
+		imported_by: 'journalist-a',
+		imported_at: '2024-01-15T10:30:00Z',
+		status: {
+			status: 'ready',
+			mime: 'application/pdf',
+			units: { kind: 'page', total: 4 },
+		},
+		partially_indexed: false,
+		...overrides,
 	};
 }
 
-function renderPage(options: PageOptions = {}) {
-	return render(DocumentPage, { props: pageProps(options) });
+function outline(overrides: Partial<DocumentOutline> = {}): DocumentOutline {
+	return {
+		document_id: 'doc1',
+		name: 'field-notes.pdf',
+		revision: 'rev-1',
+		mime: 'application/pdf',
+		units: { kind: 'page', total: 4 },
+		locations: [
+			{ number: 1, start: 0, end: 60, sheet: null },
+			{ number: 2, start: 60, end: 120, sheet: null },
+		],
+		figures: [],
+		diagnostics: { method: 'native' },
+		text_bytes: 120,
+		partially_indexed: false,
+		...overrides,
+	};
+}
+
+function citation(overrides: Partial<Citation> = {}): Citation {
+	return {
+		collection_id: 'col1',
+		document_id: 'doc1',
+		document_name: 'field-notes.pdf',
+		revision: 'rev-1',
+		start_byte: 0,
+		end_byte: 120,
+		...overrides,
+	};
+}
+
+function windowPassage(overrides: Partial<Passage> = {}): Passage {
+	return {
+		citation: citation(),
+		segments: [{ text: 'Field notes from the estuary.', highlight: false }],
+		unit_kind: 'page',
+		labels: [{ number: 1 }],
+		total_bytes: 120,
+		has_more_before: false,
+		has_more_after: false,
+		figures: [],
+		...overrides,
+	};
+}
+
+function citedPassage(overrides: Partial<Passage> = {}): Passage {
+	return {
+		citation: citation({ start_byte: 20, end_byte: 40 }),
+		segments: [
+			{ text: 'the tide ', highlight: false },
+			{ text: '„kam zweimal“', highlight: true },
+			{ text: ' at dusk', highlight: false },
+		],
+		unit_kind: 'page',
+		labels: [{ number: 2 }],
+		total_bytes: 120,
+		has_more_before: true,
+		has_more_after: true,
+		figures: [],
+		...overrides,
+	};
+}
+
+function foundPassage(startByte: number, quote: string): Passage {
+	return {
+		citation: citation({
+			start_byte: startByte,
+			end_byte: startByte + quote.length,
+		}),
+		segments: [
+			{ text: '…', highlight: false },
+			{ text: quote, highlight: true },
+			{ text: '…', highlight: false },
+		],
+		unit_kind: 'page',
+		labels: [{ number: 3 }],
+		total_bytes: 400_000,
+		has_more_before: true,
+		has_more_after: true,
+		figures: [],
+	};
+}
+
+// =============================================================================
+// Harness
+// =============================================================================
+
+type Handler = unknown | ((payload: never) => unknown);
+
+/**
+ * Answer the page's IPC calls, and record every argument it sent. A command a
+ * test did not describe is a failure, not a silent `undefined`.
+ */
+function serve(overrides: Record<string, Handler> = {}) {
+	const calls: Record<string, unknown[]> = {};
+	const handlers: Record<string, Handler> = {
+		get_document: activeSummary(),
+		get_document_outline: outline(),
+		read_document: () => windowPassage(),
+		resolve_citation: () => citedPassage(),
+		find_in_document: () => [],
+		...overrides,
+	};
+
+	mockIPC((cmd, payload) => {
+		(calls[cmd] ??= []).push(payload);
+		if (!(cmd in handlers)) {
+			throw { code: 'internal_error', message: `unexpected command ${cmd}` };
+		}
+		const handler = handlers[cmd];
+		return typeof handler === 'function'
+			? (handler as (payload: unknown) => unknown)(payload)
+			: handler;
+	});
+
+	return calls;
+}
+
+function readerUrl(query = ''): URL {
+	return new URL(`http://localhost/collections/col1/documents/doc1${query}`);
+}
+
+async function loadData(query = '') {
+	const url = readerUrl(query);
+	page.url = url;
+	const depends = vi.fn();
+	const data = (await load({
+		params,
+		depends,
+		url,
+	} as unknown as Parameters<typeof load>[0])) as PageProps['data'];
+	return { data, depends };
+}
+
+async function openReader(query = '') {
+	const { data, depends } = await loadData(query);
+	const result = render(DocumentPage, { props: { data, params } });
+	return { data, depends, ...result };
 }
 
 beforeEach(() => {
-	page.url = new URL('http://localhost/collections/col1/documents/doc1');
+	page.url = readerUrl();
 });
 
 afterEach(() => {
 	cleanup();
 	vi.useRealTimers();
-	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
 
-describe('Document detail load', () => {
-	function loadDocument() {
-		const depends = vi.fn();
-		return {
-			depends,
-			result: documentLoad({
-				params: { collectionId: 'col1', documentId: 'doc1' },
-				depends,
-			} as unknown as Parameters<typeof documentLoad>[0]),
-		};
-	}
+// =============================================================================
+// The load
+// =============================================================================
 
-	it('registers its dependency and returns the document and its text', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_document') return documentMeta;
-			if (cmd === 'get_document_text') return extractedText;
-		});
+describe('Document reader load', () => {
+	it('registers the collection dependency and reads summary, outline and window', async () => {
+		const calls = serve();
 
-		const { depends, result } = loadDocument();
-		const data = (await result) as {
-			document: typeof documentMeta;
-			content: DocumentText | null;
-			contentError: string | null;
-		};
+		const { data, depends } = await loadData();
 
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
-		expect(data.document).toEqual(documentMeta);
-		expect(data.content).toEqual(extractedText);
-		expect(data.contentError).toBeNull();
+		expect(calls.get_document).toEqual([
+			{ collectionId: 'col1', documentId: 'doc1' },
+		]);
+		expect(calls.get_document_outline).toEqual([
+			{ collectionId: 'col1', documentId: 'doc1' },
+		]);
+		expect(calls.read_document).toEqual([
+			{
+				collectionId: 'col1',
+				documentId: 'doc1',
+				revision: null,
+				startByte: 0,
+				maxBytes: WINDOW_BYTES,
+			},
+		]);
+		expect(data.summary.name).toBe('field-notes.pdf');
+		expect(data.outline?.revision).toBe('rev-1');
+		expect(data.passage?.segments).toEqual(windowPassage().segments);
 	});
 
-	it('returns the document and the error while the extraction is not yet available', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_document') return documentMeta;
-			if (cmd === 'get_document_text') {
-				throw { code: 'text_not_found', message: 'Text content not found' };
-			}
-		});
+	it('forwards a citation’s revision and exact bytes, never a derived index', async () => {
+		const calls = serve();
 
-		const data = (await loadDocument().result) as {
-			document: typeof documentMeta;
-			content: DocumentText | null;
-			contentError: string | null;
-		};
+		const { data } = await loadData('?rev=rev-1&start=1000&end=1004');
 
-		expect(data.document).toEqual(documentMeta);
-		expect(data.content).toBeNull();
-		expect(data.contentError).toBe('Text content not found');
-	});
-
-	it('returns the extraction once it becomes available on a re-run', async () => {
-		let available = false;
-		mockIPC((cmd) => {
-			if (cmd === 'get_document') return documentMeta;
-			if (cmd === 'get_document_text') {
-				if (!available) {
-					throw { code: 'text_not_found', message: 'Text content not found' };
-				}
-				return extractedText;
-			}
-		});
-
-		const first = (await loadDocument().result) as {
-			content: DocumentText | null;
-		};
-		expect(first.content).toBeNull();
-
-		available = true;
-
-		const second = (await loadDocument().result) as {
-			content: DocumentText | null;
-			contentError: string | null;
-		};
-		expect(second.content).toEqual(extractedText);
-		expect(second.contentError).toBeNull();
-	});
-
-	it('fails when reading the extraction fails for another reason', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_document') return documentMeta;
-			if (cmd === 'get_document_text') {
-				throw { code: 'storage_error', message: 'Storage is unavailable' };
-			}
-		});
-
-		await expect(loadDocument().result).rejects.toEqual({
-			code: 'storage_error',
-			message: 'Storage is unavailable',
+		expect(calls.resolve_citation).toEqual([
+			{
+				collectionId: 'col1',
+				citation: {
+					collection_id: 'col1',
+					document_id: 'doc1',
+					document_name: 'field-notes.pdf',
+					revision: 'rev-1',
+					start_byte: 1000,
+					end_byte: 1004,
+				},
+				contextBytes: CONTEXT_BYTES,
+			},
+		]);
+		expect(calls.read_document).toBeUndefined();
+		expect(data.request).toEqual({
+			kind: 'citation',
+			revision: 'rev-1',
+			startByte: 1000,
+			endByte: 1004,
 		});
 	});
-});
 
-describe('Document detail page', () => {
-	it('names the document with a second-level content heading', async () => {
-		renderPage();
-
-		expect(
-			await screen.findByRole('heading', { level: 2, name: 'report.pdf' }),
-		).toBeInTheDocument();
-		expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
-	});
-
-	it('links back to the documents list above the title', async () => {
-		renderPage();
-
-		const back = await screen.findByRole('link', { name: 'Back to documents' });
-		expect(back).toHaveAttribute('href', '/collections/col1/documents');
-		expect(
-			back.compareDocumentPosition(screen.getByRole('heading', { level: 2 })),
-		).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-	});
-
-	it('summarises the document under its title', async () => {
-		renderPage({
-			document: { page_count: 1, tags: ['budget', 'eu'] },
+	it('finds literally over the whole document with bounded results', async () => {
+		const calls = serve({
+			find_in_document: () => [foundPassage(399_000, 'the last line')],
 		});
 
-		expect(await screen.findByText('1 page')).toBeVisible();
-		expect(
-			screen.getByText(`Added ${formatTimestamp(documentMeta.created_at)}`),
-		).toBeVisible();
-		expect(screen.getByText('budget')).toBeVisible();
+		const { data } = await loadData('?find=the%20last%20line');
+
+		expect(calls.find_in_document).toEqual([
+			{
+				collectionId: 'col1',
+				documentId: 'doc1',
+				query: 'the last line',
+				limit: FIND_LIMIT,
+				contextBytes: CONTEXT_BYTES,
+			},
+		]);
+		expect(calls.read_document).toBeUndefined();
+		expect(data.matches).toHaveLength(1);
 	});
 
-	it('renders the extracted document text', async () => {
-		renderPage();
+	it('reads a window from the byte the URL names', async () => {
+		const calls = serve();
 
-		expect(await screen.findByText('Extracted text')).toBeVisible();
+		await loadData('?start=40000');
+
+		expect(calls.read_document).toEqual([
+			{
+				collectionId: 'col1',
+				documentId: 'doc1',
+				revision: null,
+				startByte: 40000,
+				maxBytes: WINDOW_BYTES,
+			},
+		]);
 	});
 
-	it('shows the extraction error when the text is unavailable', async () => {
-		renderPage({
-			content: null,
-			contentError: 'Text content not found',
+	it.each([
+		['?rev=rev-1&start=abc&end=140', 'a non-numeric start'],
+		['?rev=rev-1&end=140', 'a revision without a start'],
+		['?rev=rev-1&start=10&end=1', 'a range that ends before it starts'],
+		['?start=-1', 'a negative window start'],
+		['?start=1.5', 'a fractional window start'],
+	])('refuses %s without reading', async (query) => {
+		const calls = serve();
+
+		const { data } = await loadData(query);
+
+		expect(data.request.kind).toBe('invalid');
+		expect(calls.read_document).toBeUndefined();
+		expect(calls.resolve_citation).toBeUndefined();
+	});
+
+	it('treats an empty find as a plain window', async () => {
+		const calls = serve();
+
+		const { data } = await loadData('?find=');
+
+		expect(data.request).toEqual({ kind: 'window', startByte: 0 });
+		expect(calls.find_in_document).toBeUndefined();
+		expect(calls.read_document).toHaveLength(1);
+	});
+
+	it('reads nothing for a document whose extraction is still pending', async () => {
+		const calls = serve({
+			get_document: activeSummary({ status: { status: 'pending' } }),
 		});
 
-		expect(await screen.findByRole('status')).toHaveTextContent(
-			'Text content not found',
-		);
+		const { data } = await loadData();
+
+		expect(calls.get_document_outline).toBeUndefined();
+		expect(calls.read_document).toBeUndefined();
+		expect(data.outline).toBeNull();
 	});
 
-	it('shows an empty state when the extraction has no text', async () => {
-		renderPage({ content: { content: '', extraction_hash: 'extraction' } });
-
-		expect(await screen.findByText('No content available')).toBeVisible();
-	});
-
-	it('replaces the text when the route data refreshes', async () => {
-		const { rerender } = renderPage();
-		expect(await screen.findByText('Extracted text')).toBeVisible();
-
-		await rerender(
-			pageProps({
-				content: { content: 'Refreshed text', extraction_hash: 'refreshed' },
+	it('reads nothing for a trashed document', async () => {
+		const calls = serve({
+			get_document: activeSummary({
+				membership: {
+					state: 'trashed',
+					by: 'journalist-b',
+					at: '2024-02-01T08:00:00Z',
+				},
 			}),
-		);
+		});
 
-		expect(await screen.findByText('Refreshed text')).toBeVisible();
-		expect(screen.queryByText('Extracted text')).not.toBeInTheDocument();
+		const { data } = await loadData('?rev=rev-1&start=0&end=10');
+
+		expect(calls.resolve_citation).toBeUndefined();
+		expect(data.outline).toBeNull();
 	});
 
-	it('warns that search covers only part of a partially indexed document', async () => {
-		renderPage({ document: { partially_indexed: true } });
+	it('keeps a stale citation as a state of the document', async () => {
+		serve({
+			resolve_citation: () => {
+				throw {
+					code: 'stale_revision',
+					message: 'revision rev-1 is no longer doc1’s evidence',
+					document_id: 'doc1',
+					revision: 'rev-1',
+				};
+			},
+		});
 
-		expect(await screen.findByText('Partially searchable')).toBeInTheDocument();
-		expect(
-			screen.getByText(
-				'Text near the end of this document is not included in search because it exceeds the indexing limit. The full document is still available.',
-			),
-		).toBeVisible();
+		const { data } = await loadData('?rev=rev-1&start=0&end=10');
+
+		expect(data.passage).toBeNull();
+		expect(data.passageError).toEqual({
+			code: 'stale_revision',
+			message: 'revision rev-1 is no longer doc1’s evidence',
+		});
 	});
 
-	it('shows no partial-index warning when coverage is full', async () => {
-		renderPage({ document: { partially_indexed: false } });
+	it('fails the load when storage itself fails', async () => {
+		serve({
+			read_document: () => {
+				throw { code: 'storage_error', message: 'the store is unavailable' };
+			},
+		});
 
-		expect(await screen.findByText('Extracted text')).toBeVisible();
-		expect(screen.queryByText('Partially searchable')).not.toBeInTheDocument();
-	});
-
-	it('shows no partial-index warning while coverage is unknown', async () => {
-		renderPage({ document: { partially_indexed: null } });
-
-		expect(await screen.findByText('Extracted text')).toBeVisible();
-		expect(screen.queryByText('Partially searchable')).not.toBeInTheDocument();
+		await expect(loadData()).rejects.toEqual({
+			code: 'storage_error',
+			message: 'the store is unavailable',
+		});
 	});
 });
 
-describe('Document detail open original', () => {
-	it('opens the original and disables the button while the request is pending', async () => {
-		let resolveOpen!: () => void;
-		const opened: unknown[] = [];
-		mockIPC((cmd, payload) => {
-			if (cmd === 'open_document_original') {
-				opened.push(payload);
-				return new Promise<void>((resolve) => {
-					resolveOpen = resolve;
-				});
-			}
-		});
+// =============================================================================
+// The page
+// =============================================================================
 
-		renderPage();
+describe('Document reader states', () => {
+	it('names the document with a second-level heading and its summary', async () => {
+		serve();
 
-		const open = await screen.findByRole('button', { name: 'Open original' });
-		expect(open).toBeEnabled();
+		await openReader();
 
-		await userEvent.click(open);
-
-		await waitFor(() => expect(open).toBeDisabled());
-		expect(opened).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
-
-		resolveOpen();
-		await waitFor(() => expect(open).toBeEnabled());
+		expect(
+			screen.getByRole('heading', { level: 2, name: 'field-notes.pdf' }),
+		).toBeVisible();
+		expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+		expect(screen.getByText('4 pages')).toBeVisible();
+		expect(screen.getByText('journalist-a')).toBeVisible();
 	});
 
-	it('shows a clear error when opening the original fails', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'open_document_original') {
-				throw { code: 'not_found', message: 'Original file is missing' };
-			}
+	it('links back to the collection’s documents', async () => {
+		serve();
+
+		await openReader();
+
+		expect(
+			screen.getByRole('link', { name: 'Back to documents' }),
+		).toHaveAttribute('href', '/collections/col1/documents');
+	});
+
+	it('names a document whose name has not arrived by its id', async () => {
+		serve({
+			get_document: activeSummary({
+				name: null,
+				status: { status: 'waiting_for_content' },
+			}),
 		});
 
-		renderPage();
+		await openReader();
+
+		expect(
+			screen.getByRole('heading', { level: 2, name: 'doc1' }),
+		).toBeVisible();
+		expect(screen.getByText('Waiting for content')).toBeVisible();
+	});
+
+	it.each([
+		[
+			'waiting_for_evidence' as const,
+			'The text and figures have not downloaded yet.',
+		],
+	])('distinguishes %s from the other states', async (state, message) => {
+		serve({
+			get_document: activeSummary({
+				status: { status: state },
+			}),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('Waiting for content')).toBeVisible();
+		expect(screen.getByText(message)).toBeVisible();
+	});
+
+	it('offers an explicit retry for a failed extraction and names the failure', async () => {
+		const calls = serve({
+			get_document: activeSummary({
+				status: {
+					status: 'failed',
+					kind: 'corrupt',
+					message: 'the file is not a readable document',
+				},
+			}),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('Extraction failed (corrupt)')).toBeVisible();
+		expect(
+			screen.getByText('the file is not a readable document'),
+		).toBeVisible();
 
 		await userEvent.click(
-			await screen.findByRole('button', { name: 'Open original' }),
+			screen.getByRole('button', { name: 'Retry extraction' }),
+		);
+
+		await waitFor(() => expect(calls.retry_extraction).toHaveLength(1));
+		expect(calls.retry_extraction[0]).toEqual({
+			collectionId: 'col1',
+			documentId: 'doc1',
+		});
+	});
+
+	it('offers to process a pending original', async () => {
+		const calls = serve({
+			get_document: activeSummary({ status: { status: 'pending' } }),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('Not extracted yet')).toBeVisible();
+
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Process document' }),
+		);
+
+		await waitFor(() => expect(calls.process_pending).toHaveLength(1));
+		expect(calls.process_pending[0]).toEqual({
+			collectionId: 'col1',
+			documentId: 'doc1',
+		});
+	});
+
+	it('says a trashed document is in the trash and does not offer to open it', async () => {
+		serve({
+			get_document: activeSummary({
+				membership: {
+					state: 'trashed',
+					by: 'journalist-b',
+					at: '2024-02-01T08:00:00Z',
+				},
+			}),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('This document is in the trash')).toBeVisible();
+		expect(screen.getByText(/Trashed by journalist-b/)).toBeVisible();
+		expect(
+			screen.queryByRole('button', { name: 'Open original' }),
+		).not.toBeInTheDocument();
+	});
+
+	it('shows a blank ready document as having no extractable text', async () => {
+		serve({ get_document_outline: outline({ text_bytes: 0 }) });
+
+		await openReader();
+
+		expect(screen.getByText('No extractable text')).toBeVisible();
+		expect(
+			screen.queryByRole('textbox', { name: 'Find in document' }),
+		).toBeNull();
+		expect(screen.getByRole('button', { name: 'Open original' })).toBeEnabled();
+	});
+
+	it('opens the original whatever the extraction state is', async () => {
+		const calls = serve({
+			get_document: activeSummary({
+				status: {
+					status: 'failed',
+					kind: 'unsupported',
+					message: 'not handled',
+				},
+			}),
+		});
+
+		await openReader();
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Open original' }),
+		);
+
+		await waitFor(() => expect(calls.open_document_original).toHaveLength(1));
+		expect(calls.open_document_original[0]).toEqual({
+			collectionId: 'col1',
+			documentId: 'doc1',
+		});
+	});
+
+	it('reports an original that cannot be opened', async () => {
+		serve({
+			open_document_original: () => {
+				throw {
+					code: 'waiting_for_content',
+					message: 'the original has not downloaded',
+				};
+			},
+		});
+
+		await openReader();
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Open original' }),
 		);
 
 		expect(await screen.findByRole('alert')).toHaveTextContent(
-			'Failed to open original: Original file is missing',
+			'Failed to open original: the original has not downloaded',
 		);
-	});
-
-	it('stays available when extraction is unavailable', async () => {
-		renderPage({ content: null, contentError: 'Text content not found' });
-
-		expect(
-			await screen.findByRole('button', { name: 'Open original' }),
-		).toBeEnabled();
 	});
 });
 
-describe('Document detail search', () => {
-	const matches = [
-		{ content: 'needle', offset: 0, next_offset: 6, source_range: null },
-		{ content: 'needle', offset: 13, next_offset: 19, source_range: null },
-		{ content: 'needle', offset: 25, next_offset: 31, source_range: null },
-	];
-	const results = {
-		extraction_hash: 'extraction',
-		partially_indexed: false,
-		matches,
-	};
-	const text = 'needle alpha needle beta needle';
-	const searchText: DocumentText = { ...extractedText, content: text };
+describe('Document reader text', () => {
+	it('shows the passage the backend sliced, with its units', async () => {
+		serve();
 
-	function mockSearch(handler: (payload: unknown) => unknown = () => results) {
-		const searches: unknown[] = [];
-		mockIPC((cmd, payload) => {
-			if (cmd === 'search_document') {
-				searches.push(payload);
-				return handler(payload);
-			}
-		});
-		return searches;
-	}
+		await openReader();
 
-	function renderSearchPage(options: PageOptions = {}) {
-		return renderPage({
-			document: { partially_indexed: false },
-			content: searchText,
-			...options,
-		});
-	}
-
-	it('runs a deep-linked search immediately and highlights its hit in the text', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle&hit=2',
-		);
-		const searches = mockSearch();
-
-		renderSearchPage();
-
-		expect(await screen.findByText('2 of 3')).toBeVisible();
-		expect(searches).toEqual([
-			{ collectionId: 'col1', documentId: 'doc1', query: 'needle' },
-		]);
-		const marks = document.querySelectorAll('mark');
-		expect(marks).toHaveLength(3);
-		expect(marks[1]).toHaveAttribute('data-active', 'true');
+		expect(screen.getByText('Field notes from the estuary.')).toBeVisible();
+		expect(screen.getByText('Bytes 0–120 of 120')).toBeVisible();
+		expect(screen.getAllByText('Page 1').length).toBeGreaterThan(0);
 	});
 
-	it('does not highlight offsets from a different extraction', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle',
-		);
-		mockSearch(() => ({ ...results, extraction_hash: 'older-extraction' }));
+	it('shows the cited passage, its highlight and the citation’s units', async () => {
+		serve();
 
-		renderSearchPage();
+		await openReader('?rev=rev-1&start=20&end=40');
 
-		expect(await screen.findByText('1 of 3')).toBeVisible();
-		expect(await screen.findByText(text)).toBeVisible();
-		expect(document.querySelectorAll('mark')).toHaveLength(0);
+		expect(screen.getByText('Cited passage')).toBeVisible();
+		expect(document.querySelector('mark')?.textContent).toBe('„kam zweimal“');
 	});
 
-	it('drops highlights when refreshed text no longer matches the search', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle',
-		);
-		mockSearch();
-		const { rerender } = renderSearchPage();
-		expect(await screen.findByText('1 of 3')).toBeVisible();
-		expect(document.querySelectorAll('mark')).toHaveLength(3);
-
-		await rerender(
-			pageProps({
-				document: { partially_indexed: false },
-				content: { content: 'needle updated', extraction_hash: 'refreshed' },
-			}),
-		);
-
-		expect(await screen.findByText('needle updated')).toBeVisible();
-		expect(document.querySelectorAll('mark')).toHaveLength(0);
-	});
-
-	it('searches after manual typing settles and resets the URL hit', async () => {
-		mockSearch();
-		renderSearchPage();
-		const input = await screen.findByRole('textbox', {
-			name: 'Search document',
+	it('says a citation from older evidence is unavailable, and offers the current text', async () => {
+		const calls = serve({
+			resolve_citation: () => {
+				throw {
+					code: 'stale_revision',
+					message: 'revision rev-1 is no longer doc1’s evidence',
+					document_id: 'doc1',
+					revision: 'rev-1',
+				};
+			},
 		});
+
+		await openReader('?rev=rev-1&start=20&end=40');
+
+		expect(
+			screen.getByText(
+				'This citation is from an older version of this document',
+			),
+		).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: 'Open the current text' }),
+		).toHaveAttribute('href', '/collections/col1/documents/doc1');
+		// Nothing is remapped, retried or searched for: one citation read, no more.
+		expect(calls.resolve_citation).toHaveLength(1);
+		expect(calls.read_document).toBeUndefined();
+		expect(calls.find_in_document).toBeUndefined();
+		expect(document.querySelector('mark')).toBeNull();
+	});
+
+	it('reports a passage the document no longer has, with a way back to the start', async () => {
+		serve({
+			resolve_citation: () => {
+				throw {
+					code: 'invalid_range',
+					message: 'bytes 900..920 are not a range of the 120-byte text',
+				};
+			},
+		});
+
+		await openReader('?rev=rev-1&start=900&end=920');
+
+		expect(
+			screen.getByText('This text position is not part of the document'),
+		).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: 'Read from the start' }),
+		).toHaveAttribute('href', '/collections/col1/documents/doc1');
+	});
+
+	it('shows a malformed link as such instead of reading the document head', async () => {
+		serve();
+
+		await openReader('?rev=rev-1&start=abc&end=40');
+
+		expect(
+			screen.getByText('This link does not point at readable text'),
+		).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: 'Read from the start' }),
+		).toHaveAttribute('href', '/collections/col1/documents/doc1');
+	});
+});
+
+describe('Document reader windows', () => {
+	it('steps forward by the end offset the backend returned', async () => {
+		serve({
+			read_document: () =>
+				windowPassage({
+					citation: citation({ start_byte: 0, end_byte: 40000 }),
+					segments: [{ text: 'twelve chars', highlight: false }],
+					total_bytes: 120_000,
+					has_more_after: true,
+				}),
+		});
+
+		await openReader();
+
+		await userEvent.click(screen.getByRole('button', { name: 'Next part' }));
+
+		expect(goto).toHaveBeenCalledTimes(1);
+		const [url, options] = vi.mocked(goto).mock.calls[0];
+		expect((url as URL).searchParams.get('start')).toBe('40000');
+		expect((url as URL).pathname).toBe('/collections/col1/documents/doc1');
+		expect(options).toEqual({ replace: true, reset: false });
+	});
+
+	it('cannot step back from the first window', async () => {
+		serve();
+
+		await openReader();
+
+		expect(
+			screen.getByRole('button', { name: 'Previous part' }),
+		).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Next part' })).toBeDisabled();
+	});
+
+	it('steps back to a window it showed, never to an offset it computed', async () => {
+		serve();
+		const { data } = await loadData();
+		const rendered = render(DocumentPage, { props: { data, params } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
+
+		// The page now shows the window the navigation asked for.
+		page.url = readerUrl('?start=120');
+		const next = await loadData('?start=120');
+		await rendered.rerender({ data: next.data, params });
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Previous part' }),
+		);
+
+		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
+		expect((url as URL).searchParams.get('start')).toBe('0');
+	});
+
+	it('does not offer a way back into text it was never shown', async () => {
+		serve({
+			read_document: () =>
+				windowPassage({
+					citation: citation({ start_byte: 900_000, end_byte: 932_768 }),
+					has_more_before: true,
+					has_more_after: false,
+				}),
+		});
+
+		await openReader('?start=900000');
+
+		expect(
+			screen.getByRole('button', { name: 'Previous part' }),
+		).toBeDisabled();
+		expect(
+			screen.getByRole('link', { name: 'Read from the start' }),
+		).toHaveAttribute('href', '/collections/col1/documents/doc1');
+	});
+});
+
+describe('Document reader find', () => {
+	it('finds after typing settles, over the whole document', async () => {
+		const calls = serve({
+			find_in_document: () => [foundPassage(399_000, 'the last line')],
+		});
+		await openReader();
 
 		vi.useFakeTimers();
-		await fireEvent.input(input, { target: { value: 'needle' } });
+		await fireEvent.input(
+			screen.getByRole('textbox', { name: 'Find in document' }),
+			{ target: { value: 'the last line' } },
+		);
+		await vi.advanceTimersByTimeAsync(FIND_DEBOUNCE_MS);
 
-		expect(page.url.searchParams.get('q')).toBe('needle');
-		expect(page.url.searchParams.has('hit')).toBe(false);
-		expect(replaceState).toHaveBeenCalled();
-
-		await vi.advanceTimersByTimeAsync(200);
-
-		expect(await screen.findByText('1 of 3')).toBeVisible();
-		expect(
-			screen.getByRole('textbox', { name: 'Search document' }),
-		).toHaveValue('needle');
-		vi.useRealTimers();
+		expect(goto).toHaveBeenCalledTimes(1);
+		const [url] = vi.mocked(goto).mock.calls[0];
+		expect((url as URL).searchParams.get('find')).toBe('the last line');
+		expect((url as URL).searchParams.has('match')).toBe(false);
+		expect(calls.find_in_document).toBeUndefined();
 	});
 
-	it('clears the query without searching and disables navigation', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle&hit=2',
-		);
-		const searches = mockSearch();
-		renderSearchPage();
-		expect(await screen.findByText('2 of 3')).toBeVisible();
+	it('shows every match the backend returned, including one past the index', async () => {
+		serve({
+			get_document: activeSummary({ partially_indexed: true }),
+			get_document_outline: outline({ partially_indexed: true }),
+			find_in_document: () => [foundPassage(399_000, 'the last line')],
+		});
 
-		await userEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+		await openReader('?find=the%20last%20line');
 
-		expect(page.url.searchParams.has('q')).toBe(false);
-		expect(page.url.searchParams.has('hit')).toBe(false);
-		expect(searches).toHaveLength(1);
-		expect(document.querySelectorAll('mark')).toHaveLength(0);
 		expect(
-			screen.getByRole('button', { name: 'Previous match' }),
-		).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Next match' })).toBeDisabled();
+			screen.getByText('Search covers only part of this document'),
+		).toBeVisible();
+		expect(screen.getByText('the last line')).toBeVisible();
+		expect(screen.getByText('Match 1 of 1')).toBeVisible();
+		expect(screen.getByText('1 of 1')).toBeVisible();
 	});
 
-	it('wraps previous and next navigation while replacing the URL', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle&hit=1',
-		);
-		mockSearch();
-		renderSearchPage();
-		expect(await screen.findByText('1 of 3')).toBeVisible();
+	it('steps between matches by their number, keeping the find', async () => {
+		serve({
+			find_in_document: () => [
+				foundPassage(100, 'needle'),
+				foundPassage(900, 'needle'),
+			],
+		});
+
+		await openReader('?find=needle&match=1');
+
+		expect(screen.getByText('1 of 2')).toBeVisible();
 
 		await userEvent.click(screen.getByRole('button', { name: 'Next match' }));
 
-		expect(await screen.findByText('2 of 3')).toBeVisible();
-		expect(page.url.searchParams.get('hit')).toBe('2');
-		expect(page.url.searchParams.get('q')).toBe('needle');
-
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Previous match' }),
-		);
-		expect(await screen.findByText('1 of 3')).toBeVisible();
-
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Previous match' }),
-		);
-		expect(await screen.findByText('3 of 3')).toBeVisible();
-		expect(page.url.searchParams.get('hit')).toBe('3');
+		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
+		expect((url as URL).searchParams.get('find')).toBe('needle');
+		expect((url as URL).searchParams.get('match')).toBe('2');
 	});
 
-	it('shows no matches and disables navigation', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=missing',
-		);
-		mockSearch(() => ({ ...results, matches: [] }));
-		renderSearchPage();
+	it('says a find found nothing', async () => {
+		serve({ find_in_document: () => [] });
 
-		expect(await screen.findByText('No matches')).toBeVisible();
+		await openReader('?find=missing');
+
+		expect(screen.getAllByText('No matches')).toHaveLength(2);
 		expect(
-			screen.getByRole('button', { name: 'Previous match' }),
-		).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Next match' })).toBeDisabled();
+			screen.getByText('Finding searches the whole document, literally.'),
+		).toBeVisible();
 	});
 
-	it('shows a deep-linked search error while manual search is disabled', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle',
-		);
-		const searches = mockSearch(() => {
-			throw { code: 'not_indexed', message: 'Document is not indexed' };
+	it('says when the document cannot be found in at all', async () => {
+		serve({
+			find_in_document: () => {
+				throw {
+					code: 'not_extracted',
+					message: 'no extraction result yet',
+					document_id: 'doc1',
+				};
+			},
 		});
-		renderSearchPage({ document: { partially_indexed: null } });
 
-		expect(await screen.findByRole('alert')).toHaveTextContent(
-			'Document is not indexed',
+		await openReader('?find=needle');
+
+		expect(screen.getByRole('alert')).toHaveTextContent(
+			'no extraction result yet',
 		);
-		expect(searches).toHaveLength(1);
-		expect(
-			screen.getByRole('textbox', { name: 'Search document' }),
-		).toBeDisabled();
 	});
 
-	it('selects the first match when the requested hit is out of range', async () => {
-		page.url = new URL(
-			'http://localhost/collections/col1/documents/doc1?q=needle&hit=9',
-		);
-		mockSearch();
-		renderSearchPage();
+	it('clears the find and returns to the passage the URL still names', async () => {
+		serve();
 
-		expect(await screen.findByText('1 of 3')).toBeVisible();
-		const marks = document.querySelectorAll('mark');
-		expect(marks[0]).toHaveAttribute('data-active', 'true');
+		await openReader('?rev=rev-1&start=20&end=40&find=needle');
+
+		await userEvent.click(screen.getByRole('button', { name: 'Clear find' }));
+
+		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
+		const target = url as URL;
+		expect(target.searchParams.has('find')).toBe(false);
+		expect(target.searchParams.has('match')).toBe(false);
+		expect(target.searchParams.get('rev')).toBe('rev-1');
+		expect(target.searchParams.get('start')).toBe('20');
+		expect(target.searchParams.get('end')).toBe('40');
+	});
+});
+
+describe('Document reader details', () => {
+	it('shows the document’s units, figures and how the text was produced', async () => {
+		serve({
+			get_document_outline: outline({
+				figures: [{ occurrence: 0, mime: 'image/png', unit: 2 }],
+				diagnostics: {
+					method: 'mixed',
+					warnings: [
+						{ source: 'layout', message: 'Two columns were read as one' },
+					],
+					ocr_failures: [{ unit: 3, error: 'low confidence', recovered: true }],
+				},
+			}),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('Structure')).toBeVisible();
+		expect(screen.getByText('Page 2')).toBeVisible();
+		expect(screen.getByText('Figures')).toBeVisible();
+		expect(screen.getByText(/Figure 1 · image\/png · Page 2/)).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Show figure 1' })).toBeVisible();
+		expect(
+			screen.getByText(
+				'Some text comes from the file and some was read with OCR.',
+			),
+		).toBeVisible();
+		expect(screen.getByText(/Two columns were read as one/)).toBeVisible();
+		expect(screen.getByText(/Page 3:/)).toBeVisible();
 	});
 });

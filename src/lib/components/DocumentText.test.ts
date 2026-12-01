@@ -1,28 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup } from '@testing-library/svelte';
 import DocumentText from './DocumentText.svelte';
-import type { DocumentSearchMatch } from '#lib/types/documents.js';
+import type { TextSegment } from '#lib/types/documents.js';
 
-function match(
-	offset: number,
-	nextOffset: number,
-	content: string,
-): DocumentSearchMatch {
-	return {
-		content,
-		offset,
-		next_offset: nextOffset,
-		source_range: null,
-	};
+function plain(text: string): TextSegment {
+	return { text, highlight: false };
 }
 
-function props(content: string, matches: DocumentSearchMatch[], activeHit = 0) {
-	return {
-		content,
-		error: null,
-		matches,
-		activeHit,
-	};
+function highlighted(text: string): TextSegment {
+	return { text, highlight: true };
 }
 
 beforeEach(() => {
@@ -34,73 +20,77 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe('DocumentText search highlights', () => {
-	it('marks each match and distinguishes the active one', () => {
-		const content = 'alpha beta alpha gamma';
-		const { container } = render(DocumentText, {
-			props: props(content, [match(0, 5, 'alpha'), match(11, 16, 'alpha')], 1),
-		});
+describe('DocumentText', () => {
+	it('renders the backend segments verbatim, in order', () => {
+		const segments = [
+			plain('Der Bericht '),
+			highlighted('sagt „nein“'),
+			plain(' zum Plan.'),
+		];
+		const { container } = render(DocumentText, { props: { segments } });
 
-		const marks = container.querySelectorAll('mark');
-		expect(marks).toHaveLength(2);
-		expect(marks[0]).not.toHaveAttribute('data-active');
-		expect(marks[1]).toHaveAttribute('data-active', 'true');
-		expect(container.querySelector('pre')?.textContent).toBe(content);
-	});
-
-	it('converts Unicode character offsets, including astral characters', () => {
-		const content = '😀 one β 😀';
-		const { container } = render(DocumentText, {
-			props: props(
-				content,
-				[match(0, 1, '😀'), match(6, 7, 'β'), match(8, 9, '😀')],
-				1,
-			),
-		});
-
-		const marks = container.querySelectorAll('mark');
-		expect([...marks].map((mark) => mark.textContent)).toEqual([
-			'😀',
-			'β',
-			'😀',
-		]);
-		expect(marks[1]).toHaveAttribute('data-active', 'true');
-		expect(container.querySelector('pre')?.textContent).toBe(content);
-	});
-
-	it('scrolls the active match into view', async () => {
-		const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
-		const content = 'alpha beta alpha';
-		const matches = [match(0, 5, 'alpha'), match(11, 16, 'alpha')];
-
-		const { container, rerender } = render(DocumentText, {
-			props: props(content, matches, 0),
-		});
-
-		const marks = container.querySelectorAll('mark');
-		expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'center' });
-		expect(scrollIntoView.mock.instances.at(-1)).toBe(marks[0]);
-
-		await rerender(props(content, matches, 1));
-
-		expect(scrollIntoView.mock.instances.at(-1)).toBe(
-			container.querySelectorAll('mark')[1],
+		expect(container.querySelector('pre')?.textContent).toBe(
+			'Der Bericht sagt „nein“ zum Plan.',
 		);
 	});
 
-	it('throws on unsorted match data', () => {
-		expect(() =>
-			render(DocumentText, {
-				props: props('abcdef', [match(4, 5, 'e'), match(1, 2, 'b')]),
-			}),
-		).toThrow(/unsorted or overlapping/);
+	it('marks the run the backend highlighted and leaves the rest plain', () => {
+		const segments = [plain('before '), highlighted('quoted'), plain(' after')];
+		const { container } = render(DocumentText, { props: { segments } });
+
+		const marks = container.querySelectorAll('mark');
+		expect(marks).toHaveLength(1);
+		expect(marks[0]).toHaveAttribute('data-highlight', 'true');
+		expect(marks[0]).toHaveTextContent('quoted');
+		expect(container.querySelectorAll('mark mark')).toHaveLength(0);
 	});
 
-	it('throws when a match lies beyond the content', () => {
-		expect(() =>
-			render(DocumentText, {
-				props: props('abc', [match(3, 4, 'd')]),
-			}),
-		).toThrow(/beyond the document text/);
+	it('renders a window without a cited run without marking anything', () => {
+		const segments = [plain('no citation here')];
+		const { container } = render(DocumentText, { props: { segments } });
+
+		expect(container.querySelectorAll('mark')).toHaveLength(0);
+		expect(container.querySelector('pre')?.textContent).toBe(
+			'no citation here',
+		);
+	});
+
+	it('shows characters beyond the basic plane exactly as the backend sliced them', () => {
+		const segments = [plain('😀 '), highlighted('β'), plain(' 😀 e\u0301')];
+		const { container } = render(DocumentText, { props: { segments } });
+
+		expect(container.querySelector('pre')?.textContent).toBe('😀 β 😀 e\u0301');
+		expect(container.querySelector('mark')?.textContent).toBe('β');
+	});
+
+	it('shows markup the document contains as text, not as markup', () => {
+		const segments = [plain('<b>not bold</b> & <script>')];
+		const { container } = render(DocumentText, { props: { segments } });
+
+		expect(container.querySelector('pre')?.textContent).toBe(
+			'<b>not bold</b> & <script>',
+		);
+		expect(container.querySelector('b')).toBeNull();
+	});
+
+	it('scrolls the highlighted run into view when it changes', async () => {
+		const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
+		const segments = [plain('one '), highlighted('two'), plain(' three')];
+
+		const { container, rerender } = render(DocumentText, {
+			props: { segments },
+		});
+		expect(scrollIntoView.mock.instances.at(-1)).toBe(
+			container.querySelector('mark'),
+		);
+
+		await rerender({
+			segments: [plain('moved '), highlighted('later'), plain(' text')],
+		});
+
+		expect(scrollIntoView.mock.instances.at(-1)).toBe(
+			container.querySelector('mark'),
+		);
+		expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'center' });
 	});
 });
