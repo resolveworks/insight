@@ -4,6 +4,7 @@ import { Channel } from '@tauri-apps/api/core';
 import type {
 	ChatEvent,
 	ConversationView,
+	EvidenceRef,
 	TranscriptItem,
 	TranscriptKind,
 } from '#lib/types/chat.js';
@@ -55,9 +56,23 @@ function item(
 		is_error: false,
 		executing: false,
 		streaming: false,
+		evidence: [],
 		...fields,
 	};
 }
+
+/** One typed evidence reference, as the backend attaches to a tool result. */
+const evidenceRef = (quote?: string): EvidenceRef => ({
+	citation: {
+		collection_id: 'col1',
+		document_id: 'doc-1',
+		document_name: 'report.pdf',
+		revision: 'rev-1',
+		start_byte: 10,
+		end_byte: 20,
+	},
+	...(quote === undefined ? {} : { quote }),
+});
 
 const userItem = (key: string, text: string, provisional = false) =>
 	item(key, 'user_text', { text, provisional });
@@ -260,6 +275,68 @@ describe('conversations store', () => {
 		const { invalidate } = await import('$app/navigation');
 		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
 		expect(store.getItems()).toEqual(final);
+	});
+
+	it('keeps streamed evidence across the commit and the reload', async () => {
+		let currentView = conversationView('conv1', 'col1');
+		mockIPC((cmd, args) => {
+			if (cmd === 'load_conversation') return currentView;
+			if (cmd === 'send_message') {
+				captureChannel(args);
+				return null;
+			}
+		});
+
+		const store = await importStore();
+		await store.initialize('col1', [summary('conv1')]);
+
+		await store.sendMessage('find papers');
+		emit(upserted(userItem('0-0', 'find papers', true)));
+		emit(
+			upserted(
+				item('1-0', 'tool_call', {
+					name: 'search',
+					text: JSON.stringify({ query: 'papers' }, null, 2),
+					provisional: true,
+					executing: true,
+				}),
+			),
+		);
+		emit(
+			upserted(
+				item('1-1', 'tool_result', {
+					name: 'search',
+					text: JSON.stringify({ total_hits: 1 }),
+					provisional: true,
+					evidence: [evidenceRef('naïve café')],
+				}),
+			),
+		);
+		expect(store.getItems()[2].evidence).toEqual([evidenceRef('naïve café')]);
+
+		const committed = [
+			userItem('0-0', 'find papers'),
+			item('1-0', 'tool_call', {
+				name: 'search',
+				text: JSON.stringify({ query: 'papers' }, null, 2),
+			}),
+			item('1-1', 'tool_result', {
+				name: 'search',
+				text: JSON.stringify({ total_hits: 1 }),
+				evidence: [evidenceRef('naïve café')],
+			}),
+		];
+		currentView = conversationView('conv1', 'col1', committed);
+		emit(finished(committed));
+
+		// Committed and re-read: one evidence list, carried by the result item.
+		expect(store.getItems()).toEqual(committed);
+		await vi.waitFor(() => {
+			expect(store.getItems()).toEqual(committed);
+		});
+		expect(
+			store.getItems().filter((entry) => entry.evidence.length > 0),
+		).toHaveLength(1);
 	});
 
 	it('clears a failed run’s provisional items and shows its error', async () => {

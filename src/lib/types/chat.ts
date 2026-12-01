@@ -3,6 +3,27 @@
 export type TranscriptKind =
 	'user_text' | 'assistant_text' | 'reasoning' | 'tool_call' | 'tool_result';
 
+/**
+ * Where a cited passage lives: the collection, document and evidence revision
+ * its byte range was taken from. Offsets are half-open UTF-8 bytes into that
+ * revision's evidence text, never string indices.
+ */
+export interface Citation {
+	collection_id: string;
+	document_id: string;
+	document_name: string;
+	revision: string;
+	start_byte: number;
+	end_byte: number;
+}
+
+/** A passage a tool returned, for opening it from the conversation. */
+export interface EvidenceRef {
+	citation: Citation;
+	/** The exact quoted text, when the tool quoted one. */
+	quote?: string;
+}
+
 /** One renderable block of a conversation. */
 export interface TranscriptItem {
 	/** `"<message_index>-<block_index>"` over the conversation. */
@@ -20,6 +41,8 @@ export interface TranscriptItem {
 	executing: boolean;
 	/** Assistant text receiving deltas. */
 	streaming: boolean;
+	/** Passages this block's tool returned; empty except on cited results. */
+	evidence: EvidenceRef[];
 }
 
 export type ChatEvent =
