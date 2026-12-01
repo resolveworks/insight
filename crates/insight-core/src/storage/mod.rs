@@ -333,17 +333,32 @@ impl Storage {
 
     /// Store bytes and keep them alive for the collection's lifetime.
     ///
-    /// The permanent tag is what holds the blob outside any one collection:
-    /// dropping a collection releases its entries, and iroh then applies its
-    /// own retention to unreferenced blobs.
-    async fn store_blob(&self, data: &[u8]) -> Result<(Hash, u64)> {
-        let tag = self.blobs.add_slice(data).await?;
-        let hash = tag.hash;
+    /// Each distinct blob is held by exactly one tag, named by its hash, so
+    /// re-storing identical bytes (a repeated record, a figure on two units)
+    /// neither adds a tag nor drops the blob. The tag is this node's statement
+    /// that the bytes belong to the collection: it covers the window between
+    /// writing a blob and publishing the entry that references it, and it keeps
+    /// staged and downloaded bytes from being reclaimed, because the blob store
+    /// runs no garbage collection.
+    ///
+    /// Not running one is deliberate: iroh only reclaims safely when the
+    /// collection's entries are consulted for protection, and that protection
+    /// is not wired here. The consequence is honest and visible: deleting a
+    /// collection removes its entries and its index records, but its bytes stay
+    /// on disk.
+    async fn tag_blob(&self, hash: Hash, hash_and_format: iroh_blobs::HashAndFormat) -> Result<()> {
         self.blobs
             .tags()
-            .set(hash.to_string(), tag.hash_and_format())
+            .set(hash.to_string(), hash_and_format)
             .await?;
-        Ok((hash, data.len() as u64))
+        Ok(())
+    }
+
+    /// Store bytes under the tag that holds them.
+    async fn store_blob(&self, data: &[u8]) -> Result<(Hash, u64)> {
+        let temp = self.blobs.add_slice(data).temp_tag().await?;
+        self.tag_blob(temp.hash(), temp.hash_and_format()).await?;
+        Ok((temp.hash(), data.len() as u64))
     }
 
     /// A blob's complete size, or `None` when its content is not local yet.
@@ -757,6 +772,28 @@ impl Storage {
         Ok(head)
     }
 
+    /// The heads of several documents, in one replica open.
+    ///
+    /// A sync burst touches many documents at once; reading their records
+    /// together keeps the burst from costing one replica open per document.
+    pub async fn document_heads_for(
+        &self,
+        namespace_id: NamespaceId,
+        document_ids: &[String],
+    ) -> Result<Vec<DocumentHead>> {
+        let Some(doc) = self.open_collection(namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut heads = Vec::with_capacity(document_ids.len());
+        for document_id in document_ids {
+            if let Some(head) = self.head_locked(&doc, document_id).await? {
+                heads.push(head);
+            }
+        }
+        doc.close().await?;
+        Ok(heads)
+    }
+
     /// One document's head on an already-open replica.
     async fn head_locked(
         &self,
@@ -960,19 +997,17 @@ impl Storage {
             "{name} is {len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
         );
 
-        let tag = self
+        let temp = self
             .blobs
             .add_path_with_opts(AddPathOptions {
                 path: path.to_path_buf(),
                 format: BlobFormat::Raw,
                 mode: ImportMode::Copy,
             })
+            .temp_tag()
             .await?;
-        let hash = tag.hash;
-        self.blobs
-            .tags()
-            .set(hash.to_string(), tag.hash_and_format())
-            .await?;
+        let hash = temp.hash();
+        self.tag_blob(hash, temp.hash_and_format()).await?;
         let len = self
             .blob_size(hash)
             .await?

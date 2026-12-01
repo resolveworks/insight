@@ -338,9 +338,7 @@ async fn flush(
         documents = touched.len(),
         "Reconciling changed documents"
     );
-    for document_id in touched {
-        super::schedule_document(storage, senders, namespace_id, &document_id).await;
-    }
+    super::schedule_documents(storage, senders, namespace_id, &touched).await;
     invalidate(namespace_id, senders);
 }
 

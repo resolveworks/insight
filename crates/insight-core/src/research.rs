@@ -792,6 +792,11 @@ impl Research {
                     document_id: document_id.to_string(),
                 }
             }
+            Ok(Some(head)) if head.record.is_none() => {
+                return ResearchError::WaitingForContent {
+                    document_id: document_id.to_string(),
+                }
+            }
             Ok(Some(head)) if !head.is_active() => {
                 return ResearchError::NotFound {
                     document_id: document_id.to_string(),
@@ -843,13 +848,15 @@ impl Research {
                 document_id: document_id.to_string(),
             })?;
 
-        if !head.is_active() {
-            return Err(ResearchError::NotFound {
+        // A known entry whose membership record has not arrived is waiting for
+        // content, not missing: nothing has said it is trashed.
+        if head.record.is_none() {
+            return Err(ResearchError::WaitingForContent {
                 document_id: document_id.to_string(),
             });
         }
-        if head.record.is_none() {
-            return Err(ResearchError::WaitingForContent {
+        if !head.is_active() {
+            return Err(ResearchError::NotFound {
                 document_id: document_id.to_string(),
             });
         }
@@ -951,12 +958,19 @@ fn summary_of(
 /// character boundaries of `text`.
 fn context_window(text: &str, quoted: Range<usize>, context: usize) -> Range<usize> {
     let context = context.min(MAX_CONTEXT_BYTES);
-    let start = floor_boundary(text, quoted.start.saturating_sub(context));
-    let end = floor_boundary(text, quoted.end.saturating_add(context));
-    // Keep the quoted text inside the window while bounding the window: the
-    // quote is at most MAX_PASSAGE_BYTES, so raising the start cannot cut it.
-    let start = start.max(end.saturating_sub(MAX_PASSAGE_BYTES));
-    start.min(quoted.start)..end.max(start)
+    let mut start = floor_boundary(text, quoted.start.saturating_sub(context));
+    let mut end = floor_boundary(text, quoted.end.saturating_add(context));
+
+    // The quoted text itself comes first: a window that would exceed
+    // MAX_PASSAGE_BYTES gives up its context, trailing before leading, rather
+    // than cutting the bytes the caller asked about.
+    if end.saturating_sub(start) > MAX_PASSAGE_BYTES {
+        end = quoted.end.min(text.len());
+        if end.saturating_sub(start) > MAX_PASSAGE_BYTES {
+            start = quoted.start;
+        }
+    }
+    start..end.max(start)
 }
 
 /// Build a passage for the byte window `[start, end)` of `evidence`.
@@ -1509,6 +1523,47 @@ mod tests {
         );
     }
 
+    /// A quotation close to the maximum passage length keeps its bytes and
+    /// stays a valid passage even with an unbounded context.
+    #[tokio::test]
+    async fn a_large_quotation_is_still_a_valid_passage() {
+        // Multi-byte text, so a boundary mistake would be visible.
+        let text = "ü".repeat(MAX_PASSAGE_BYTES);
+        let (_temp, research, namespace, document_id) = research_with_document(&text).await;
+        let revision = outline_revision(&research, namespace, &document_id).await;
+
+        let quoted_len = MAX_PASSAGE_BYTES - 3;
+        let citation = Citation {
+            collection_id: namespace.to_string(),
+            document_id: document_id.clone(),
+            document_name: "note.txt".into(),
+            revision,
+            start_byte: 1_000,
+            end_byte: 1_000 + quoted_len,
+        };
+        // `start_byte` and `end_byte` must be character boundaries: the text is
+        // two bytes per character.
+        let citation = Citation {
+            start_byte: 1_000,
+            end_byte: 1_000 + (quoted_len / 2) * 2,
+            ..citation
+        };
+
+        let passage = research
+            .citation(namespace, &citation, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            passage.quote(),
+            text[citation.start_byte..citation.end_byte],
+            "the cited bytes are returned verbatim"
+        );
+        assert!(
+            passage.citation.end_byte - passage.citation.start_byte <= MAX_PASSAGE_BYTES,
+            "the window stays within one passage"
+        );
+    }
+
     /// A literal find covers the whole text, is bounded, and keeps whole
     /// characters around its matches.
     #[tokio::test]
@@ -1605,6 +1660,66 @@ mod tests {
         let page = research.documents(namespace, false, 2, 2).await.unwrap();
         assert_eq!(page.total, 4);
         assert_eq!(page.documents.len(), 2);
+    }
+
+    /// A document whose membership record has not arrived is waiting for
+    /// content, not missing: nothing has said it is trashed.
+    #[tokio::test]
+    async fn a_document_waiting_for_content_is_not_reported_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RwLock::new(
+            Storage::open(&temp.path().join("iroh")).await.unwrap(),
+        ));
+        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
+        let (namespace, _) = storage
+            .write()
+            .await
+            .create_collection("Arriving")
+            .await
+            .unwrap();
+
+        let document_id = iroh_blobs::Hash::new(b"document whose record is arriving").to_hex();
+        {
+            let storage = storage.write().await;
+            let doc = storage.docs().open(namespace).await.unwrap().unwrap();
+            doc.set_hash(
+                storage.author_id(),
+                crate::storage::doc_key(&document_id).into_bytes(),
+                iroh_blobs::Hash::new(b"membership record not yet downloaded"),
+                32,
+            )
+            .await
+            .unwrap();
+            doc.close().await.unwrap();
+        }
+
+        let research = Research::new(index, storage);
+        let error = research
+            .read(namespace, &document_id, None, 0, 100)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ResearchError::WaitingForContent { .. }),
+            "{error}"
+        );
+        let error = research
+            .figure(namespace, &document_id, "any-revision", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ResearchError::WaitingForContent { .. }),
+            "{error}"
+        );
+
+        let page = research.documents(namespace, false, 0, 10).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
+        assert!(research
+            .search(namespace, "anything", 10)
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
     }
 
     /// A trashed document is not served by any scoped read.

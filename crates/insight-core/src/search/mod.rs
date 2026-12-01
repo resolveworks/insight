@@ -725,6 +725,58 @@ pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSe
         .collect())
 }
 
+/// What each of a collection's indexed documents holds: its result revision and
+/// filename.
+///
+/// Read in one transaction and without reading any stored content, so a warm
+/// start compares the index against storage's lightweight heads and re-indexes
+/// only what actually changed.
+pub fn indexed_identities(
+    index: &Index,
+    collection_id: &str,
+) -> Result<HashMap<String, (String, String)>> {
+    let rtxn = index.read_txn()?;
+    let ids = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?.documents_ids;
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let fields = index.fields_ids_map(&rtxn)?;
+    let document_id = fields
+        .id("document_id")
+        .context("missing indexed document_id field")?;
+    let document_name = fields
+        .id("document_name")
+        .context("missing indexed document_name field")?;
+    let result_revision = fields
+        .id("result_revision")
+        .context("missing indexed result_revision field")?;
+    index
+        .documents(&rtxn, ids)?
+        .into_iter()
+        .map(|(_, fields)| {
+            Ok((
+                serde_json::from_slice(
+                    fields
+                        .get(document_id)
+                        .context("missing indexed document ID")?,
+                )?,
+                (
+                    serde_json::from_slice(
+                        fields
+                            .get(result_revision)
+                            .context("missing indexed result revision")?,
+                    )?,
+                    serde_json::from_slice(
+                        fields
+                            .get(document_name)
+                            .context("missing indexed document name")?,
+                    )?,
+                ),
+            ))
+        })
+        .collect()
+}
+
 /// Result revisions for a collection's indexed documents, without reading their
 /// text. A warm start compares these against storage's lightweight heads.
 pub fn indexed_revisions(index: &Index, collection_id: &str) -> Result<HashMap<String, String>> {

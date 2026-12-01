@@ -297,7 +297,7 @@ impl Pipeline {
             .await
             .document_heads(namespace_id)
             .await?;
-        let indexed = search::indexed_revisions(index, &collection_id)?;
+        let indexed = search::indexed_identities(index, &collection_id)?;
 
         let mut current: HashSet<String> = HashSet::new();
         for head in &heads {
@@ -306,9 +306,7 @@ impl Pipeline {
             let awaiting = head.awaiting_content();
             if !awaiting.is_empty() {
                 for hash in awaiting {
-                    self.waiting
-                        .wait(hash, namespace_id, head.id.clone())
-                        .await;
+                    self.waiting.wait(hash, namespace_id, head.id.clone()).await;
                 }
                 continue;
             }
@@ -318,7 +316,11 @@ impl Pipeline {
             match &head.result {
                 ResultState::Ready { revision, .. } => {
                     current.insert(head.id.clone());
-                    if indexed.get(&head.id) != Some(revision) {
+                    let expected = head
+                        .record
+                        .as_ref()
+                        .map(|record| (revision.clone(), record.name.clone()));
+                    if indexed.get(&head.id) != expected.as_ref() {
                         self.index_queue
                             .enqueue(namespace_id, head.id.clone())
                             .await;
@@ -481,54 +483,61 @@ impl Drop for Pipeline {
     }
 }
 
-/// Decide the work one changed document needs and queue it.
+/// Decide the work a batch of changed documents needs and queue it.
 ///
 /// A document with no membership, a trashed document, a published result or a
 /// recorded failure only needs index reconciliation. An active document with no
 /// result needs extraction when this node imported it; a document imported by a
 /// peer is not extracted here.
-pub(crate) async fn schedule_document(
+///
+/// The batch's heads are read in one replica open, so a sync burst costs one
+/// read of storage instead of one per touched document.
+pub(crate) async fn schedule_documents(
     storage: &RwLock<Storage>,
     senders: &JobSenders,
     namespace_id: NamespaceId,
-    document_id: &str,
+    document_ids: &[String],
 ) {
-    let (head, author) = {
+    let (heads, author) = {
         let storage = storage.read().await;
-        (
-            storage.document_head(namespace_id, document_id).await,
-            storage.author_id(),
-        )
+        let heads = storage.document_heads_for(namespace_id, document_ids).await;
+        (heads, storage.author_id())
     };
-
-    match head {
-        Ok(Some(head)) if head.is_active() && matches!(head.result, ResultState::Pending) => {
-            let owned = head
-                .record
-                .as_ref()
-                .is_some_and(|record| record.imported_by == author);
-            if owned {
-                senders
-                    .extract
-                    .enqueue(namespace_id, document_id.to_string(), false)
-                    .await;
-            }
-        }
-        Ok(_) => {}
+    let heads = match heads {
+        Ok(heads) => heads,
         Err(error) => {
             tracing::warn!(
-                document_id = %document_id,
+                namespace = %namespace_id,
+                documents = document_ids.len(),
                 error = %error,
-                "Failed to read a document's head while scheduling work"
+                "Failed to read documents' heads while scheduling work"
             );
             return;
         }
+    };
+
+    for head in &heads {
+        let pending = head.is_active() && matches!(head.result, ResultState::Pending);
+        let owned = head
+            .record
+            .as_ref()
+            .is_some_and(|record| record.imported_by == author);
+        if pending && owned {
+            senders
+                .extract
+                .enqueue(namespace_id, head.id.clone(), false)
+                .await;
+        }
     }
 
-    senders
-        .index
-        .enqueue(namespace_id, document_id.to_string())
-        .await;
+    // Every touched document needs its index record reconciled, including one
+    // whose membership entry is gone; a duplicate enqueue is coalesced.
+    for document_id in document_ids {
+        senders
+            .index
+            .enqueue(namespace_id, document_id.clone())
+            .await;
+    }
 }
 
 /// Emit a device-level sharing status change whenever home relay state changes.
