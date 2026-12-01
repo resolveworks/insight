@@ -1,9 +1,16 @@
+//! Collection commands: listing, creation, deletion, sharing and import.
+//!
+//! A collection is one iroh-docs namespace; the boundary exposes core's
+//! [`CollectionInfo`], whose counts come from the collection's lightweight
+//! membership and result records. Listing never reads an evidence body or an
+//! image.
+
 use serde::Serialize;
 use tauri::State;
 
 use super::CollectionId;
-use crate::core::storage::CollectionSharingStatus;
-use crate::core::{sum_page_counts, AppState, CollectionInfo};
+use crate::core::storage::{CollectionSharingStatus, DocumentHead, ResultState};
+use crate::core::{sum_unit_counts, AppState, CollectionInfo};
 use crate::error::{CommandResult, ResultExt};
 
 /// Event payload for a collection's sharing status or the device network.
@@ -15,22 +22,26 @@ pub struct SharingStatusChanged {
     pub namespace: Option<String>,
 }
 
-/// Get all collections
+/// Get every collection with its active document count and total units.
+///
+/// Counts are read from the lightweight heads: a document whose membership
+/// record has not downloaded is not counted as active, and only documents that
+/// publish units contribute to `total_units`.
 #[tauri::command]
 pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<CollectionInfo>> {
-    let storage = state.storage.read().await;
+    let collections = {
+        let storage = state.storage.read().await;
+        storage.list_collections().await.storage_err()?
+    };
 
-    let collections = storage.list_collections().await.storage_err()?;
-
-    // Build CollectionInfo for each collection
     let mut result = Vec::with_capacity(collections.len());
     for (namespace_id, metadata) in collections {
-        let roots = storage
-            .list_roots_with_page_counts(namespace_id)
-            .await
-            .storage_err()?;
-        let document_count = roots.len();
-        let total_pages = sum_page_counts(roots.iter().map(|(_, pages)| *pages));
+        let heads = {
+            let storage = state.storage.read().await;
+            storage.document_heads(namespace_id).await.storage_err()?
+        };
+        let active: Vec<&DocumentHead> = heads.iter().filter(|head| head.is_active()).collect();
+        let total_units = sum_unit_counts(active.iter().map(|head| units_of(head)));
         let (name, created_at) = match metadata {
             Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
             None => (None, None),
@@ -38,8 +49,8 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
         result.push(CollectionInfo {
             id: namespace_id.to_string(),
             name,
-            document_count,
-            total_pages,
+            document_count: active.len(),
+            total_units,
             created_at,
         });
     }
@@ -47,7 +58,15 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
     Ok(result)
 }
 
-/// Create a new collection
+/// The unit count an active document reports, when its result names units.
+fn units_of(head: &DocumentHead) -> Option<usize> {
+    match &head.result {
+        ResultState::Ready { units, .. } => units.map(|units| units.total as usize),
+        _ => None,
+    }
+}
+
+/// Create a new collection.
 #[tauri::command]
 pub async fn create_collection(
     name: String,
@@ -55,25 +74,24 @@ pub async fn create_collection(
 ) -> CommandResult<CollectionInfo> {
     tracing::info!("Creating collection: {}", name);
 
-    let storage = state.storage.read().await;
+    let (namespace_id, metadata) = {
+        let storage = state.storage.read().await;
+        storage.create_collection(&name).await.storage_err()?
+    };
 
-    let (namespace_id, metadata) = storage.create_collection(&name).await.storage_err()?;
-
-    drop(storage);
-
-    // Start watching the new collection for sync events (documents from peers)
+    // Watch the new collection for peer changes before any import lands in it.
     state.watch_namespace(namespace_id).await.internal_err()?;
 
     Ok(CollectionInfo {
         id: namespace_id.to_string(),
         name: Some(metadata.name),
         document_count: 0,
-        total_pages: None,
+        total_units: None,
         created_at: Some(metadata.created_at),
     })
 }
 
-/// Delete a collection and all its documents
+/// Delete a collection, its conversations and its search index entries.
 #[tauri::command]
 pub async fn delete_collection(
     collection_id: CollectionId,
@@ -101,7 +119,7 @@ pub async fn get_collection_sharing_status(
 /// Create a collaboration ticket for a collection.
 ///
 /// The ticket grants write access; the recipient can import the collection
-/// using `import_collection` and then add, change and delete its documents.
+/// with `import_collection` and then add, change and trash its documents.
 #[tauri::command]
 pub async fn share_collection(
     collection_id: CollectionId,
@@ -115,11 +133,11 @@ pub async fn share_collection(
     storage.share_collection(namespace_id).await.storage_err()
 }
 
-/// Import a collection from a share ticket
+/// Import a collection from a share ticket.
 ///
-/// The ticket string is obtained from someone who called `share_collection`.
-/// The collection is registered and syncing starts immediately; its metadata
-/// and documents arrive as peers become reachable.
+/// The ticket is obtained from someone who called `share_collection`. The
+/// collection is registered and syncing starts immediately; its metadata and
+/// documents arrive as peers become reachable.
 #[tauri::command]
 pub async fn import_collection(
     ticket: String,
