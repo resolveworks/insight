@@ -588,6 +588,7 @@ impl Research {
             });
         }
         let end = floor_boundary(&evidence.text, start_byte.saturating_add(max_bytes));
+        whole_range(&evidence.text, &(start_byte..end))?;
 
         window(
             &evidence,
@@ -624,27 +625,8 @@ impl Research {
             .record
             .as_ref()
             .expect("a ready document always has a membership record");
-        if citation.end_byte > evidence.text.len() || citation.start_byte > citation.end_byte {
-            return Err(ResearchError::InvalidRange {
-                message: format!(
-                    "bytes {}..{} are not a range of the {} -byte text",
-                    citation.start_byte,
-                    citation.end_byte,
-                    evidence.text.len()
-                ),
-            });
-        }
         let cited = citation.start_byte..citation.end_byte;
-        if cited.len() > MAX_PASSAGE_BYTES {
-            return Err(ResearchError::InvalidRange {
-                message: format!(
-                    "the citation is {} bytes, larger than the {MAX_PASSAGE_BYTES}-byte maximum passage",
-                    cited.len()
-                ),
-            });
-        }
-
-        let span = context_window(&evidence.text, cited.clone(), context_bytes);
+        let span = context_window(&evidence.text, cited.clone(), context_bytes)?;
 
         window(
             &evidence,
@@ -662,7 +644,9 @@ impl Research {
     ///
     /// The find runs over the whole stored text, not the search index, so text
     /// beyond milli's per-field coverage is found too. Matching is
-    /// case-insensitive and literal: query syntax is never interpreted.
+    /// case-insensitive and literal: query syntax is never interpreted. An
+    /// occurrence larger than one passage is refused rather than returned as an
+    /// unbounded slice of the document.
     pub async fn find(
         &self,
         collection: NamespaceId,
@@ -684,7 +668,7 @@ impl Research {
 
         let mut passages = Vec::new();
         for range in literal_matches(&evidence.text, query, limit.min(MAX_FIND_MATCHES)) {
-            let span = context_window(&evidence.text, range.clone(), context_bytes);
+            let span = context_window(&evidence.text, range.clone(), context_bytes)?;
             passages.push(window(
                 &evidence,
                 &record.name,
@@ -956,7 +940,13 @@ fn summary_of(
 ///
 /// The window always contains the quoted range, and both of its ends are
 /// character boundaries of `text`.
-fn context_window(text: &str, quoted: Range<usize>, context: usize) -> Range<usize> {
+fn context_window(
+    text: &str,
+    quoted: Range<usize>,
+    context: usize,
+) -> Result<Range<usize>, ResearchError> {
+    whole_range(text, &quoted)?;
+
     let context = context.min(MAX_CONTEXT_BYTES);
     let mut start = floor_boundary(text, quoted.start.saturating_sub(context));
     let mut end = floor_boundary(text, quoted.end.saturating_add(context));
@@ -965,12 +955,51 @@ fn context_window(text: &str, quoted: Range<usize>, context: usize) -> Range<usi
     // MAX_PASSAGE_BYTES gives up its context, trailing before leading, rather
     // than cutting the bytes the caller asked about.
     if end.saturating_sub(start) > MAX_PASSAGE_BYTES {
-        end = quoted.end.min(text.len());
+        end = quoted.end;
         if end.saturating_sub(start) > MAX_PASSAGE_BYTES {
             start = quoted.start;
         }
     }
-    start..end.max(start)
+    Ok(start..end.max(start))
+}
+
+/// Check that `range` is a whole range of `text`: in order, inside it, and
+/// starting and ending between characters.
+///
+/// A range that starts or ends inside one character is refused, not snapped to
+/// the nearest characters: serving it would cite bytes the caller did not name.
+fn whole_range(text: &str, range: &Range<usize>) -> Result<(), ResearchError> {
+    if range.start > range.end || range.end > text.len() {
+        return Err(ResearchError::InvalidRange {
+            message: format!(
+                "bytes {}..{} are not a range of the {}-byte text",
+                range.start,
+                range.end,
+                text.len()
+            ),
+        });
+    }
+    if !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+        return Err(ResearchError::InvalidRange {
+            message: format!(
+                "bytes {}..{} are not on UTF-8 character boundaries of the {}-byte text",
+                range.start,
+                range.end,
+                text.len()
+            ),
+        });
+    }
+    if range.len() > MAX_PASSAGE_BYTES {
+        return Err(ResearchError::InvalidRange {
+            message: format!(
+                "bytes {}..{} are {} bytes, larger than the {MAX_PASSAGE_BYTES}-byte maximum passage",
+                range.start,
+                range.end,
+                range.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Build a passage for the byte window `[start, end)` of `evidence`.
@@ -1142,45 +1171,29 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
 /// Every case-insensitive literal occurrence of `needle` in `haystack`, as
 /// UTF-8 byte ranges. Occurrences do not overlap.
 ///
-/// Matching is literal: no query syntax is interpreted. Both sides are folded
-/// one character at a time, and the folded text carries one entry per original
-/// character, so every position found in it maps back to a whole original
-/// character: a match can never start or end inside the bytes of one, and a
-/// query that folds to a different length than it lowercases in place still
-/// finds its text.
+/// Matching is literal: no query syntax is interpreted, and text is folded one
+/// character at a time, so `ß` does not match `ss`. A match must also begin and
+/// end between characters of `haystack`: one character's lowercase can be
+/// several characters (`İ` folds to `i` plus a combining dot), and a query that
+/// covers only part of such an expansion is no match at all rather than a range
+/// that starts or ends inside a character.
 pub fn literal_matches(haystack: &str, needle: &str, limit: usize) -> Vec<Range<usize>> {
-    if limit == 0 {
-        return Vec::new();
-    }
     let needle_folded = fold(needle);
-    if needle_folded.is_empty() {
+    if limit == 0 || needle_folded.is_empty() {
         return Vec::new();
     }
     let folded = fold(haystack);
-    if folded.len() < needle_folded.len() {
-        return Vec::new();
-    }
 
-    // Both ends of every match are needed to map back to original bytes.
-    let mut wanted: Vec<usize> = Vec::new();
-    for (offset, _) in folded.match_indices(&needle_folded) {
-        wanted.push(offset);
-        wanted.push(offset + needle_folded.len());
-        if wanted.len() / 2 > limit {
-            break;
-        }
-    }
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-
-    let mapped = map_offsets(haystack, &wanted);
     let mut matches = Vec::new();
-    for pair in mapped.as_chunks::<2>().0 {
-        let (start, end) = (pair[0], pair[1]);
-        if start < end && haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
-            matches.push(start..end);
-        }
+    let mut cursor = FoldedCursor::new(haystack);
+    for (offset, _) in folded.match_indices(&needle_folded) {
+        let (Some(start), Some(end)) = (
+            cursor.original_offset(offset),
+            cursor.original_offset(offset + needle_folded.len()),
+        ) else {
+            continue;
+        };
+        matches.push(start..end);
         if matches.len() == limit {
             break;
         }
@@ -1192,9 +1205,9 @@ pub fn literal_matches(haystack: &str, needle: &str, limit: usize) -> Vec<Range<
 ///
 /// This is simple per-character lowercasing with the Greek final sigma folded
 /// to the medial form, so both spellings of a word match. It is deliberately
-/// not full Unicode case folding (`ß` does not fold to `ss`), because every
-/// folded character maps back to exactly one original character and that is
-/// what keeps [`literal_matches`] offsets whole.
+/// not full Unicode case folding (`ß` does not fold to `ss`), because one
+/// original character then corresponds to a known span of the folded text and
+/// that is what keeps [`literal_matches`] offsets whole.
 fn fold_char(character: char) -> impl Iterator<Item = char> {
     character.to_lowercase().map(|folded| {
         if folded == '\u{3c2}' {
@@ -1205,84 +1218,183 @@ fn fold_char(character: char) -> impl Iterator<Item = char> {
     })
 }
 
+/// The byte length one character occupies in the folded text.
+fn folded_len(character: char) -> usize {
+    fold_char(character).map(char::len_utf8).sum()
+}
+
 /// Lowercase `text` one character at a time.
 ///
 /// `str::to_lowercase` applies context rules (Greek final sigma depends on the
 /// word's position) that differ from per-character folding, which would
 /// desynchronize the folded text from the original character boundaries
-/// [`map_offsets`] walks.
+/// [`FoldedCursor`] walks.
 fn fold(text: &str) -> String {
     text.chars().flat_map(fold_char).collect()
 }
 
-/// Map byte offsets in `fold(text)` back to byte offsets in `text`.
+/// Maps byte offsets of the folded text back to byte offsets of the original.
 ///
-/// Each original character contributes exactly one folded span, so an offset
-/// inside a folded span becomes the offset of the whole original character.
-/// Offsets past the end of the text map to its length.
-fn map_offsets(text: &str, wanted: &[usize]) -> Vec<usize> {
-    let mut mapped = Vec::with_capacity(wanted.len());
-    let mut next = 0;
-    let mut folded_byte = 0;
+/// Each original character folds to a known span, so a folded offset maps back
+/// only when it falls between two characters — at a span boundary. An offset
+/// inside a span is part of one character's lowercase expansion and maps to
+/// nothing, which is how [`literal_matches`] refuses to report half a
+/// character as a match. Offsets are asked for in ascending order, as
+/// `str::match_indices` yields them, so one forward pass answers all of them.
+struct FoldedCursor<'a> {
+    /// The text being folded.
+    text: &'a str,
+    /// Byte offset of the next character not yet folded.
+    original: usize,
+    /// Folded byte offset of `original`.
+    folded: usize,
+}
 
-    for (original_byte, character) in text.char_indices() {
-        if next == wanted.len() {
-            break;
+impl<'a> FoldedCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            original: 0,
+            folded: 0,
         }
-        let folded_len: usize = fold_char(character).map(char::len_utf8).sum();
-        while next < wanted.len() && wanted[next] < folded_byte + folded_len {
-            mapped.push(original_byte);
-            next += 1;
+    }
+
+    /// The original byte offset `wanted` falls on, when it falls between two
+    /// characters rather than inside one character's folded span.
+    fn original_offset(&mut self, wanted: usize) -> Option<usize> {
+        while self.folded < wanted {
+            let character = self.text[self.original..].chars().next()?;
+            self.folded += folded_len(character);
+            self.original += character.len_utf8();
         }
-        folded_byte += folded_len;
+        (self.folded == wanted).then_some(self.original)
     }
-    let text_len = text.len();
-    while next < wanted.len() {
-        mapped.push(text_len);
-        next += 1;
-    }
-    mapped
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn literal_matches_are_case_insensitive_byte_ranges() {
+    /// Every passage a literal find returns, quoted.
+    async fn found_quotes(text: &str, query: &str, limit: usize) -> Vec<String> {
+        let (_temp, research, namespace, document_id) = research_with_document(text).await;
+        research
+            .find(namespace, &document_id, query, limit, 0)
+            .await
+            .unwrap()
+            .iter()
+            .map(Passage::quote)
+            .collect()
+    }
+
+    /// The byte offset of a passage's highlighted run within its document.
+    fn highlight_start(passage: &Passage) -> usize {
+        passage.citation.start_byte
+            + passage
+                .segments
+                .iter()
+                .take_while(|segment| !segment.highlight)
+                .map(|segment| segment.text.len())
+                .sum::<usize>()
+    }
+
+    /// A literal find is case-insensitive, quotes the stored bytes, and reports
+    /// UTF-8 byte offsets of the document rather than characters.
+    #[tokio::test]
+    async fn find_is_literal_case_insensitive_and_byte_exact() {
         let text = "Préface: the Café agrees. Another CAFÉ.";
-        let matches = literal_matches(text, "café", 10);
-        assert_eq!(matches.len(), 2);
-        for range in &matches {
-            assert_eq!(&text[range.clone()], &text[range.clone()]);
-            assert_eq!(text[range.clone()].to_lowercase(), "café");
-        }
-        assert_eq!(&text[matches[0].clone()], "Café");
-        assert_eq!(&text[matches[1].clone()], "CAFÉ");
-    }
+        assert_eq!(found_quotes(text, "café", 10).await, vec!["Café", "CAFÉ"]);
+        assert_eq!(found_quotes(text, "PRÉFACE", 10).await, vec!["Préface"]);
 
-    #[test]
-    fn literal_matches_keep_utf8_offsets_for_multibyte_text() {
         let text = "東京の報告書にはneedleが含まれる";
-        let matches = literal_matches(text, "NEEDLE", 10);
-        assert_eq!(matches.len(), 1);
-        let range = matches[0].clone();
-        assert_eq!(&text[range.clone()], "needle");
-        assert_eq!(range.start, text.find("needle").unwrap());
-        assert_ne!(range.start, text[..range.start].chars().count());
+        let (_temp, research, namespace, document_id) = research_with_document(text).await;
+        let found = research
+            .find(namespace, &document_id, "NEEDLE", 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].quote(), "needle");
+        let start = highlight_start(&found[0]);
+        assert_eq!(start, text.find("needle").unwrap());
+        assert_ne!(start, text[..start].chars().count());
+
+        // Query syntax is never interpreted, and an empty or absent query finds
+        // nothing; a limit bounds how many occurrences come back.
+        let text = "a needle (needle) \"needle\"";
+        assert_eq!(
+            found_quotes(text, "\"needle\"", 10).await,
+            vec!["\"needle\""]
+        );
+        assert!(found_quotes("needle needle needle", "", 10)
+            .await
+            .is_empty());
+        assert!(found_quotes("needle needle needle", "absent", 10)
+            .await
+            .is_empty());
+        assert_eq!(
+            found_quotes("needle needle needle", "NEEDLE", 2)
+                .await
+                .len(),
+            2
+        );
     }
 
-    #[test]
-    fn literal_matches_respect_the_limit_and_empty_queries() {
-        let text = "needle needle needle";
-        assert_eq!(literal_matches(text, "needle", 2).len(), 2);
-        assert!(literal_matches(text, "", 10).is_empty());
-        assert!(literal_matches(text, "absent", 10).is_empty());
+    /// One character's lowercase can be several characters. A match covers
+    /// whole characters of the document or it is no match: a query that covers
+    /// only part of one is not reported against it.
+    #[tokio::test]
+    async fn find_matches_whole_characters_of_the_folded_text() {
+        // 'İ' (U+0130) lowercases to "i" plus a combining dot.
+        let text = "aİb";
+        assert_eq!(found_quotes(text, "i\u{307}", 10).await, vec!["İ"]);
+        assert!(
+            found_quotes(text, "i", 10).await.is_empty(),
+            "half of one character's lowercase is not a match"
+        );
+
+        // 'ẞ' (U+1E9E) lowercases to 'ß': three bytes become two.
+        assert_eq!(found_quotes("Straße", "ẞ", 10).await, vec!["ß"]);
+        assert_eq!(found_quotes("ẞ", "ẞ", 10).await, vec!["ẞ"]);
+
+        // The Greek final sigma is folded to the medial one, so either spelling
+        // finds the other, and the quoted bytes stay the stored ones.
+        assert_eq!(found_quotes("ΟΔΟΣ", "οδος", 10).await, vec!["ΟΔΟΣ"]);
+        assert_eq!(found_quotes("οδος", "ΟΔΟΣ", 10).await, vec!["οδος"]);
     }
 
-    #[test]
-    fn labels_come_only_from_overlapping_units() {
-        let evidence = Evidence {
+    /// A literal occurrence larger than one passage is refused instead of
+    /// returned as an unbounded slice of the document.
+    #[tokio::test]
+    async fn find_refuses_an_occurrence_larger_than_a_passage() {
+        let text = format!("{}é", "needle ".repeat(MAX_PASSAGE_BYTES / 7));
+        assert!(text.len() > MAX_PASSAGE_BYTES);
+        let (_temp, research, namespace, document_id) = research_with_document(&text).await;
+
+        let error = research
+            .find(namespace, &document_id, &text, 1, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ResearchError::InvalidRange { .. }),
+            "{error}"
+        );
+
+        // The same text with a bounded query still returns a bounded passage.
+        let found = research
+            .find(namespace, &document_id, "needle", 1, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].quote(), "needle");
+        assert!(found[0].citation.end_byte - found[0].citation.start_byte <= MAX_PASSAGE_BYTES);
+    }
+
+    /// A unit whose extractor range is empty covers nothing, and a passage is
+    /// labelled only with the units that actually overlap it.
+    #[tokio::test]
+    async fn labels_come_only_from_units_that_cover_the_passage() {
+        let extraction = Extraction {
+            mime: "text/plain".into(),
             text: "aaaa".to_string(),
             units: Some(UnitSet {
                 kind: UnitKind::Page,
@@ -1311,10 +1423,14 @@ mod tests {
             figures: Vec::new(),
             diagnostics: Diagnostics::default(),
         };
+        let (_temp, research, namespace, document_id) = research_with_extraction(extraction).await;
 
-        let labels = window(&evidence, "f.pdf", "c", "d", "r", 0, 4, None).unwrap();
+        let whole = research
+            .read(namespace, &document_id, None, 0, usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(
-            labels.labels,
+            whole.labels,
             vec![
                 UnitLabel {
                     number: 1,
@@ -1325,69 +1441,73 @@ mod tests {
                     sheet: Some("Sheet1".to_string())
                 }
             ],
-            "a blank unit with an empty range covers nothing"
+            "a unit with an empty range covers nothing"
         );
 
-        let passage = window(&evidence, "f.pdf", "c", "d", "r", 0, 4, Some(2..4)).unwrap();
+        let revision = outline_revision(&research, namespace, &document_id).await;
+        let citation = Citation {
+            collection_id: namespace.to_string(),
+            document_id: document_id.clone(),
+            document_name: "note.txt".into(),
+            revision,
+            start_byte: 2,
+            end_byte: 4,
+        };
+        let cited = research.citation(namespace, &citation, 0).await.unwrap();
         assert_eq!(
-            passage.labels,
+            cited.labels,
             vec![UnitLabel {
                 number: 3,
                 sheet: Some("Sheet1".to_string())
-            }]
+            }],
+            "only the unit that covers the cited bytes is named"
         );
-        assert_eq!(passage.quote(), "aa");
+        assert_eq!(cited.quote(), "aa");
     }
 
-    /// A query that lowercases to a different number of bytes than it occupies
-    /// still finds its text, and never yields a range that is not whole
-    /// characters of the original.
-    #[test]
-    fn literal_matches_handle_case_folding_that_changes_length() {
-        // 'İ' (U+0130) lowercases to "i" plus a combining dot: two characters,
-        // three bytes, from one two-byte character.
-        let text = "aİb";
-        let matches = literal_matches(text, "i\u{307}", 10);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(&text[matches[0].clone()], "İ");
+    /// A citation that starts or ends inside a character is refused, not
+    /// snapped to whole characters.
+    #[tokio::test]
+    async fn citation_refuses_offsets_inside_a_character() {
+        let text = "éclat de preuve";
+        let (_temp, research, namespace, document_id) = research_with_document(text).await;
+        let revision = outline_revision(&research, namespace, &document_id).await;
+        let inside = |start_byte, end_byte| Citation {
+            collection_id: namespace.to_string(),
+            document_id: document_id.clone(),
+            document_name: "note.txt".into(),
+            revision: revision.clone(),
+            start_byte,
+            end_byte,
+        };
 
-        // 'ẞ' (U+1E9E) lowercases to 'ß', three bytes to two.
-        let text = "Straße";
-        let matches = literal_matches(text, "ẞ", 10);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(&text[matches[0].clone()], "ß");
-
-        // A short haystack whose folded form is longer than its bytes still
-        // matches.
-        let text = "İ";
-        let matches = literal_matches(text, "i\u{307}", 10);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(&text[matches[0].clone()], "İ");
-    }
-
-    /// Every reported match is a slice of the original text and lowercases to
-    /// the folded query, including for repeated and multi-byte text.
-    #[test]
-    fn literal_matches_are_always_whole_characters() {
-        let text = "Repeated line: the café figures agree. Repeated line: the café figures agree.";
-        let matches = literal_matches(text, "REPEATED LINE", 10);
-        assert_eq!(matches.len(), 2, "repeated phrases are separate matches");
-        for range in &matches {
-            assert_eq!(&text[range.clone()], "Repeated line");
+        for (start_byte, end_byte) in [(1, 4), (0, 1), (1, 1)] {
+            let error = research
+                .citation(namespace, &inside(start_byte, end_byte), 10)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ResearchError::InvalidRange { .. }),
+                "bytes {start_byte}..{end_byte}: {error}"
+            );
         }
 
-        let matches = literal_matches(text, "CAFÉ", 10);
-        assert_eq!(matches.len(), 2);
-        for range in &matches {
-            assert_eq!(&text[range.clone()], "café");
-        }
+        // The whole first character is a citation like any other.
+        let cited = research
+            .citation(namespace, &inside(0, 2), 0)
+            .await
+            .unwrap();
+        assert_eq!(cited.quote(), "é");
 
-        // The Greek final-sigma rule is contextual in `str::to_lowercase`;
-        // folding one character at a time keeps offsets aligned.
-        let text = "ΟΔΟΣ";
-        let matches = literal_matches(text, "οδος", 10);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(&text[matches[0].clone()], "ΟΔΟΣ");
+        // A read that would start inside a character is refused too.
+        let error = research
+            .read(namespace, &document_id, None, 1, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ResearchError::InvalidRange { .. }),
+            "{error}"
+        );
     }
 
     // =================================================================
@@ -1399,9 +1519,33 @@ mod tests {
     use std::sync::Arc;
 
     /// A research over one temporary collection holding one ready document
-    /// with `text`.
+    /// with `text` as a single page.
     async fn research_with_document(
         text: &str,
+    ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
+        research_with_extraction(Extraction {
+            mime: "text/plain".into(),
+            text: text.to_string(),
+            units: Some(UnitSet {
+                kind: UnitKind::Page,
+                total: 1,
+            }),
+            locations: vec![Location {
+                number: 1,
+                start: 0,
+                end: text.len(),
+                sheet: None,
+            }],
+            figures: Vec::new(),
+            diagnostics: Diagnostics::default(),
+        })
+        .await
+    }
+
+    /// A research over one temporary collection holding one ready document
+    /// with `extraction`'s evidence.
+    async fn research_with_extraction(
+        extraction: Extraction,
     ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(RwLock::new(
@@ -1416,7 +1560,7 @@ mod tests {
             .unwrap();
 
         let path = temp.path().join("note.txt");
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, &extraction.text).unwrap();
         let document_id = storage
             .write()
             .await
@@ -1428,26 +1572,7 @@ mod tests {
         storage
             .write()
             .await
-            .commit_extraction(
-                namespace,
-                &document_id,
-                Extraction {
-                    mime: "text/plain".into(),
-                    text: text.to_string(),
-                    units: Some(UnitSet {
-                        kind: UnitKind::Page,
-                        total: 1,
-                    }),
-                    locations: vec![Location {
-                        number: 1,
-                        start: 0,
-                        end: text.len(),
-                        sheet: None,
-                    }],
-                    figures: Vec::new(),
-                    diagnostics: Diagnostics::default(),
-                },
-            )
+            .commit_extraction(namespace, &document_id, extraction)
             .await
             .unwrap();
 

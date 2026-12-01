@@ -341,6 +341,20 @@ async fn repeated_phrase_maps_to_its_own_real_page() {
         .unwrap();
     assert_eq!(upper.len(), 3);
     assert_eq!(upper[0].quote(), "café figures");
+
+    // A ranked hit on the same accented word quotes its exact bytes: the
+    // tokenizer's lemma for `café` is shorter than the stored text, and the
+    // quote is bytes of the text, not of the lemma.
+    let response = app.wait_for_hits(namespace, "café", 1).await;
+    let quote = response.hits[0].quote.clone().expect("the body matched");
+    assert_eq!(
+        &text[quote.start_byte..quote.end_byte],
+        "café",
+        "the quote selects exactly the matched bytes"
+    );
+    let opened = app.research().citation(namespace, &quote, 0).await.unwrap();
+    assert_eq!(opened.quote(), "café");
+    assert!(text.is_char_boundary(quote.start_byte) && text.is_char_boundary(quote.end_byte));
 }
 
 /// A spreadsheet's cell text is searchable, but no sheet label is invented when
@@ -761,6 +775,17 @@ async fn two_collections_scope_citations_and_figure_access() {
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
+    // An occurrence the evidence does not have is an out-of-range request, not
+    // content that is still arriving and not a verdict about the extraction.
+    let missing = app
+        .research()
+        .figure(left, &shared, &outline.revision, outline.figures.len())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing, ResearchError::InvalidRange { .. }),
+        "{missing}"
+    );
     // The same bytes and extraction in the other collection resolve too; the
     // revision is identical because the evidence is the same.
     let same = app
@@ -946,19 +971,23 @@ async fn waiting_states_describe_missing_content() {
     assert_eq!(summary.name, None, "no name is invented");
     assert_eq!(summary.membership, None);
     assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
-    assert!(
-        app.documents(namespace, false, 0, 10).await.total == 0,
-        "a membership whose state is unknown is not claimed to be active"
+    assert_eq!(
+        app.documents(namespace, false, 0, 10).await.total,
+        1,
+        "a known entry whose membership is still arriving is visible, not hidden as missing"
     );
     let read = app
         .research()
         .read(namespace, &unknown_membership, None, 0, 100)
         .await;
-    assert!(read.is_err(), "an unreadable member is not empty text");
     assert!(
-        !matches!(&read, Err(ResearchError::NotExtracted { .. })),
-        "a missing download is not an extraction verdict: {read:?}"
+        matches!(&read, Err(ResearchError::WaitingForContent { .. })),
+        "a missing download is waiting for content, not an extraction verdict: {read:?}"
     );
+    assert!(matches!(
+        app.research().outline(namespace, &unknown_membership).await,
+        Err(ResearchError::WaitingForContent { .. })
+    ));
 
     // A result key whose record content has not arrived.
     let unknown_result = app
@@ -974,8 +1003,8 @@ async fn waiting_states_describe_missing_content() {
     assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
     assert_eq!(
         app.documents(namespace, false, 0, 10).await.total,
-        1,
-        "its membership is active, so it is listed"
+        2,
+        "its membership is active, so it is listed beside the waiting one"
     );
     assert!(matches!(
         app.research()
@@ -1000,6 +1029,12 @@ async fn waiting_states_describe_missing_content() {
         .find(|summary| summary.id == downloading)
         .expect("the downloading document is listed");
     assert!(matches!(summary.status, DocumentStatus::WaitingForEvidence));
+    assert_eq!(all.documents.len(), 3);
+    assert_eq!(
+        app.documents(namespace, false, 0, 10).await.total,
+        3,
+        "waiting for evidence is not being trashed"
+    );
     assert!(matches!(
         app.research()
             .read(namespace, &downloading, None, 0, 100)
