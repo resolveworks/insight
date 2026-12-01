@@ -10,7 +10,7 @@ const collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 2,
-	total_pages: 10,
+	total_units: 10,
 };
 
 const conversations = [{ id: 'c1', title: 'Local history' }];

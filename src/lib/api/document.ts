@@ -1,48 +1,131 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
-	DeletedDocument,
-	Document,
-	DocumentSearchResults,
-	DocumentText,
-	ImportOutcome,
+	Citation,
+	DocumentOutline,
+	DocumentPage,
+	DocumentSummary,
+	ImportCapabilities,
+	ImportReport,
+	Passage,
 	PipelineProgress,
+	SearchResponse,
 } from '#lib/types/documents.js';
 
-/** List the documents in a collection. */
-export async function listDocuments(collectionId: string): Promise<Document[]> {
-	return invoke<Document[]>('get_documents', { collectionId });
+/** List one bounded page of a collection's documents. */
+export async function listDocuments(
+	collectionId: string,
+	includeTrashed = false,
+	offset = 0,
+	limit = 50,
+): Promise<DocumentPage> {
+	return invoke<DocumentPage>('get_documents', {
+		collectionId,
+		includeTrashed,
+		offset,
+		limit,
+	});
 }
 
-/** Read a document's metadata. */
+/** Read one document's summary. */
 export async function getDocument(
 	collectionId: string,
 	documentId: string,
-): Promise<Document> {
-	return invoke<Document>('get_document', { collectionId, documentId });
-}
-
-/** Read a document's extracted text. */
-export async function getDocumentText(
-	collectionId: string,
-	documentId: string,
-): Promise<DocumentText> {
-	return invoke<DocumentText>('get_document_text', {
+): Promise<DocumentSummary> {
+	return invoke<DocumentSummary>('get_document', {
 		collectionId,
 		documentId,
 	});
 }
 
-/** Search one document's indexed content for a literal phrase. */
-export async function searchDocument(
+/** Read a document's reader projection: revision, units, locations and figures. */
+export async function getDocumentOutline(
+	collectionId: string,
+	documentId: string,
+): Promise<DocumentOutline> {
+	return invoke<DocumentOutline>('get_document_outline', {
+		collectionId,
+		documentId,
+	});
+}
+
+/**
+ * Read a bounded window of a document's current evidence.
+ *
+ * `revision` is checked when the caller has one: a citation from older
+ * evidence is rejected instead of being applied to another text.
+ */
+export async function readDocument(
+	collectionId: string,
+	documentId: string,
+	revision: string | null,
+	startByte: number,
+	maxBytes: number,
+): Promise<Passage> {
+	return invoke<Passage>('read_document', {
+		collectionId,
+		documentId,
+		revision,
+		startByte,
+		maxBytes,
+	});
+}
+
+/** Open a citation: the cited bytes with bounded context around them. */
+export async function resolveCitation(
+	collectionId: string,
+	citation: Citation,
+	contextBytes: number,
+): Promise<Passage> {
+	return invoke<Passage>('resolve_citation', {
+		collectionId,
+		citation,
+		contextBytes,
+	});
+}
+
+/** Find every literal occurrence of `query` in a document's complete evidence. */
+export async function findInDocument(
 	collectionId: string,
 	documentId: string,
 	query: string,
-): Promise<DocumentSearchResults> {
-	return invoke<DocumentSearchResults>('search_document', {
+	limit: number,
+	contextBytes: number,
+): Promise<Passage[]> {
+	return invoke<Passage[]>('find_in_document', {
 		collectionId,
 		documentId,
 		query,
+		limit,
+		contextBytes,
+	});
+}
+
+/** Ranked search over one collection's active, ready documents. */
+export async function searchDocuments(
+	collectionId: string,
+	query: string,
+	limit: number,
+): Promise<SearchResponse> {
+	return invoke<SearchResponse>('search_documents', {
+		collectionId,
+		query,
+		limit,
+	});
+}
+
+/** Load a figure's raw bytes for the document's current revision. */
+export async function getDocumentFigure(
+	collectionId: string,
+	documentId: string,
+	revision: string,
+	occurrence: number,
+): Promise<ArrayBuffer> {
+	return invoke<ArrayBuffer>('get_document_figure', {
+		collectionId,
+		documentId,
+		revision,
+		occurrence,
 	});
 }
 
@@ -54,42 +137,58 @@ export async function openDocumentOriginal(
 	await invoke('open_document_original', { collectionId, documentId });
 }
 
-/** List a collection's deleted documents. */
-export async function listDeletedDocuments(
-	collectionId: string,
-): Promise<DeletedDocument[]> {
-	return invoke<DeletedDocument[]>('get_deleted_documents', { collectionId });
-}
-
-/** Delete a document and re-read the collection and its document list. */
-export async function deleteDocument(
+/** Re-extract a document whose extraction failed, then re-read the collection. */
+export async function retryExtraction(
 	collectionId: string,
 	documentId: string,
 ): Promise<void> {
-	await invoke('delete_document', { collectionId, documentId });
+	await invoke('retry_extraction', { collectionId, documentId });
 	await refreshCollection(collectionId);
 }
 
-/** Restore a deleted document and re-read the collection and its document list. */
-export async function undeleteDocument(
+/** Extract a pending original whose importer is unavailable, then re-read. */
+export async function processPending(
 	collectionId: string,
 	documentId: string,
 ): Promise<void> {
-	await invoke('undelete_document', { collectionId, documentId });
+	await invoke('process_pending', { collectionId, documentId });
 	await refreshCollection(collectionId);
 }
 
-/** Start importing files into a collection and re-read the affected data. */
+/** Trash a document, then re-read the collection and its listing. */
+export async function trashDocument(
+	collectionId: string,
+	documentId: string,
+): Promise<void> {
+	await invoke('trash_document', { collectionId, documentId });
+	await refreshCollection(collectionId);
+}
+
+/** Restore a trashed document, then re-read the collection and its listing. */
+export async function restoreDocument(
+	collectionId: string,
+	documentId: string,
+): Promise<void> {
+	await invoke('restore_document', { collectionId, documentId });
+	await refreshCollection(collectionId);
+}
+
+/** What this build can actually import. */
+export async function getImportCapabilities(): Promise<ImportCapabilities> {
+	return invoke<ImportCapabilities>('get_import_capabilities');
+}
+
+/** Import files into a collection, then re-read the collection and its listing. */
 export async function startImport(
 	collectionId: string,
 	paths: string[],
-): Promise<ImportOutcome> {
-	const outcome = await invoke<ImportOutcome>('start_import', {
+): Promise<ImportReport> {
+	const report = await invoke<ImportReport>('start_import', {
 		paths,
 		collectionId,
 	});
 	await refreshCollection(collectionId);
-	return outcome;
+	return report;
 }
 
 /** Read progress for every collection with active pipeline work. */

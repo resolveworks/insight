@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
 import {
@@ -11,13 +11,22 @@ import {
 	shareCollection,
 } from './collection';
 import {
-	deleteDocument,
+	findInDocument,
+	getDocument,
+	getDocumentFigure,
+	getDocumentOutline,
+	getImportCapabilities,
 	getPipelineProgress,
-	listDeletedDocuments,
 	listDocuments,
 	openDocumentOriginal,
+	processPending,
+	readDocument,
+	resolveCitation,
+	restoreDocument,
+	retryExtraction,
+	searchDocuments,
 	startImport,
-	undeleteDocument,
+	trashDocument,
 } from './document';
 import {
 	deleteConversation,
@@ -30,7 +39,7 @@ const collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 2,
-	total_pages: 10,
+	total_units: 10,
 };
 
 const sharingStatus = {
@@ -47,14 +56,58 @@ const sharingStatus = {
 	},
 };
 
-const document = {
+const documentSummary = {
 	id: 'doc1',
 	name: 'report.pdf',
-	file_type: 'application/pdf',
-	page_count: 12,
-	partially_indexed: null,
-	tags: [],
-	created_at: '2024-01-15T10:30:00Z',
+	membership: { state: 'active' },
+	imported_by: 'a1b2c3d4e5f6',
+	imported_at: '2024-01-15T10:30:00Z',
+	status: {
+		status: 'ready',
+		mime: 'application/pdf',
+		units: { kind: 'page', total: 12 },
+	},
+	partially_indexed: false,
+};
+
+const documentPage = { total: 1, documents: [documentSummary] };
+
+const outline = {
+	document_id: 'doc1',
+	name: 'report.pdf',
+	revision: 'rev1',
+	mime: 'application/pdf',
+	units: { kind: 'page', total: 12 },
+	locations: [{ number: 1, start: 0, end: 10, sheet: null }],
+	figures: [{ occurrence: 0, mime: 'image/png', unit: 1 }],
+	diagnostics: { method: 'native' },
+	text_bytes: 10,
+	partially_indexed: false,
+};
+
+const citation = {
+	collection_id: 'col1',
+	document_id: 'doc1',
+	document_name: 'report.pdf',
+	revision: 'rev1',
+	start_byte: 0,
+	end_byte: 6,
+};
+
+const passage = {
+	citation,
+	segments: [{ text: 'Report', highlight: true }],
+	unit_kind: 'page',
+	labels: [{ number: 1 }],
+	total_bytes: 10,
+	has_more_before: false,
+	has_more_after: true,
+	figures: [],
+};
+
+const capabilities = {
+	extensions: ['pdf', 'png'],
+	max_original_bytes: 512 * 1024 * 1024,
 };
 
 function commandArgs(args: unknown): Record<string, unknown> {
@@ -163,28 +216,137 @@ describe('Collection display names', () => {
 });
 
 describe('Document commands', () => {
-	it('lists a collection’s documents', async () => {
+	it('lists the active first page by default', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'get_documents' && commandArgs(args).collectionId === 'col1')
-				return [document];
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'get_documents') return documentPage;
 		});
 
-		expect(await listDocuments('col1')).toEqual([document]);
+		expect(await listDocuments('col1')).toEqual(documentPage);
+		expect(invoked).toEqual([
+			{
+				cmd: 'get_documents',
+				args: {
+					collectionId: 'col1',
+					includeTrashed: false,
+					offset: 0,
+					limit: 50,
+				},
+			},
+		]);
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('re-reads the collection and its documents after a delete', async () => {
+	it('requests an explicit membership view and bounded page', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
-			if (
-				cmd === 'delete_document' &&
-				commandArgs(args).collectionId === 'col1' &&
-				commandArgs(args).documentId === 'doc1'
-			)
-				return null;
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'get_documents') return documentPage;
 		});
 
-		await deleteDocument('col1', 'doc1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		await listDocuments('col1', true, 25, 10);
+		expect(invoked).toEqual([
+			{
+				cmd: 'get_documents',
+				args: {
+					collectionId: 'col1',
+					includeTrashed: true,
+					offset: 25,
+					limit: 10,
+				},
+			},
+		]);
+	});
+
+	it('reads a summary and a document outline', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'get_document') return documentSummary;
+			if (cmd === 'get_document_outline') return outline;
+		});
+
+		expect(await getDocument('col1', 'doc1')).toEqual(documentSummary);
+		expect(await getDocumentOutline('col1', 'doc1')).toEqual(outline);
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it('reads a bounded passage against its revision', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'read_document') return passage;
+		});
+
+		expect(await readDocument('col1', 'doc1', 'rev1', 10, 20)).toEqual(passage);
+		expect(invoked).toEqual([
+			{
+				cmd: 'read_document',
+				args: {
+					collectionId: 'col1',
+					documentId: 'doc1',
+					revision: 'rev1',
+					startByte: 10,
+					maxBytes: 20,
+				},
+			},
+		]);
+	});
+
+	it('resolves a citation with bounded context', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'resolve_citation') return passage;
+		});
+
+		expect(await resolveCitation('col1', citation, 512)).toEqual(passage);
+		expect(invoked).toEqual([
+			{
+				cmd: 'resolve_citation',
+				args: { collectionId: 'col1', citation, contextBytes: 512 },
+			},
+		]);
+	});
+
+	it('finds literal occurrences in the complete evidence', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'find_in_document') return [passage];
+		});
+
+		expect(await findInDocument('col1', 'doc1', 'Report', 10, 128)).toEqual([
+			passage,
+		]);
+	});
+
+	it('ranks search hits', async () => {
+		const response = { total_hits: 1, hits: [] };
+		mockIPC((cmd) => {
+			if (cmd === 'search_documents') return response;
+		});
+
+		expect(await searchDocuments('col1', 'emissions', 20)).toEqual(response);
+	});
+
+	it('loads a figure as raw bytes', async () => {
+		const bytes = new ArrayBuffer(4);
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'get_document_figure') return bytes;
+		});
+
+		expect(await getDocumentFigure('col1', 'doc1', 'rev1', 2)).toBe(bytes);
+		expect(invoked).toEqual([
+			{
+				cmd: 'get_document_figure',
+				args: {
+					collectionId: 'col1',
+					documentId: 'doc1',
+					revision: 'rev1',
+					occurrence: 2,
+				},
+			},
+		]);
 	});
 
 	it('opens a document’s original without re-reading anything', async () => {
@@ -204,54 +366,139 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('lists a collection’s deleted documents', async () => {
-		const deleted = {
-			id: 'doc2',
-			name: 'archived.pdf',
-			deleted_by: 'a1b2c3d4e5f6',
-			deleted_at: '2024-02-20T14:45:00Z',
-		};
-		mockIPC((cmd, args) => {
-			if (
-				cmd === 'get_deleted_documents' &&
-				commandArgs(args).collectionId === 'col1'
-			)
-				return [deleted];
+	it('reads the extractor’s actual import capabilities', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'get_import_capabilities') return capabilities;
 		});
 
-		expect(await listDeletedDocuments('col1')).toEqual([deleted]);
+		expect(await getImportCapabilities()).toEqual(capabilities);
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('re-reads the collection and its documents after an undelete', async () => {
+	it('re-reads the collection and its documents after a trash', async () => {
 		mockIPC((cmd, args) => {
 			if (
-				cmd === 'undelete_document' &&
+				cmd === 'trash_document' &&
 				commandArgs(args).collectionId === 'col1' &&
-				commandArgs(args).documentId === 'doc2'
+				commandArgs(args).documentId === 'doc1'
 			)
 				return null;
 		});
 
-		await undeleteDocument('col1', 'doc2');
+		await trashDocument('col1', 'doc1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('does not re-read until the trash command resolves', async () => {
+		let finish!: () => void;
+		const invoked = vi.fn();
+		mockIPC((cmd) => {
+			if (cmd === 'trash_document') {
+				invoked();
+				return new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+			}
+		});
+
+		const pending = trashDocument('col1', 'doc1');
+		await vi.waitFor(() => expect(invoked).toHaveBeenCalled());
+		expect(invalidate).not.toHaveBeenCalled();
+
+		finish();
+		await pending;
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('re-reads the collection and its documents after a restore', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'restore_document') return null;
+		});
+
+		await restoreDocument('col1', 'doc1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('does not re-read until the restore command resolves', async () => {
+		let finish!: () => void;
+		const invoked = vi.fn();
+		mockIPC((cmd) => {
+			if (cmd === 'restore_document') {
+				invoked();
+				return new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+			}
+		});
+
+		const pending = restoreDocument('col1', 'doc1');
+		await vi.waitFor(() => expect(invoked).toHaveBeenCalled());
+		expect(invalidate).not.toHaveBeenCalled();
+
+		finish();
+		await pending;
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('re-reads the collection after an explicit extraction retry', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'retry_extraction') return null;
+		});
+
+		await retryExtraction('col1', 'doc1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('re-reads the collection after processing a pending original', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'process_pending') return null;
+		});
+
+		await processPending('col1', 'doc1');
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});
 
 	it('re-reads the collection and its documents after an import', async () => {
-		const outcome = { documents: [document], failures: [] };
+		const report = {
+			accepted: [
+				{
+					path: '/tmp/report.pdf',
+					document_id: 'doc1',
+					duplicate: false,
+					name: 'report.pdf',
+					summary: documentSummary,
+				},
+			],
+			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
+		};
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
-			if (
-				cmd === 'start_import' &&
-				commandArgs(args).collectionId === 'col1' &&
-				Array.isArray(commandArgs(args).paths)
-			)
-				return outcome;
+			invoked.push({ cmd, args: commandArgs(args) });
+			if (cmd === 'start_import') return report;
 		});
 
-		expect(await startImport('col1', ['/tmp/report.pdf'])).toEqual(outcome);
+		expect(await startImport('col1', ['/tmp/report.pdf'])).toEqual(report);
+		expect(invoked).toEqual([
+			{
+				cmd: 'start_import',
+				args: { paths: ['/tmp/report.pdf'], collectionId: 'col1' },
+			},
+		]);
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('propagates a failed mutation without re-reading', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'trash_document') throw new Error('not writable');
+		});
+
+		await expect(trashDocument('col1', 'doc1')).rejects.toThrow('not writable');
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 
 	it('reads active pipeline progress without re-reading page data', async () => {

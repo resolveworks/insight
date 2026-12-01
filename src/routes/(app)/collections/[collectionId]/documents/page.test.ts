@@ -8,11 +8,21 @@ import {
 } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { open } from '@tauri-apps/plugin-dialog';
-import { invalidate } from '$app/navigation';
-import { dataKeys } from '#lib/invalidation.js';
+import { goto, invalidate } from '$app/navigation';
+import { startInvalidationListeners } from '#lib/invalidation.js';
+import {
+	seedPipelineProgress,
+	pipelineProgressFor,
+} from '#lib/pipeline.svelte.js';
 import Page from './+page.svelte';
 import { load } from './+page';
-import type { Collection } from '#lib/types/documents.js';
+import type { PageProps } from './$types';
+import type {
+	Collection,
+	DocumentSummary,
+	ImportCapabilities,
+	PipelineProgress,
+} from '#lib/types/documents.js';
 
 type EventListener = (event: { payload: unknown }) => void;
 const listeners = new Map<string, EventListener>();
@@ -36,36 +46,52 @@ const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 1,
-	total_pages: 12,
+	total_units: 12,
 };
 
 const providerStatus = { family: null, model: null, error: null };
 
-const document = {
-	id: 'doc1',
-	name: 'report.pdf',
-	file_type: 'application/pdf',
-	page_count: 12,
-	partially_indexed: null,
-	tags: [],
-	created_at: '2024-01-15T10:30:00Z',
+const capabilities: ImportCapabilities = {
+	extensions: ['pdf', 'docx', 'png', 'jpg'],
+	max_original_bytes: 512 * 1024 * 1024,
 };
 
-const deletedDocument = {
+function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
+	return {
+		id: 'doc1',
+		name: 'report.pdf',
+		membership: { state: 'active' },
+		imported_by: 'a1b2c3d4e5f6',
+		imported_at: '2024-01-15T10:30:00Z',
+		status: {
+			status: 'ready',
+			mime: 'application/pdf',
+			units: { kind: 'page', total: 12 },
+		},
+		partially_indexed: false,
+		...overrides,
+	};
+}
+
+const trashed = summary({
 	id: 'doc2',
 	name: 'archived.pdf',
-	deleted_by: 'a1b2c3d4e5f6a7b8c9d0',
-	deleted_at: '2024-02-20T14:45:00Z',
-};
+	membership: {
+		state: 'trashed',
+		by: 'a1b2c3d4e5f6a7b8',
+		at: '2024-02-20T14:45:00Z',
+	},
+	status: { status: 'pending' },
+});
 
-const activeProgress = {
+const activeProgress: PipelineProgress = {
 	collection_id: 'col1',
 	store: { pending: 0, active: 0, completed: 1, failed: 0 },
 	extract: { pending: 1, active: 1, completed: 0, failed: 0 },
 	index: { pending: 0, active: 0, completed: 0, failed: 0 },
 };
 
-const idleProgress = {
+const idleProgress: PipelineProgress = {
 	collection_id: 'col1',
 	store: { pending: 0, active: 0, completed: 1, failed: 0 },
 	extract: { pending: 0, active: 0, completed: 2, failed: 0 },
@@ -75,62 +101,144 @@ const idleProgress = {
 beforeEach(() => {
 	listeners.clear();
 	vi.mocked(open).mockReset();
+	seedPipelineProgress('col1', undefined);
 	mockIPC((cmd) => {
 		if (cmd === 'get_pipeline_progress') return [];
 	});
 });
 
-function renderPage(
-	documents = [document],
-	deletedDocuments: (typeof deletedDocument)[] = [],
-	activeCollection = collection,
-) {
-	render(Page, {
-		props: {
-			params: { collectionId: 'col1' },
-			data: {
-				collections: [activeCollection],
-				collection: activeCollection,
-				documents,
-				deletedDocuments,
-				provider: { current: null, status: providerStatus },
-				providerError: null,
-			},
-		},
-	});
+function pageData(
+	overrides: Partial<PageProps['data']> = {},
+): PageProps['data'] {
+	const documents = overrides.documents ?? [summary()];
+	return {
+		collections: [collection],
+		collection,
+		provider: { current: null, status: providerStatus },
+		providerError: null,
+		view: 'active',
+		page: 1,
+		pageSize: 25,
+		total: documents.length,
+		documents,
+		capabilities,
+		progress: undefined,
+		...overrides,
+	};
 }
 
-function deletedItemsSection(): HTMLElement {
-	return screen
-		.getByRole('heading', { name: 'Deleted items' })
-		.closest('section') as HTMLElement;
+function renderPage(overrides: Partial<PageProps['data']> = {}) {
+	const data = pageData(overrides);
+	seedPipelineProgress(data.collection.id, data.progress);
+	render(Page, {
+		props: {
+			params: { collectionId: data.collection.id },
+			data,
+		},
+	});
+	return data;
+}
+
+function loadPage(url = 'http://localhost/collections/col1/documents') {
+	const depends = vi.fn();
+	return load({
+		params: { collectionId: 'col1' },
+		url: new URL(url),
+		depends,
+	} as unknown as Parameters<typeof load>[0]);
 }
 
 describe('Collection documents load', () => {
-	it('registers its dependency and returns the active and deleted documents', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_documents') return [document];
-			if (cmd === 'get_deleted_documents') return [deletedDocument];
+	it('registers its dependency and reads one bounded active page', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+			if (cmd === 'get_documents') return { total: 1, documents: [summary()] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') return [activeProgress];
 		});
-		const depends = vi.fn();
 
-		const data = (await load({
-			params: { collectionId: 'col1' },
-			depends,
-		} as unknown as Parameters<typeof load>[0])) as {
-			documents: unknown[];
-			deletedDocuments: unknown[];
-		};
+		const data = await loadPage();
 
-		expect(depends).toHaveBeenCalledWith(dataKeys.collection('col1'));
-		expect(data.documents).toEqual([document]);
-		expect(data.deletedDocuments).toEqual([deletedDocument]);
+		expect(invoked.map((call) => call.cmd)).toEqual(
+			expect.arrayContaining([
+				'get_documents',
+				'get_import_capabilities',
+				'get_pipeline_progress',
+			]),
+		);
+		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
+			collectionId: 'col1',
+			includeTrashed: false,
+			offset: 0,
+			limit: 25,
+		});
+		expect(data).toEqual({
+			view: 'active',
+			page: 1,
+			pageSize: 25,
+			total: 1,
+			documents: [summary()],
+			capabilities,
+			progress: activeProgress,
+		});
+		expect(pipelineProgressFor('col1')).toEqual(activeProgress);
+	});
+
+	it('reads a later all-documents page with a bounded offset', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+			if (cmd === 'get_documents') return { total: 60, documents: [trashed] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') return [];
+		});
+
+		const data = await loadPage(
+			'http://localhost/collections/col1/documents?view=all&page=3',
+		);
+
+		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
+			collectionId: 'col1',
+			includeTrashed: true,
+			offset: 50,
+			limit: 25,
+		});
+		expect(data).toMatchObject({
+			view: 'all',
+			page: 3,
+			pageSize: 25,
+			total: 60,
+			progress: undefined,
+		});
+	});
+
+	it('falls back to the first page for absent or invalid page input', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'get_documents') return { total: 0, documents: [] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') return [];
+		});
+
+		const negative = (await loadPage(
+			'http://localhost/collections/col1/documents?page=-4',
+		)) as { page: number };
+		const nonsense = (await loadPage(
+			'http://localhost/collections/col1/documents?page=abc',
+		)) as { page: number };
+
+		expect(negative.page).toBe(1);
+		expect(nonsense.page).toBe(1);
 	});
 });
 
 describe('Collection documents page', () => {
 	it('explains the empty collection and offers importing documents', () => {
-		renderPage([]);
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, document_count: 0 },
+		});
 
 		expect(screen.getByText('No documents yet')).toBeInTheDocument();
 		expect(
@@ -144,7 +252,11 @@ describe('Collection documents page', () => {
 	});
 
 	it('waits for a pending collection’s data without offering local import', () => {
-		renderPage([], [], { ...collection, name: null, document_count: 0 });
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, name: null, document_count: 0 },
+		});
 
 		expect(screen.getByText('Waiting for collection data')).toBeInTheDocument();
 		expect(
@@ -159,10 +271,10 @@ describe('Collection documents page', () => {
 	});
 
 	it('renders a pending collection’s synced documents normally', () => {
-		renderPage([document], [], {
-			...collection,
-			name: null,
-			document_count: 1,
+		renderPage({
+			collection: { ...collection, name: null },
+			documents: [summary()],
+			total: 1,
 		});
 
 		expect(
@@ -176,104 +288,297 @@ describe('Collection documents page', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('shows each document as a link with a labeled delete action', async () => {
+	it('shows a ready document with its unit kind and a labeled trash action', () => {
 		renderPage();
 
 		const link = screen.getByRole('link', { name: /report\.pdf/ });
 		expect(link).toHaveAttribute('href', '/collections/col1/documents/doc1');
 		expect(screen.getByText('12 pages')).toBeInTheDocument();
-
-		const del = screen.getByRole('button', { name: 'Delete document' });
-		expect(del.closest('a')).toBeNull();
 		expect(
-			screen.getAllByRole('button', { name: 'Import documents' }),
-		).toHaveLength(1);
-
-		await fireEvent.click(del);
+			screen.getByRole('button', { name: 'Trash document' }),
+		).toBeInTheDocument();
 		expect(
-			screen.getByRole('dialog', { name: 'Delete document' }),
-		).toHaveTextContent('You can restore it from Deleted items.');
+			screen.queryByText('Partial search coverage'),
+		).not.toBeInTheDocument();
 	});
 
-	it('renders active documents separately from plain-text deleted items', () => {
-		renderPage([document], [deletedDocument]);
+	it.each([
+		['page', 12, '12 pages'],
+		['slide', 3, '3 slides'],
+		['sheet', 2, '2 sheets'],
+	] as const)('labels ready %s units', (kind, total, expected) => {
+		renderPage({
+			documents: [
+				summary({
+					status: {
+						status: 'ready',
+						mime: 'application/pdf',
+						units: { kind, total },
+					},
+				}),
+			],
+			total: 1,
+		});
 
-		expect(
-			screen.getByRole('link', { name: /report\.pdf/ }),
-		).toBeInTheDocument();
-
-		const section = deletedItemsSection();
-		const deletedName = within(section).getByText('archived.pdf');
-		expect(deletedName.closest('a')).toBeNull();
-		expect(within(section).getByText(/Deleted by a1b2c3d4…/)).toHaveTextContent(
-			new Intl.DateTimeFormat(undefined, {
-				dateStyle: 'medium',
-				timeStyle: 'short',
-			}).format(new Date(deletedDocument.deleted_at)),
-		);
-		expect(
-			within(section).getByRole('button', { name: 'Restore' }),
-		).toBeInTheDocument();
+		expect(screen.getByText(expected)).toBeInTheDocument();
 	});
 
-	it('shows the deleted items state when every document is deleted', () => {
-		renderPage([], [deletedDocument]);
+	it('renders a known document whose name and membership have not arrived', () => {
+		renderPage({
+			documents: [
+				summary({
+					id: 'doc9',
+					name: null,
+					membership: null,
+					status: { status: 'waiting_for_content' },
+					partially_indexed: null,
+				}),
+			],
+			total: 1,
+		});
 
-		expect(screen.getByText('No active documents')).toBeInTheDocument();
+		expect(screen.getByText('Document doc9')).toBeInTheDocument();
+		expect(screen.getByText('Waiting for content')).toBeInTheDocument();
+		expect(screen.queryByRole('link')).not.toBeInTheDocument();
 		expect(
-			screen.getByText(
-				'Every document in this collection is in Deleted items.',
-			),
-		).toBeInTheDocument();
-		expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
-		expect(
-			within(deletedItemsSection()).getByText('archived.pdf'),
-		).toBeInTheDocument();
+			screen.queryByRole('button', { name: 'Trash document' }),
+		).not.toBeInTheDocument();
 	});
 
-	it('restores a deleted document by id and re-reads the collection', async () => {
-		const calls: unknown[] = [];
+	it('renders pending extraction with a process action', async () => {
+		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'get_pipeline_progress') return [];
-			if (cmd === 'undelete_document') {
-				calls.push(args);
+			if (cmd === 'process_pending') {
+				invoked.push(args);
 				return null;
 			}
 		});
 
-		renderPage([], [deletedDocument]);
-		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		renderPage({
+			documents: [summary({ status: { status: 'pending' } })],
+			total: 1,
+		});
+
+		expect(screen.getByText('Pending extraction')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Process' }));
+
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+		);
+		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
+	});
+
+	it('renders a failed extraction with its reason, retry action and a partial index badge', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'retry_extraction') return null;
+		});
+
+		renderPage({
+			documents: [
+				summary({
+					status: {
+						status: 'failed',
+						kind: 'corrupt',
+						message: 'not a readable document',
+					},
+					partially_indexed: true,
+				}),
+			],
+			total: 1,
+		});
+
+		expect(
+			screen.getByText(
+				'Extraction failed (unreadable file): not a readable document',
+			),
+		).toBeInTheDocument();
+		expect(screen.getByText('Partial search coverage')).toBeInTheDocument();
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Retry extraction' }),
+		);
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+		);
+	});
+
+	it('explains that trashing is reversible and visible to peers', async () => {
+		renderPage();
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Trash document' }),
+		);
+
+		const dialog = screen.getByRole('dialog', { name: 'Trash document' });
+		expect(dialog).toHaveTextContent(
+			'Everyone syncing this collection will stop seeing it in the active list and search.',
+		);
+		expect(dialog).toHaveTextContent('You can restore it from All.');
+	});
+
+	it('trashes a document through the command and then re-reads the collection', async () => {
+		const invoked: unknown[] = [];
+		mockIPC((cmd, args) => {
+			if (cmd === 'trash_document') {
+				invoked.push(args);
+				return null;
+			}
+		});
+
+		renderPage();
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Trash document' }),
+		);
+		await fireEvent.click(
+			within(screen.getByRole('dialog')).getByRole('button', {
+				name: 'Trash document',
+			}),
+		);
 
 		await waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
 		);
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(calls).toEqual([{ collectionId: 'col1', documentId: 'doc2' }]);
+		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
 	});
 
-	it('explains that deletion is reversible and visible to peers', async () => {
-		renderPage();
+	it('shows trashed membership and restores it only through the command', async () => {
+		const invoked: unknown[] = [];
+		mockIPC((cmd, args) => {
+			if (cmd === 'restore_document') {
+				invoked.push(args);
+				return null;
+			}
+		});
+
+		renderPage({ view: 'all', documents: [trashed], total: 1 });
+
+		expect(screen.getByText('archived.pdf')).toBeInTheDocument();
+		expect(screen.getByText(/Deleted by a1b2c3d4…/)).toHaveTextContent(
+			new Intl.DateTimeFormat(undefined, {
+				dateStyle: 'medium',
+				timeStyle: 'short',
+			}).format(new Date('2024-02-20T14:45:00Z')),
+		);
+		expect(
+			screen.queryByRole('link', { name: /archived\.pdf/ }),
+		).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+		);
+		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc2' }]);
+	});
+
+	it('explains that nothing is active and offers the all-documents view', async () => {
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, document_count: 1 },
+		});
+
+		expect(screen.getByText('No active documents')).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				'Nothing is active in this collection right now. Documents in the trash appear under All.',
+			),
+		).toBeInTheDocument();
+
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Delete document' }),
+			screen.getByRole('button', { name: 'View all documents' }),
 		);
-
-		const dialog = screen.getByRole('dialog', { name: 'Delete document' });
-		expect(dialog).toHaveTextContent(
-			'Everyone syncing this collection will stop seeing it in the active list and search.',
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=all&page=1',
 		);
-		expect(dialog).toHaveTextContent('You can restore it from Deleted items.');
-		expect(dialog).not.toHaveTextContent('extracted text');
 	});
 
-	it('lists the files an import could not store', async () => {
-		vi.mocked(open).mockResolvedValue(['/tmp/report.pdf']);
+	it('resets to the first page when the membership filter changes', async () => {
+		renderPage({
+			documents: [summary()],
+			total: 60,
+			page: 3,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=all&page=1',
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Active' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=active&page=1',
+		);
+	});
+
+	it('moves between bounded pages without accumulating a list', async () => {
+		renderPage({
+			documents: [summary()],
+			total: 60,
+			page: 2,
+		});
+
+		expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=active&page=3',
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=active&page=1',
+		);
+	});
+
+	it('uses the capabilities’ actual extensions and shows the input size bound', async () => {
+		vi.mocked(open).mockResolvedValue(null);
+
+		renderPage();
+		expect(screen.getByText('Up to 512 MB per file')).toBeInTheDocument();
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Import documents' }),
+		);
+
+		expect(open).toHaveBeenCalledWith({
+			multiple: true,
+			filters: [
+				{
+					name: 'Supported documents',
+					extensions: capabilities.extensions,
+				},
+			],
+		});
+	});
+
+	it('reports accepted, duplicate and failed import outcomes without merging entities', async () => {
+		const report = {
+			accepted: [
+				{
+					path: '/tmp/new.pdf',
+					document_id: 'doc3',
+					duplicate: false,
+					name: 'new.pdf',
+					summary: summary({ id: 'doc3', name: 'new.pdf' }),
+				},
+				{
+					path: '/tmp/report.pdf',
+					document_id: 'doc1',
+					duplicate: true,
+					name: 'report.pdf',
+					summary: summary(),
+				},
+			],
+			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
+		};
+		vi.mocked(open).mockResolvedValue([
+			'/tmp/new.pdf',
+			'/tmp/report.pdf',
+			'/tmp/bad.xyz',
+		]);
 		mockIPC((cmd) => {
-			if (cmd === 'get_pipeline_progress') return [];
-			if (cmd === 'start_import')
-				return {
-					documents: [],
-					failures: [{ path: '/tmp/report.pdf', message: 'Not a valid PDF' }],
-				};
+			if (cmd === 'start_import') return report;
 		});
 
 		renderPage();
@@ -281,18 +586,30 @@ describe('Collection documents page', () => {
 			screen.getByRole('button', { name: 'Import documents' }),
 		);
 
+		expect(await screen.findByText('2 files accepted.')).toBeInTheDocument();
+		const accepted = screen
+			.getByText('2 files accepted.')
+			.closest('[role="status"]') as HTMLElement;
+		expect(within(accepted).getByText('new.pdf')).toBeInTheDocument();
 		expect(
-			await screen.findByText('Some files could not be imported.'),
+			within(accepted).getByText(/already in this collection/),
 		).toBeInTheDocument();
 		expect(
-			screen.getByText('/tmp/report.pdf: Not a valid PDF'),
+			within(accepted).getByText(/its existing name is unchanged/),
 		).toBeInTheDocument();
+		expect(
+			screen.getByText('/tmp/bad.xyz: unsupported input'),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByRole('link', { name: /new\.pdf/ }),
+		).not.toBeInTheDocument();
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});
 
 	it('shows why an import could not be started', async () => {
 		vi.mocked(open).mockResolvedValue(['/tmp/report.pdf']);
 		mockIPC((cmd) => {
-			if (cmd === 'get_pipeline_progress') return [];
 			if (cmd === 'start_import') throw new Error('disk full');
 		});
 
@@ -304,22 +621,73 @@ describe('Collection documents page', () => {
 		expect(await screen.findByText('disk full')).toBeInTheDocument();
 	});
 
-	it('shows pipeline progress and returns to the empty state when it goes idle', async () => {
+	it('shows why a document action failed', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'get_pipeline_progress') return [activeProgress];
+			if (cmd === 'retry_extraction') throw new Error('importer unavailable');
 		});
 
-		renderPage([]);
+		renderPage({
+			documents: [
+				summary({
+					status: {
+						status: 'failed',
+						kind: 'extractor',
+						message: 'failed',
+					},
+				}),
+			],
+			total: 1,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Retry extraction' }),
+		);
+
+		expect(await screen.findByText('importer unavailable')).toBeInTheDocument();
+	});
+
+	it('shows the route’s initial pipeline progress', async () => {
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, document_count: 0 },
+			progress: activeProgress,
+		});
 
 		expect(
 			await screen.findByText('Processing documents…'),
 		).toBeInTheDocument();
 		expect(screen.getByText('Extract')).toBeInTheDocument();
 		expect(screen.getByText('0/2')).toBeInTheDocument();
+	});
+
+	it('updates pipeline display from the app-wide listener and re-reads when it goes idle', async () => {
+		await startInvalidationListeners();
+
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, document_count: 0 },
+			progress: undefined,
+		});
+
+		emit('pipeline-progress', activeProgress);
+		expect(
+			await screen.findByText('Processing documents…'),
+		).toBeInTheDocument();
+		expect(screen.getByText('Extract')).toBeInTheDocument();
+		expect(invalidate).not.toHaveBeenCalled();
 
 		emit('pipeline-progress', idleProgress);
-
 		expect(await screen.findByText('No documents yet')).toBeInTheDocument();
 		expect(screen.queryByText('Extract')).not.toBeInTheDocument();
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('does not register a pipeline listener of its own', () => {
+		renderPage();
+
+		expect(listeners.size).toBe(0);
 	});
 });
