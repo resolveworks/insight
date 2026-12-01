@@ -53,28 +53,19 @@ impl Peer {
 
     /// Open an app over an existing data directory.
     ///
-    /// Reopening can race the previous app's detached tasks releasing the redb
-    /// store lock, so the open is retried for a bounded time instead of relying
-    /// on a sleep.
+    /// A directory the previous app released through [`AppState::shutdown`]
+    /// opens immediately: the shutdown waited for every task holding the redb
+    /// stores and the LMDB index, so there is nothing left to race.
     async fn open(temp: TempDir) -> Self {
         let config = Self::config(&temp);
         config.ensure_dirs().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match AppState::new(config.clone()).await {
-                Ok((state, events)) => {
-                    return Self {
-                        temp,
-                        state,
-                        _events: events,
-                    }
-                }
-                Err(error) if Instant::now() < deadline => {
-                    eprintln!("retrying app open after: {error:#}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => panic!("failed to reopen the app: {error:#}"),
-            }
+        let (state, events) = AppState::new(config.clone())
+            .await
+            .unwrap_or_else(|error| panic!("failed to open the app: {error:#}"));
+        Self {
+            temp,
+            state,
+            _events: events,
         }
     }
 
@@ -230,54 +221,21 @@ impl Peer {
         hash.to_hex()
     }
 
-    /// Stop this app through the public lifecycle and keep its data directory.
+    /// Stop this app through its public shutdown and keep its data directory.
     ///
-    /// `Pipeline::shutdown` stops the app's workers and watchers. Storage has no
-    /// public shutdown, so the endpoint, docs engine and blob store are only
-    /// dropped. Reopening after that drop loses the blob store's completion
-    /// state (original, evidence and figures come back unavailable); every test
-    /// that reopens therefore uses [`Peer::stop_clean`], which calls the blob
-    /// store's documented shutdown. The missing app-level shutdown is reported
-    /// as a core defect.
+    /// [`AppState::shutdown`] stops the chat generations, the pipeline's
+    /// watchers, recovery and workers, the search index writer, and then the
+    /// endpoint, docs engine and blob store. When it returns, the directory
+    /// holds exactly what a real restart would find.
     async fn stop(self) -> TempDir {
         let Peer {
             temp,
             state,
             _events,
         } = self;
-        state.pipeline.shutdown();
         drop(_events);
+        state.shutdown().await.unwrap();
         drop(state);
-        wait_for_release().await;
-        temp
-    }
-
-    /// Stop this app and cleanly shut down its blob store before dropping it.
-    ///
-    /// The blob store is a public field, so this uses its documented shutdown to
-    /// persist its state. A production shutdown should do the same before
-    /// dropping the app; tests that are about something else use this so the
-    /// missing app lifecycle does not mask them.
-    async fn stop_clean(self) -> TempDir {
-        let Peer {
-            temp,
-            state,
-            _events,
-        } = self;
-        state.pipeline.shutdown();
-        drop(_events);
-        {
-            let storage = state.storage.read().await;
-            // The cancelled workers leave the blob store alone; once it is idle
-            // its documented shutdown persists the state a drop would lose.
-            tokio::time::timeout(Duration::from_secs(10), storage.blobs.wait_idle())
-                .await
-                .expect("the blob store never became idle")
-                .unwrap();
-            storage.blobs.shutdown().await.unwrap();
-        }
-        drop(state);
-        wait_for_release().await;
         temp
     }
 
@@ -299,12 +257,6 @@ fn direct_only(ticket: &DocTicket) -> String {
         "the share ticket carries no direct address; this environment cannot run a peer test"
     );
     ticket.to_string()
-}
-
-/// Give a dropped app's detached iroh tasks time to release their sockets,
-/// store handles and redb lock before the same directory is opened again.
-async fn wait_for_release() {
-    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 /// Poll `condition` until it holds, or fail with `what` after [`WAIT`].
@@ -1303,13 +1255,13 @@ async fn trash_on_one_peer_and_restore_on_the_other_converge_without_a_new_resul
 /// evidence bytes: every key is known, the evidence and figure content is not.
 struct InterruptedDownload {
     importer: Peer,
-    stopped: TempDir,
+    stopped: Option<TempDir>,
     namespace: NamespaceId,
     ticket: DocTicket,
     document_id: String,
     revision: String,
     evidence_hash: Hash,
-    evidence_len: usize,
+    evidence_bytes: Vec<u8>,
     extraction: insight_core::Extraction,
 }
 
@@ -1319,7 +1271,8 @@ struct InterruptedDownload {
 /// result record, then `blob/` entries for the evidence and figures whose
 /// content it does not have yet. The joining peer therefore knows the complete
 /// result and waits for content. The joining peer is then stopped before the
-/// importer gains that content.
+/// importer gains that content; [`InterruptedDownload::publish_missing_content`]
+/// is what finally gives it the bytes, with no entry to rewrite.
 async fn interrupted_evidence_download() -> InterruptedDownload {
     let extraction = insight_core::extraction::extract(UNICODE_PDF.to_vec(), "unicode.pdf")
         .await
@@ -1399,26 +1352,46 @@ async fn interrupted_evidence_download() -> InterruptedDownload {
         insight_core::ResearchError::WaitingForContent { .. }
     ));
 
-    let stopped = joining.stop_clean().await;
-
-    // The importer now holds the content the joining peer is missing. Its
-    // `blob/` entries are already published, so no key changes.
-    assert_eq!(importer.stage_blob(&evidence).await, evidence_hash);
-    for figure in &extraction.figures {
-        let hash = importer.stage_blob(&figure.bytes).await;
-        assert_eq!(hash, Hash::new(&figure.bytes));
-    }
+    let stopped = joining.stop().await;
 
     InterruptedDownload {
         importer,
-        stopped,
+        stopped: Some(stopped),
         namespace,
         ticket,
         document_id,
         revision,
         evidence_hash,
-        evidence_len: evidence.len(),
+        evidence_bytes: evidence,
         extraction,
+    }
+}
+
+impl InterruptedDownload {
+    /// The stopped peer's data directory, to open an app over it.
+    fn data_dir(&mut self) -> TempDir {
+        self.stopped
+            .take()
+            .expect("the interrupted peer's directory was already reopened")
+    }
+
+    /// Give the importer the content its published entries already name.
+    ///
+    /// No entry changes: the evidence and figure blobs were published by the
+    /// importer before it held their bytes, so the recovered state is exactly
+    /// "the keys were known, the content was not". The importer's `blob/`
+    /// entries name the hashes, so a peer that asks for them gets them.
+    async fn publish_missing_content(&self) {
+        assert_eq!(
+            self.importer.stage_blob(&self.evidence_bytes).await,
+            self.evidence_hash
+        );
+        for figure in &self.extraction.figures {
+            assert_eq!(
+                self.importer.stage_blob(&figure.bytes).await,
+                Hash::new(&figure.bytes)
+            );
+        }
     }
 }
 
@@ -1426,8 +1399,8 @@ async fn interrupted_evidence_download() -> InterruptedDownload {
 /// text, zero pages or an extraction failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_download_reopens_as_an_honest_wait() {
-    let interrupted = interrupted_evidence_download().await;
-    let opened = Peer::open(interrupted.stopped).await;
+    let mut interrupted = interrupted_evidence_download().await;
+    let opened = Peer::open(interrupted.data_dir()).await;
     opened.state.restore_configs_from_settings().await.unwrap();
 
     let head = opened
@@ -1503,12 +1476,16 @@ async fn an_interrupted_download_reopens_as_an_honest_wait() {
         "the reopened peer has not invented the missing evidence"
     );
 
-    // The reopened peer fetches the content when the published entries are
-    // announced again, so the transport and the watcher work; what the reopen
-    // path does not do is ask for content a known entry is missing. The test
-    // below exercises that automatic request. Re-writing the same `blob/`
-    // entries here is the notification that releases the wait.
-    opened.join(&interrupted.ticket).await;
+    // The importer gains the content its entries already named, and the
+    // reopened peer connects to it again. No entry is rewritten: the content
+    // arrives because the reopened peer asks for the blobs the collection names
+    // and it does not hold.
+    interrupted.publish_missing_content().await;
+    opened
+        .state
+        .import_collection(&direct_only(&interrupted.ticket))
+        .await
+        .unwrap();
     eventually("the reopened peer to reconnect to the importer", || async {
         opened
             .state
@@ -1522,31 +1499,11 @@ async fn an_interrupted_download_reopens_as_an_honest_wait() {
             > 0
     })
     .await;
-    let importer = &interrupted.importer;
-    importer
-        .write_entry(
-            interrupted.namespace,
-            blob_key(&interrupted.evidence_hash.to_hex()),
-            interrupted.evidence_hash,
-            interrupted.evidence_len as u64,
-        )
-        .await;
-    for figure in &interrupted.extraction.figures {
-        let hash = Hash::new(&figure.bytes);
-        importer
-            .write_entry(
-                interrupted.namespace,
-                blob_key(&hash.to_hex()),
-                hash,
-                figure.bytes.len() as u64,
-            )
-            .await;
-    }
 
     let outline = wait_outline(&opened, interrupted.namespace, &interrupted.document_id).await;
     assert_eq!(outline.revision, interrupted.revision);
     assert_eq!(outline.text_bytes, interrupted.extraction.text.len());
-    let figure = eventually_value("the figure after the announcement", || async {
+    let figure = eventually_value("the figure after the reconnect", || async {
         opened
             .research()
             .figure(
@@ -1565,14 +1522,16 @@ async fn an_interrupted_download_reopens_as_an_honest_wait() {
 
 /// A reopened peer finishes the download the interruption left incomplete.
 ///
-/// The importer still holds the evidence and figure bytes; the joining peer has
-/// their published entries. Reopening reconciles the collection against local
-/// state, so the missing content must be fetched and the document must become
-/// readable.
+/// The importer published the evidence and figure entries and, by now, holds
+/// their bytes; the joining peer has the keys only. Reopening reconciles the
+/// collection against local state, so the missing content must be asked for and
+/// fetched, and the document must become readable and searchable — from the
+/// collection's keys alone, with nothing rewritten at the importer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reopened_peer_finishes_an_interrupted_evidence_download() {
-    let interrupted = interrupted_evidence_download().await;
-    let opened = Peer::open(interrupted.stopped).await;
+    let mut interrupted = interrupted_evidence_download().await;
+    interrupted.publish_missing_content().await;
+    let opened = Peer::open(interrupted.data_dir()).await;
     opened.state.restore_configs_from_settings().await.unwrap();
     // Re-importing the same ticket is idempotent and gives the reopened peer a
     // direct route to the importer, so this test is about content recovery and
@@ -1643,6 +1602,25 @@ async fn a_reopened_peer_finishes_an_interrupted_evidence_download() {
         .unwrap();
     assert_eq!(found[0].quote(), phrase);
     assert_eq!(found[0].citation.revision, interrupted.revision);
+
+    // Recovering the evidence also released the work that was waiting for it:
+    // the document the reopened peer had evicted from its index while the
+    // evidence was missing is indexed again from the bytes that arrived, with
+    // no extraction of its own.
+    eventually("the recovered document to be searchable", || async {
+        opened
+            .research()
+            .search(interrupted.namespace, "figures", 10)
+            .await
+            .map(|response| {
+                response
+                    .hits
+                    .iter()
+                    .any(|hit| hit.document_id == interrupted.document_id)
+            })
+            .unwrap_or_default()
+    })
+    .await;
 }
 
 /// A search hit for a multi-byte word quotes the exact bytes it matched.
@@ -1702,11 +1680,11 @@ async fn a_joining_peer_searches_a_multibyte_word_with_exact_offsets() {
     assert_eq!(opened.citation.revision, revision);
 }
 
-/// Content a peer received over sync is still there after a restart.
+/// Content a peer received over sync is still there after a restart, offline.
 ///
 /// The original, the evidence and the figures were downloaded during the first
-/// session. Reopening the same data directory with the importer still online
-/// must not lose any of them, and the peer must be able to read them offline.
+/// session. Both peers are shut down, so the reopened peer has no peer to ask for
+/// anything: what it reads is exactly what the shutdown left on disk.
 #[tokio::test(flavor = "multi_thread")]
 async fn synced_content_survives_a_peer_restart() {
     let a = Peer::new().await;
@@ -1735,7 +1713,25 @@ async fn synced_content_survives_a_peer_restart() {
             .ok()
     })
     .await;
-    let temp = b.stop_clean().await;
+    eventually("the joining peer's index before restart", || async {
+        b.research()
+            .search(namespace, "figures", 10)
+            .await
+            .map(|response| !response.hits.is_empty())
+            .unwrap_or_default()
+    })
+    .await;
+
+    let importer_text = a
+        .research()
+        .read(namespace, &document_id, None, 0, usize::MAX)
+        .await
+        .unwrap()
+        .text();
+
+    // The importer goes away first, so nothing that follows can be downloaded.
+    a.close().await;
+    let temp = b.stop().await;
 
     let opened = Peer::open(temp).await;
     opened.state.restore_configs_from_settings().await.unwrap();
@@ -1751,6 +1747,18 @@ async fn synced_content_survives_a_peer_restart() {
         .await
         .unwrap();
     assert_eq!(outline.revision, revision);
+    assert_eq!(outline.name, "unicode.pdf");
+    assert_eq!(outline.text_bytes, importer_text.len());
+    let offline_text = opened
+        .research()
+        .read(namespace, &document_id, None, 0, usize::MAX)
+        .await
+        .unwrap()
+        .text();
+    assert_eq!(
+        offline_text, importer_text,
+        "the evidence is the importer's text, read offline"
+    );
     let offlined_figure = opened
         .research()
         .figure(namespace, &document_id, &revision, 1)
@@ -1758,4 +1766,18 @@ async fn synced_content_survives_a_peer_restart() {
         .unwrap();
     assert_eq!(offlined_figure.bytes, figure.bytes);
     assert_eq!(offlined_figure.mime, "image/jpeg");
+    assert_eq!(offlined_figure.unit, Some(2));
+
+    let hits = opened
+        .research()
+        .search(namespace, "figures", 10)
+        .await
+        .unwrap();
+    let hit = hits
+        .hits
+        .iter()
+        .find(|hit| hit.document_id == document_id)
+        .unwrap_or_else(|| panic!("the document is not in the hits: {hits:?}"));
+    assert_eq!(hit.revision, revision);
+    assert_eq!(hit.passage.quote().to_lowercase(), "figures");
 }

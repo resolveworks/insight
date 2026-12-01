@@ -148,6 +148,47 @@ impl AppState {
         Research::new(self.search.clone(), self.storage.clone())
     }
 
+    /// Stop the app: every background task, then the endpoint and the stores.
+    ///
+    /// This is the app's shutdown contract, and the counterpart of
+    /// [`AppState::new`]. It
+    ///
+    /// 1. cancels the generations a chat run is still streaming,
+    /// 2. stops the pipeline — collection watchers close their replicas, content
+    ///    recovery stops, and the extract, index and relay tasks are joined, so
+    ///    no extraction or index write can publish after storage closes,
+    /// 3. stops the search index writer and waits for its thread, releasing the
+    ///    index directory,
+    /// 4. shuts storage down: the docs engine, gossip, the blob store and the
+    ///    endpoint, in that order, which flushes the stores to disk and releases
+    ///    the files they hold.
+    ///
+    /// Afterwards the app's data directory can be opened again in this process,
+    /// which is what makes a restart observable without a process boundary.
+    /// The state must not be used after this returns, and calling it more than
+    /// once is a no-op.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        tracing::info!("Shutting the app down");
+
+        let generations: Vec<CancellationToken> = self
+            .active_generations
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for token in generations {
+            token.cancel();
+        }
+
+        self.pipeline.shutdown_and_join().await?;
+        self.index_worker.shutdown().await?;
+        self.storage.read().await.shutdown().await?;
+
+        tracing::info!("App shut down");
+        Ok(())
+    }
+
     /// Restore provider configuration from settings and resume existing
     /// collections. Called once at startup.
     ///
@@ -398,6 +439,9 @@ mod tests {
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].0, collection);
         assert!(collections[0].1.is_none());
+
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -426,6 +470,9 @@ mod tests {
         let storage = target.storage.read().await;
         assert!(storage.collection_exists(collection).await.unwrap());
         assert_eq!(storage.list_collections().await.unwrap().len(), 1);
+
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -473,6 +520,9 @@ mod tests {
                 .unwrap()
                 .sync_running
         );
+
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -527,6 +577,9 @@ mod tests {
         })
         .await
         .expect("the re-imported collection should receive the new document");
+
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -565,5 +618,8 @@ mod tests {
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].0, collection);
         assert!(collections[0].1.is_none());
+
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
     }
 }

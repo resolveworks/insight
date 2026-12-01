@@ -62,9 +62,24 @@ type WaitingByHash = HashMap<Hash, HashSet<(NamespaceId, String)>>;
 #[derive(Clone, Default)]
 pub struct WaitingContent {
     waiting: Arc<Mutex<WaitingByHash>>,
+    /// Asks content recovery to look at a collection when a new wait is
+    /// registered: the document has just said which content it needs.
+    recovery: Option<Arc<mpsc::UnboundedSender<NamespaceId>>>,
 }
 
 impl WaitingContent {
+    /// A waiting set whose new waits ask `recovery` to look at their collection.
+    ///
+    /// A wait is registered by whichever stage discovered that a document needs
+    /// content — extraction, index reconciliation or a peer entry — so this is
+    /// how all of them ask for the bytes without knowing about recovery.
+    pub(crate) fn with_recovery(recovery: mpsc::UnboundedSender<NamespaceId>) -> Self {
+        Self {
+            waiting: Arc::default(),
+            recovery: Some(Arc::new(recovery)),
+        }
+    }
+
     /// Record that `document` needs `hash`'s content.
     pub async fn wait(&self, hash: &str, namespace: NamespaceId, document: String) {
         let Ok(hash) = hash.parse::<Hash>() else {
@@ -76,6 +91,10 @@ impl WaitingContent {
             .entry(hash)
             .or_default()
             .insert((namespace, document));
+
+        if let Some(recovery) = &self.recovery {
+            let _ = recovery.send(namespace);
+        }
     }
 
     /// Take every document waiting on `hash`.
@@ -86,6 +105,39 @@ impl WaitingContent {
             .remove(&hash)
             .map(|waiting| waiting.into_iter().collect())
             .unwrap_or_default()
+    }
+
+    /// Take the documents in `namespace` waiting on `hash`.
+    ///
+    /// One blob's content can be needed by documents in more than one
+    /// collection; releasing it for one collection leaves the other's waits
+    /// waiting for the event in their own namespace.
+    pub async fn release_in(&self, namespace: NamespaceId, hash: Hash) -> Vec<String> {
+        let mut waiting = self.waiting.lock().await;
+        let Some(documents) = waiting.get_mut(&hash) else {
+            return Vec::new();
+        };
+        let released: Vec<String> = documents
+            .iter()
+            .filter(|(waiter, _)| *waiter == namespace)
+            .map(|(_, document)| document.clone())
+            .collect();
+        documents.retain(|(waiter, _)| *waiter != namespace);
+        if documents.is_empty() {
+            waiting.remove(&hash);
+        }
+        released
+    }
+
+    /// The content hashes `namespace`'s documents are waiting for.
+    pub async fn hashes_for(&self, namespace: NamespaceId) -> Vec<Hash> {
+        self.waiting
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, documents)| documents.iter().any(|(waiter, _)| *waiter == namespace))
+            .map(|(hash, _)| *hash)
+            .collect()
     }
 
     /// Forget every document waiting on content in `namespace`.
@@ -117,6 +169,11 @@ impl WaitingContent {
 /// a second concurrent extraction would only compete for the same cores and
 /// memory. The bytes handed over are exactly the bytes that were stored, plus
 /// the basename the original was imported under.
+///
+/// The returned task finishes after cancelling: a queue wait stops at once, and
+/// an extraction already in flight is abandoned without publishing, so its
+/// result is re-derived from the collection's records by the next start instead
+/// of being written into a store that may be closing.
 pub fn spawn_extract_worker(
     queue: ExtractQueue,
     storage: Arc<RwLock<Storage>>,
@@ -124,7 +181,7 @@ pub fn spawn_extract_worker(
     waiting: WaitingContent,
     progress: ProgressTracker,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!("Extract worker started");
 
@@ -141,17 +198,25 @@ pub fn spawn_extract_worker(
 
             progress.start(&collection_id, Stage::Extract).await;
 
-            let result = extract_document(
-                &storage,
-                &waiting,
-                &index_queue,
-                job.namespace_id,
-                &job.document_id,
-                job.retry_failed,
-            )
-            .await;
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = extract_document(
+                    &storage,
+                    &waiting,
+                    &index_queue,
+                    job.namespace_id,
+                    &job.document_id,
+                    job.retry_failed,
+                ) => Some(result),
+            };
 
             queue.finish(&job).await;
+
+            let Some(result) = result else {
+                tracing::debug!(document_id = %job.document_id, "Extraction abandoned at shutdown");
+                break;
+            };
 
             match result {
                 Ok(()) => progress.finish_ok(&collection_id, Stage::Extract).await,
@@ -163,7 +228,7 @@ pub fn spawn_extract_worker(
         }
 
         tracing::debug!("Extract worker stopped");
-    });
+    })
 }
 
 /// Extract one document and publish its result.
@@ -266,6 +331,10 @@ const INDEX_BATCH: usize = 32;
 /// arrived is not indexed yet; the worker records what it is waiting for, and
 /// the content-ready event releases it. Numbers and counts are never invented
 /// for content that is still downloading.
+///
+/// The returned task finishes after cancelling; a batch already being written
+/// is abandoned, and the index is rebuilt from storage's records by the next
+/// start.
 pub fn spawn_index_worker(
     queue: IndexQueue,
     storage: Arc<RwLock<Storage>>,
@@ -273,7 +342,7 @@ pub fn spawn_index_worker(
     waiting: WaitingContent,
     progress: ProgressTracker,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!("Index worker started");
 
@@ -295,11 +364,15 @@ pub fn spawn_index_worker(
                 jobs.push(job);
             }
 
-            reconcile_batch(&storage, &index_worker, &waiting, &progress, jobs).await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                () = reconcile_batch(&storage, &index_worker, &waiting, &progress, jobs) => {}
+            }
         }
 
         tracing::debug!("Index worker stopped");
-    });
+    })
 }
 
 /// Bring one batch of documents' index records in line with storage.

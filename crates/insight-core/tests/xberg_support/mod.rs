@@ -113,6 +113,16 @@ impl App {
         &self.config.data_dir
     }
 
+    /// Stop the app through its public shutdown, leaving its data directory as
+    /// a restart would find it.
+    ///
+    /// [`AppState::shutdown`] joins every task that reads or writes storage and
+    /// then closes the endpoint, docs engine, blob store and search index, so a
+    /// test can open the same directory again immediately, in this process.
+    pub async fn stop(self) {
+        self.state.shutdown().await.unwrap();
+    }
+
     /// Write `bytes` under `name` in the data directory and return its path.
     pub fn path(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.data_dir().join(name);

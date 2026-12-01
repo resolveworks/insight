@@ -20,6 +20,7 @@
 mod extract_queue;
 mod index_queue;
 mod progress;
+mod recovery;
 mod types;
 mod watcher;
 mod workers;
@@ -38,12 +39,14 @@ use futures::StreamExt;
 use iroh::Watcher;
 use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, RwLock};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::search::{self, IndexWorkerHandle};
 use crate::storage::{ResultState, Storage};
 
 use extract_queue::ExtractQueue;
+use recovery::{ContentRecovery, RecoveryJobs};
 use workers::spawn_extract_worker;
 
 /// Events the pipeline surfaces to the application layer.
@@ -110,7 +113,10 @@ pub struct Pipeline {
     watchers: Arc<RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>>,
     progress: ProgressTracker,
     events: mpsc::UnboundedSender<AppEvent>,
+    recovery: ContentRecovery,
     cancel: CancellationToken,
+    /// The tasks this pipeline spawned, joined when it shuts down.
+    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Pipeline {
@@ -128,13 +134,17 @@ impl Pipeline {
 
         let extract_queue = ExtractQueue::new(progress.clone());
         let index_queue = IndexQueue::new(progress.clone());
-        let waiting = WaitingContent::default();
+        // One channel asks content recovery for a collection: a new wait for
+        // content, a new neighbor, a finished sync, or a reconcile all use it.
+        let (recovery_trigger, recovery_triggers) = mpsc::unbounded_channel();
+        let waiting = WaitingContent::with_recovery(recovery_trigger.clone());
 
         // Relay reachability is display state mirrored by the sharing read
         // model; this task only signals that it changed.
-        spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
+        let relay_watcher =
+            spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
 
-        spawn_extract_worker(
+        let extract_worker = spawn_extract_worker(
             extract_queue.clone(),
             storage.clone(),
             index_queue.clone(),
@@ -143,12 +153,25 @@ impl Pipeline {
             cancel.child_token(),
         );
 
-        workers::spawn_index_worker(
+        let index_worker = workers::spawn_index_worker(
             index_queue.clone(),
             storage.clone(),
             index_worker,
             waiting.clone(),
             progress.clone(),
+            cancel.child_token(),
+        );
+
+        let recovery = ContentRecovery::spawn(
+            storage.clone(),
+            RecoveryJobs {
+                extract: extract_queue.clone(),
+                index: index_queue.clone(),
+                waiting: waiting.clone(),
+                events: events.clone(),
+            },
+            recovery_trigger,
+            recovery_triggers,
             cancel.child_token(),
         );
 
@@ -163,7 +186,9 @@ impl Pipeline {
                 watchers: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 progress,
                 events,
+                recovery,
                 cancel,
+                tasks: std::sync::Mutex::new(vec![relay_watcher, extract_worker, index_worker]),
             },
             events_rx,
         )
@@ -189,6 +214,7 @@ impl Pipeline {
             events: self.events.clone(),
             sharing,
             waiting: self.waiting.clone(),
+            recovery: self.recovery.sender(),
         };
 
         let watcher = CollectionWatcher::spawn(
@@ -200,6 +226,10 @@ impl Pipeline {
         .await?;
 
         watchers.insert(namespace_id, watcher);
+        drop(watchers);
+        // A collection can already name content this peer is missing when it is
+        // watched again; recovery asks the peers it is connected to for it.
+        self.recovery.trigger(namespace_id);
         tracing::info!(namespace = %namespace_id, "Started watching collection");
         Ok(())
     }
@@ -347,6 +377,10 @@ impl Pipeline {
                 .await;
         }
 
+        // The collection's entries are the list of content this peer may be
+        // missing; recovery asks the connected peers for it.
+        self.recovery.trigger(namespace_id);
+
         Ok(())
     }
 
@@ -471,9 +505,47 @@ impl Pipeline {
     }
 
     /// Stop the pipeline's workers and watchers.
+    ///
+    /// This only asks them to stop; [`Self::shutdown_and_join`] also waits for
+    /// them, which is what a caller that is about to close storage needs.
     pub fn shutdown(&self) {
         self.cancel.cancel();
         tracing::info!("Pipeline shutdown requested");
+    }
+
+    /// Stop the pipeline and wait until every task it spawned has finished.
+    ///
+    /// Watchers close their collection replicas first, then content recovery
+    /// stops (abandoning a download in flight), then the workers stop; nothing
+    /// this pipeline started can read or write storage after this returns, so
+    /// a caller may close storage immediately afterwards. Queue contents are
+    /// not drained: the work they describe is re-derived from the collection's
+    /// records by the next start, which is why the pipeline keeps no durable
+    /// job state.
+    pub async fn shutdown_and_join(&self) -> anyhow::Result<()> {
+        self.cancel.cancel();
+
+        let watchers = std::mem::take(&mut *self.watchers.write().await);
+        for (namespace_id, watcher) in watchers {
+            if let Err(error) = watcher.shutdown().await {
+                tracing::warn!(
+                    namespace = %namespace_id,
+                    error = %error,
+                    "Failed to stop a collection watcher"
+                );
+            }
+        }
+
+        self.recovery.shutdown().await?;
+
+        let tasks = std::mem::take(&mut *self.tasks.lock().expect("pipeline task lock poisoned"));
+        for task in tasks {
+            task.await
+                .map_err(|error| anyhow::anyhow!("pipeline task failed: {error}"))?;
+        }
+
+        tracing::info!("Pipeline shut down");
+        Ok(())
     }
 }
 
@@ -494,7 +566,8 @@ impl Drop for Pipeline {
 /// read of storage instead of one per touched document.
 pub(crate) async fn schedule_documents(
     storage: &RwLock<Storage>,
-    senders: &JobSenders,
+    extract: &ExtractQueue,
+    index: &IndexQueue,
     namespace_id: NamespaceId,
     document_ids: &[String],
 ) {
@@ -523,20 +596,14 @@ pub(crate) async fn schedule_documents(
             .as_ref()
             .is_some_and(|record| record.imported_by == author);
         if pending && owned {
-            senders
-                .extract
-                .enqueue(namespace_id, head.id.clone(), false)
-                .await;
+            extract.enqueue(namespace_id, head.id.clone(), false).await;
         }
     }
 
     // Every touched document needs its index record reconciled, including one
     // whose membership entry is gone; a duplicate enqueue is coalesced.
     for document_id in document_ids {
-        senders
-            .index
-            .enqueue(namespace_id, document_id.clone())
-            .await;
+        index.enqueue(namespace_id, document_id.clone()).await;
     }
 }
 
@@ -545,7 +612,7 @@ fn spawn_relay_watcher(
     storage: Arc<RwLock<Storage>>,
     events: mpsc::UnboundedSender<AppEvent>,
     cancel: CancellationToken,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let statuses = {
             let storage = storage.read().await;
@@ -570,7 +637,7 @@ fn spawn_relay_watcher(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -1051,5 +1118,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, CommitOutcome::NoDocument);
+    }
+
+    /// Stopping the pipeline joins everything it started, and the work it did
+    /// not finish is re-derived by the next pipeline over the same storage —
+    /// there is no job state to lose and no task left behind to fight it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_pipeline_is_joined_and_a_restart_finishes_the_work() {
+        let test = test_pipeline().await;
+        let path = test.path("text.pdf", TEXT_PDF);
+
+        // Membership without extraction, as an import interrupted before its
+        // worker ran leaves it.
+        let outcome = test
+            .storage
+            .read()
+            .await
+            .import_original(test.namespace, &path)
+            .await
+            .unwrap();
+        let document_id = outcome.document.id.clone();
+        assert_eq!(
+            test.head(&document_id).await.result,
+            ResultState::Pending,
+            "nothing has been extracted yet"
+        );
+
+        test.pipeline.shutdown_and_join().await.unwrap();
+        test.pipeline.shutdown_and_join().await.unwrap();
+        assert_eq!(
+            test.head(&document_id).await.result,
+            ResultState::Pending,
+            "a stopped pipeline publishes nothing"
+        );
+
+        // Opening the app again over the same storage and index picks the work
+        // up from the collection's records.
+        let (restarted, _events) = Pipeline::new(test.storage.clone(), test.index_worker.clone());
+        restarted
+            .resume_collection(test.namespace, &test.index)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if matches!(
+                test.head(&document_id).await.result,
+                ResultState::Ready { .. }
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the restarted pipeline never finished the interrupted extraction"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        restarted.shutdown_and_join().await.unwrap();
+        drop(restarted);
+        drop(test);
     }
 }

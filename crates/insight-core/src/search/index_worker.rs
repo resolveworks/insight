@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use anyhow::Context;
 use milli::update::IndexerConfig;
 use milli::Index;
 use tokio::sync::{mpsc, oneshot};
@@ -24,6 +25,8 @@ pub type TermsCache = Arc<Mutex<HashMap<String, String>>>;
 
 /// Request to the index worker.
 pub enum IndexRequest {
+    /// Stop after every request queued before this one.
+    Shutdown { response_tx: oneshot::Sender<()> },
     /// Index a batch of whole documents (creates or updates records).
     Index {
         documents: Vec<DocumentToIndex>,
@@ -56,14 +59,60 @@ pub enum IndexRequest {
 
 /// Handle to send requests to the index worker.
 ///
-/// The worker stops when all handles are dropped (channel closes).
+/// The worker stops when all handles are dropped (channel closes), or when
+/// [`IndexWorkerHandle::shutdown`] stops it and waits for its thread.
 #[derive(Clone)]
 pub struct IndexWorkerHandle {
-    tx: mpsc::Sender<IndexRequest>,
+    worker: Arc<Worker>,
     terms_cache: TermsCache,
 }
 
+/// The worker's channel and thread.
+struct Worker {
+    tx: mpsc::Sender<IndexRequest>,
+    /// The thread, until it is stopped and joined by a shutdown.
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
 impl IndexWorkerHandle {
+    /// Stop the worker and wait for its thread to finish.
+    ///
+    /// Every request queued before this one is processed first, so a shutdown
+    /// never loses an index write that was already accepted. Once this returns
+    /// the worker no longer holds the index, which is what lets the same search
+    /// directory be opened again in this process.
+    ///
+    /// Calling this more than once is a no-op.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        let join = self
+            .worker
+            .join
+            .lock()
+            .expect("index worker join lock poisoned")
+            .take();
+        let Some(join) = join else {
+            return Ok(());
+        };
+
+        let (response_tx, response_rx) = oneshot::channel();
+        if self
+            .worker
+            .tx
+            .send(IndexRequest::Shutdown { response_tx })
+            .await
+            .is_ok()
+        {
+            response_rx.await.ok();
+        }
+
+        tokio::task::spawn_blocking(move || join.join())
+            .await
+            .context("index worker join task failed")?
+            .map_err(|_| anyhow::anyhow!("index worker thread panicked"))?;
+        tracing::info!("Index worker shut down");
+        Ok(())
+    }
+
     /// The rendered term context cache invalidated by this worker's writes.
     pub fn terms_cache(&self) -> TermsCache {
         self.terms_cache.clone()
@@ -74,7 +123,8 @@ impl IndexWorkerHandle {
     /// Returns when indexing is complete.
     pub async fn index_documents(&self, documents: Vec<DocumentToIndex>) -> anyhow::Result<()> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
             .send(IndexRequest::Index {
                 documents,
                 response_tx,
@@ -95,7 +145,8 @@ impl IndexWorkerHandle {
         document_id: String,
     ) -> anyhow::Result<bool> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
             .send(IndexRequest::DeleteDocument {
                 collection_id,
                 document_id,
@@ -117,7 +168,8 @@ impl IndexWorkerHandle {
         document_ids: Vec<String>,
     ) -> anyhow::Result<()> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
             .send(IndexRequest::DeleteDocuments {
                 collection_id,
                 document_ids,
@@ -141,7 +193,8 @@ impl IndexWorkerHandle {
         document_id: &str,
     ) -> anyhow::Result<Option<(String, String)>> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
             .send(IndexRequest::Identity {
                 collection_id: collection_id.to_string(),
                 document_id: document_id.to_string(),
@@ -159,7 +212,8 @@ impl IndexWorkerHandle {
     /// Returns the number of records deleted.
     pub async fn delete_collection(&self, collection_id: String) -> anyhow::Result<usize> {
         let (response_tx, response_rx) = oneshot::channel();
-        self.tx
+        self.worker
+            .tx
             .send(IndexRequest::DeleteCollection {
                 collection_id,
                 response_tx,
@@ -178,28 +232,44 @@ impl IndexWorkerHandle {
 /// without blocking the async runtime. This is necessary because milli uses
 /// LMDB (blocking I/O) and rayon (blocking thread pool).
 ///
-/// Returns a handle to send requests to the worker. The worker stops when
-/// all handles are dropped (channel closes).
+/// Returns a handle to send requests to the worker. The worker stops when all
+/// handles are dropped (channel closes), or through
+/// [`IndexWorkerHandle::shutdown`].
 pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> IndexWorkerHandle {
     let (tx, mut rx) = mpsc::channel::<IndexRequest>(64);
     let terms_cache = TermsCache::default();
     let worker_terms_cache = terms_cache.clone();
 
-    thread::Builder::new()
+    let join = thread::Builder::new()
         .name("index-worker".into())
         .spawn(move || {
             tracing::info!("Index worker started");
 
-            // Process requests until channel closed
+            // Process requests until the channel closes or a shutdown is
+            // queued behind every write accepted before it.
             while let Some(request) = rx.blocking_recv() {
-                process_request(&index, &indexer_config, &worker_terms_cache, request);
+                match request {
+                    IndexRequest::Shutdown { response_tx } => {
+                        let _ = response_tx.send(());
+                        break;
+                    }
+                    request => {
+                        process_request(&index, &indexer_config, &worker_terms_cache, request)
+                    }
+                }
             }
 
             tracing::info!("Index worker stopped");
         })
         .expect("Failed to spawn index worker thread");
 
-    IndexWorkerHandle { tx, terms_cache }
+    IndexWorkerHandle {
+        worker: Arc::new(Worker {
+            tx,
+            join: Mutex::new(Some(join)),
+        }),
+        terms_cache,
+    }
 }
 
 /// Process a single index request.
@@ -210,6 +280,9 @@ fn process_request(
     request: IndexRequest,
 ) {
     match request {
+        IndexRequest::Shutdown { .. } => {
+            unreachable!("shutdown is handled by the worker's request loop")
+        }
         IndexRequest::Index {
             documents,
             response_tx,
