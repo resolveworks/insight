@@ -24,8 +24,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use futures::Stream;
 use iroh::protocol::Router;
-use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
+use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::api::proto::{BlobStatus, ImportMode};
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::BlobFormat;
@@ -118,8 +119,9 @@ pub struct Storage {
     #[allow(dead_code)]
     gossip: Gossip,
     /// Router for accepting incoming protocol connections.
-    #[allow(dead_code)]
     router: Router,
+    /// Fetches content this peer is missing from other collection peers.
+    downloader: Downloader,
     /// Default author ID for this node.
     author_id: AuthorId,
     /// Serializes local membership and result mutations so each observes one
@@ -129,6 +131,8 @@ pub struct Storage {
     sharing: SharingTracker,
     /// Records already parsed, keyed by the content hash that produced them.
     records: RecordCache,
+    /// Whether the endpoint, protocols and blob store have been shut down.
+    closed: tokio::sync::Mutex<bool>,
 }
 
 /// One bounded page of a collection's documents, ordered by display name.
@@ -239,6 +243,8 @@ impl Storage {
             .accept(GOSSIP_ALPN, gossip.clone())
             .spawn();
 
+        let downloader = blobs.downloader(&endpoint);
+
         let author_id = docs.author_default().await?;
 
         let addr = endpoint.addr();
@@ -255,11 +261,44 @@ impl Storage {
             docs,
             gossip,
             router,
+            downloader,
             author_id,
             mutations: tokio::sync::Mutex::new(()),
             sharing: SharingTracker::new(),
             records: RecordCache::default(),
+            closed: tokio::sync::Mutex::new(false),
         })
+    }
+
+    /// Stop the endpoint, the docs engine, gossip and the blob store.
+    ///
+    /// This is the graceful counterpart of dropping the storage. It stops
+    /// accepting connections and running protocols, flushes the stores to disk
+    /// and releases the files they hold, so the same data directory can be
+    /// opened again in this process — a restart the app can perform without a
+    /// process boundary.
+    ///
+    /// The router shuts its protocols down before it closes the endpoint, and
+    /// its handlers stop the docs engine (live sync, downloads and its replica
+    /// store), gossip, and the blob store. Content those protocols were still
+    /// downloading is not part of the shutdown: a caller stops its own workers
+    /// first (see [`crate::AppState::shutdown`]), and unfinished downloads stay
+    /// discoverable from the collection's entries.
+    ///
+    /// Calling this more than once is a no-op. After it returns, the storage
+    /// must not be used again.
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut closed = self.closed.lock().await;
+        if *closed {
+            return Ok(());
+        }
+        self.router
+            .shutdown()
+            .await
+            .context("Failed to shut down the iroh router")?;
+        *closed = true;
+        tracing::info!("Storage shut down");
+        Ok(())
     }
 
     /// The default author ID for this node.
@@ -402,6 +441,122 @@ impl Storage {
     /// serving an original never materializes a whole file.
     fn blob_reader(&self, hash: Hash) -> BlobReader {
         self.blobs.reader(hash)
+    }
+
+    // =========================================================================
+    // Content recovery
+    // =========================================================================
+
+    /// The content hashes this collection's entries name but this peer does
+    /// not hold completely.
+    ///
+    /// The collection's entries are the durable record of what its members are
+    /// made of: every `blob/` entry names one original, evidence or figure
+    /// blob, and the `doc/`, `result/` and `collection` records are themselves
+    /// blobs. Reading them back tells a peer — including one that was
+    /// interrupted mid-download — exactly which content to ask for, with no
+    /// job database and no reannouncement by the peer that published them.
+    ///
+    /// The scan streams the collection's lightweight entries and checks each
+    /// named blob's local status once, so the answer is grouped by hash rather
+    /// than by document, and a partially downloaded blob is reported as
+    /// missing so its download resumes.
+    pub async fn missing_content(&self, namespace_id: NamespaceId) -> Result<Vec<Hash>> {
+        use futures::StreamExt;
+
+        let Some(doc) = self.open_collection(namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut named: std::collections::BTreeSet<Hash> = std::collections::BTreeSet::new();
+
+        let query = Query::single_latest_per_key().key_prefix(BLOB_PREFIX);
+        let blobs = doc.get_many(query).await?;
+        tokio::pin!(blobs);
+        while let Some(result) = blobs.next().await {
+            let entry = result?;
+            let Ok(key) = std::str::from_utf8(entry.key()) else {
+                tracing::warn!(key = ?entry.key(), "Ignoring a blob key that is not UTF-8");
+                continue;
+            };
+            let Some(hash) = blob_hash_from_key(key) else {
+                continue;
+            };
+            // A `blob/` entry must point at the blob its key names; one that
+            // does not is a broken record, not a request for other content.
+            match hash.parse::<Hash>() {
+                Ok(hash) if hash == entry.content_hash() => {
+                    named.insert(hash);
+                }
+                _ => tracing::warn!(
+                    key,
+                    content = %entry.content_hash().to_hex(),
+                    "Ignoring a blob entry that does not point at its own hash"
+                ),
+            }
+        }
+
+        for prefix in [DOC_PREFIX, RESULT_PREFIX] {
+            let query = Query::single_latest_per_key().key_prefix(prefix);
+            let records = doc.get_many(query).await?;
+            tokio::pin!(records);
+            while let Some(result) = records.next().await {
+                named.insert(result?.content_hash());
+            }
+        }
+        if let Some(entry) = doc
+            .get_one(Query::single_latest_per_key().key_exact(COLLECTION_KEY))
+            .await?
+        {
+            named.insert(entry.content_hash());
+        }
+        doc.close().await?;
+
+        let mut missing = Vec::new();
+        for hash in named {
+            if self.blob_size(hash).await?.is_none() {
+                missing.push(hash);
+            }
+        }
+        Ok(missing)
+    }
+
+    /// The peers that can serve this collection's content right now.
+    ///
+    /// These are the peers connected to the collection's live sync — the ones
+    /// whose content-ready announcements and sync bursts reach this node — plus
+    /// the peers iroh-docs remembers as useful for it across restarts.
+    pub async fn content_peers(&self, namespace_id: NamespaceId) -> Result<Vec<EndpointId>> {
+        let mut peers = self.sharing.connected_peers(namespace_id).await;
+
+        if let Some(doc) = self.open_collection(namespace_id).await? {
+            for bytes in doc.get_sync_peers().await?.unwrap_or_default() {
+                let Ok(peer) = EndpointId::from_bytes(&bytes) else {
+                    tracing::warn!("Ignoring a stored sync peer whose id is not a key");
+                    continue;
+                };
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+            doc.close().await?;
+        }
+
+        Ok(peers)
+    }
+
+    /// Fetch one blob's content from `peers`, resuming a partial download.
+    ///
+    /// The download is complete when this returns: the blob store verifies
+    /// every byte against the hash, so a caller that reads the blob afterwards
+    /// reads exactly the content the collection named. A provider that cannot
+    /// serve it is reported as an error and leaves the blob as it was, to be
+    /// asked for again when peers or content change.
+    pub async fn fetch_content(&self, hash: Hash, peers: &[EndpointId]) -> Result<()> {
+        self.downloader
+            .download(hash, peers.to_vec())
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to download {hash}: {error}"))
     }
 
     // =========================================================================
@@ -2040,5 +2195,116 @@ mod tests {
         };
         assert!(duplicate.duplicate);
         assert_eq!(duplicate.document.id, outcome.document.id);
+    }
+
+    /// A known blob entry whose content this peer does not hold is what content
+    /// recovery asks its peers for, and it stops being missing once the bytes
+    /// are here.
+    #[tokio::test]
+    async fn missing_content_is_read_from_the_collection_entries() {
+        let test = test_storage().await;
+
+        let record = DocumentRecord {
+            name: "arriving.txt".to_string(),
+            imported_by: test.storage.author_id(),
+            imported_at: chrono::Utc::now().to_rfc3339(),
+            membership: Membership::Active,
+        };
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        let record_hash = Hash::new(&record_bytes);
+        let evidence = b"evidence bytes that have not arrived";
+        let evidence_hash = Hash::new(evidence);
+        let document_id = record_hash.to_hex();
+
+        // A peer's entries: the `blob/` entry names the evidence, the `doc/`
+        // entry names the membership record. Neither body is here yet.
+        {
+            let doc = test
+                .storage
+                .docs
+                .api()
+                .open(test.namespace)
+                .await
+                .unwrap()
+                .unwrap();
+            for (key, hash, len) in [
+                (
+                    blob_key(&evidence_hash.to_hex()),
+                    evidence_hash,
+                    evidence.len() as u64,
+                ),
+                (
+                    doc_key(&document_id),
+                    record_hash,
+                    record_bytes.len() as u64,
+                ),
+            ] {
+                doc.set_hash(test.storage.author_id(), key.into_bytes(), hash, len)
+                    .await
+                    .unwrap();
+            }
+            doc.close().await.unwrap();
+        }
+
+        let missing = test.storage.missing_content(test.namespace).await.unwrap();
+        assert!(missing.contains(&evidence_hash), "{missing:?}");
+        assert!(missing.contains(&record_hash), "{missing:?}");
+
+        // Both bodies arrive. Nothing changed in the collection; the content
+        // is simply here now.
+        test.storage
+            .blobs
+            .add_slice(record_bytes.as_slice())
+            .await
+            .unwrap();
+        test.storage
+            .blobs
+            .add_slice(evidence.as_slice())
+            .await
+            .unwrap();
+        let still_missing = test.storage.missing_content(test.namespace).await.unwrap();
+        assert!(
+            still_missing.is_empty(),
+            "nothing is missing once the content arrived: {still_missing:?}"
+        );
+    }
+
+    /// Shutting storage down releases the data directory, so the same path can
+    /// be opened again in this process; a repeated shutdown is a no-op.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_releases_the_directory_for_a_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("iroh");
+
+        let storage = Storage::open(&path).await.unwrap();
+        let (namespace, _) = storage.create_collection("Closed").await.unwrap();
+        let original = path.join("original.txt");
+        std::fs::write(&original, b"bytes that outlive the process").unwrap();
+        let document_id = storage
+            .import_original(namespace, &original)
+            .await
+            .unwrap()
+            .document
+            .id;
+
+        storage.shutdown().await.unwrap();
+        storage.shutdown().await.unwrap();
+        drop(storage);
+
+        let reopened = Storage::open(&path).await.unwrap();
+        assert!(reopened.collection_exists(namespace).await.unwrap());
+        let page = reopened
+            .document_page(namespace, false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.heads[0].id, document_id);
+        assert_eq!(
+            reopened.blob(&document_id).await.unwrap().as_deref(),
+            Some(b"bytes that outlive the process".as_slice()),
+            "the original is complete after the shutdown persisted the store"
+        );
+
+        reopened.shutdown().await.unwrap();
     }
 }

@@ -47,6 +47,8 @@ pub struct JobSenders {
     pub sharing: SharingTracker,
     /// Documents waiting for content.
     pub waiting: WaitingContent,
+    /// Asks content recovery to look at a collection again.
+    pub recovery: mpsc::UnboundedSender<NamespaceId>,
 }
 
 /// Watches a collection for peer events and dispatches document work.
@@ -200,6 +202,9 @@ async fn handle_event(
         LiveEvent::NeighborUp(peer) => {
             senders.sharing.peer_connected(namespace_id, *peer).await;
             sharing_changed(namespace_id, senders);
+            // A peer that just joined can serve content this one is missing;
+            // the content itself is named by the collection's entries.
+            trigger_recovery(namespace_id, senders);
             return;
         }
         LiveEvent::NeighborDown(peer) => {
@@ -227,6 +232,9 @@ async fn handle_event(
             senders.sharing.sync_finished(namespace_id, summary).await;
             sharing_changed(namespace_id, senders);
             invalidate(namespace_id, senders);
+            // A sync can deliver keys whose content the peer has not sent yet,
+            // and can end with content still missing from an earlier session.
+            trigger_recovery(namespace_id, senders);
             return;
         }
         LiveEvent::ContentReady { hash } => {
@@ -313,10 +321,8 @@ async fn release(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    for (namespace, document) in senders.waiting.release(hash).await {
-        if namespace == namespace_id {
-            released.insert(document);
-        }
+    for document in senders.waiting.release_in(namespace_id, hash).await {
+        released.insert(document);
     }
     released
 }
@@ -338,8 +344,24 @@ async fn flush(
         documents = touched.len(),
         "Reconciling changed documents"
     );
-    super::schedule_documents(storage, senders, namespace_id, &touched).await;
+    super::schedule_documents(
+        storage,
+        &senders.extract,
+        &senders.index,
+        namespace_id,
+        &touched,
+    )
+    .await;
     invalidate(namespace_id, senders);
+}
+
+/// Ask content recovery to look at this collection again.
+///
+/// The request is only a hint: recovery asks the connected peers for exactly
+/// the blobs the collection's entries name and this peer does not hold, so a
+/// redundant hint costs one check and never a wrong download.
+fn trigger_recovery(namespace_id: NamespaceId, senders: &JobSenders) {
+    let _ = senders.recovery.send(namespace_id);
 }
 
 /// Tell the application layer that a peer changed this collection's entries.
@@ -406,12 +428,14 @@ mod tests {
         let progress = ProgressTracker::new(events_tx.clone());
         let queue = IndexQueue::new(progress.clone());
         let waiting = WaitingContent::default();
+        let (recovery, _recovery_rx) = mpsc::unbounded_channel();
         let senders = JobSenders {
             extract: ExtractQueue::new(progress),
             index: queue.clone(),
             events: events_tx,
             sharing: SharingTracker::new(),
             waiting: waiting.clone(),
+            recovery,
         };
         (senders, queue, events_rx, waiting)
     }

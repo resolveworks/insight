@@ -11,13 +11,10 @@
 
 mod xberg_support;
 
-use std::path::Path;
-
 use insight_core::extraction::{FailureKind, Method, MAX_ORIGINAL_BYTES};
 use insight_core::research::DocumentStatus;
 use insight_core::storage::{CommitOutcome, Membership, ResultState};
 use insight_core::{DocumentOutline, MembershipView, ResearchError};
-use iroh_docs::NamespaceId;
 use xberg_support::{App, BLANK_PDF, IMAGE_PNG, MIXED_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF};
 
 /// A trashed document is still recorded, so a duplicate import of its bytes
@@ -103,6 +100,7 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
         app.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec())
     );
+    app.stop().await;
 }
 
 /// The same original can be a member of two independent collections: each
@@ -175,6 +173,7 @@ async fn same_original_in_two_collections_is_independent() {
         .await
         .unwrap();
     assert_eq!(app.documents(left, false, 0, 10).await.total, 1);
+    app.stop().await;
 }
 
 /// A plain text file has no page structure, so no page is invented for it and
@@ -205,6 +204,7 @@ async fn plain_text_has_no_invented_page() {
         found[0].labels.is_empty(),
         "an unmapped passage is still citable, without a claimed page"
     );
+    app.stop().await;
 }
 
 /// Membership is durable before extraction, so an accepted original can be
@@ -269,6 +269,7 @@ async fn accepted_original_stays_readable_when_extraction_fails() {
         app.search(namespace, "document", 10).await.hits.is_empty(),
         "a failed document has no index record"
     );
+    app.stop().await;
 }
 
 /// One batch holds a blank success, a corrupt failure and a mixed native/OCR
@@ -383,6 +384,7 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
     );
     assert_eq!(outline.figures.len(), 1);
     assert_eq!(outline.figures[0].unit, Some(2));
+    app.stop().await;
 }
 
 /// An image input keeps its real media type and comes back as the document's
@@ -505,6 +507,7 @@ async fn images_and_repeated_figures_keep_real_mime_and_order() {
         page_three_passage.figures.is_empty(),
         "a page without an image has no figure handle"
     );
+    app.stop().await;
 }
 
 /// Trashing hides a document immediately and restoring exposes the very same
@@ -586,6 +589,7 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     assert!(pending.contains("pending extraction"), "{pending}");
 
     app.wait_for_hits(namespace, "survive", 1).await;
+    app.stop().await;
 }
 
 /// `include_trashed` means *all* members, not only trashed ones.
@@ -635,6 +639,7 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
         trashed_summary.membership,
         Some(MembershipView::Trashed { .. })
     ));
+    app.stop().await;
 }
 
 /// A file over the build's limit is a per-file outcome; the rest of the batch
@@ -680,6 +685,7 @@ async fn limits_report_each_file_and_do_not_discard_the_batch() {
     let all = app.documents(namespace, true, 0, 10).await;
     assert_eq!(all.total, 1, "neither rejected file became a member");
     assert_eq!(all.documents[0].name.as_deref(), Some("good.txt"));
+    app.stop().await;
 }
 
 /// An extraction that finishes after the document was trashed publishes its
@@ -749,6 +755,7 @@ async fn an_extraction_finishing_after_trash_cannot_reactivate() {
             .text(),
         "late evidence"
     );
+    app.stop().await;
 }
 
 /// Retrying replaces a recorded failure with a real extraction, and only a
@@ -816,6 +823,7 @@ async fn retry_replaces_a_recorded_failure() {
         .unwrap_err()
         .to_string();
     assert!(pending.contains("pending extraction"), "{pending}");
+    app.stop().await;
 }
 
 /// A write-capable peer can process a pending original whose importer is
@@ -883,104 +891,51 @@ async fn pending_original_is_processed_when_its_importer_is_unavailable() {
         .unwrap_err()
         .to_string();
     assert!(pending.contains("active member"), "{pending}");
+    app.stop().await;
 }
 
 // =============================================================================
-// Restart recovery across a real process boundary
+// Restart recovery in one process
 // =============================================================================
-
-/// Data directory handed to the child process that simulates an interrupted
-/// import.
-const CHILD_DATA_DIR: &str = "INSIGHT_INTERRUPTED_IMPORT_DATA_DIR";
-
-/// The interrupted import's first half, run in a child process.
-///
-/// Opening the same data directory twice in one process is not possible with
-/// this build's public API: `AppState` and `Storage` have no shutdown that
-/// releases the iroh endpoint, the docs engine or the blob store, so a second
-/// `Storage::open` waits on the first one forever (see the report). A child
-/// process is a real restart — it releases every socket and store the way
-/// closing the app does — so the recovery test uses one instead of sleeping
-/// past a lock failure.
-///
-/// Run directly (without the environment variable) this is a no-op helper; the
-/// recovery test spawns this same test binary with `--exact` and the variable
-/// set.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn child_process_leaves_membership_only() {
-    let Ok(dir) = std::env::var(CHILD_DATA_DIR) else {
-        return;
-    };
-    let app = App::at(Path::new(&dir)).await;
-    let namespace = app.collection("Interrupted").await;
-    let path = app.path("text.pdf", TEXT_PDF);
-
-    // Membership only: no pipeline stage ever runs, so no result exists.
-    let outcome = app
-        .state
-        .storage
-        .read()
-        .await
-        .import_original(namespace, &path)
-        .await
-        .unwrap();
-    assert!(!outcome.duplicate);
-    assert_eq!(
-        outcome.document.result,
-        ResultState::Pending,
-        "the file is accepted before it is extracted"
-    );
-    std::fs::write(
-        app.data_dir().join("interrupted"),
-        format!("{}\n{}\n", namespace, outcome.document.id),
-    )
-    .unwrap();
-
-    // Flush the bytes this phase wrote, then exit as a real restart would:
-    // without unwinding the async tasks the in-process stores cannot be
-    // reopened.
-    app.state
-        .storage
-        .read()
-        .await
-        .blobs
-        .shutdown()
-        .await
-        .unwrap();
-    std::process::exit(0);
-}
 
 /// An import interrupted after membership is finished by the next startup from
 /// the same directory, with no job database.
+///
+/// The first app is stopped through the public shutdown — the same call the
+/// desktop app makes when it exits — so the second app opens the very directory
+/// the interrupted run left, in this process, with no child process, no
+/// blob-store flush and no settle delay in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_import_is_finished_on_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
 
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "child_process_leaves_membership_only",
-            "--test-threads=1",
-        ])
-        .env(CHILD_DATA_DIR, &data)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "the interrupted import phase failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
+    let (namespace, document_id) = {
+        let app = App::at(&data).await;
+        let namespace = app.collection("Interrupted").await;
+        let path = app.path("text.pdf", TEXT_PDF);
 
-    let interrupted = std::fs::read_to_string(data.join("interrupted"))
-        .expect("the child recorded the collection and document it left behind");
-    let mut lines = interrupted.lines();
-    let namespace: NamespaceId = lines.next().unwrap().parse().unwrap();
-    let document_id = lines.next().unwrap().to_string();
+        // Membership only: the import is stored and its membership is durable,
+        // but no pipeline stage ever runs, so no result exists.
+        let outcome = app
+            .state
+            .storage
+            .read()
+            .await
+            .import_original(namespace, &path)
+            .await
+            .unwrap();
+        assert!(!outcome.duplicate);
+        assert_eq!(
+            outcome.document.result,
+            ResultState::Pending,
+            "the file is accepted before it is extracted"
+        );
+        let document_id = outcome.document.id.clone();
+        app.stop().await;
+        (namespace, document_id)
+    };
 
-    // The child process is gone, so its endpoints and stores are released; the
-    // reopened app sees exactly the records the interrupted run left.
     let app = App::at(&data).await;
     let before = app.head(namespace, &document_id).await;
     assert_eq!(before.result, ResultState::Pending);
@@ -1014,4 +969,129 @@ async fn interrupted_import_is_finished_on_reopen() {
         app.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec())
     );
+
+    // A second restart is as clean as the first: the finished import is not
+    // extracted again, and the document is readable straight from its records.
+    let revision = app
+        .head(namespace, &document_id)
+        .await
+        .revision()
+        .expect("the reopened app published a result")
+        .to_string();
+    app.stop().await;
+
+    let reopened = App::at(&data).await;
+    reopened
+        .state
+        .restore_configs_from_settings()
+        .await
+        .unwrap();
+    let head = reopened.head(namespace, &document_id).await;
+    assert!(
+        matches!(head.result, ResultState::Ready { .. }),
+        "the result survives the restart: {:?}",
+        head.result
+    );
+    assert_eq!(head.revision(), Some(revision.as_str()));
+    assert_eq!(
+        reopened.full_text(namespace, &document_id).await,
+        "This is a test document with enough characters to count as digital",
+        "the evidence is served from what the shutdown left on disk"
+    );
+    assert_eq!(
+        reopened.original(namespace, &document_id).await,
+        Some(TEXT_PDF.to_vec())
+    );
+    reopened.stop().await;
+}
+
+/// An app can be shut down twice and still have its directory reopened.
+///
+/// Shutdown is the desktop app's exit path, so it has to be safe to reach more
+/// than once, and it has to leave nothing behind that stops the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_can_be_repeated_and_the_directory_reopens() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+
+    let app = App::at(&data).await;
+    let namespace = app.collection("Repeatable").await;
+    app.state.shutdown().await.unwrap();
+    app.state.shutdown().await.unwrap();
+    drop(app);
+
+    let reopened = App::at(&data).await;
+    assert!(reopened
+        .state
+        .storage
+        .read()
+        .await
+        .collection_exists(namespace)
+        .await
+        .unwrap());
+    reopened.stop().await;
+}
+
+/// Stopping the app during an extraction leaves a consistent document behind.
+///
+/// The shutdown cancels the extraction in flight without waiting for Xberg, so
+/// the document must still be exactly what an un-extracted member is: readable
+/// original, membership intact, and either a complete published result or none
+/// at all. The next start finishes the work from the collection's records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_during_extraction_leaves_a_consistent_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+
+    let (namespace, document_id) = {
+        let app = App::at(&data).await;
+        let namespace = app.collection("Interrupted extraction").await;
+        let report = app
+            .import(namespace, vec![app.path("unicode.pdf", UNICODE_PDF)])
+            .await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let document_id = report.imported[0].document_id.clone();
+
+        // No waiting for a result: the app is stopped while its extract worker
+        // is still inside the extractor.
+        app.stop().await;
+        (namespace, document_id)
+    };
+
+    let reopened = App::at(&data).await;
+    let head = reopened.head(namespace, &document_id).await;
+    assert!(head.is_active(), "membership survived the interruption");
+    assert_eq!(
+        reopened.original(namespace, &document_id).await,
+        Some(UNICODE_PDF.to_vec()),
+        "the accepted original survived the interruption"
+    );
+    match head.result {
+        ResultState::Ready { .. } => {
+            // The extraction finished before the shutdown reached it; then its
+            // evidence must be complete and readable, not half-written.
+            let outline = reopened.outline(namespace, &document_id).await;
+            assert_eq!(outline.name, "unicode.pdf");
+            assert_eq!(outline.units.map(|units| units.total), Some(3));
+            assert_eq!(
+                reopened.full_text(namespace, &document_id).await.len(),
+                outline.text_bytes
+            );
+        }
+        ResultState::Pending => {
+            // The extraction was abandoned, so nothing was published for it.
+            // The next startup finishes it from the imported original.
+            reopened
+                .state
+                .restore_configs_from_settings()
+                .await
+                .unwrap();
+            reopened.wait_for_ready(namespace, &document_id).await;
+            let outline = reopened.outline(namespace, &document_id).await;
+            assert_eq!(outline.units.map(|units| units.total), Some(3));
+        }
+        other => panic!("an interrupted extraction published {other:?}"),
+    }
+
+    reopened.stop().await;
 }

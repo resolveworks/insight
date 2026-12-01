@@ -117,6 +117,19 @@ impl SharingTracker {
         self.live.write().await.remove(&namespace);
     }
 
+    /// The peers currently connected to a collection's live sync.
+    ///
+    /// Content recovery asks exactly these peers for the content a collection
+    /// names, so a peer that reconnects after an interrupted download can
+    /// finish it from them.
+    pub(crate) async fn connected_peers(&self, namespace: NamespaceId) -> Vec<PublicKey> {
+        let live = self.live.read().await;
+        match live.get(&namespace) {
+            Some(state) => state.connected_peers.iter().copied().collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// Read the live state for a collection.
     pub(crate) async fn snapshot(
         &self,
