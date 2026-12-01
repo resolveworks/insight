@@ -9,8 +9,8 @@ use serde::Serialize;
 use tauri::State;
 
 use super::CollectionId;
-use crate::core::storage::{CollectionSharingStatus, DocumentHead, ResultState};
-use crate::core::{sum_unit_counts, AppState, CollectionInfo};
+use crate::core::storage::CollectionSharingStatus;
+use crate::core::{AppState, CollectionInfo};
 use crate::error::{CommandResult, ResultExt};
 
 /// Event payload for a collection's sharing status or the device network.
@@ -22,11 +22,12 @@ pub struct SharingStatusChanged {
     pub namespace: Option<String>,
 }
 
-/// Get every collection with its active document count and total units.
+/// Get every collection with its visible document count and total units.
 ///
-/// Counts are read from the lightweight heads: a document whose membership
-/// record has not downloaded is not counted as active, and only documents that
-/// publish units contribute to `total_units`.
+/// The counts are core's collection summary, read from the collection's
+/// membership and result records only: a known document whose membership record
+/// has not downloaded is visible and counted, a trashed document is not, and
+/// only documents whose result reports units contribute to `total_units`.
 #[tauri::command]
 pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<CollectionInfo>> {
     let collections = {
@@ -36,12 +37,13 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
 
     let mut result = Vec::with_capacity(collections.len());
     for (namespace_id, metadata) in collections {
-        let heads = {
+        let counts = {
             let storage = state.storage.read().await;
-            storage.document_heads(namespace_id).await.storage_err()?
+            storage
+                .collection_counts(namespace_id)
+                .await
+                .storage_err()?
         };
-        let active: Vec<&DocumentHead> = heads.iter().filter(|head| head.is_active()).collect();
-        let total_units = sum_unit_counts(active.iter().map(|head| units_of(head)));
         let (name, created_at) = match metadata {
             Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
             None => (None, None),
@@ -49,21 +51,13 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
         result.push(CollectionInfo {
             id: namespace_id.to_string(),
             name,
-            document_count: active.len(),
-            total_units,
+            document_count: counts.documents,
+            total_units: counts.units,
             created_at,
         });
     }
 
     Ok(result)
-}
-
-/// The unit count an active document reports, when its result names units.
-fn units_of(head: &DocumentHead) -> Option<usize> {
-    match &head.result {
-        ResultState::Ready { units, .. } => units.map(|units| units.total as usize),
-        _ => None,
-    }
 }
 
 /// Create a new collection.

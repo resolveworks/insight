@@ -47,6 +47,28 @@ use xberg::{
 /// larger original records a visible `Failed` result instead of running.
 pub const MAX_ORIGINAL_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The file extensions this build's extractor actually handles.
+///
+/// Xberg's [`xberg::list_supported_formats`] intersects its format table with
+/// the document extractors registered in the linked build, so this is the
+/// import surface of *this* binary and its feature set, not a list maintained
+/// here: a format whose extractor is not compiled in is absent, and one added
+/// by a future feature appears without an edit.
+///
+/// Extensions are lowercase and without the dot, sorted and unique. A file
+/// whose extension is absent can still be stored: acceptance depends on the
+/// bytes, and an unsupported input is a per-file `Failed` extraction, never a
+/// truncated success.
+pub fn supported_extensions() -> Vec<String> {
+    let mut extensions: Vec<String> = xberg::list_supported_formats()
+        .into_iter()
+        .map(|format| format.extension.to_ascii_lowercase())
+        .collect();
+    extensions.sort_unstable();
+    extensions.dedup();
+    extensions
+}
+
 /// The kind of unit a paginated document is divided into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -577,6 +599,30 @@ mod tests {
             errors: Vec::new(),
         };
         assert_eq!(reported.failure_kind(), FailureKind::Extractor);
+    }
+
+    #[test]
+    fn supported_extensions_report_this_build() {
+        let extensions = supported_extensions();
+        assert!(!extensions.is_empty());
+        assert!(
+            extensions.windows(2).all(|pair| pair[0] < pair[1]),
+            "extensions are sorted and unique"
+        );
+        assert!(
+            extensions.iter().all(|extension| extension
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())),
+            "extensions carry no dot or separator"
+        );
+        for expected in [
+            "pdf", "docx", "pptx", "xlsx", "txt", "md", "csv", "png", "jpg",
+        ] {
+            assert!(
+                extensions.iter().any(|extension| extension == expected),
+                "this build extracts {expected}: {extensions:?}"
+            );
+        }
     }
 
     #[test]

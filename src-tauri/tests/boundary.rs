@@ -7,8 +7,10 @@
 //! command internals.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use iroh_docs::NamespaceId;
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
@@ -16,7 +18,8 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
-use insight_lib::core::{AppEvent, AppState, Config};
+use insight_lib::core::storage::{blob_key, doc_key, DocumentRecord, Membership};
+use insight_lib::core::{AppEvent, AppState, Config, Storage};
 
 /// How long a test waits for the pipeline to extract and index a file.
 const PIPELINE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -168,6 +171,115 @@ impl Boundary {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    /// A collection's replica, for arranging the entries a peer would publish.
+    fn collection_doc(&self, collection: &str) -> iroh_docs::api::Doc {
+        let app = &self._app;
+        tauri::async_runtime::block_on(async {
+            let state = app.state::<AppState>();
+            let storage = state.storage.read().await;
+            let namespace = NamespaceId::from_str(collection).expect("a collection id");
+            storage
+                .docs()
+                .open(namespace)
+                .await
+                .expect("opening the collection should succeed")
+                .expect("the collection is stored")
+        })
+    }
+
+    /// The author this app writes collection entries with.
+    fn author(&self) -> iroh_docs::AuthorId {
+        tauri::async_runtime::block_on(async {
+            self._app
+                .state::<AppState>()
+                .storage
+                .read()
+                .await
+                .author_id()
+        })
+    }
+
+    /// The membership record a collection publishes for a document.
+    fn member_record(&self, name: &str) -> Vec<u8> {
+        serde_json::to_vec(&DocumentRecord {
+            name: name.to_string(),
+            imported_by: self.author(),
+            imported_at: "2024-01-01T00:00:00Z".to_string(),
+            membership: Membership::Active,
+        })
+        .expect("a membership record serializes")
+    }
+
+    /// Publish a durable membership entry for a document whose record content
+    /// has not downloaded, as a peer's entry looks before its bytes arrive.
+    ///
+    /// The record is hashed into a scratch store, so the entry names real bytes
+    /// that this app's store does not have.
+    fn add_unknown_member(&self, collection: &str, document_id: &str, name: &str) {
+        let content = self.member_record(name);
+        let len = content.len() as u64;
+        let missing = {
+            let scratch = tempfile::tempdir().expect("a scratch directory");
+            tauri::async_runtime::block_on(async move {
+                let storage = Storage::open(&scratch.path().join("iroh"))
+                    .await
+                    .expect("a scratch store");
+                let (namespace, _) = storage
+                    .create_collection("scratch")
+                    .await
+                    .expect("a scratch collection");
+                let doc = storage
+                    .docs()
+                    .open(namespace)
+                    .await
+                    .expect("opening the scratch collection should succeed")
+                    .expect("the scratch collection is stored");
+                let hash = doc
+                    .set_bytes(storage.author_id(), b"record".to_vec(), content)
+                    .await
+                    .expect("writing the record should succeed");
+                doc.close()
+                    .await
+                    .expect("closing the replica should succeed");
+                hash
+            })
+        };
+
+        let doc = self.collection_doc(collection);
+        let author = self.author();
+        tauri::async_runtime::block_on(async move {
+            doc.set_hash(author, doc_key(document_id).into_bytes(), missing, len)
+                .await
+                .expect("publishing the membership entry should succeed");
+            doc.close()
+                .await
+                .expect("closing the replica should succeed");
+        });
+    }
+
+    /// Publish a document's `blob/` entry pointing at other content, as a broken
+    /// record from a peer would.
+    fn repoint_original_entry(&self, collection: &str, document_id: &str) {
+        let doc = self.collection_doc(collection);
+        let author = self.author();
+        tauri::async_runtime::block_on(async move {
+            let other = doc
+                .set_bytes(
+                    author,
+                    b"scratch/other-content".to_vec(),
+                    b"this is not the original".to_vec(),
+                )
+                .await
+                .expect("writing other content should succeed");
+            doc.set_hash(author, blob_key(document_id).into_bytes(), other, 23)
+                .await
+                .expect("rewriting the original entry should succeed");
+            doc.close()
+                .await
+                .expect("closing the replica should succeed");
+        });
+    }
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -202,10 +314,27 @@ fn import_capabilities_report_the_linked_extractor() {
             "the linked extractor should claim {expected}: {extensions:?}"
         );
     }
+    // These are formats Xberg knows about that this build has no extractor for:
+    // they are what tells the reported surface apart from Xberg's own format
+    // table, so a hardcoded list that drifts from the linked registrations is
+    // caught here instead of silently promising an import that fails.
+    for excluded in ["eml", "msg", "hwp", "svg"] {
+        assert!(
+            !extensions.contains(&excluded),
+            "this build has no {excluded} extractor: {extensions:?}"
+        );
+    }
     let mut sorted = extensions.clone();
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), extensions.len(), "extensions are unique");
+    assert_eq!(sorted, extensions, "extensions are sorted");
+    assert!(
+        extensions
+            .iter()
+            .all(|extension| !extension.contains('.') && !extension.is_empty()),
+        "extensions carry no dot: {extensions:?}"
+    );
     assert_eq!(
         capabilities["max_original_bytes"].as_u64(),
         Some(512 * 1024 * 1024),
@@ -245,15 +374,50 @@ fn collections_report_lightweight_counts() {
     let report = boundary.import(&collection, &[broken]);
     assert!(report["failed"].as_array().unwrap().is_empty());
     assert_eq!(report["accepted"].as_array().unwrap().len(), 1);
-    let document_id = report["accepted"][0]["document_id"].as_str().unwrap();
-    boundary.wait_for_status(&collection, document_id, "failed");
+    let broken_id = report["accepted"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    boundary.wait_for_status(&collection, &broken_id, "failed");
 
-    assert_eq!(collections[0]["document_count"], 0, "before the import");
-    let collections = boundary
-        .call("get_collections", json!({}))
-        .expect("get_collections should succeed");
-    assert_eq!(collections[0]["document_count"], 1);
-    assert_eq!(collections[0]["total_units"], Value::Null);
+    // A document that extracts counts its units, from its published result.
+    let blank = boundary.import(&collection, &[fixture_path("blank.pdf")]);
+    let blank_id = blank["accepted"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let summary = boundary.wait_for_status(&collection, &blank_id, "ready");
+    assert_eq!(summary["status"]["units"]["total"], 1);
+
+    let counts = |boundary: &Boundary| {
+        boundary
+            .call("get_collections", json!({}))
+            .expect("get_collections should succeed")[0]
+            .clone()
+    };
+    let after_import = counts(&boundary);
+    assert_eq!(after_import["document_count"], 2);
+    assert_eq!(after_import["total_units"], 1);
+
+    // Trash hides a document from the summary, restore brings it back; neither
+    // re-extracts anything.
+    boundary
+        .call(
+            "trash_document",
+            json!({ "collectionId": collection, "documentId": blank_id }),
+        )
+        .expect("trash_document should succeed");
+    let trashed = counts(&boundary);
+    assert_eq!(trashed["document_count"], 1, "trash is not visible");
+    assert_eq!(trashed["total_units"], Value::Null);
+
+    boundary
+        .call(
+            "restore_document",
+            json!({ "collectionId": collection, "documentId": blank_id }),
+        )
+        .expect("restore_document should succeed");
+    assert_eq!(counts(&boundary), after_import);
 
     let progress = boundary
         .call("get_pipeline_progress", json!({}))
@@ -261,10 +425,11 @@ fn collections_report_lightweight_counts() {
     assert!(progress.is_array());
 
     // Explicit pipeline actions on a document that is not in that state are
-    // refused, not silently queued.
+    // refused, not silently queued. The document's bytes are local, so the
+    // refusal is about the action, not about missing content.
     let not_pending = boundary.call_err(
         "process_pending",
-        json!({ "collectionId": collection, "documentId": document_id }),
+        json!({ "collectionId": collection, "documentId": broken_id }),
     );
     assert_eq!(not_pending["code"], "storage_error");
     assert!(not_pending["message"]
@@ -277,17 +442,142 @@ fn collections_report_lightweight_counts() {
     boundary
         .call(
             "retry_extraction",
-            json!({ "collectionId": collection, "documentId": document_id }),
+            json!({ "collectionId": collection, "documentId": broken_id }),
         )
         .expect("retry_extraction should accept a failed document");
+}
 
-    // Opening an original the collection does not record fails before any
-    // staging or OS hand-off happens.
-    let missing_original = boundary.call_err(
+#[test]
+fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Arriving");
+    let path = boundary.write_file("note.txt", "Local bytes.\n".as_bytes());
+    let report = boundary.import(&collection, &[path]);
+    let local_id = report["accepted"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    boundary.wait_for_status(&collection, &local_id, "ready");
+
+    // A peer published the key; its record content has not downloaded.
+    let arriving_id = "a".repeat(64);
+    boundary.add_unknown_member(&collection, &arriving_id, "arriving.txt");
+
+    let collections = boundary
+        .call("get_collections", json!({}))
+        .expect("get_collections should succeed");
+    assert_eq!(
+        collections[0]["document_count"], 2,
+        "a known document is visible before its record arrives"
+    );
+
+    let page = boundary
+        .call(
+            "get_documents",
+            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
+        )
+        .expect("get_documents should succeed");
+    assert_eq!(page["total"], 2);
+    let arriving = page["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|document| document["id"] == arriving_id.as_str())
+        .expect("the waiting document is listed");
+    assert_eq!(
+        arriving["status"],
+        json!({ "status": "waiting_for_content" })
+    );
+    assert_eq!(arriving["name"], Value::Null, "no name is invented");
+    assert_eq!(arriving["membership"], Value::Null, "no state is invented");
+
+    // Opening the original, and any action that would read it, says the content
+    // is still coming: that is a document state, not a failed operation.
+    let original = boundary.call_err(
+        "open_document_original",
+        json!({ "collectionId": collection, "documentId": arriving_id }),
+    );
+    assert_eq!(original["code"], "waiting_for_content");
+    assert_eq!(original["document_id"], arriving_id.as_str());
+
+    let pending = boundary.call_err(
+        "process_pending",
+        json!({ "collectionId": collection, "documentId": arriving_id }),
+    );
+    assert_eq!(pending["code"], "waiting_for_content");
+
+    // An unknown document is not a waiting one.
+    let missing = boundary.call_err(
         "open_document_original",
         json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
     );
-    assert_eq!(missing_original["code"], "document_not_found");
+    assert_eq!(missing["code"], "document_not_found");
+}
+
+#[test]
+fn an_original_entry_naming_other_content_is_refused() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Broken original");
+    let text = "The stored original.\n";
+    let path = boundary.write_file("original.txt", text.as_bytes());
+    let report = boundary.import(&collection, &[path]);
+    let document_id = report["accepted"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    boundary.wait_for_status(&collection, &document_id, "ready");
+
+    // A broken record names content that is not the document's own bytes.
+    boundary.repoint_original_entry(&collection, &document_id);
+
+    let refused = boundary.call_err(
+        "open_document_original",
+        json!({ "collectionId": collection, "documentId": document_id }),
+    );
+    assert_eq!(
+        refused["code"], "storage_error",
+        "a blob entry that names other content is a broken record, not the original"
+    );
+    assert!(
+        refused["message"].as_str().unwrap().contains("points at"),
+        "the refusal says what is wrong: {refused}"
+    );
+
+    // The document itself is unaffected: the broken entry is about its original
+    // bytes only.
+    let outline = boundary
+        .call(
+            "get_document_outline",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("get_document_outline should succeed");
+    let revision = outline["revision"].as_str().unwrap().to_string();
+    let read = boundary
+        .call(
+            "read_document",
+            json!({ "collectionId": collection, "documentId": document_id, "revision": revision, "startByte": 0, "maxBytes": 4096 }),
+        )
+        .expect("read_document should succeed");
+    let extracted: String = read["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| segment["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(extracted.trim_end(), text.trim_end());
+
+    // A trashed document's original is not openable at all.
+    boundary
+        .call(
+            "trash_document",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("trash_document should succeed");
+    let trashed = boundary.call_err(
+        "open_document_original",
+        json!({ "collectionId": collection, "documentId": document_id }),
+    );
+    assert_eq!(trashed["code"], "document_not_found");
 }
 
 #[test]
