@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { invalidate } from '$app/navigation';
+import { pipelineProgressFor, seedPipelineProgress } from './pipeline.svelte';
 import { startInvalidationListeners } from './invalidation';
 
 type EventListener = (event: { payload: unknown }) => void;
@@ -32,6 +33,7 @@ const idleProgress = {
 
 beforeEach(() => {
 	listeners.clear();
+	seedPipelineProgress('col1', undefined);
 });
 
 describe('Backend invalidation signals', () => {
@@ -50,15 +52,18 @@ describe('Backend invalidation signals', () => {
 		emit('pipeline-progress', activeProgress);
 
 		expect(invalidate).not.toHaveBeenCalled();
+		expect(pipelineProgressFor('col1')).toEqual(activeProgress);
 	});
 
-	it('re-reads a collection when its pipeline goes idle', async () => {
+	it('re-reads a collection when its pipeline goes idle and clears its display', async () => {
 		await startInvalidationListeners();
 
+		emit('pipeline-progress', activeProgress);
 		emit('pipeline-progress', idleProgress);
 
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(pipelineProgressFor('col1')).toBeUndefined();
 	});
 
 	it('re-reads sharing status when a collection’s sharing state changes', async () => {

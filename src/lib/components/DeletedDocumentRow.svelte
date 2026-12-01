@@ -1,26 +1,43 @@
 <script lang="ts">
 	import Button from './Button.svelte';
 	import ListRow from './ListRow.svelte';
-	import { formatTimestamp, shortenId } from '#lib/format.js';
-	import type { DeletedDocument } from '#lib/types/documents.js';
+	import {
+		documentName as displayName,
+		formatTimestamp,
+		shortenId,
+	} from '#lib/format.js';
+	import type { DocumentSummary } from '#lib/types/documents.js';
 
 	interface Props {
-		document: DeletedDocument;
-		onRestore: (documentId: string) => void;
+		document: DocumentSummary;
+		onRestore: (document: DocumentSummary) => void;
+		busy?: boolean;
 	}
 
-	let { document, onRestore }: Props = $props();
+	let { document, onRestore, busy = false }: Props = $props();
+
+	const name = $derived(displayName(document.id, document.name));
+	const trashed = $derived(
+		document.membership?.state === 'trashed' ? document.membership : null,
+	);
 </script>
 
 <ListRow>
-	<p class="text-sm text-neutral-800">{document.name}</p>
-	<p class="mt-1 text-xs text-neutral-500">
-		Deleted by {shortenId(document.deleted_by)} · {formatTimestamp(
-			document.deleted_at,
-		)}
-	</p>
+	<p class="text-sm text-neutral-800">{name}</p>
+	{#if trashed}
+		<p class="mt-1 text-xs text-neutral-500">
+			Deleted by {shortenId(trashed.by)} · {formatTimestamp(trashed.at)}
+		</p>
+	{:else}
+		<p class="mt-1 text-xs text-neutral-500">Waiting for membership</p>
+	{/if}
 	{#snippet actions()}
-		<Button variant="outline" size="sm" onclick={() => onRestore(document.id)}>
+		<Button
+			variant="outline"
+			size="sm"
+			disabled={busy || !trashed}
+			onclick={() => onRestore(document)}
+		>
 			Restore
 		</Button>
 	{/snippet}

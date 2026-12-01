@@ -1,8 +1,7 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { listen } from '@tauri-apps/api/event';
 	import { open } from '@tauri-apps/plugin-dialog';
-	import { onMount } from 'svelte';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -12,192 +11,278 @@
 	import ImportFailures from '#lib/components/ImportFailures.svelte';
 	import List from '#lib/components/List.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import PageSection from '#lib/components/PageSection.svelte';
 	import PipelineProgress from '#lib/components/PipelineProgress.svelte';
 	import {
-		deleteDocument,
-		getPipelineProgress,
+		processPending,
+		restoreDocument,
+		retryExtraction,
 		startImport,
-		undeleteDocument,
+		trashDocument,
 	} from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
-	import { pipelineIsActive } from '#lib/pipeline.js';
-	import type {
-		Document,
-		ImportOutcome,
-		PipelineProgress as PipelineProgressState,
-	} from '#lib/types/documents.js';
+	import { documentName, formatBytes } from '#lib/format.js';
+	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
+	import type { DocumentSummary, ImportReport } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
+	import type { DocumentsView } from './+page';
 
 	let { data }: PageProps = $props();
 
-	let deletingDocument = $state<Document | null>(null);
-	let pipelineProgress = $state<PipelineProgressState>();
-	let importFailures = $state<ImportOutcome['failures']>([]);
+	let importReport = $state<ImportReport | null>(null);
 	let importError = $state<string | null>(null);
+	let actionError = $state<string | null>(null);
+	let importing = $state(false);
+	let busyDocumentId = $state<string | null>(null);
+	let trashingDocument = $state<DocumentSummary | null>(null);
 
 	const collection = $derived(data.collection);
 	const collectionId = $derived(data.collection.id);
+	const view = $derived(data.view);
+	const page = $derived(data.page);
+	const total = $derived(data.total);
+	const pageCount = $derived(Math.max(1, Math.ceil(total / data.pageSize)));
 	const documents = $derived(data.documents);
-	const deletedDocuments = $derived(data.deletedDocuments);
-	const processing = $derived(pipelineProgress !== undefined);
+	const canImport = $derived(collection.name !== null || total > 0);
+	const collectionHasDocuments = $derived(collection.document_count > 0);
+	const progress = $derived(pipelineProgressFor(collectionId));
+	const processing = $derived(progress !== undefined);
 
-	onMount(() => {
-		void getPipelineProgress().then((active) => {
-			pipelineProgress = active.find(
-				(progress) => progress.collection_id === collectionId,
-			);
-		});
-	});
+	const totalLabel = $derived(
+		view === 'active'
+			? `${total} active ${total === 1 ? 'document' : 'documents'}`
+			: `${total} ${total === 1 ? 'document' : 'documents'} in this collection, including deleted`,
+	);
 
-	$effect(() => {
-		const id = collectionId;
-		let unlisten: (() => void) | undefined;
-		let disposed = false;
+	function go(nextView: DocumentsView, nextPage: number) {
+		// The current route with its query replaced; resolve() cannot type a runtime query.
+		const href = `${resolve(`collections/${collectionId}/documents`)}?view=${nextView}&page=${nextPage}`;
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(href);
+	}
 
-		void listen<PipelineProgressState>('pipeline-progress', (event) => {
-			if (event.payload.collection_id !== id) return;
-			pipelineProgress = pipelineIsActive(event.payload)
-				? event.payload
-				: undefined;
-		}).then((stop) => {
-			if (disposed) stop();
-			else unlisten = stop;
-		});
-
-		return () => {
-			disposed = true;
-			unlisten?.();
-		};
-	});
-
-	async function importPdf() {
-		importFailures = [];
+	async function importDocuments() {
+		importReport = null;
 		importError = null;
-
-		const files = await open({
-			multiple: true,
-			filters: [
-				{
-					name: 'Documents',
-					extensions: [
-						'pdf',
-						'docx',
-						'xlsx',
-						'pptx',
-						'epub',
-						'html',
-						'htm',
-						'xhtml',
-						'txt',
-						'md',
-						'rst',
-					],
-				},
-			],
-		});
-
-		if (!files) return;
-
-		const paths = Array.isArray(files) ? files : [files];
+		actionError = null;
+		importing = true;
 		try {
-			const outcome = await startImport(collectionId, paths);
-			importFailures = outcome.failures;
+			const files = await open({
+				multiple: true,
+				filters: [
+					{
+						name: 'Supported documents',
+						extensions: data.capabilities.extensions,
+					},
+				],
+			});
+			if (!files) return;
+			const paths = Array.isArray(files) ? files : [files];
+			importReport = await startImport(collectionId, paths);
 		} catch (e) {
 			importError = describeError(e);
+		} finally {
+			importing = false;
 		}
 	}
 
-	function confirmDeleteDocument() {
-		if (!deletingDocument) return;
-		const documentId = deletingDocument.id;
-		deletingDocument = null;
-		deleteDocument(collectionId, documentId).catch((e) => {
-			console.error('Failed to delete document:', e);
-		});
+	function requestTrash(document: DocumentSummary) {
+		actionError = null;
+		trashingDocument = document;
 	}
 
-	function undeleteDeletedDocument(documentId: string) {
-		undeleteDocument(collectionId, documentId).catch((e) => {
-			console.error('Failed to undelete document:', e);
-		});
+	function confirmTrash() {
+		const document = trashingDocument;
+		if (!document) return;
+		trashingDocument = null;
+		void runAction(document, () => trashDocument(collectionId, document.id));
+	}
+
+	function restore(document: DocumentSummary) {
+		void runAction(document, () => restoreDocument(collectionId, document.id));
+	}
+
+	function retry(document: DocumentSummary) {
+		void runAction(document, () => retryExtraction(collectionId, document.id));
+	}
+
+	function process(document: DocumentSummary) {
+		void runAction(document, () => processPending(collectionId, document.id));
+	}
+
+	async function runAction(
+		document: DocumentSummary,
+		action: () => Promise<void>,
+	) {
+		actionError = null;
+		busyDocumentId = document.id;
+		try {
+			await action();
+		} catch (e) {
+			actionError = describeError(e);
+		} finally {
+			if (busyDocumentId === document.id) busyDocumentId = null;
+		}
 	}
 </script>
 
 <Page>
-	{#if importFailures.length > 0}
-		<ImportFailures failures={importFailures} />
-	{/if}
-
 	{#if importError}
 		<Alert>{importError}</Alert>
 	{/if}
 
-	{#if pipelineProgress}
-		<PipelineProgress progress={pipelineProgress} />
+	{#if actionError}
+		<Alert>{actionError}</Alert>
 	{/if}
 
-	{#if documents.length === 0 && collection.name === null}
-		<EmptyState
-			title="Waiting for collection data"
-			description="Documents will appear here after a peer syncs this collection."
-		/>
-	{:else if documents.length === 0 && processing}
-		<EmptyState
-			title="Processing documents…"
-			description="Documents will appear here as they finish importing."
-		/>
-	{:else if documents.length === 0 && deletedDocuments.length > 0}
-		<EmptyState
-			title="No active documents"
-			description="Every document in this collection is in Deleted items."
-		/>
-	{:else if documents.length === 0}
-		<EmptyState
-			title="No documents yet"
-			description="Documents you import or that arrive from colleagues syncing this collection will appear here as they become available."
-		>
-			{#snippet action()}
-				<Button variant="solid" onclick={importPdf}>Import documents</Button>
-			{/snippet}
-		</EmptyState>
-	{:else}
-		<div>
-			<Button variant="solid" onclick={importPdf}>Import documents</Button>
+	{#if importReport}
+		<ImportFailures report={importReport} />
+	{/if}
+
+	{#if progress}
+		<PipelineProgress {progress} />
+	{/if}
+
+	{#if view === 'all' || total > 0 || canImport}
+		<div class="flex flex-wrap items-center justify-between gap-3">
+			<div
+				class="flex items-center gap-2"
+				role="group"
+				aria-label="Document filter"
+			>
+				<Button
+					variant={view === 'active' ? 'solid' : 'outline'}
+					size="sm"
+					onclick={() => go('active', 1)}
+				>
+					Active
+				</Button>
+				<Button
+					variant={view === 'all' ? 'solid' : 'outline'}
+					size="sm"
+					onclick={() => go('all', 1)}
+				>
+					All
+				</Button>
+			</div>
+			{#if canImport}
+				<div class="flex items-center gap-3">
+					<span class="text-xs text-neutral-500">
+						Up to {formatBytes(data.capabilities.max_original_bytes)} per file
+					</span>
+					<Button
+						variant="solid"
+						disabled={importing}
+						onclick={importDocuments}
+					>
+						Import documents
+					</Button>
+				</div>
+			{/if}
 		</div>
-
-		<List>
-			{#each documents as doc (doc.id)}
-				<DocumentRow
-					document={doc}
-					href={resolve(`collections/${collectionId}/documents/${doc.id}`)}
-					onDelete={(d) => (deletingDocument = d)}
-				/>
-			{/each}
-		</List>
 	{/if}
 
-	{#if deletedDocuments.length > 0}
-		<hr class="border-neutral-200" />
-		<PageSection title="Deleted items" id="deleted-items-heading">
-			<List labelledBy="deleted-items-heading">
-				{#each deletedDocuments as doc (doc.id)}
-					<DeletedDocumentRow
-						document={doc}
-						onRestore={undeleteDeletedDocument}
-					/>
+	{#if total === 0}
+		{#if collection.name === null && !processing}
+			<EmptyState
+				title="Waiting for collection data"
+				description="Documents will appear here after a peer syncs this collection."
+			/>
+		{:else if processing}
+			<EmptyState
+				title="Processing documents…"
+				description="Documents will appear here as they finish importing."
+			/>
+		{:else if view === 'active' && collectionHasDocuments}
+			<EmptyState
+				title="No active documents"
+				description="Nothing is active in this collection right now. Documents in the trash appear under All."
+			>
+				{#snippet action()}
+					<Button variant="outline" onclick={() => go('all', 1)}>
+						View all documents
+					</Button>
+				{/snippet}
+			</EmptyState>
+		{:else}
+			<EmptyState
+				title="No documents yet"
+				description="Documents you import or that arrive from colleagues syncing this collection will appear here as they become available."
+			/>
+		{/if}
+	{:else}
+		<p class="text-xs text-neutral-500">{totalLabel}</p>
+
+		{#if documents.length === 0}
+			<EmptyState
+				title="No documents on this page"
+				description="The listing has fewer pages than this address asks for."
+			>
+				{#snippet action()}
+					<Button variant="outline" onclick={() => go(view, 1)}>
+						Go to first page
+					</Button>
+				{/snippet}
+			</EmptyState>
+		{:else}
+			<List>
+				{#each documents as document (document.id)}
+					{#if document.membership?.state === 'trashed'}
+						<DeletedDocumentRow
+							{document}
+							busy={busyDocumentId === document.id}
+							onRestore={restore}
+						/>
+					{:else}
+						<DocumentRow
+							{document}
+							href={resolve(
+								`collections/${collectionId}/documents/${document.id}`,
+							)}
+							busy={busyDocumentId === document.id}
+							onTrash={requestTrash}
+							onRetry={retry}
+							onProcess={process}
+						/>
+					{/if}
 				{/each}
 			</List>
-		</PageSection>
+		{/if}
+
+		{#if pageCount > 1}
+			<nav
+				class="flex items-center justify-between gap-3"
+				aria-label="Document pages"
+			>
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={page <= 1}
+					onclick={() => go(view, page - 1)}
+				>
+					Previous
+				</Button>
+				<span class="text-xs text-neutral-500">
+					Page {page} of {pageCount}
+				</span>
+				<Button
+					variant="outline"
+					size="sm"
+					disabled={page >= pageCount}
+					onclick={() => go(view, page + 1)}
+				>
+					Next
+				</Button>
+			</nav>
+		{/if}
 	{/if}
 </Page>
 
-{#if deletingDocument}
+{#if trashingDocument}
 	<ConfirmDialog
-		title="Delete document"
-		confirmLabel="Delete document"
-		message={`Delete "${deletingDocument.name}"? Everyone syncing this collection will stop seeing it in the active list and search. You can restore it from Deleted items.`}
-		onConfirm={confirmDeleteDocument}
-		onCancel={() => (deletingDocument = null)}
+		title="Trash document"
+		confirmLabel="Trash document"
+		message={`Move "${documentName(trashingDocument.id, trashingDocument.name)}" to the trash? Everyone syncing this collection will stop seeing it in the active list and search. You can restore it from All.`}
+		onConfirm={confirmTrash}
+		onCancel={() => (trashingDocument = null)}
 	/>
 {/if}
