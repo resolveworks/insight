@@ -1,21 +1,22 @@
 //! Scoped research tools for the Insight agent.
 //!
-//! Each tool implements rig's [`Tool`](rig::tool::Tool) trait with typed
+//! Each tool implements rig's [`Tool`] trait with typed
 //! arguments and model-facing JSON schemas. Every tool is fixed to the
 //! conversation's collection and calls the same operations the desktop reader
 //! uses ([`crate::research`]): documents are addressed by their id and evidence
 //! by its revision, never by a blob hash, path or URL.
 //!
 //! Outputs are the app's own serializable types — [`SearchResponse`],
-//! [`Passage`] and [`DocumentPage`] — so a citation the model quotes is a
-//! citation the reader can open, and the transcript keeps the same references.
+//! [`crate::research::Passage`] and [`DocumentPage`] — so a citation the model
+//! quotes is a citation the reader can open, and the transcript keeps the same
+//! references.
 
 use rig::message::{ImageMediaType, ToolResultContent};
 use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_core::tool::args_schema;
 use serde::Deserialize;
 
-use crate::research::{DocumentPage, DocumentStatus, Passage, Research, ResearchError, SearchResponse};
+use crate::research::{DocumentPage, Research, ResearchError, SearchResponse};
 
 use crate::AppState;
 
@@ -78,9 +79,9 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
         | ResearchError::StaleRevision { .. } => ToolExecutionError::other(error.to_string()),
-        ResearchError::Storage(error) => ToolExecutionError::from_error(std::io::Error::other(
-            error.to_string(),
-        )),
+        ResearchError::Storage(error) => {
+            ToolExecutionError::from_error(std::io::Error::other(error.to_string()))
+        }
     }
 }
 
@@ -201,7 +202,12 @@ impl Tool for Read {
 
         if let Some(occurrence) = args.figure {
             return self
-                .open_figure(namespace, &args.document, args.revision.as_deref(), occurrence)
+                .open_figure(
+                    namespace,
+                    &args.document,
+                    args.revision.as_deref(),
+                    occurrence,
+                )
                 .await;
         }
 
@@ -216,10 +222,9 @@ impl Tool for Read {
             .await
             .map_err(research_error)?;
 
-        Ok(ToolOutput::json(
-            serde_json::to_value(passage)
-                .map_err(|e| ToolExecutionError::from_error(std::io::Error::other(e.to_string())))?,
-        ))
+        Ok(ToolOutput::json(serde_json::to_value(passage).map_err(
+            |e| ToolExecutionError::from_error(std::io::Error::other(e.to_string())),
+        )?))
     }
 }
 
@@ -326,21 +331,13 @@ impl Tool for ListDocuments {
     }
 }
 
-/// Whether a document is reachable for research, for tests and diagnostics.
-pub fn is_researchable(status: &DocumentStatus) -> bool {
-    matches!(status, DocumentStatus::Ready { .. })
-}
-
-/// Re-export so tool outputs and the reader describe passages identically.
-pub type ReadPassage = Passage;
-
 #[cfg(test)]
 mod tests {
     use rig::message::DocumentSourceKind;
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
-    use crate::research::Citation;
+    use crate::research::{Citation, Passage};
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const RESOURCE_PDF: &[u8] = include_bytes!("../../tests/fixtures/resource.pdf");
@@ -406,10 +403,7 @@ mod tests {
         ToolState::new(app, namespace.to_string(), images)
     }
 
-    async fn search(
-        state: &ToolState,
-        query: &str,
-    ) -> Result<SearchResponse, ToolExecutionError> {
+    async fn search(state: &ToolState, query: &str) -> Result<SearchResponse, ToolExecutionError> {
         Search::new(state.clone())
             .call(
                 &mut ToolContext::new(),
@@ -420,10 +414,7 @@ mod tests {
             .await
     }
 
-    async fn read(
-        state: &ToolState,
-        args: ReadArgs,
-    ) -> Result<ToolOutput, ToolExecutionError> {
+    async fn read(state: &ToolState, args: ReadArgs) -> Result<ToolOutput, ToolExecutionError> {
         Read::new(state.clone())
             .call(&mut ToolContext::new(), args)
             .await
@@ -457,7 +448,11 @@ mod tests {
         assert_eq!(
             quote.start_byte,
             hit.passage.citation.start_byte
-                + hit.passage.text().find("digital").expect("quote in passage")
+                + hit
+                    .passage
+                    .text()
+                    .find("digital")
+                    .expect("quote in passage")
         );
 
         let output = read(
@@ -675,7 +670,14 @@ mod tests {
             .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.documents[0].id, document_id);
-        assert!(is_researchable(&page.documents[0].status));
+        assert!(
+            matches!(
+                page.documents[0].status,
+                crate::research::DocumentStatus::Ready { .. }
+            ),
+            "{:?}",
+            page.documents[0].status
+        );
     }
 
     /// Tool schemas name their required arguments.

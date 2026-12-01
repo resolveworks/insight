@@ -211,6 +211,11 @@ pub enum ResultState {
 pub struct DocumentHead {
     /// The original's blob hash, as a hex string.
     pub id: String,
+    /// Content hash of this document's membership entry.
+    ///
+    /// The entry is durable whether or not its content has arrived, so this is
+    /// the hash to wait for to make an unreadable document readable.
+    pub membership_revision: Option<String>,
     /// Name, import author and membership, once the record's content is local.
     pub record: Option<DocumentRecord>,
     /// The document's extraction outcome.
@@ -221,6 +226,24 @@ impl DocumentHead {
     /// Active membership, when the record's content is local.
     pub fn is_active(&self) -> bool {
         self.record.as_ref().is_some_and(DocumentRecord::is_active)
+    }
+
+    /// The content hashes this document is still waiting for.
+    ///
+    /// Empty when the collection's records for it are all local. A waiter
+    /// groups documents by these hashes, so one content-ready event releases
+    /// exactly the documents it makes readable.
+    pub fn awaiting_content(&self) -> Vec<&str> {
+        let mut awaited = Vec::new();
+        if self.record.is_none() {
+            if let Some(revision) = &self.membership_revision {
+                awaited.push(revision.as_str());
+            }
+        }
+        if let ResultState::Unknown { revision } = &self.result {
+            awaited.push(revision.as_str());
+        }
+        awaited
     }
 
     /// The document's evidence revision, when a result has been published.

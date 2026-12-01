@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::storage::{
     blob_hash_from_key, document_id_from_key, LastSyncSummary, LiveEvent, SharingTracker, Storage,
+    COLLECTION_KEY,
 };
 
 use super::extract_queue::ExtractQueue;
@@ -248,11 +249,24 @@ async fn handle_event(
         _ => return,
     };
 
-    let key = String::from_utf8_lossy(key_bytes).into_owned();
+    let Ok(key) = std::str::from_utf8(key_bytes) else {
+        tracing::warn!(key = ?key_bytes, "Ignoring a peer entry whose key is not UTF-8");
+        return;
+    };
+
+    // The collection's display metadata is not a document: a peer that renames
+    // the collection invalidates its readers, and there is nothing to
+    // reconcile.
+    if key.as_bytes() == COLLECTION_KEY {
+        if content_status == ContentStatus::Complete {
+            invalidate(namespace_id, senders);
+        }
+        return;
+    }
 
     // A blob entry names the content it publishes: release whatever was
     // waiting for it. Nothing else has to be reconciled for a blob on its own.
-    if let Some(hash) = blob_hash_from_key(&key) {
+    if let Some(hash) = blob_hash_from_key(key) {
         if content_status == ContentStatus::Complete {
             if let Ok(hash) = hash.parse::<Hash>() {
                 let waiting = release(namespace_id, hash, senders, pending_content).await;
@@ -262,7 +276,7 @@ async fn handle_event(
         return;
     }
 
-    let Some(document_id) = document_id_from_key(&key) else {
+    let Some(document_id) = document_id_from_key(key) else {
         return;
     };
     let document_id = document_id.to_string();
@@ -270,7 +284,8 @@ async fn handle_event(
 
     if content_status != ContentStatus::Complete {
         // The entry arrived before its content blob. The record's own hash is
-        // what has to land before the document can be read.
+        // what has to land before the document can be read, so the document is
+        // grouped by the hash it needs rather than polled.
         tracing::debug!(
             document_id = %document_id,
             "Remote entry pending content; waiting for its content"
@@ -323,9 +338,7 @@ async fn flush(
         documents = touched.len(),
         "Reconciling changed documents"
     );
-    for document_id in touched {
-        super::schedule_document(storage, senders, namespace_id, &document_id).await;
-    }
+    super::schedule_documents(storage, senders, namespace_id, &touched).await;
     invalidate(namespace_id, senders);
 }
 
@@ -502,9 +515,7 @@ mod tests {
         assert_eq!(waiting.len().await, 1);
 
         handle_event(
-            &LiveEvent::ContentReady {
-                hash: content_hash,
-            },
+            &LiveEvent::ContentReady { hash: content_hash },
             namespace,
             &senders,
             &mut batch,
@@ -517,6 +528,33 @@ mod tests {
             "content ready releases the waiting document"
         );
         assert!(batch.touched.contains("abc"));
+    }
+
+    /// A peer that renames the collection invalidates its readers, and adds no
+    /// document work.
+    #[tokio::test]
+    async fn a_renamed_collection_invalidates_its_readers() {
+        let namespace = NamespaceId::default();
+        let (senders, queue, mut events_rx, waiting) = dispatch();
+        let mut batch = Batch::default();
+        let mut pending = HashMap::new();
+
+        handle_event(
+            &insert_remote(namespace, "collection", ContentStatus::Complete),
+            namespace,
+            &senders,
+            &mut batch,
+            &mut pending,
+        )
+        .await;
+
+        assert!(
+            await_invalidation(&mut events_rx, namespace, Duration::from_secs(1)).await,
+            "renaming a collection invalidates its readers"
+        );
+        assert!(batch.touched.is_empty(), "metadata is not a document");
+        assert!(recv_job(&queue, Duration::from_millis(100)).await.is_none());
+        assert_eq!(waiting.len().await, 0);
     }
 
     /// A truncated sync does not wait: nothing was recorded as missing.

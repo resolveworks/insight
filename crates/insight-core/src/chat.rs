@@ -137,7 +137,7 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             is_error: result.is_error,
                             executing: false,
                             streaming: false,
-                            evidence: evidence_in(&result.name.to_string(), &result.content),
+                            evidence: evidence_in(result.name.as_ref(), &result.content),
                         },
                         _ => continue,
                     };
@@ -435,7 +435,7 @@ impl RunTranscript {
             is_error: result.is_error,
             executing: false,
             streaming: false,
-            evidence: evidence_in(&result.name.to_string(), &result.content),
+            evidence: evidence_in(result.name.as_ref(), &result.content),
         };
         events.push(self.upsert(item));
         events

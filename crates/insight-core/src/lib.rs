@@ -42,11 +42,14 @@ pub struct CollectionInfo {
     pub id: String,
     /// `None` until the collection's metadata has synced from a peer.
     pub name: Option<String>,
-    /// Number of active documents in this collection.
+    /// Visible members: active documents, plus known entries whose membership
+    /// record has not arrived yet.
+    ///
+    /// [`Storage::collection_counts`] reads these without touching evidence.
     #[serde(default)]
     pub document_count: usize,
-    /// Total units across the documents that report them.
-    /// `None` when no document in the collection reports units.
+    /// Total units across the visible documents that report them.
+    /// `None` when no visible document in the collection reports units.
     #[serde(default)]
     pub total_units: Option<usize>,
     /// When the collection was created (ISO 8601).
@@ -65,9 +68,7 @@ pub fn sum_unit_counts(units: impl IntoIterator<Item = Option<usize>>) -> Option
 
 pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 pub use config::{Config, Settings, SettingsError};
-pub use extraction::{
-    Diagnostics, Extraction, FailureKind, Location, Method, UnitKind, UnitSet,
-};
+pub use extraction::{Diagnostics, Extraction, FailureKind, Location, Method, UnitKind, UnitSet};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};
@@ -78,7 +79,7 @@ pub use research::{
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};
-pub use storage::Storage;
+pub use storage::{CollectionCounts, Storage};
 
 /// Application state shared across Tauri commands.
 #[derive(Clone)]
@@ -234,7 +235,10 @@ impl AppState {
     }
 
     /// Start watching a namespace for pipeline events.
-    pub async fn watch_namespace(&self, namespace_id: iroh_docs::NamespaceId) -> anyhow::Result<()> {
+    pub async fn watch_namespace(
+        &self,
+        namespace_id: iroh_docs::NamespaceId,
+    ) -> anyhow::Result<()> {
         self.pipeline.watch(namespace_id).await?;
         Ok(())
     }
@@ -282,7 +286,10 @@ impl AppState {
     ///
     /// Cancels in-flight generations first, then finishes the watcher before
     /// removing storage state, so a later import attaches a fresh one.
-    pub async fn delete_collection(&self, namespace_id: iroh_docs::NamespaceId) -> anyhow::Result<()> {
+    pub async fn delete_collection(
+        &self,
+        namespace_id: iroh_docs::NamespaceId,
+    ) -> anyhow::Result<()> {
         let collection_id = namespace_id.to_string();
         tracing::info!("Deleting collection {}", collection_id);
 
@@ -300,29 +307,29 @@ impl AppState {
             storage.delete_collection(namespace_id).await?;
         }
 
-        let index_worker = self.index_worker.clone();
-        let index_collection_id = collection_id.clone();
-        tokio::spawn(async move {
-            match index_worker
-                .delete_collection(index_collection_id.clone())
-                .await
-            {
-                Ok(deleted_count) => {
-                    tracing::info!(
-                        "Removed {} documents from search index for collection {}",
-                        deleted_count,
-                        index_collection_id
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to remove documents from search index for collection {}: {}",
-                        index_collection_id,
-                        e
-                    );
-                }
+        // The index records are removed before this returns, so a collection
+        // imported again under the same id cannot have its fresh records
+        // deleted by this collection's removal.
+        match self
+            .index_worker
+            .delete_collection(collection_id.clone())
+            .await
+        {
+            Ok(deleted_count) => {
+                tracing::info!(
+                    "Removed {} documents from search index for collection {}",
+                    deleted_count,
+                    collection_id
+                );
             }
-        });
+            Err(e) => {
+                tracing::error!(
+                    "Failed to remove documents from search index for collection {}: {}",
+                    collection_id,
+                    e
+                );
+            }
+        }
 
         self.memory.delete_collection(&collection_id).await?;
 
@@ -496,10 +503,7 @@ mod tests {
 
         let path = _source_dir.path().join("after-delete.pdf");
         std::fs::write(&path, b"written after the re-import").unwrap();
-        let imported = source
-            .pipeline
-            .import_files(collection, vec![path])
-            .await;
+        let imported = source.pipeline.import_files(collection, vec![path]).await;
         assert!(imported.failed.is_empty(), "{:?}", imported.failed);
 
         tokio::time::timeout(Duration::from_secs(120), async {

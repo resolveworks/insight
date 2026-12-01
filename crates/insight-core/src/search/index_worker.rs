@@ -15,7 +15,8 @@ use milli::Index;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    delete_document, delete_documents_by_collection, index_documents_batch, DocumentToIndex,
+    delete_document, delete_documents, delete_documents_by_collection, index_documents_batch,
+    DocumentToIndex,
 };
 
 /// Rendered collection-term context, cleared when a collection's documents change.
@@ -33,6 +34,18 @@ pub enum IndexRequest {
         collection_id: String,
         document_id: String,
         response_tx: oneshot::Sender<anyhow::Result<bool>>,
+    },
+    /// Delete several documents' index records from one collection.
+    DeleteDocuments {
+        collection_id: String,
+        document_ids: Vec<String>,
+        response_tx: oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// Read what a document's index record currently holds.
+    Identity {
+        collection_id: String,
+        document_id: String,
+        response_tx: oneshot::Sender<anyhow::Result<Option<(String, String)>>>,
     },
     /// Delete every document index record in a collection.
     DeleteCollection {
@@ -86,6 +99,52 @@ impl IndexWorkerHandle {
             .send(IndexRequest::DeleteDocument {
                 collection_id,
                 document_id,
+                response_tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
+        response_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
+    }
+
+    /// Delete several documents' index records from one collection.
+    ///
+    /// Records that are not there are not an error.
+    pub async fn delete_documents(
+        &self,
+        collection_id: String,
+        document_ids: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(IndexRequest::DeleteDocuments {
+                collection_id,
+                document_ids,
+                response_tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
+        response_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
+    }
+
+    /// The revision and filename a document's index record holds, when it has
+    /// one.
+    ///
+    /// Reads the two fields a reconciliation compares, not the content, so
+    /// deciding a record is already current never reads a document body.
+    pub async fn indexed_identity(
+        &self,
+        collection_id: &str,
+        document_id: &str,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(IndexRequest::Identity {
+                collection_id: collection_id.to_string(),
+                document_id: document_id.to_string(),
                 response_tx,
             })
             .await
@@ -211,6 +270,44 @@ fn process_request(
                 );
             }
 
+            let _ = response_tx.send(result);
+        }
+
+        IndexRequest::DeleteDocuments {
+            collection_id,
+            document_ids,
+            response_tx,
+        } => {
+            tracing::debug!(
+                collection_id = %collection_id,
+                document_count = document_ids.len(),
+                "Processing delete documents request"
+            );
+
+            let result = delete_documents(index, indexer_config, &collection_id, &document_ids);
+
+            if let Err(ref e) = result {
+                tracing::error!(
+                    collection_id = %collection_id,
+                    error = %e,
+                    "Failed to delete documents"
+                );
+            } else {
+                terms_cache
+                    .lock()
+                    .expect("terms cache lock poisoned")
+                    .remove(&collection_id);
+            }
+
+            let _ = response_tx.send(result);
+        }
+
+        IndexRequest::Identity {
+            collection_id,
+            document_id,
+            response_tx,
+        } => {
+            let result = super::indexed_identity(index, &collection_id, &document_id);
             let _ = response_tx.send(result);
         }
 

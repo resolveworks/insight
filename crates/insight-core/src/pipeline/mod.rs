@@ -147,6 +147,7 @@ impl Pipeline {
             index_queue.clone(),
             storage.clone(),
             index_worker,
+            waiting.clone(),
             progress.clone(),
             cancel.child_token(),
         );
@@ -204,12 +205,16 @@ impl Pipeline {
     }
 
     /// Stop watching a collection and wait for its watcher to finish.
+    ///
+    /// The collection's content waits are dropped with it: nothing that lands
+    /// afterwards belongs to a collection this node watches.
     pub async fn unwatch(&self, namespace_id: &NamespaceId) -> anyhow::Result<()> {
         let watcher = self.watchers.write().await.remove(namespace_id);
         if let Some(watcher) = watcher {
             watcher.shutdown().await?;
             tracing::info!(namespace = %namespace_id, "Stopped watching collection");
         }
+        self.waiting.forget_namespace(*namespace_id).await;
         Ok(())
     }
 
@@ -219,7 +224,11 @@ impl Pipeline {
     /// membership written. An accepted file is a member from that moment on and
     /// its extraction follows independently; a rejected file is reported and
     /// the rest of the batch continues.
-    pub async fn import_files(&self, namespace_id: NamespaceId, paths: Vec<PathBuf>) -> ImportReport {
+    pub async fn import_files(
+        &self,
+        namespace_id: NamespaceId,
+        paths: Vec<PathBuf>,
+    ) -> ImportReport {
         let collection_id = namespace_id.to_string();
         let mut report = ImportReport::default();
 
@@ -282,18 +291,36 @@ impl Pipeline {
     ) -> anyhow::Result<()> {
         let collection_id = namespace_id.to_string();
         let author = self.storage.read().await.author_id();
-        let heads = self.storage.read().await.document_heads(namespace_id).await?;
-        let indexed = search::indexed_revisions(index, &collection_id)?;
+        let heads = self
+            .storage
+            .read()
+            .await
+            .document_heads(namespace_id)
+            .await?;
+        let indexed = search::indexed_identities(index, &collection_id)?;
 
         let mut current: HashSet<String> = HashSet::new();
         for head in &heads {
+            // A document whose records are still arriving waits for exactly
+            // the content it needs; its wait is released by that content.
+            let awaiting = head.awaiting_content();
+            if !awaiting.is_empty() {
+                for hash in awaiting {
+                    self.waiting.wait(hash, namespace_id, head.id.clone()).await;
+                }
+                continue;
+            }
             if !head.is_active() {
                 continue;
             }
             match &head.result {
                 ResultState::Ready { revision, .. } => {
                     current.insert(head.id.clone());
-                    if indexed.get(&head.id) != Some(revision) {
+                    let expected = head
+                        .record
+                        .as_ref()
+                        .map(|record| (revision.clone(), record.name.clone()));
+                    if indexed.get(&head.id) != expected.as_ref() {
                         self.index_queue
                             .enqueue(namespace_id, head.id.clone())
                             .await;
@@ -367,9 +394,12 @@ impl Pipeline {
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> anyhow::Result<()> {
-        self.require_local_original(namespace_id, document_id, |result| {
-            matches!(result, ResultState::Failed { .. })
-        }, "has no failed extraction to retry")
+        self.require_local_original(
+            namespace_id,
+            document_id,
+            |result| matches!(result, ResultState::Failed { .. }),
+            "has no failed extraction to retry",
+        )
         .await?;
         self.extract_queue
             .enqueue(namespace_id, document_id.to_string(), true)
@@ -453,54 +483,61 @@ impl Drop for Pipeline {
     }
 }
 
-/// Decide the work one changed document needs and queue it.
+/// Decide the work a batch of changed documents needs and queue it.
 ///
 /// A document with no membership, a trashed document, a published result or a
 /// recorded failure only needs index reconciliation. An active document with no
 /// result needs extraction when this node imported it; a document imported by a
 /// peer is not extracted here.
-pub(crate) async fn schedule_document(
+///
+/// The batch's heads are read in one replica open, so a sync burst costs one
+/// read of storage instead of one per touched document.
+pub(crate) async fn schedule_documents(
     storage: &RwLock<Storage>,
     senders: &JobSenders,
     namespace_id: NamespaceId,
-    document_id: &str,
+    document_ids: &[String],
 ) {
-    let (head, author) = {
+    let (heads, author) = {
         let storage = storage.read().await;
-        (
-            storage.document_head(namespace_id, document_id).await,
-            storage.author_id(),
-        )
+        let heads = storage.document_heads_for(namespace_id, document_ids).await;
+        (heads, storage.author_id())
     };
-
-    match head {
-        Ok(Some(head)) if head.is_active() && matches!(head.result, ResultState::Pending) => {
-            let owned = head
-                .record
-                .as_ref()
-                .is_some_and(|record| record.imported_by == author);
-            if owned {
-                senders
-                    .extract
-                    .enqueue(namespace_id, document_id.to_string(), false)
-                    .await;
-            }
-        }
-        Ok(_) => {}
+    let heads = match heads {
+        Ok(heads) => heads,
         Err(error) => {
             tracing::warn!(
-                document_id = %document_id,
+                namespace = %namespace_id,
+                documents = document_ids.len(),
                 error = %error,
-                "Failed to read a document's head while scheduling work"
+                "Failed to read documents' heads while scheduling work"
             );
             return;
         }
+    };
+
+    for head in &heads {
+        let pending = head.is_active() && matches!(head.result, ResultState::Pending);
+        let owned = head
+            .record
+            .as_ref()
+            .is_some_and(|record| record.imported_by == author);
+        if pending && owned {
+            senders
+                .extract
+                .enqueue(namespace_id, head.id.clone(), false)
+                .await;
+        }
     }
 
-    senders
-        .index
-        .enqueue(namespace_id, document_id.to_string())
-        .await;
+    // Every touched document needs its index record reconciled, including one
+    // whose membership entry is gone; a duplicate enqueue is coalesced.
+    for document_id in document_ids {
+        senders
+            .index
+            .enqueue(namespace_id, document_id.clone())
+            .await;
+    }
 }
 
 /// Emit a device-level sharing status change whenever home relay state changes.
@@ -569,7 +606,8 @@ mod tests {
             Storage::open(&temp.path().join("iroh")).await.unwrap(),
         ));
         let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let index_worker = crate::search::spawn_index_worker(index.clone(), IndexerConfig::default());
+        let index_worker =
+            crate::search::spawn_index_worker(index.clone(), IndexerConfig::default());
         let (pipeline, events) = Pipeline::new(storage.clone(), index_worker.clone());
         let namespace = storage
             .read()
@@ -726,10 +764,7 @@ mod tests {
         test.wait_for_result(&document_id).await;
         test.wait_for_search("digital", 1).await;
 
-        let duplicate = test
-            .pipeline
-            .import_files(test.namespace, vec![path])
-            .await;
+        let duplicate = test.pipeline.import_files(test.namespace, vec![path]).await;
         assert_eq!(duplicate.imported.len(), 1);
         assert!(duplicate.imported[0].duplicate);
         assert_eq!(duplicate.imported[0].document_id, document_id);
@@ -784,6 +819,48 @@ mod tests {
         test.wait_for_search("digital", 1).await;
     }
 
+    /// A document whose records have not arrived waits for exactly the content
+    /// it needs, with no extraction job and no job database.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_waits_for_records_that_have_not_arrived() {
+        use crate::storage::doc_key;
+
+        let test = test_pipeline().await;
+        let document_id = iroh_blobs::Hash::new(b"document whose record is arriving").to_hex();
+        let record_hash = iroh_blobs::Hash::new(b"membership record not yet downloaded");
+        {
+            let storage = test.storage.read().await;
+            let doc = storage.docs().open(test.namespace).await.unwrap().unwrap();
+            doc.set_hash(
+                storage.author_id(),
+                doc_key(&document_id).into_bytes(),
+                record_hash,
+                b"membership record not yet downloaded".len() as u64,
+            )
+            .await
+            .unwrap();
+            doc.close().await.unwrap();
+        }
+
+        test.pipeline
+            .resume_collection(test.namespace, &test.index)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            test.pipeline.waiting.release(record_hash).await,
+            vec![(test.namespace, document_id.clone())],
+            "the document waits for the membership record's content"
+        );
+        assert!(
+            test.pipeline
+                .get_progress(&test.namespace.to_string())
+                .await
+                .is_none(),
+            "waiting for content is not pipeline work"
+        );
+    }
+
     /// A document imported by a peer is not extracted locally, but is indexed
     /// once its result arrives.
     #[tokio::test(flavor = "multi_thread")]
@@ -817,10 +894,7 @@ mod tests {
     async fn resume_reconciles_stale_and_orphaned_index_records() {
         let test = test_pipeline().await;
         let path = test.path("text.pdf", TEXT_PDF);
-        let report = test
-            .pipeline
-            .import_files(test.namespace, vec![path])
-            .await;
+        let report = test.pipeline.import_files(test.namespace, vec![path]).await;
         let document_id = report.imported[0].document_id.clone();
         test.wait_for_result(&document_id).await;
         test.wait_for_search("digital", 1).await;
@@ -887,10 +961,7 @@ mod tests {
     async fn trash_and_restore_never_extract() {
         let test = test_pipeline().await;
         let path = test.path("text.pdf", TEXT_PDF);
-        let report = test
-            .pipeline
-            .import_files(test.namespace, vec![path])
-            .await;
+        let report = test.pipeline.import_files(test.namespace, vec![path]).await;
         let document_id = report.imported[0].document_id.clone();
         let before = test.wait_for_result(&document_id).await;
         test.wait_for_search("digital", 1).await;
@@ -919,10 +990,7 @@ mod tests {
     async fn retry_replaces_a_failed_result() {
         let test = test_pipeline().await;
         let path = test.path("broken.pdf", b"not a document");
-        let report = test
-            .pipeline
-            .import_files(test.namespace, vec![path])
-            .await;
+        let report = test.pipeline.import_files(test.namespace, vec![path]).await;
         let document_id = report.imported[0].document_id.clone();
         assert!(matches!(
             test.wait_for_result(&document_id).await,
@@ -955,10 +1023,7 @@ mod tests {
     async fn blank_document_is_searchable_by_name() {
         let test = test_pipeline().await;
         let path = test.path("blank.pdf", BLANK_PDF);
-        let report = test
-            .pipeline
-            .import_files(test.namespace, vec![path])
-            .await;
+        let report = test.pipeline.import_files(test.namespace, vec![path]).await;
         let document_id = report.imported[0].document_id.clone();
         assert!(matches!(
             test.wait_for_result(&document_id).await,
