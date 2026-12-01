@@ -142,44 +142,38 @@
 		<PipelineProgress {progress} />
 	{/if}
 
-	{#if view === 'all' || total > 0 || canImport}
-		<div class="flex flex-wrap items-center justify-between gap-3">
-			<div
-				class="flex items-center gap-2"
-				role="group"
-				aria-label="Document filter"
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		<div
+			class="flex items-center gap-2"
+			role="group"
+			aria-label="Document filter"
+		>
+			<Button
+				variant={view === 'active' ? 'solid' : 'outline'}
+				size="sm"
+				onclick={() => go('active', 1)}
 			>
-				<Button
-					variant={view === 'active' ? 'solid' : 'outline'}
-					size="sm"
-					onclick={() => go('active', 1)}
-				>
-					Active
-				</Button>
-				<Button
-					variant={view === 'all' ? 'solid' : 'outline'}
-					size="sm"
-					onclick={() => go('all', 1)}
-				>
-					All
+				Active
+			</Button>
+			<Button
+				variant={view === 'all' ? 'solid' : 'outline'}
+				size="sm"
+				onclick={() => go('all', 1)}
+			>
+				All
+			</Button>
+		</div>
+		{#if canImport}
+			<div class="flex items-center gap-3">
+				<span class="text-xs text-neutral-500">
+					Up to {formatBytes(data.capabilities.max_original_bytes)} per file
+				</span>
+				<Button variant="solid" disabled={importing} onclick={importDocuments}>
+					Import documents
 				</Button>
 			</div>
-			{#if canImport}
-				<div class="flex items-center gap-3">
-					<span class="text-xs text-neutral-500">
-						Up to {formatBytes(data.capabilities.max_original_bytes)} per file
-					</span>
-					<Button
-						variant="solid"
-						disabled={importing}
-						onclick={importDocuments}
-					>
-						Import documents
-					</Button>
-				</div>
-			{/if}
-		</div>
-	{/if}
+		{/if}
+	</div>
 
 	{#if total === 0}
 		{#if collection.name === null && !processing}

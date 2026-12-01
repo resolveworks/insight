@@ -222,7 +222,8 @@ describe('Document reader load', () => {
 			{
 				collectionId: 'col1',
 				documentId: 'doc1',
-				revision: null,
+				// The window is read from the evidence the outline described.
+				revision: 'rev-1',
 				startByte: 0,
 				maxBytes: WINDOW_BYTES,
 			},
@@ -280,7 +281,7 @@ describe('Document reader load', () => {
 		expect(data.matches).toHaveLength(1);
 	});
 
-	it('reads a window from the byte the URL names', async () => {
+	it('reads a window from the byte the URL names, at the outline’s revision', async () => {
 		const calls = serve();
 
 		await loadData('?start=40000');
@@ -289,11 +290,43 @@ describe('Document reader load', () => {
 			{
 				collectionId: 'col1',
 				documentId: 'doc1',
-				revision: null,
+				revision: 'rev-1',
 				startByte: 40000,
 				maxBytes: WINDOW_BYTES,
 			},
 		]);
+	});
+
+	it('reads the window against the revision the outline reported', async () => {
+		const calls = serve({
+			get_document_outline: outline({ revision: 'rev-2' }),
+		});
+
+		const { data } = await loadData('?start=40000');
+
+		expect(calls.read_document[0]).toMatchObject({ revision: 'rev-2' });
+		expect(data.outline?.revision).toBe('rev-2');
+	});
+
+	it('reports a window that changed under it instead of mixing evidence', async () => {
+		serve({
+			read_document: () => {
+				throw {
+					code: 'stale_revision',
+					message: 'revision rev-1 is no longer doc1’s evidence',
+					document_id: 'doc1',
+					revision: 'rev-1',
+				};
+			},
+		});
+
+		const { data } = await loadData('?start=40000');
+
+		expect(data.passage).toBeNull();
+		expect(data.passageError).toEqual({
+			code: 'stale_revision',
+			message: 'revision rev-1 is no longer doc1’s evidence',
+		});
 	});
 
 	it.each([
@@ -428,6 +461,25 @@ describe('Document reader states', () => {
 			screen.getByRole('heading', { level: 2, name: 'doc1' }),
 		).toBeVisible();
 		expect(screen.getByText('Waiting for content')).toBeVisible();
+	});
+
+	it('explains waiting for content without assuming only a name is missing', async () => {
+		serve({
+			// The membership arrived; what is missing is the document's content.
+			get_document: activeSummary({
+				status: { status: 'waiting_for_content' },
+			}),
+		});
+
+		await openReader();
+
+		expect(screen.getByText('Waiting for content')).toBeVisible();
+		expect(
+			screen.getByText(/has not arrived from your peers yet/),
+		).toBeVisible();
+		expect(
+			screen.queryByText(/name and membership have not arrived/),
+		).not.toBeInTheDocument();
 	});
 
 	it.each([
@@ -622,6 +674,31 @@ describe('Document reader text', () => {
 		expect(document.querySelector('mark')).toBeNull();
 	});
 
+	it('says a window changed under it and offers the current text', async () => {
+		const calls = serve({
+			read_document: () => {
+				throw {
+					code: 'stale_revision',
+					message: 'revision rev-1 is no longer doc1’s evidence',
+					document_id: 'doc1',
+					revision: 'rev-1',
+				};
+			},
+		});
+
+		await openReader('?start=40000');
+
+		expect(
+			screen.getByText('This document changed while this part was loading'),
+		).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: 'Open the current text' }),
+		).toHaveAttribute('href', '/collections/col1/documents/doc1');
+		// One window read, at the outline's revision: nothing is retried or remapped.
+		expect(calls.read_document).toHaveLength(1);
+		expect(document.querySelector('mark')).toBeNull();
+	});
+
 	it('reports a passage the document no longer has, with a way back to the start', async () => {
 		serve({
 			resolve_citation: () => {
@@ -708,6 +785,85 @@ describe('Document reader windows', () => {
 
 		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
 		expect((url as URL).searchParams.get('start')).toBe('0');
+	});
+
+	it('forgets window starts remembered for another document', async () => {
+		serve({
+			read_document: () =>
+				windowPassage({
+					citation: citation({ start_byte: 40000, end_byte: 72000 }),
+					segments: [{ text: 'the next window', highlight: false }],
+					total_bytes: 120_000,
+					has_more_after: true,
+				}),
+		});
+		const { data } = await loadData('?start=40000');
+		const rendered = render(DocumentPage, { props: { data, params } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
+		expect(
+			(vi.mocked(goto).mock.calls[0][0] as URL).searchParams.get('start'),
+		).toBe('72000');
+
+		// The reader now shows another document at the same byte: nothing
+		// remembered for the first document may be applied to it.
+		const otherParams = { collectionId: 'col1', documentId: 'doc2' };
+		const url = new URL(
+			'http://localhost/collections/col1/documents/doc2?start=72000',
+		);
+		page.url = url;
+		const other = (await load({
+			params: otherParams,
+			depends: vi.fn(),
+			url,
+		} as unknown as Parameters<typeof load>[0])) as PageProps['data'];
+		await rendered.rerender({ params: otherParams, data: other });
+
+		// The start remembered for the first document is not a start of this one.
+		expect(
+			screen.getByRole('button', { name: 'Previous part' }),
+		).toBeDisabled();
+		expect(goto).toHaveBeenCalledTimes(1);
+	});
+
+	it('forgets window starts remembered for another revision', async () => {
+		serve({
+			read_document: () =>
+				windowPassage({
+					citation: citation({ start_byte: 40000, end_byte: 72000 }),
+					segments: [{ text: 'the next window', highlight: false }],
+					total_bytes: 120_000,
+					has_more_after: true,
+				}),
+		});
+		const { data } = await loadData('?start=40000');
+		const rendered = render(DocumentPage, { props: { data, params } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
+
+		// New evidence won while the reader was on that window.
+		page.url = readerUrl('?start=72000');
+		const updated = await loadData('?start=72000');
+		await rendered.rerender({
+			params,
+			data: {
+				...updated.data,
+				outline: outline({ revision: 'rev-2' }),
+				passage: windowPassage({
+					citation: citation({
+						revision: 'rev-2',
+						start_byte: 72000,
+						end_byte: 104000,
+					}),
+					segments: [{ text: 'the updated window', highlight: false }],
+					total_bytes: 120_000,
+				}),
+			},
+		});
+
+		expect(
+			screen.getByRole('button', { name: 'Previous part' }),
+		).toBeDisabled();
 	});
 
 	it('does not offer a way back into text it was never shown', async () => {

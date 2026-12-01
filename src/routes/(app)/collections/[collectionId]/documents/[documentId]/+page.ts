@@ -150,6 +150,9 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 		return { ...base, matches: found.value, findError: found.error };
 	}
 
+	// The window is read from the revision the outline described, so text and
+	// diagnostics on screen are always the same evidence: an extraction that
+	// publishes new evidence in between is refused as stale, never mixed in.
 	const read = await attempt(() =>
 		request.kind === 'citation'
 			? resolveCitation(
@@ -160,7 +163,7 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 			: readDocument(
 					collectionId,
 					documentId,
-					null,
+					outline.revision,
 					request.startByte,
 					WINDOW_BYTES,
 				),

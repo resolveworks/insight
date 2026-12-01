@@ -34,8 +34,19 @@
 	let originalError = $state<string | null>(null);
 	let pendingAction = $state<'retry' | 'process' | null>(null);
 	let actionError = $state<string | null>(null);
-	/** Window starts this visit came from, so "previous" never invents an offset. */
-	let trail = $state<number[]>([]);
+
+	/** How many window starts one visit remembers before the oldest is dropped. */
+	const TRAIL_LIMIT = 32;
+
+	/**
+	 * Window starts this visit came from, with the evidence they belong to, so
+	 * "previous" never invents an offset and an offset from another document,
+	 * revision or view is never applied to the text on screen.
+	 */
+	let trail = $state<{ scope: string; starts: number[] }>({
+		scope: '',
+		starts: [],
+	});
 
 	const collectionId = $derived(params.collectionId);
 	const documentId = $derived(params.documentId);
@@ -51,6 +62,17 @@
 	const outline = $derived(data.outline);
 	const passage = $derived(data.passage);
 	const matches = $derived(data.matches ?? []);
+	const outlinedRevision = $derived(outline?.revision ?? '');
+	/** The evidence and view the remembered window starts belong to. */
+	const trailScope = $derived(
+		[
+			collectionId,
+			documentId,
+			outlinedRevision,
+			request.kind === 'citation' ? request.revision : '',
+		].join('/'),
+	);
+	const starts = $derived(trail.scope === trailScope ? trail.starts : []);
 	const findQuery = $derived(request.kind === 'find' ? request.query : '');
 	const activeMatch = $derived(
 		matches.length === 0
@@ -69,7 +91,10 @@
 			? null
 			: {
 					code: data.passageError.code,
-					...describeReaderFailure(data.passageError),
+					...describeReaderFailure(
+						data.passageError,
+						request.kind === 'citation' ? 'citation' : 'window',
+					),
 				},
 	);
 	const findProblem = $derived(
@@ -101,7 +126,7 @@
 
 	/** A window can step back to a start the reader itself was shown. */
 	const canGoBack = $derived(
-		trail.length > 0 ||
+		starts.length > 0 ||
 			(passage !== null &&
 				passage.citation.start_byte > 0 &&
 				passage.citation.start_byte <= WINDOW_BYTES),
@@ -110,15 +135,23 @@
 	function goForward() {
 		const shown = passage;
 		if (shown === null) return;
-		trail.push(shown.citation.start_byte);
+		const next = [...starts, shown.citation.start_byte];
+		trail = {
+			scope: trailScope,
+			starts: next.slice(-TRAIL_LIMIT),
+		};
 		navigate((url) => {
 			url.searchParams.set('start', String(shown.citation.end_byte));
 		});
 	}
 
 	function goBack() {
-		const target = trail.length === 0 ? 0 : trail[trail.length - 1];
-		if (trail.length > 0) trail.pop();
+		// The start of the document, or the last window start this visit was shown
+		// for this document's current evidence.
+		const target = starts.length === 0 ? 0 : starts[starts.length - 1];
+		if (starts.length > 0) {
+			trail = { scope: trailScope, starts: starts.slice(0, -1) };
+		}
 		navigate((url) => {
 			url.searchParams.set('start', String(target));
 		});
@@ -285,8 +318,9 @@
 		<Alert variant="warning">
 			<p class="font-medium">Waiting for content</p>
 			<p>
-				This document is known, but its name and membership have not arrived
-				from your peers yet.
+				This document is known to the collection, but what it needs to be read —
+				its membership, its original or its extraction — has not arrived from
+				your peers yet. It will be readable as that content downloads.
 			</p>
 		</Alert>
 	{:else if status.status === 'waiting_for_evidence'}

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import Button from './Button.svelte';
 	import { getDocumentFigure } from '#lib/api/document.js';
 	import { figureErrorMessage, unitLabel } from './document-reader.js';
@@ -16,42 +17,74 @@
 
 	let { collectionId, documentId, revision, figure, units }: Props = $props();
 
-	/** The object URL of the bytes on screen, once the reader asked for them. */
-	let source = $state<string | null>(null);
-	/** Which figure `source` belongs to. */
-	let loadedFor = $state<string | null>(null);
-	let loading = $state(false);
-	let error = $state<string | null>(null);
-
+	/** The figure this component shows, as the document addresses it. */
 	const identity = $derived(
 		`${collectionId}/${documentId}/${revision}/${figure.occurrence}`,
 	);
 
+	/** The object URL of the bytes on screen, and the figure it belongs to. */
+	let source = $state<{ identity: string; url: string } | null>(null);
+	/** The figure whose bytes are being read right now, if any. */
+	let pending = $state<string | null>(null);
+	/** What the last read of a figure failed with. */
+	let failed = $state<{ identity: string; message: string } | null>(null);
+
+	/** The bytes that belong to the figure on screen now. */
+	const shown = $derived(
+		source !== null && source.identity === identity ? source.url : null,
+	);
+	const loading = $derived(pending === identity);
+	const message = $derived(
+		failed !== null && failed.identity === identity ? failed.message : null,
+	);
+
+	/**
+	 * Every read gets a token and the reader leaving ends this component, so a
+	 * response for a figure that is no longer on screen, or for a page that is
+	 * gone, allocates nothing and writes nothing.
+	 */
+	let attempt = 0;
+	let live = true;
+	/** The figure the cleanup below belongs to; showing another one resets it. */
+	let watched: string | null = null;
+
 	function release() {
-		if (source === null) return;
-		URL.revokeObjectURL(source);
-		source = null;
+		untrack(() => {
+			if (source === null) return;
+			URL.revokeObjectURL(source.url);
+			source = null;
+		});
 	}
 
-	// A different figure, revision or document drops the bytes that were on
-	// screen; the transport is on demand, never a document-level cache.
+	// The bytes on screen belong to the figure on screen: another figure,
+	// revision or document drops them, abandons a read still in flight and
+	// forgets its outcome. The transport is on demand, never a document cache.
 	$effect(() => {
-		if (loadedFor !== null && loadedFor !== identity) {
-			loadedFor = null;
-			release();
-		}
+		if (watched === identity) return;
+		watched = identity;
+		attempt += 1;
+		pending = null;
+		failed = null;
+		release();
 	});
 
+	// Nothing outlives the reader: no object URL and no response that would
+	// become one after the page is gone.
 	$effect(() => {
-		return () => release();
+		return () => {
+			live = false;
+			attempt += 1;
+			release();
+		};
 	});
 
 	async function show() {
+		const wanted = identity;
+		const mime = figure.mime;
 		release();
-		loadedFor = null;
-		error = null;
-		loading = true;
-		const requested = identity;
+		failed = null;
+		pending = wanted;
+		const token = ++attempt;
 		try {
 			const bytes = await getDocumentFigure(
 				collectionId,
@@ -59,15 +92,18 @@
 				revision,
 				figure.occurrence,
 			);
-			// The page moved to another figure while the bytes were in flight.
-			if (requested !== identity) return;
-			source = URL.createObjectURL(new Blob([bytes], { type: figure.mime }));
-			loadedFor = identity;
+			// The reader moved on while the bytes were in flight, or left: the
+			// response is dropped instead of becoming an object URL nobody owns.
+			if (!live || token !== attempt || identity !== wanted) return;
+			source = {
+				identity: wanted,
+				url: URL.createObjectURL(new Blob([bytes], { type: mime })),
+			};
+			pending = null;
 		} catch (e) {
-			if (requested !== identity) return;
-			error = figureErrorMessage(e);
-		} finally {
-			if (requested === identity) loading = false;
+			if (!live || token !== attempt || identity !== wanted) return;
+			pending = null;
+			failed = { identity: wanted, message: figureErrorMessage(e) };
 		}
 	}
 </script>
@@ -81,9 +117,9 @@
 			· {unitLabel(units?.kind, { number: figure.unit })}
 		{/if}
 	</figcaption>
-	{#if source !== null}
+	{#if shown !== null}
 		<img
-			src={source}
+			src={shown}
 			alt={`Figure ${figure.occurrence + 1}`}
 			class="max-h-96 w-fit rounded border border-neutral-200"
 		/>
@@ -92,7 +128,7 @@
 			{loading ? 'Loading figure…' : `Show figure ${figure.occurrence + 1}`}
 		</Button>
 	{/if}
-	{#if error}
-		<p class="text-sm text-neutral-600" role="alert">{error}</p>
+	{#if message}
+		<p class="text-sm text-neutral-600" role="alert">{message}</p>
 	{/if}
 </figure>

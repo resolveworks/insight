@@ -213,6 +213,29 @@ describe('Collection documents load', () => {
 		});
 	});
 
+	it('falls back to the first page when a page would overflow its offset', async () => {
+		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+		mockIPC((cmd, args) => {
+			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+			if (cmd === 'get_documents') return { total: 0, documents: [] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') return [];
+		});
+
+		// The page number is a safe integer, but the byte offset it maps to is not.
+		const data = await loadPage(
+			'http://localhost/collections/col1/documents?page=360287970189700',
+		);
+
+		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
+			collectionId: 'col1',
+			includeTrashed: false,
+			offset: 0,
+			limit: 25,
+		});
+		expect((data as { page: number }).page).toBe(1);
+	});
+
 	it('falls back to the first page for absent or invalid page input', async () => {
 		mockIPC((cmd) => {
 			if (cmd === 'get_documents') return { total: 0, documents: [] };
@@ -493,6 +516,33 @@ describe('Collection documents page', () => {
 		);
 	});
 
+	it('keeps the all-documents view reachable when nothing is active', async () => {
+		renderPage({
+			documents: [],
+			total: 0,
+			// A collection whose documents are all trashed reports no visible members.
+			collection: { ...collection, document_count: 0 },
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=all&page=1',
+		);
+	});
+
+	it('keeps the all-documents view reachable without collection metadata', async () => {
+		renderPage({
+			documents: [],
+			total: 0,
+			collection: { ...collection, name: null, document_count: 0 },
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		expect(goto).toHaveBeenCalledWith(
+			'/collections/col1/documents?view=all&page=1',
+		);
+	});
+
 	it('resets to the first page when the membership filter changes', async () => {
 		renderPage({
 			documents: [summary()],
@@ -683,6 +733,65 @@ describe('Collection documents page', () => {
 		expect(screen.queryByText('Extract')).not.toBeInTheDocument();
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('does not let a late route read replace newer listener progress', async () => {
+		await startInvalidationListeners();
+		const reads: Array<(progress: unknown) => void> = [];
+		mockIPC((cmd) => {
+			if (cmd === 'get_documents') return { total: 0, documents: [] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') {
+				return new Promise((resolve) => reads.push(resolve));
+			}
+		});
+		seedPipelineProgress('col1', undefined);
+
+		const loading = loadPage();
+		// The pipeline starts while the route's own progress read is in flight.
+		emit('pipeline-progress', activeProgress);
+		reads[0]([]);
+		const loaded = (await loading) as Partial<PageProps['data']>;
+
+		render(Page, {
+			props: {
+				params: { collectionId: 'col1' },
+				data: pageData(loaded),
+			},
+		});
+
+		expect(pipelineProgressFor('col1')).toEqual(activeProgress);
+		expect(screen.getByText('Processing documents…')).toBeVisible();
+	});
+
+	it('does not revive progress an idle snapshot already ended', async () => {
+		await startInvalidationListeners();
+		const reads: Array<(progress: unknown) => void> = [];
+		mockIPC((cmd) => {
+			if (cmd === 'get_documents') return { total: 0, documents: [] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_pipeline_progress') {
+				return new Promise((resolve) => reads.push(resolve));
+			}
+		});
+		seedPipelineProgress('col1', undefined);
+
+		const loading = loadPage();
+		// The pipeline goes idle while the route's read is still in flight, and
+		// that read then returns the snapshot from before it finished.
+		emit('pipeline-progress', idleProgress);
+		reads[0]([activeProgress]);
+		const loaded = (await loading) as Partial<PageProps['data']>;
+
+		render(Page, {
+			props: {
+				params: { collectionId: 'col1' },
+				data: pageData(loaded),
+			},
+		});
+
+		expect(pipelineProgressFor('col1')).toBeUndefined();
+		expect(screen.queryByText('Processing documents…')).not.toBeInTheDocument();
 	});
 
 	it('does not register a pipeline listener of its own', () => {

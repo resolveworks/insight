@@ -56,15 +56,30 @@ export interface FailureText {
 	message: string;
 }
 
+/**
+ * Which view reported a failure: a citation the reader followed, or a window
+ * of the text it read from an offset.
+ */
+export type ReaderView = 'citation' | 'window';
+
 /** Name a read failure. The command's own message carries the detail. */
-export function describeReaderFailure(failure: ReaderFailure): FailureText {
+export function describeReaderFailure(
+	failure: ReaderFailure,
+	view: ReaderView = 'citation',
+): FailureText {
 	switch (failure.code) {
 		case 'stale_revision':
-			return {
-				title: 'This citation is from an older version of this document',
-				message:
-					'The quoted text is no longer this document’s content, so its position is not applied to the current text.',
-			};
+			return view === 'citation'
+				? {
+						title: 'This citation is from an older version of this document',
+						message:
+							'The quoted text is no longer this document’s content, so its position is not applied to the current text.',
+					}
+				: {
+						title: 'This document changed while this part was loading',
+						message:
+							'The text on screen was read from a version that is no longer current, so it was not shown. Reading the document again shows its current text.',
+					};
 		case 'invalid_range':
 			return {
 				title: 'This text position is not part of the document',
