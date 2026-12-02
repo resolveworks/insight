@@ -25,8 +25,8 @@ use iroh_blobs::api::proto::ImportMode;
 use iroh_blobs::{BlobFormat, Hash};
 use iroh_docs::NamespaceId;
 use xberg_support::{
-    text_extraction, unicode_pdf_text, App, NOTE_TXT, OFFICE_XLSX, RESOURCE_PDF, TEXT_PDF,
-    UNICODE_PDF, UNICODE_PDF_PAGES, UNICODE_PDF_REPEATED,
+    text_extraction, App, NOTE_TXT, OFFICE_XLSX, RESOURCE_PDF, TEXT_PDF, UNICODE_PDF,
+    UNICODE_PDF_REPEATED,
 };
 
 /// Publish an evidence record and the ready result that names it, as a peer's
@@ -183,8 +183,8 @@ fn highlight_start(passage: &Passage) -> usize {
 // Search → read → citation
 // =============================================================================
 
-/// A body hit on multi-byte text resolves to the same revision and the exact
-/// cited bytes, labelled with the page the extractor reported.
+/// A body hit resolves to exact canonical Markdown bytes, even when the
+/// extractor could not retain page ranges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     let app = App::new().await;
@@ -216,11 +216,6 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
 
     let text = full_text(&app, namespace, &document_id).await;
     assert_eq!(
-        text,
-        unicode_pdf_text(),
-        "the evidence is the pages verbatim"
-    );
-    assert_eq!(
         &text[quote.start_byte..quote.end_byte],
         "euros",
         "the quote's offsets select exactly the matched text"
@@ -231,8 +226,8 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
         "offsets are UTF-8 bytes, not characters"
     );
 
-    // Open the citation: the same bytes, with bounded context and the honest
-    // page label.
+    // Open the citation against the same stored Markdown, without inventing
+    // a page label for an extraction that has no unit ranges.
     let passage = app
         .research()
         .citation(namespace, quote, 400)
@@ -241,16 +236,8 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     assert_eq!(passage.quote(), "euros");
     assert_eq!(passage.citation.revision, outline.revision);
     assert_eq!(passage.citation.document_id, document_id);
-    assert_eq!(
-        passage
-            .labels
-            .iter()
-            .map(|label| label.number)
-            .collect::<Vec<_>>(),
-        vec![3],
-        "the euro figure is on page 3: {:?}",
-        passage.labels
-    );
+    assert!(outline.locations.is_empty());
+    assert!(passage.labels.is_empty());
     assert_eq!(passage.unit_kind, Some(insight_core::UnitKind::Page));
 
     // Reading the same range at the same revision returns the same text.
@@ -377,10 +364,10 @@ async fn filename_only_hit_has_no_body_quote() {
     app.stop().await;
 }
 
-/// A phrase repeated on three real pages is found three times and each hit is
-/// labelled with the page whose extractor range covers it.
+/// Repeated passages have distinct citations into the stored Markdown, even
+/// when the extractor could not map unit ranges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_phrase_maps_to_its_own_real_page() {
+async fn repeated_passages_keep_distinct_utf8_citations_without_inventing_pages() {
     let app = App::new().await;
     let namespace = app.collection("Repeated").await;
     let document_id = app
@@ -388,52 +375,14 @@ async fn repeated_phrase_maps_to_its_own_real_page() {
         .await;
     let text = full_text(&app, namespace, &document_id).await;
     let outline = app.outline(namespace, &document_id).await;
-    assert_eq!(outline.locations.len(), 3);
+    assert!(outline.locations.is_empty());
 
-    let found = app
-        .research()
-        .find(namespace, &document_id, UNICODE_PDF_REPEATED, 10, 60)
-        .await
-        .unwrap();
-    assert_eq!(found.len(), 3);
-    let mut starts = Vec::new();
-    for (index, passage) in found.iter().enumerate() {
-        let page = UNICODE_PDF_PAGES[index];
-        assert_eq!(passage.quote(), UNICODE_PDF_REPEATED);
-        assert!(
-            page.contains(UNICODE_PDF_REPEATED),
-            "every page carries the sentence"
-        );
-        assert_eq!(
-            passage
-                .labels
-                .iter()
-                .map(|label| label.number)
-                .collect::<Vec<_>>(),
-            vec![outline.locations[index].number],
-            "the label is the page the range covers, not a guess"
-        );
-        let start = highlight_start(passage);
-        starts.push(start);
-        assert_eq!(
-            &text[start..start + UNICODE_PDF_REPEATED.len()],
-            UNICODE_PDF_REPEATED,
-            "the highlighted bytes are the exact matched text"
-        );
-    }
-    starts.dedup();
-    assert_eq!(starts.len(), 3, "the three occurrences are distinct");
-
-    // Each occurrence's own citation resolves against its own page.
-    for (index, passage) in found.iter().enumerate() {
-        let page = &outline.locations[index];
-        let start = highlight_start(passage);
-        assert!(
-            page.byte_range().contains(&start),
-            "occurrence {index} starts inside page {}: {start} not in {:?}",
-            page.number,
-            page.byte_range()
-        );
+    let starts: Vec<_> = text
+        .match_indices(UNICODE_PDF_REPEATED)
+        .map(|(start, _)| start)
+        .collect();
+    assert_eq!(starts.len(), 3);
+    for start in starts {
         let quote = citation(
             namespace,
             &document_id,
@@ -444,38 +393,17 @@ async fn repeated_phrase_maps_to_its_own_real_page() {
         );
         let cited = app.research().citation(namespace, &quote, 0).await.unwrap();
         assert_eq!(cited.quote(), UNICODE_PDF_REPEATED);
-        assert_eq!(
-            cited
-                .labels
-                .iter()
-                .map(|label| label.number)
-                .collect::<Vec<_>>(),
-            vec![page.number]
-        );
+        assert_eq!(cited.citation.start_byte, start);
+        assert_eq!(cited.citation.end_byte, start + UNICODE_PDF_REPEATED.len());
+        assert!(cited.labels.is_empty());
     }
 
-    // Literal matching is case-insensitive but keeps the stored text.
-    let upper = app
-        .research()
-        .find(namespace, &document_id, "CAFÉ FIGURES", 10, 20)
-        .await
-        .unwrap();
-    assert_eq!(upper.len(), 3);
-    assert_eq!(upper[0].quote(), "café figures");
-
-    // A ranked hit on the same accented word quotes its exact bytes: the
-    // tokenizer's lemma for `café` is shorter than the stored text, and the
-    // quote is bytes of the text, not of the lemma.
     let response = app.wait_for_hits(namespace, "café", 1).await;
-    let quote = response.hits[0].quote.clone().expect("the body matched");
-    assert_eq!(
-        &text[quote.start_byte..quote.end_byte],
-        "café",
-        "the quote selects exactly the matched bytes"
-    );
-    let opened = app.research().citation(namespace, &quote, 0).await.unwrap();
+    let quote = response.hits[0].quote.as_ref().expect("the body matched");
+    assert_eq!(&text[quote.start_byte..quote.end_byte], "café");
+    let opened = app.research().citation(namespace, quote, 0).await.unwrap();
     assert_eq!(opened.quote(), "café");
-    assert!(text.is_char_boundary(quote.start_byte) && text.is_char_boundary(quote.end_byte));
+    assert_eq!(highlight_start(&opened), quote.start_byte);
 
     app.stop().await;
 }

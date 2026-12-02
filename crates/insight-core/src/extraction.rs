@@ -195,7 +195,7 @@ pub struct Diagnostics {
 pub struct Extraction {
     /// The MIME type the extractor detected for the bytes.
     pub mime: String,
-    /// The document's text, verbatim.
+    /// The canonical extracted Markdown, unchanged from the extractor.
     pub text: String,
     /// The units the document is divided into, when it is paginated at all.
     pub units: Option<UnitSet>,
@@ -339,9 +339,11 @@ impl ExtractionError {
 /// `basename` only names the file: the extractor detects the format from the
 /// bytes and the name, and never reads a path or a URL.
 ///
-/// The profile requests plain text, per-unit tracking, automatic local OCR with
-/// the embedded English model, and image bytes without Markdown placeholders,
-/// base64 copies or full-page rasters. Extraction is uncached and strict.
+/// The profile requests canonical Markdown, per-unit tracking, automatic local
+/// OCR with the embedded English model, and image references plus their bytes,
+/// without base64 copies or full-page rasters. Extraction is uncached and strict.
+/// Unit ranges index that same Markdown; unverifiable ranges are omitted by the
+/// extractor with a diagnostic rather than reconstructed here.
 ///
 /// One input must yield exactly one document, and a document with no text is a
 /// successful extraction of a blank source, not a failure. Any per-input error
@@ -393,7 +395,7 @@ fn profile() -> ExtractionConfig {
     ExtractionConfig {
         use_cache: false,
         strict_parse: true,
-        output_format: OutputFormat::Plain,
+        output_format: OutputFormat::Markdown,
         // An `ocr` block opts scanned units into OCR and keeps its thresholds;
         // `Auto` sends only units whose native text fails the quality gate.
         ocr: Some(xberg::OcrConfig::default()),
@@ -403,7 +405,7 @@ fn profile() -> ExtractionConfig {
             ..Default::default()
         }),
         images: Some(ImageExtractionConfig {
-            inject_placeholders: false,
+            inject_placeholders: true,
             include_data_base64: false,
             include_page_rasters: false,
             ..Default::default()

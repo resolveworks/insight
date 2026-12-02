@@ -492,7 +492,12 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
         Some(3),
         "the joining peer reports the importer's three pages"
     );
-    assert_eq!(b_outline.locations.len(), 3);
+    assert!(b_outline.locations.is_empty());
+    assert!(b_outline
+        .diagnostics
+        .warnings
+        .iter()
+        .any(|warning| warning.source == "page_boundaries"));
     assert_eq!(b_outline.figures.len(), 2);
     assert_eq!(b_outline.figures[0].mime, "image/jpeg");
     assert_eq!(b_outline.figures[0].unit, Some(1));
@@ -503,8 +508,8 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
     );
     wait_original(&b, namespace, &document_id, UNICODE_PDF).await;
 
-    // The exact multi-byte passage is citable at the importer's revision, and
-    // the page label comes from the extractor's range, not an ordinal guess.
+    // The exact multi-byte Markdown is citable at the importer's revision,
+    // even when the extractor could not retain page ranges.
     let phrase = "le coût total est 1 250 euros";
     let found = b
         .research()
@@ -517,14 +522,7 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
     assert_eq!(citation.revision, revision);
     assert_eq!(citation.collection_id, namespace.to_string());
     assert_eq!(citation.document_id, document_id);
-    assert_eq!(
-        found[0].labels,
-        vec![insight_core::UnitLabel {
-            number: 3,
-            sheet: None
-        }],
-        "the repeated sentence is on every page; this phrase is only on page 3"
-    );
+    assert!(found[0].labels.is_empty(), "no page label is invented");
     let opened = b
         .research()
         .citation(namespace, &citation, 40)

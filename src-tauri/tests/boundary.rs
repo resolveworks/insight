@@ -778,9 +778,8 @@ fn reads_citations_and_finds_share_one_revision() {
         .map(|segment| segment["text"].as_str().unwrap())
         .collect();
     assert_eq!(
-        extracted.trim_end(),
-        text.trim_end(),
-        "the evidence is the stored file's text, verbatim"
+        extracted, "Préface: the Café agrees. Another CAFÉ said so.\n",
+        "reads return the canonical Markdown, not a second plain-text representation"
     );
     assert_eq!(whole["total_bytes"], outline["text_bytes"]);
     assert_eq!(whole["has_more_before"], false);

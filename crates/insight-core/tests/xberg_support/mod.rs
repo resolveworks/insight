@@ -50,21 +50,8 @@ pub const NOTE_TXT: &[u8] = include_bytes!("../fixtures/note.txt");
 /// A spreadsheet whose cell text is retained without a sheet unit.
 pub const OFFICE_XLSX: &[u8] = include_bytes!("../fixtures/office.xlsx");
 
-/// The exact text of each page of [`UNICODE_PDF`].
-pub const UNICODE_PDF_PAGES: [&str; 3] = [
-    "Résumé de l'enquête: la façade est en travaux.\nRepeated line: the café figures agree.",
-    "Deuxième page: les données provisoires.\nRepeated line: the café figures agree.",
-    "Troisième page: le coût total est 1 250 euros.\nRepeated line: the café figures agree.",
-];
-
 /// The sentence repeated on every page of [`UNICODE_PDF`].
 pub const UNICODE_PDF_REPEATED: &str = "Repeated line: the café figures agree.";
-
-/// The exact concatenation of [`UNICODE_PDF`]'s pages, as the extractor joins
-/// them.
-pub fn unicode_pdf_text() -> String {
-    UNICODE_PDF_PAGES.join("\n\n")
-}
 
 /// How long a behavioral expectation may take to become observable.
 pub const WAIT: Duration = Duration::from_secs(180);

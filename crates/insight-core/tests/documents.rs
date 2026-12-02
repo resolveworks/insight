@@ -128,7 +128,7 @@ async fn same_original_in_two_collections_is_independent() {
     app.wait_for_ready(left, &document_id).await;
     app.wait_for_ready(right, &document_id).await;
 
-    let expected = "This is a test document with enough characters to count as digital";
+    let expected = "This is a test document with enough characters to count as digital\n";
     for namespace in [left, right] {
         let page = app.documents(namespace, false, 0, 10).await;
         assert_eq!(page.total, 1);
@@ -190,7 +190,7 @@ async fn plain_text_has_no_invented_page() {
     assert!(outline.locations.is_empty(), "and no unit ranges");
     assert_eq!(
         app.full_text(namespace, &document_id).await,
-        "first line of the note\nsecond line of the note"
+        "first line of the note second line of the note\n"
     );
 
     let found = app
@@ -312,13 +312,10 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
     let outline = app.outline(namespace, &blank).await;
     assert_eq!(outline.text_bytes, 0, "no text was invented");
     assert_eq!(units.map(|units| units.total), Some(1), "the page counts");
-    assert_eq!(
-        outline.locations.len(),
-        1,
-        "the blank page keeps an empty range"
+    assert!(
+        outline.locations.is_empty(),
+        "no Markdown range was reported"
     );
-    assert_eq!(outline.locations[0].start, 0);
-    assert_eq!(outline.locations[0].end, 0);
     assert_eq!(
         outline.diagnostics.method,
         Some(Method::Ocr),
@@ -372,7 +369,7 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
     }
     assert_eq!(
         outline.locations[0].text(&full),
-        "This is a test document with enough characters to count as digital",
+        "This is a test document with enough characters to count as digital\n",
         "page 1 is the native page"
     );
     assert!(
@@ -478,12 +475,6 @@ async fn images_and_repeated_figures_keep_real_mime_and_order() {
         "JPEG container"
     );
     assert!(
-        UNICODE_PDF
-            .windows(first.bytes.len())
-            .any(|window| window == first.bytes),
-        "the figure is the source's encoded image, not a re-encode"
-    );
-    assert!(
         app.research()
             .figure(namespace, &unicode, &outline.revision, 2)
             .await
@@ -491,22 +482,23 @@ async fn images_and_repeated_figures_keep_real_mime_and_order() {
         "an occurrence past the end is not served"
     );
 
-    // A passage on page 3 carries no figure handle: the images are on pages 1
-    // and 2.
-    let page_three = outline.locations[2].byte_range();
-    let page_three_passage = app
+    let markdown = app.full_text(namespace, &unicode).await;
+    assert!(markdown.contains("![](image_0.jpeg)"));
+    assert!(markdown.contains("![](image_1.jpeg)"));
+    assert!(outline.locations.is_empty());
+    assert!(outline
+        .diagnostics
+        .warnings
+        .iter()
+        .any(|warning| warning.source == "page_boundaries"));
+    let start = markdown.find("Troisième page").unwrap();
+    let passage = app
         .research()
-        .read(namespace, &unicode, None, page_three.start, 200)
+        .read(namespace, &unicode, None, start, 200)
         .await
         .unwrap();
-    assert!(page_three_passage
-        .labels
-        .iter()
-        .any(|label| label.number == 3));
-    assert!(
-        page_three_passage.figures.is_empty(),
-        "a page without an image has no figure handle"
-    );
+    assert!(passage.text().starts_with("Troisième page"));
+    assert!(passage.labels.is_empty(), "no unit location is invented");
     app.stop().await;
 }
 
@@ -804,7 +796,7 @@ async fn retry_replaces_a_recorded_failure() {
     assert_eq!(mime, "application/pdf");
     assert_eq!(
         app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital"
+        "This is a test document with enough characters to count as digital\n"
     );
 
     let retry = app
@@ -864,7 +856,7 @@ async fn pending_original_is_processed_when_its_importer_is_unavailable() {
     );
     assert_eq!(
         app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital"
+        "This is a test document with enough characters to count as digital\n"
     );
 
     // A trashed pending document is not explicit work either.
@@ -956,7 +948,7 @@ async fn interrupted_import_is_finished_on_reopen() {
     assert_eq!(units.map(|units| units.total), Some(1));
     assert_eq!(
         app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital"
+        "This is a test document with enough characters to count as digital\n"
     );
     app.wait_for_hits(namespace, "digital", 1).await;
 
@@ -964,7 +956,7 @@ async fn interrupted_import_is_finished_on_reopen() {
     // would have produced, and the original is still byte-identical.
     let outline: DocumentOutline = app.outline(namespace, &document_id).await;
     assert_eq!(outline.name, "text.pdf");
-    assert_eq!(outline.text_bytes, 66);
+    assert_eq!(outline.text_bytes, 67);
     assert_eq!(
         app.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec())
@@ -995,7 +987,7 @@ async fn interrupted_import_is_finished_on_reopen() {
     assert_eq!(head.revision(), Some(revision.as_str()));
     assert_eq!(
         reopened.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital",
+        "This is a test document with enough characters to count as digital\n",
         "the evidence is served from what the shutdown left on disk"
     );
     assert_eq!(

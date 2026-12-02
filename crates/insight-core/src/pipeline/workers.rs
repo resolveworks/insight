@@ -789,7 +789,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(evidence.text, "");
-        assert_eq!(evidence.locations.len(), 1, "the blank page still counts");
+        assert!(
+            evidence.locations.is_empty(),
+            "no Markdown range was reported"
+        );
+        assert_eq!(evidence.units.map(|units| units.total), Some(1));
     }
 
     /// Bytes that are not a document publish a `Failed` result, which is a
