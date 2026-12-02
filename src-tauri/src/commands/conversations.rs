@@ -4,7 +4,6 @@
 
 use serde::Serialize;
 use tauri::{ipc::Channel, State};
-use tokio_util::sync::CancellationToken;
 
 use super::CollectionId;
 use crate::core::{
@@ -130,13 +129,10 @@ pub async fn delete_conversation(
         conversation_id
     );
 
-    if let Some(token) = state
-        .active_generations
-        .write()
-        .await
-        .remove(&conversation_id)
-    {
-        token.cancel();
+    if let Some(run) = state.cancel_chat_run(&conversation_id) {
+        // The run can still be writing this conversation's transcript; wait
+        // for it before deleting the files it would otherwise recreate.
+        run.wait().await;
     }
 
     state
@@ -170,53 +166,47 @@ pub async fn send_message(
         message
     );
 
-    let cancel_token = CancellationToken::new();
-    state
-        .active_generations
-        .write()
-        .await
-        .insert(conversation_id.clone(), cancel_token.clone());
-
-    let state_clone = state.inner().clone();
+    let state_owned = state.inner().clone();
     let collection_id = collection_id.namespace().to_string();
     let conv_id = conversation_id.clone();
     let error_channel = on_event.clone();
 
-    tokio::spawn(async move {
-        if let Err(e) = runtime::send_message(
-            &state_clone,
-            &collection_id,
-            &conv_id,
-            message,
-            move |value| {
-                let _ = on_event.send(value);
-            },
-            cancel_token,
-        )
-        .await
-        {
-            tracing::error!(
-                conversation_id = %conv_id,
-                error = %e,
-                error_chain = ?e,
-                "Agent run error"
-            );
-            // The run failed before or outside the stream: the frontend is
-            // waiting on the channel, so surface the failure there instead of
-            // leaving the chat stuck in its generating state.
-            let _ = error_channel.send(ChatEvent::RunFailed {
-                message: format!("Agent run failed: {e}"),
-            });
-        }
-
-        // Cleanup: drop the cancel token so a later generation can register
-        // a fresh one (and `delete_conversation` stops cancelling a dead run).
-        state_clone
-            .active_generations
-            .write()
-            .await
-            .remove(&conv_id);
-    });
+    state
+        .start_chat_run(&conversation_id, move |cancel| {
+            let state = state_owned;
+            let collection_id = collection_id;
+            let conv_id = conv_id.clone();
+            async move {
+                if let Err(e) = runtime::send_message(
+                    &state,
+                    &collection_id,
+                    &conv_id,
+                    message,
+                    move |value| {
+                        let _ = on_event.send(value);
+                    },
+                    cancel,
+                )
+                .await
+                {
+                    tracing::error!(
+                        conversation_id = %conv_id,
+                        error = %e,
+                        error_chain = ?e,
+                        "Agent run error"
+                    );
+                    // The run failed before or outside the stream: the frontend
+                    // is waiting on the channel, so surface the failure there
+                    // instead of leaving the chat stuck in its generating state.
+                    let _ = error_channel.send(ChatEvent::RunFailed {
+                        message: format!("Agent run failed: {e}"),
+                    });
+                }
+            }
+        })
+        .map_err(|error| {
+            CommandError::internal(format!("failed to start the chat run: {error}"))
+        })?;
 
     Ok(())
 }
@@ -227,10 +217,7 @@ pub async fn cancel_generation(
     conversation_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    let generations = state.active_generations.read().await;
-    if let Some(token) = generations.get(&conversation_id) {
-        token.cancel();
-        tracing::info!("Cancelled generation for conversation {}", conversation_id);
-    }
+    state.cancel_chat_run(&conversation_id);
+    tracing::info!("Cancelled generation for conversation {}", conversation_id);
     Ok(())
 }

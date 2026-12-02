@@ -28,7 +28,7 @@ mod workers;
 pub use index_queue::IndexQueue;
 pub use progress::{PipelineProgress, ProgressTracker, StageProgress};
 pub use types::{ExtractJob, IndexJob, Stage};
-pub use watcher::{CollectionWatcher, JobSenders};
+pub(crate) use watcher::{CollectionWatcher, JobSenders};
 pub use workers::WaitingContent;
 
 use std::collections::HashSet;
@@ -46,7 +46,7 @@ use crate::search::{self, IndexWorkerHandle};
 use crate::storage::{ResultState, Storage};
 
 use extract_queue::ExtractQueue;
-use recovery::{ContentRecovery, RecoveryJobs};
+use recovery::{ContentRecovery, RecoveryJobs, RecoveryQueue};
 use workers::spawn_extract_worker;
 
 /// Events the pipeline surfaces to the application layer.
@@ -117,6 +117,9 @@ pub struct Pipeline {
     cancel: CancellationToken,
     /// The tasks this pipeline spawned, joined when it shuts down.
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// Serializes shutdown so concurrent callers all return after the one
+    /// performing it has joined every task.
+    shutdown: tokio::sync::Mutex<bool>,
 }
 
 impl Pipeline {
@@ -129,15 +132,16 @@ impl Pipeline {
         index_worker: IndexWorkerHandle,
     ) -> (Self, mpsc::UnboundedReceiver<AppEvent>) {
         let (events, events_rx) = mpsc::unbounded_channel();
-        let progress = ProgressTracker::new(events.clone());
         let cancel = CancellationToken::new();
+        let progress = ProgressTracker::new(events.clone(), cancel.child_token());
 
         let extract_queue = ExtractQueue::new(progress.clone());
         let index_queue = IndexQueue::new(progress.clone());
-        // One channel asks content recovery for a collection: a new wait for
-        // content, a new neighbor, a finished sync, or a reconcile all use it.
-        let (recovery_trigger, recovery_triggers) = mpsc::unbounded_channel();
-        let waiting = WaitingContent::with_recovery(recovery_trigger.clone());
+        // Recovery requests are coalesced by collection and hash: a new wait
+        // names its exact content, while a neighbor, a finished sync or a
+        // reconcile asks for one pending scan of the collection.
+        let recovery_queue = RecoveryQueue::default();
+        let waiting = WaitingContent::with_recovery(recovery_queue.clone());
 
         // Relay reachability is display state mirrored by the sharing read
         // model; this task only signals that it changed.
@@ -170,8 +174,7 @@ impl Pipeline {
                 waiting: waiting.clone(),
                 events: events.clone(),
             },
-            recovery_trigger,
-            recovery_triggers,
+            recovery_queue,
             cancel.child_token(),
         );
 
@@ -189,6 +192,7 @@ impl Pipeline {
                 recovery,
                 cancel,
                 tasks: std::sync::Mutex::new(vec![relay_watcher, extract_worker, index_worker]),
+                shutdown: tokio::sync::Mutex::new(false),
             },
             events_rx,
         )
@@ -214,7 +218,7 @@ impl Pipeline {
             events: self.events.clone(),
             sharing,
             waiting: self.waiting.clone(),
-            recovery: self.recovery.sender(),
+            recovery: self.recovery.queue(),
         };
 
         let watcher = CollectionWatcher::spawn(
@@ -228,8 +232,9 @@ impl Pipeline {
         watchers.insert(namespace_id, watcher);
         drop(watchers);
         // A collection can already name content this peer is missing when it is
-        // watched again; recovery asks the peers it is connected to for it.
-        self.recovery.trigger(namespace_id);
+        // watched again; recovery reconciles it against the collection's entries
+        // and asks the peers it is connected to for it.
+        self.recovery.reset(namespace_id);
         tracing::info!(namespace = %namespace_id, "Started watching collection");
         Ok(())
     }
@@ -244,6 +249,10 @@ impl Pipeline {
             watcher.shutdown().await?;
             tracing::info!(namespace = %namespace_id, "Stopped watching collection");
         }
+        // Recovery may be holding this collection's replica or downloading its
+        // content. Cancelling its pass and waiting for it here is what makes
+        // deleting the collection safe immediately after this returns.
+        self.recovery.forget(*namespace_id).await;
         self.waiting.forget_namespace(*namespace_id).await;
         Ok(())
     }
@@ -378,8 +387,8 @@ impl Pipeline {
         }
 
         // The collection's entries are the list of content this peer may be
-        // missing; recovery asks the connected peers for it.
-        self.recovery.trigger(namespace_id);
+        // missing; recovery reconciles them and asks the connected peers for it.
+        self.recovery.request_scan(namespace_id);
 
         Ok(())
     }
@@ -518,11 +527,17 @@ impl Pipeline {
     /// Watchers close their collection replicas first, then content recovery
     /// stops (abandoning a download in flight), then the workers stop; nothing
     /// this pipeline started can read or write storage after this returns, so
-    /// a caller may close storage immediately afterwards. Queue contents are
-    /// not drained: the work they describe is re-derived from the collection's
-    /// records by the next start, which is why the pipeline keeps no durable
-    /// job state.
+    /// a caller may close storage immediately afterwards. A concurrent caller
+    /// waits for the one performing the shutdown, so it too returns only after
+    /// the tasks are joined. Queue contents are not drained: the work they
+    /// describe is re-derived from the collection's records by the next start,
+    /// which is why the pipeline keeps no durable job state.
     pub async fn shutdown_and_join(&self) -> anyhow::Result<()> {
+        let mut done = self.shutdown.lock().await;
+        if *done {
+            return Ok(());
+        }
+
         self.cancel.cancel();
 
         let watchers = std::mem::take(&mut *self.watchers.write().await);
@@ -544,6 +559,9 @@ impl Pipeline {
                 .map_err(|error| anyhow::anyhow!("pipeline task failed: {error}"))?;
         }
 
+        self.progress.shutdown().await?;
+
+        *done = true;
         tracing::info!("Pipeline shut down");
         Ok(())
     }

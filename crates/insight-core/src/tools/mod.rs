@@ -78,7 +78,8 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::InvalidRange { .. } => ToolExecutionError::invalid_args(error.to_string()),
         ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
-        | ResearchError::StaleRevision { .. } => ToolExecutionError::other(error.to_string()),
+        | ResearchError::StaleRevision { .. }
+        | ResearchError::FigureTooLarge { .. } => ToolExecutionError::other(error.to_string()),
         ResearchError::Storage(error) => {
             ToolExecutionError::from_error(std::io::Error::other(error.to_string()))
         }

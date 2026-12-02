@@ -70,8 +70,11 @@ pub struct IndexWorkerHandle {
 /// The worker's channel and thread.
 struct Worker {
     tx: mpsc::Sender<IndexRequest>,
-    /// The thread, until it is stopped and joined by a shutdown.
-    join: Mutex<Option<thread::JoinHandle<()>>>,
+    /// The thread, until it is stopped and joined by a shutdown. The lock is
+    /// held across the join, so a concurrent shutdown waits for the one that is
+    /// already stopping the worker instead of returning as soon as it sees the
+    /// handle taken.
+    join: tokio::sync::Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl IndexWorkerHandle {
@@ -82,15 +85,11 @@ impl IndexWorkerHandle {
     /// the worker no longer holds the index, which is what lets the same search
     /// directory be opened again in this process.
     ///
-    /// Calling this more than once is a no-op.
+    /// Calling this more than once, including concurrently, is a no-op that
+    /// returns only after the thread has been joined.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
-        let join = self
-            .worker
-            .join
-            .lock()
-            .expect("index worker join lock poisoned")
-            .take();
-        let Some(join) = join else {
+        let mut join = self.worker.join.lock().await;
+        let Some(thread) = join.take() else {
             return Ok(());
         };
 
@@ -105,7 +104,7 @@ impl IndexWorkerHandle {
             response_rx.await.ok();
         }
 
-        tokio::task::spawn_blocking(move || join.join())
+        tokio::task::spawn_blocking(move || thread.join())
             .await
             .context("index worker join task failed")?
             .map_err(|_| anyhow::anyhow!("index worker thread panicked"))?;
@@ -266,7 +265,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
     IndexWorkerHandle {
         worker: Arc::new(Worker {
             tx,
-            join: Mutex::new(Some(join)),
+            join: tokio::sync::Mutex::new(Some(join)),
         }),
         terms_cache,
     }

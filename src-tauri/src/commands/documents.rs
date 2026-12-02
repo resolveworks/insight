@@ -43,14 +43,6 @@ pub const MAX_FIND_MATCHES: usize = 100;
 /// Largest context a citation or a find match shows on each side.
 pub const MAX_CONTEXT_BYTES: usize = 2 * 1024;
 
-/// Largest figure a single `get_document_figure` response carries.
-///
-/// The scoped figure read materialises the image before the boundary sees it,
-/// so this bound decides what a response carries, not what is read: an
-/// over-sized figure is refused instead of sent, and a pre-read bound would
-/// need the core figure read to report a size first.
-pub const MAX_FIGURE_BYTES: usize = 64 * 1024 * 1024;
-
 /// How long a staged copy of an original is kept for the OS viewer.
 const STAGED_ORIGINAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -233,7 +225,10 @@ pub async fn search_documents(
 ///
 /// The response is raw bytes: the media type comes from the figure handle in
 /// the document's outline, so the frontend builds the `Blob` without a base64
-/// round trip through JSON.
+/// round trip through JSON. The scoped read is the same one the chat tools use,
+/// so its `MAX_FIGURE_BYTES` bound is applied to the figure's stored size
+/// before any bytes are read; this command never materializes an over-sized
+/// image.
 #[tauri::command]
 pub async fn get_document_figure(
     collection_id: CollectionId,
@@ -251,12 +246,6 @@ pub async fn get_document_figure(
             occurrence,
         )
         .await?;
-    if figure.bytes.len() > MAX_FIGURE_BYTES {
-        return Err(CommandError::figure_too_large(
-            figure.bytes.len(),
-            MAX_FIGURE_BYTES,
-        ));
-    }
     tracing::debug!(
         document_id = %document_id,
         occurrence,

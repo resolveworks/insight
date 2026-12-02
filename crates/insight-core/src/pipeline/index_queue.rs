@@ -85,6 +85,8 @@ impl IndexQueue {
 mod tests {
     use std::time::Duration;
 
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
 
     const QUIET: Duration = Duration::from_millis(200);
@@ -94,7 +96,10 @@ mod tests {
         mpsc::UnboundedReceiver<crate::pipeline::AppEvent>,
     ) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        (ProgressTracker::new(events_tx), events_rx)
+        (
+            ProgressTracker::new(events_tx, CancellationToken::new()),
+            events_rx,
+        )
     }
 
     async fn recv_within(queue: &IndexQueue, budget: Duration) -> Option<IndexJob> {

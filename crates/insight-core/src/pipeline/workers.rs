@@ -16,6 +16,7 @@ use crate::storage::{ExtractionInput, ResultState, Storage};
 use super::extract_queue::ExtractQueue;
 use super::index_queue::IndexQueue;
 use super::progress::ProgressTracker;
+use super::recovery::RecoveryQueue;
 use super::types::{IndexJob, Stage};
 
 /// Shared receiver for multiple workers pulling from one unbounded channel.
@@ -62,21 +63,21 @@ type WaitingByHash = HashMap<Hash, HashSet<(NamespaceId, String)>>;
 #[derive(Clone, Default)]
 pub struct WaitingContent {
     waiting: Arc<Mutex<WaitingByHash>>,
-    /// Asks content recovery to look at a collection when a new wait is
-    /// registered: the document has just said which content it needs.
-    recovery: Option<Arc<mpsc::UnboundedSender<NamespaceId>>>,
+    /// Asks content recovery for exactly the hash a new wait named.
+    recovery: Option<RecoveryQueue>,
 }
 
 impl WaitingContent {
-    /// A waiting set whose new waits ask `recovery` to look at their collection.
+    /// A waiting set whose new waits request their exact hash from `recovery`.
     ///
     /// A wait is registered by whichever stage discovered that a document needs
     /// content — extraction, index reconciliation or a peer entry — so this is
-    /// how all of them ask for the bytes without knowing about recovery.
-    pub(crate) fn with_recovery(recovery: mpsc::UnboundedSender<NamespaceId>) -> Self {
+    /// how all of them ask for the bytes without knowing about recovery. The
+    /// request names the hash; registering a wait never scans the collection.
+    pub(crate) fn with_recovery(recovery: RecoveryQueue) -> Self {
         Self {
             waiting: Arc::default(),
-            recovery: Some(Arc::new(recovery)),
+            recovery: Some(recovery),
         }
     }
 
@@ -85,15 +86,19 @@ impl WaitingContent {
         let Ok(hash) = hash.parse::<Hash>() else {
             return;
         };
-        self.waiting
+        let inserted = self
+            .waiting
             .lock()
             .await
             .entry(hash)
             .or_default()
             .insert((namespace, document));
 
-        if let Some(recovery) = &self.recovery {
-            let _ = recovery.send(namespace);
+        // A repeated wait for content already being requested adds no work.
+        if inserted {
+            if let Some(recovery) = &self.recovery {
+                recovery.request_hashes(namespace, [hash]);
+            }
         }
     }
 
@@ -198,28 +203,28 @@ pub fn spawn_extract_worker(
 
             progress.start(&collection_id, Stage::Extract).await;
 
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                result = extract_document(
-                    &storage,
-                    &waiting,
-                    &index_queue,
-                    job.namespace_id,
-                    &job.document_id,
-                    job.retry_failed,
-                ) => Some(result),
-            };
+            let result = extract_document(
+                &storage,
+                &waiting,
+                &index_queue,
+                job.namespace_id,
+                &job.document_id,
+                job.retry_failed,
+                &cancel,
+            )
+            .await;
 
             queue.finish(&job).await;
 
-            let Some(result) = result else {
-                tracing::debug!(document_id = %job.document_id, "Extraction abandoned at shutdown");
-                break;
-            };
-
             match result {
-                Ok(()) => progress.finish_ok(&collection_id, Stage::Extract).await,
+                Ok(ExtractStep::Abandoned) => {
+                    tracing::debug!(document_id = %job.document_id, "Extraction abandoned at shutdown");
+                    progress.finish_ok(&collection_id, Stage::Extract).await;
+                    break;
+                }
+                Ok(ExtractStep::Finished) => {
+                    progress.finish_ok(&collection_id, Stage::Extract).await;
+                }
                 Err(e) => {
                     tracing::error!(document_id = %job.document_id, error = %e, "Extract failed");
                     progress.finish_err(&collection_id, Stage::Extract).await;
@@ -231,11 +236,27 @@ pub fn spawn_extract_worker(
     })
 }
 
+/// Whether one extraction job reached its end or was abandoned at shutdown.
+enum ExtractStep {
+    /// The job finished and any outcome it produced was published.
+    Finished,
+    /// Cancellation stopped the extractor before it produced a result.
+    Abandoned,
+}
+
 /// Extract one document and publish its result.
+///
+/// Cancellation drops the extractor future before any result exists, so nothing
+/// the dependency may still be doing internally can reach storage through this
+/// job: publication is decided only from the future's returned value. Once a
+/// result exists, publishing it is not cancelled — shutdown waits for the
+/// worker, and storage stays open until it does — so a completed extraction is
+/// either published complete or not published at all.
 ///
 /// A verdict about the input — too large, unsupported, corrupt — is published
 /// as the document's `Failed` result, not reported as a pipeline failure. A
 /// storage error is the operational failure and propagates.
+#[allow(clippy::too_many_arguments)]
 async fn extract_document(
     storage: &RwLock<Storage>,
     waiting: &WaitingContent,
@@ -243,7 +264,8 @@ async fn extract_document(
     namespace_id: NamespaceId,
     document_id: &str,
     retry_failed: bool,
-) -> anyhow::Result<()> {
+    cancel: &CancellationToken,
+) -> anyhow::Result<ExtractStep> {
     let input = {
         let storage = storage.read().await;
         storage
@@ -254,14 +276,14 @@ async fn extract_document(
     let (name, bytes) = match input {
         ExtractionInput::Idle(reason) => {
             tracing::debug!(document_id = %document_id, reason, "No extraction work");
-            return Ok(());
+            return Ok(ExtractStep::Finished);
         }
         ExtractionInput::Waiting { hash } => {
             tracing::debug!(document_id = %document_id, "Waiting for the original's content");
             waiting
                 .wait(&hash, namespace_id, document_id.to_string())
                 .await;
-            return Ok(());
+            return Ok(ExtractStep::Finished);
         }
         ExtractionInput::TooLarge { len } => {
             let message =
@@ -274,14 +296,20 @@ async fn extract_document(
             index_queue
                 .enqueue(namespace_id, document_id.to_string())
                 .await;
-            return Ok(());
+            return Ok(ExtractStep::Finished);
         }
         ExtractionInput::Source { name, bytes } => (name, bytes),
     };
 
     // The storage lock is not held across extraction: it is the one operation
-    // that may take seconds, and nothing else may be blocked by it.
-    let outcome = extract(bytes, &name).await;
+    // that may take seconds, and nothing else may be blocked by it. Only the
+    // extractor future is cancelled; its returned outcome is what publication
+    // is decided from.
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(ExtractStep::Abandoned),
+        outcome = extract(bytes, &name) => outcome,
+    };
 
     {
         let storage = storage.read().await;
@@ -310,7 +338,7 @@ async fn extract_document(
     index_queue
         .enqueue(namespace_id, document_id.to_string())
         .await;
-    Ok(())
+    Ok(ExtractStep::Finished)
 }
 
 /// How many index jobs one worker reconciles per milli write batch.
@@ -586,7 +614,7 @@ mod tests {
             milli::update::IndexerConfig::default(),
         );
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let progress = ProgressTracker::new(events_tx);
+        let progress = ProgressTracker::new(events_tx, CancellationToken::new());
         let namespace = storage
             .read()
             .await

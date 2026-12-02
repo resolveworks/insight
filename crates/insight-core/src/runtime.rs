@@ -391,7 +391,9 @@ mod tests {
         UserContent,
     };
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
     /// A minimal AppState over a temp directory (real storage/search, no
     /// network).
@@ -1297,6 +1299,149 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(meta.title, "Carbon Budget Question");
+    }
+
+    /// A conversation has at most one registered run. A second start fails
+    /// without replacing the first, and the completed run removes only its own
+    /// registration so the next run can start.
+    #[tokio::test]
+    async fn a_conversation_has_one_owned_run_at_a_time() {
+        let (_tmp, state) = test_state().await;
+        let run: fn(CancellationToken) -> _ = |cancel| async move {
+            cancel.cancelled().await;
+        };
+
+        state.start_chat_run("conv-owned", run).unwrap();
+        let error = state.start_chat_run("conv-owned", run).unwrap_err();
+        assert!(
+            error.to_string().contains("already has an active chat run"),
+            "{error}"
+        );
+
+        state
+            .cancel_chat_run("conv-owned")
+            .expect("the first run is still registered")
+            .wait()
+            .await;
+
+        state.start_chat_run("conv-owned", run).unwrap();
+        state
+            .cancel_chat_run("conv-owned")
+            .expect("the next run is registered")
+            .wait()
+            .await;
+    }
+
+    /// Cancelling a run through the app's lifecycle leaves no recorded history:
+    /// the run's task is joined through the same completion delete and shutdown
+    /// wait on.
+    #[tokio::test]
+    async fn a_cancelled_owned_run_records_no_history() {
+        let (_tmp, state) = test_state().await;
+        let id = "conv-owned-cancel";
+        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+
+        let started = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let run_started = started.clone();
+        let run_proceed = proceed.clone();
+        let run_state = state.clone();
+        let run_collection = collection_id.clone();
+        let run_name = name.clone();
+        let run_id = id.to_string();
+        state
+            .start_chat_run(id, move |cancel| {
+                let state = run_state.clone();
+                let collection_id = run_collection.clone();
+                let name = run_name.clone();
+                let id = run_id.clone();
+                async move {
+                    run_started.notify_one();
+                    // Let the test cancel the registration before the agent
+                    // starts, so the run observes cancellation before its first
+                    // stream poll and cannot win a race with the mock model.
+                    run_proceed.notified().await;
+                    run_agent(
+                        &state,
+                        &collection_id,
+                        &id,
+                        &name,
+                        true,
+                        "hello".into(),
+                        handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+                            "too late",
+                        )])),
+                        false,
+                        |_| {},
+                        cancel,
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+            .unwrap();
+
+        started.notified().await;
+        let cancelled = state.cancel_chat_run(id).expect("the run is registered");
+        proceed.notify_one();
+        cancelled.wait().await;
+
+        let history = load_history(&state, &collection_id, id).await.unwrap();
+        assert!(
+            history.is_empty(),
+            "a cancelled run records nothing: {history:?}"
+        );
+    }
+
+    /// Shutdown stops admission, cancels a live run and waits for it before
+    /// closing the stores. A concurrent shutdown returns only after the one
+    /// doing the work has finished, not as soon as it sees the tasks taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_shutdowns_wait_for_a_cancelled_run_and_close_storage() {
+        let (temp, state) = test_state().await;
+        let cancelled = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let run_cancelled = cancelled.clone();
+        let run_release = release.clone();
+        state
+            .start_chat_run("conv-stopping", move |cancel| async move {
+                cancel.cancelled().await;
+                run_cancelled.notify_one();
+                run_release.notified().await;
+            })
+            .unwrap();
+
+        let first_state = state.clone();
+        let first = tokio::spawn(async move { first_state.shutdown().await });
+        cancelled.notified().await;
+
+        let second_state = state.clone();
+        let mut second = tokio::spawn(async move { second_state.shutdown().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
+            "a concurrent shutdown returned while the run was still active"
+        );
+
+        release.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+
+        let error = state
+            .start_chat_run("conv-after-shutdown", |cancel| async move {
+                cancel.cancelled().await;
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("shutting down"), "{error}");
+
+        // Both awaits returned after storage was released: the directory opens
+        // again immediately once the shut-down state no longer holds the index.
+        let config = state.config.clone();
+        drop(state);
+        let (reopened, _events) = AppState::new(config).await.unwrap();
+        reopened.shutdown().await.unwrap();
+        drop(temp);
     }
 
     #[tokio::test]

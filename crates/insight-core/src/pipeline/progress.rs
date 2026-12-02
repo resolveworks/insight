@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 
 use super::types::Stage;
 use super::AppEvent;
@@ -78,16 +80,31 @@ pub struct ProgressTracker {
     collections: Arc<RwLock<HashMap<String, PipelineProgress>>>,
     /// Channel to the task that coalesces progress before forwarding it.
     notify_tx: mpsc::UnboundedSender<PipelineProgress>,
+    /// The forwarding task, joined when the pipeline shuts down. The lock is
+    /// held across the join so concurrent shutdowns all wait for it.
+    forwarder: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl ProgressTracker {
-    pub fn new(events: mpsc::UnboundedSender<AppEvent>) -> Self {
+    /// Start tracking, forwarding snapshots until `cancel` is cancelled.
+    pub fn new(events: mpsc::UnboundedSender<AppEvent>, cancel: CancellationToken) -> Self {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-        tokio::spawn(forward_progress(notify_rx, events));
+        let forwarder = tokio::spawn(forward_progress(notify_rx, events, cancel));
         Self {
             collections: Arc::new(RwLock::new(HashMap::new())),
             notify_tx,
+            forwarder: Arc::new(tokio::sync::Mutex::new(Some(forwarder))),
         }
+    }
+
+    /// Stop forwarding progress and wait for the task to finish.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        let mut forwarder = self.forwarder.lock().await;
+        if let Some(task) = forwarder.take() {
+            task.await
+                .map_err(|error| anyhow::anyhow!("progress forwarder task failed: {error}"))?;
+        }
+        Ok(())
     }
 
     /// Record that a job was queued for processing.
@@ -184,6 +201,7 @@ impl ProgressTracker {
 async fn forward_progress(
     mut updates: mpsc::UnboundedReceiver<PipelineProgress>,
     events: mpsc::UnboundedSender<AppEvent>,
+    cancel: CancellationToken,
 ) {
     let mut latest = HashMap::new();
     let mut interval = tokio::time::interval_at(
@@ -194,6 +212,11 @@ async fn forward_progress(
 
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                flush(&mut latest, &events);
+                break;
+            }
             update = updates.recv() => {
                 let Some(progress) = update else {
                     flush(&mut latest, &events);
@@ -236,7 +259,10 @@ mod tests {
 
     fn tracker() -> (ProgressTracker, mpsc::UnboundedReceiver<AppEvent>) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        (ProgressTracker::new(events_tx), events_rx)
+        (
+            ProgressTracker::new(events_tx, CancellationToken::new()),
+            events_rx,
+        )
     }
 
     /// A successful job moves from pending to active to completed and leaves

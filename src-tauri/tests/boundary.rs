@@ -18,7 +18,9 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
-use insight_lib::core::storage::{blob_key, doc_key, DocumentRecord, Membership};
+use insight_lib::core::storage::{
+    blob_key, doc_key, result_key, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord,
+};
 use insight_lib::core::{AppEvent, AppState, Config, Storage};
 
 /// How long a test waits for the pipeline to extract and index a file.
@@ -279,6 +281,108 @@ impl Boundary {
                 .await
                 .expect("closing the replica should succeed");
         });
+    }
+
+    /// Store a `len`-byte sparse file as a member of `collection`, so its bytes
+    /// are complete in the collection's blob store, and return its hash.
+    ///
+    /// The member is trashed immediately: the bytes are here for a figure to
+    /// reference, and the pipeline has nothing to extract from them. The file is
+    /// sparse and imported from its path, so it is never built in memory.
+    fn store_sparse_blob(&self, collection: &str, name: &str, len: u64) -> String {
+        let path = self._data.path().join(name);
+        let file = std::fs::File::create(&path).expect("a sparse file");
+        file.set_len(len).expect("a sparse file of len bytes");
+        drop(file);
+
+        let namespace = NamespaceId::from_str(collection).expect("a collection id");
+        tauri::async_runtime::block_on(async move {
+            let state = self._app.state::<AppState>();
+            let storage = state.storage.read().await;
+            let outcome = storage
+                .import_original(namespace, &path)
+                .await
+                .expect("the sparse original is accepted");
+            storage
+                .trash_document(namespace, &outcome.document.id)
+                .await
+                .expect("the sparse member is trashed");
+            outcome.document.id
+        })
+    }
+
+    /// Publish an evidence record and the ready result that names it, as a
+    /// peer's extraction would, and return the revision citations must name.
+    ///
+    /// The figure blobs the evidence references are whatever the caller
+    /// arranged, which is how a peer's record looks while images download.
+    fn publish_evidence(
+        &self,
+        collection: &str,
+        document_id: &str,
+        text: &str,
+        figures: Vec<FigureRef>,
+    ) -> String {
+        let evidence = Evidence {
+            text: text.to_string(),
+            units: None,
+            locations: Vec::new(),
+            figures,
+            diagnostics: Default::default(),
+        };
+        let doc = self.collection_doc(collection);
+        let author = self.author();
+        tauri::async_runtime::block_on(async move {
+            let evidence_bytes = serde_json::to_vec(&evidence).expect("evidence serializes");
+            let len = evidence_bytes.len() as u64;
+            let evidence_hash = doc
+                .set_bytes(author, b"scratch/evidence".to_vec(), evidence_bytes)
+                .await
+                .expect("the evidence is stored");
+            doc.set_hash(
+                author,
+                blob_key(&evidence_hash.to_hex()).into_bytes(),
+                evidence_hash,
+                len,
+            )
+            .await
+            .expect("the evidence blob entry is published");
+
+            let result = ResultRecord::Ready {
+                evidence: evidence_hash.to_hex(),
+                mime: "text/plain".to_string(),
+                units: None,
+            };
+            let result_bytes = serde_json::to_vec(&result).expect("the result serializes");
+            let result_hash = doc
+                .set_bytes(author, result_key(document_id).into_bytes(), result_bytes)
+                .await
+                .expect("the result is published");
+            doc.close()
+                .await
+                .expect("closing the replica should succeed");
+            result_hash.to_hex()
+        })
+    }
+
+    /// Publish an active membership record for a document whose original bytes
+    /// are not in this app's store, as a peer's entry looks before its content
+    /// arrives.
+    fn publish_member_without_original(&self, collection: &str, name: &str) -> String {
+        let document_id = "b".repeat(64);
+        let key = doc_key(&document_id).into_bytes();
+        let record = self.member_record(name);
+        let doc = self.collection_doc(collection);
+        let author = self.author();
+        tauri::async_runtime::block_on(async move {
+            doc.set_bytes(author, key, record)
+                .await
+                .expect("the membership record is stored");
+            doc.close()
+                .await
+                .expect("closing the replica should succeed");
+        });
+        document_id
     }
 }
 
@@ -1149,4 +1253,161 @@ fn search_returns_citable_hits() {
         json!({ "collectionId": other, "citation": quote, "contextBytes": 16 }),
     );
     assert_eq!(wrong_scope["code"], "document_not_found");
+}
+
+#[test]
+fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Figure bounds");
+    let path = boundary.write_file("note.txt", "Local bytes for a figure bound.\n".as_bytes());
+    let report = boundary.import(&collection, &[path]);
+    let document_id = report["accepted"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    boundary.wait_for_status(&collection, &document_id, "ready");
+
+    // An image larger than the read bound, complete in the collection: the
+    // response is decided from the blob store's size, so no bytes of it are
+    // read into a response.
+    let oversize = boundary.store_sparse_blob(&collection, "oversize.bin", 64 * 1024 * 1024 + 1);
+    boundary.publish_evidence(
+        &collection,
+        &document_id,
+        "a document with one over-sized figure",
+        vec![FigureRef {
+            blob: oversize,
+            mime: "image/png".to_string(),
+            unit: None,
+        }],
+    );
+    let outline = boundary
+        .call(
+            "get_document_outline",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("get_document_outline should succeed");
+    assert_eq!(outline["figures"][0]["occurrence"], 0);
+    let revision = outline["revision"].as_str().unwrap().to_string();
+
+    let too_large = boundary.call_err(
+        "get_document_figure",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": revision,
+            "occurrence": 0,
+        }),
+    );
+    assert_eq!(too_large["code"], "figure_too_large");
+    let message = too_large["message"].as_str().unwrap();
+    assert!(
+        message.contains("67108865") && message.contains("67108864"),
+        "the error reports the stored size and the bound: {message}"
+    );
+
+    // An occurrence whose image has not downloaded is content that is still
+    // arriving, not a bad request and not an extraction verdict.
+    let arriving = "ab".repeat(32);
+    boundary.publish_evidence(
+        &collection,
+        &document_id,
+        "a document with one arriving figure",
+        vec![FigureRef {
+            blob: arriving,
+            mime: "image/jpeg".to_string(),
+            unit: None,
+        }],
+    );
+    let outline = boundary
+        .call(
+            "get_document_outline",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("get_document_outline should succeed");
+    let revision = outline["revision"].as_str().unwrap().to_string();
+    let waiting = boundary.call_err(
+        "get_document_figure",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": revision,
+            "occurrence": 0,
+        }),
+    );
+    assert_eq!(waiting["code"], "waiting_for_content");
+
+    // An occurrence the evidence does not have is out of range.
+    let out_of_range = boundary.call_err(
+        "get_document_figure",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": revision,
+            "occurrence": 1,
+        }),
+    );
+    assert_eq!(out_of_range["code"], "invalid_range");
+
+    // A trashed document exposes no figure at all.
+    boundary
+        .call(
+            "trash_document",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("trash_document should succeed");
+    let trashed = boundary.call_err(
+        "get_document_figure",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": revision,
+            "occurrence": 0,
+        }),
+    );
+    assert_eq!(trashed["code"], "document_not_found");
+}
+
+#[test]
+fn a_member_waiting_for_its_original_is_not_a_failed_extraction() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Arriving original");
+    let document_id = boundary.publish_member_without_original(&collection, "arriving.txt");
+
+    let summary = boundary
+        .call(
+            "get_document",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .expect("get_document should succeed");
+    assert_eq!(summary["name"], "arriving.txt");
+    assert_eq!(summary["membership"]["state"], "active");
+    assert_eq!(
+        summary["status"],
+        json!({ "status": "waiting_for_content" }),
+        "a member whose original has not downloaded has nothing to extract yet"
+    );
+
+    let read = boundary.call_err(
+        "read_document",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": Value::Null,
+            "startByte": 0,
+            "maxBytes": 10,
+        }),
+    );
+    assert_eq!(read["code"], "waiting_for_content");
+
+    let figure = boundary.call_err(
+        "get_document_figure",
+        json!({
+            "collectionId": collection,
+            "documentId": document_id,
+            "revision": "any-revision",
+            "occurrence": 0,
+        }),
+    );
+    assert_eq!(figure["code"], "waiting_for_content");
 }

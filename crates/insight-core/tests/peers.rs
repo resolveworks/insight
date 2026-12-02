@@ -338,6 +338,9 @@ async fn a_peer_joining_one_ticket_receives_the_imported_note() {
     })
     .await;
     assert_eq!(summary.name.as_deref(), Some("note.txt"));
+
+    a.close().await;
+    b.close().await;
 }
 
 /// The evidence projection and blob hash `commit_extraction` derives from one
@@ -636,6 +639,8 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
             .any(|hit| hit.document_id == document_id && hit.revision == revision),
         "search still answers from the local index and storage: {offline_hits:?}"
     );
+
+    b.close().await;
 }
 
 /// Keys can arrive before their content, at every level of a document.
@@ -817,6 +822,9 @@ async fn metadata_arriving_before_content_is_reported_as_waiting_then_becomes_re
         b.original(namespace, &document_id).await.as_deref(),
         Some(UNICODE_PDF)
     );
+
+    a.close().await;
+    b.close().await;
 }
 
 /// Both peers import the same bytes at the same time under different names.
@@ -959,6 +967,9 @@ async fn simultaneous_imports_of_the_same_bytes_converge_on_one_member() {
         page.total == 1 && page.documents[0].name.as_deref() == Some(name.as_str())
     })
     .await;
+
+    a.close().await;
+    b.close().await;
 }
 
 /// Two peers complete the same document concurrently with different outcomes.
@@ -1118,6 +1129,9 @@ async fn concurrent_completions_select_one_complete_outcome_and_never_mix_runs()
             Some(UNICODE_PDF)
         );
     }
+
+    a.close().await;
+    b.close().await;
 }
 
 /// Trash on one peer and restore on the other.
@@ -1249,6 +1263,9 @@ async fn trash_on_one_peer_and_restore_on_the_other_converge_without_a_new_resul
             1
         );
     }
+
+    a.close().await;
+    b.close().await;
 }
 
 /// The state after a peer is stopped with a result record it cannot back with
@@ -1518,6 +1535,9 @@ async fn an_interrupted_download_reopens_as_an_honest_wait() {
     .await;
     assert_eq!(figure.bytes, interrupted.extraction.figures[1].bytes);
     assert_eq!(figure.mime, "image/jpeg");
+
+    opened.close().await;
+    interrupted.importer.close().await;
 }
 
 /// A reopened peer finishes the download the interruption left incomplete.
@@ -1621,6 +1641,9 @@ async fn a_reopened_peer_finishes_an_interrupted_evidence_download() {
             .unwrap_or_default()
     })
     .await;
+
+    opened.close().await;
+    interrupted.importer.close().await;
 }
 
 /// A search hit for a multi-byte word quotes the exact bytes it matched.
@@ -1678,6 +1701,9 @@ async fn a_joining_peer_searches_a_multibyte_word_with_exact_offsets() {
     let opened = b.research().citation(namespace, &quoted, 20).await.unwrap();
     assert_eq!(opened.quote().to_lowercase(), "café");
     assert_eq!(opened.citation.revision, revision);
+
+    a.close().await;
+    b.close().await;
 }
 
 /// Content a peer received over sync is still there after a restart, offline.
@@ -1780,4 +1806,6 @@ async fn synced_content_survives_a_peer_restart() {
         .unwrap_or_else(|| panic!("the document is not in the hits: {hits:?}"));
     assert_eq!(hit.revision, revision);
     assert_eq!(hit.passage.quote().to_lowercase(), "figures");
+
+    opened.close().await;
 }

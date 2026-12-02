@@ -152,7 +152,7 @@ impl CommandError {
     }
 
     /// A figure exceeds the response bound.
-    pub fn figure_too_large(len: usize, limit: usize) -> Self {
+    pub fn figure_too_large(len: u64, limit: u64) -> Self {
         Self::FigureTooLarge {
             message: format!("figure is {len} bytes, larger than the {limit}-byte response bound"),
         }
@@ -239,6 +239,7 @@ impl From<ResearchError> for CommandError {
                 revision,
             } => Self::stale_revision(document_id, revision),
             ResearchError::InvalidRange { message } => Self::invalid_range(message),
+            ResearchError::FigureTooLarge { len, limit, .. } => Self::figure_too_large(len, limit),
             ResearchError::Storage(error) => Self::storage(error.to_string()),
         }
     }

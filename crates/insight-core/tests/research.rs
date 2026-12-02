@@ -12,14 +12,129 @@
 
 mod xberg_support;
 
-use insight_core::research::{Citation, DocumentStatus, Passage, ResearchError, MAX_PASSAGE_BYTES};
-use insight_core::storage::ResultState;
+use insight_core::research::{
+    Citation, DocumentStatus, Passage, ResearchError, MAX_FIGURE_BYTES, MAX_PASSAGE_BYTES,
+};
+use insight_core::storage::{
+    blob_key, doc_key, result_key, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord,
+    ResultState,
+};
 use insight_core::MembershipView;
+use iroh_blobs::api::blobs::AddPathOptions;
+use iroh_blobs::api::proto::ImportMode;
+use iroh_blobs::{BlobFormat, Hash};
 use iroh_docs::NamespaceId;
 use xberg_support::{
     text_extraction, unicode_pdf_text, App, NOTE_TXT, OFFICE_XLSX, RESOURCE_PDF, TEXT_PDF,
     UNICODE_PDF, UNICODE_PDF_PAGES, UNICODE_PDF_REPEATED,
 };
+
+/// Publish an evidence record and the ready result that names it, as a peer's
+/// extraction would.
+///
+/// The evidence is stored and named by the result; the figure blobs it
+/// references are whatever the caller arranged, which is how a peer's record
+/// looks when the images or the original have not finished downloading.
+async fn publish_evidence(
+    app: &App,
+    namespace: NamespaceId,
+    document_id: &str,
+    mime: &str,
+    evidence: Evidence,
+) -> String {
+    let storage = app.state.storage.read().await;
+    let author = storage.author_id();
+    let doc = storage
+        .docs()
+        .open(namespace)
+        .await
+        .unwrap()
+        .expect("the collection is stored");
+
+    let evidence_bytes = serde_json::to_vec(&evidence).unwrap();
+    let len = evidence_bytes.len() as u64;
+    let evidence_hash = doc
+        .set_bytes(author, b"scratch/evidence".to_vec(), evidence_bytes)
+        .await
+        .unwrap();
+    doc.set_hash(
+        author,
+        blob_key(&evidence_hash.to_hex()).into_bytes(),
+        evidence_hash,
+        len,
+    )
+    .await
+    .unwrap();
+
+    let result = ResultRecord::Ready {
+        evidence: evidence_hash.to_hex(),
+        mime: mime.to_string(),
+        units: evidence.units,
+    };
+    let result_bytes = serde_json::to_vec(&result).unwrap();
+    let result_hash = doc
+        .set_bytes(author, result_key(document_id).into_bytes(), result_bytes)
+        .await
+        .unwrap();
+    doc.close().await.unwrap();
+    result_hash.to_hex()
+}
+
+/// Store a `len`-byte blob in the collection without building it in memory: the
+/// file is sparse, and iroh imports it from that path.
+async fn store_sparse_blob(app: &App, namespace: NamespaceId, name: &str, len: u64) -> Hash {
+    let path = app.data_dir().join(name);
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(len).unwrap();
+    drop(file);
+
+    let storage = app.state.storage.read().await;
+    let tag = storage
+        .blobs
+        .add_path_with_opts(AddPathOptions {
+            path,
+            format: BlobFormat::Raw,
+            mode: ImportMode::Copy,
+        })
+        .temp_tag()
+        .await
+        .unwrap();
+    let hash = tag.hash();
+    storage
+        .blobs
+        .tags()
+        .set(hash.to_string(), tag.hash_and_format())
+        .await
+        .unwrap();
+
+    let doc = storage
+        .docs()
+        .open(namespace)
+        .await
+        .unwrap()
+        .expect("the collection is stored");
+    doc.set_hash(
+        storage.author_id(),
+        blob_key(&hash.to_hex()).into_bytes(),
+        hash,
+        len,
+    )
+    .await
+    .unwrap();
+    doc.close().await.unwrap();
+    hash
+}
+
+/// Evidence for `text` with one document-level figure occurrence per `figure`.
+fn evidence_with_figures(text: &str, figures: Vec<FigureRef>) -> Evidence {
+    Evidence {
+        text: text.to_string(),
+        units: None,
+        locations: Vec::new(),
+        figures,
+        diagnostics: Default::default(),
+    }
+}
 
 /// A citation into one collection's document at one revision.
 fn citation(
@@ -154,6 +269,8 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     assert_eq!(exact.citation.start_byte, quote.start_byte);
     assert_eq!(exact.citation.end_byte, quote.end_byte);
     assert_eq!(exact.citation.revision, quote.revision);
+
+    app.stop().await;
 }
 
 /// Ranked hits come back in relevance order, and every hit's quote is an exact
@@ -217,6 +334,8 @@ async fn ranked_hits_order_by_relevance_and_cite_their_own_revisions() {
         assert_eq!(passage.quote(), "evidence");
         assert_eq!(passage.citation.revision, hit.revision);
     }
+
+    app.stop().await;
 }
 
 /// A filename-only hit has no body quote and no fabricated passage.
@@ -254,6 +373,8 @@ async fn filename_only_hit_has_no_body_quote() {
     assert_eq!(hit.passage.text(), text);
     assert!(!hit.passage.has_more_before);
     assert!(!hit.passage.has_more_after);
+
+    app.stop().await;
 }
 
 /// A phrase repeated on three real pages is found three times and each hit is
@@ -355,6 +476,8 @@ async fn repeated_phrase_maps_to_its_own_real_page() {
     let opened = app.research().citation(namespace, &quote, 0).await.unwrap();
     assert_eq!(opened.quote(), "café");
     assert!(text.is_char_boundary(quote.start_byte) && text.is_char_boundary(quote.end_byte));
+
+    app.stop().await;
 }
 
 /// A spreadsheet's cell text is searchable, but no sheet label is invented when
@@ -387,6 +510,8 @@ async fn unmapped_text_is_citable_without_inventing_a_unit() {
         passage.citation.document_name, "office.xlsx",
         "the passage is still citable by document and excerpt"
     );
+
+    app.stop().await;
 }
 
 /// A document past milli's per-field position limit is marked partial, yet its
@@ -481,6 +606,8 @@ async fn full_text_tail_is_readable_and_findable_beyond_the_index() {
         .unwrap();
     assert_eq!(head.citation.end_byte, MAX_PASSAGE_BYTES);
     assert!(head.has_more_after);
+
+    app.stop().await;
 }
 
 /// A citation from older evidence is refused rather than applied to the new
@@ -545,6 +672,8 @@ async fn stale_citation_and_index_record_are_refused() {
             .revision,
         new_revision
     );
+
+    app.stop().await;
 }
 
 /// Ranges that are not a range of the evidence — past its end, inverted, or
@@ -628,6 +757,8 @@ async fn invalid_and_oversized_ranges_are_refused() {
     assert_eq!(bounded.citation.start_byte, 0);
     assert_eq!(bounded.citation.end_byte, len);
     assert_eq!(bounded.text(), text);
+
+    app.stop().await;
 }
 
 /// Trash hides a document from search, reading and figures immediately, even
@@ -694,6 +825,8 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     assert_eq!(cited.citation.revision, outline.revision);
     assert_eq!(cited.quote().to_lowercase(), "figure");
     app.wait_for_hits(namespace, "figure", 1).await;
+
+    app.stop().await;
 }
 
 /// Two collections that share an original stay scoped: search, citations and
@@ -822,6 +955,8 @@ async fn two_collections_scope_citations_and_figure_access() {
         .is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
     app.wait_for_hits(right, "figure", 1).await;
+
+    app.stop().await;
 }
 
 /// Rebuilding the disposable index uses the stored evidence at its published
@@ -884,6 +1019,8 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
         Some(TEXT_PDF.to_vec()),
         "the original is untouched"
     );
+
+    app.stop().await;
 }
 
 /// The document listing is paginated over its stored summaries and keeps a
@@ -950,6 +1087,8 @@ async fn documents_pagination_is_bounded_and_ordered() {
         all.documents[2].membership,
         Some(MembershipView::Trashed { .. })
     ));
+
+    app.stop().await;
 }
 
 /// Content a peer has not delivered yet is reported as waiting, never as empty
@@ -1071,4 +1210,318 @@ async fn waiting_states_describe_missing_content() {
         .await
         .hits
         .is_empty());
+
+    app.stop().await;
+}
+
+// =============================================================================
+// Figures
+// =============================================================================
+
+/// An occurrence the evidence has, whose image bytes have not downloaded, is
+/// waiting for content — not out-of-range, and not an extraction verdict. An
+/// occurrence the evidence does not have is out-of-range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_figure_whose_bytes_have_not_arrived_waits_for_content() {
+    let app = App::new().await;
+    let namespace = app.collection("Figures").await;
+    // A peer imported this original: this app does not extract it, so the
+    // evidence a peer published stays the document's result.
+    let document_id = app.peer_import(namespace, "note.txt", NOTE_TXT).await;
+
+    let missing = Hash::new(b"figure bytes that have not downloaded");
+    let evidence = evidence_with_figures(
+        "text with one figure",
+        vec![FigureRef {
+            blob: missing.to_hex(),
+            mime: "image/jpeg".to_string(),
+            unit: None,
+        }],
+    );
+    let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;
+
+    // The evidence is local, so the reader knows the document and the figure it
+    // names; only the image bytes are missing.
+    let outline = app.outline(namespace, &document_id).await;
+    assert_eq!(outline.revision, revision);
+    assert_eq!(outline.figures.len(), 1);
+    assert_eq!(outline.figures[0].mime, "image/jpeg");
+    assert!(
+        !app.state
+            .storage
+            .read()
+            .await
+            .blob_available(&missing.to_hex())
+            .await
+            .unwrap(),
+        "the figure bytes really are absent"
+    );
+
+    let error = app
+        .research()
+        .figure(namespace, &document_id, &revision, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ResearchError::WaitingForContent { document_id: cited } if cited == &document_id),
+        "an existing occurrence without its bytes is waiting for content, not out of range: {error}"
+    );
+
+    // An occurrence the evidence does not have is a bad request about this
+    // document, not content that is still arriving.
+    let error = app
+        .research()
+        .figure(namespace, &document_id, &revision, outline.figures.len())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ResearchError::InvalidRange { .. }),
+        "{error}"
+    );
+
+    app.stop().await;
+}
+
+/// An image larger than the bound is refused from its stored size, before any
+/// of its bytes are read: the error reports the figure's complete size, which
+/// only the blob store's size report knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_figure_is_refused_from_its_stored_size() {
+    let app = App::new().await;
+    let namespace = app.collection("Oversize").await;
+    let document_id = app.peer_import(namespace, "note.txt", NOTE_TXT).await;
+
+    let oversize =
+        store_sparse_blob(&app, namespace, "oversize-figure.bin", MAX_FIGURE_BYTES + 1).await;
+    let evidence = evidence_with_figures(
+        "text with one over-sized figure",
+        vec![FigureRef {
+            blob: oversize.to_hex(),
+            mime: "image/png".to_string(),
+            unit: None,
+        }],
+    );
+    let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;
+
+    assert_eq!(
+        app.state
+            .storage
+            .read()
+            .await
+            .blob_len(&oversize.to_hex())
+            .await
+            .unwrap(),
+        Some(MAX_FIGURE_BYTES + 1),
+        "the blob is complete and its size is known"
+    );
+
+    let error = app
+        .research()
+        .figure(namespace, &document_id, &revision, 0)
+        .await
+        .unwrap_err();
+    match error {
+        ResearchError::FigureTooLarge {
+            document_id: cited,
+            len,
+            limit,
+        } => {
+            assert_eq!(cited, document_id);
+            assert_eq!(len, MAX_FIGURE_BYTES + 1);
+            assert_eq!(limit, MAX_FIGURE_BYTES);
+        }
+        other => panic!("an over-sized figure is refused, not served: {other}"),
+    }
+
+    app.stop().await;
+}
+
+/// A member with no extraction result whose original has not downloaded is
+/// waiting for content; once those bytes are local it is genuinely pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_member_without_its_original_waits_for_content() {
+    let app = App::new().await;
+    let namespace = app.collection("Arriving").await;
+
+    let original = b"an original that has not downloaded yet";
+    let document_id = Hash::new(original).to_hex();
+    let record = DocumentRecord {
+        name: "arriving.txt".to_string(),
+        imported_by: app.state.storage.read().await.author_id(),
+        imported_at: "2024-01-01T00:00:00Z".to_string(),
+        membership: Membership::Active,
+    };
+    {
+        let storage = app.state.storage.read().await;
+        let doc = storage
+            .docs()
+            .open(namespace)
+            .await
+            .unwrap()
+            .expect("the collection is stored");
+        doc.set_bytes(
+            storage.author_id(),
+            doc_key(&document_id).into_bytes(),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+    }
+
+    // The membership is readable, so this is an active member: nothing can be
+    // said about its extraction until its original arrives.
+    let summary = app
+        .research()
+        .document(namespace, &document_id)
+        .await
+        .unwrap()
+        .expect("the member is listed");
+    assert_eq!(
+        summary.status,
+        DocumentStatus::WaitingForContent,
+        "a member whose original is missing is not pending work"
+    );
+    let read = app
+        .research()
+        .read(namespace, &document_id, None, 0, 10)
+        .await;
+    assert!(
+        matches!(&read, Err(ResearchError::WaitingForContent { .. })),
+        "a missing original is waiting for content, not an extraction verdict: {read:?}"
+    );
+    let figure = app
+        .research()
+        .figure(namespace, &document_id, "some-revision", 0)
+        .await;
+    assert!(
+        matches!(&figure, Err(ResearchError::WaitingForContent { .. })),
+        "{figure:?}"
+    );
+
+    // With the original locally complete, the same member is pending: the
+    // pipeline now has work to do.
+    {
+        let storage = app.state.storage.read().await;
+        let tag = storage.blobs.add_slice(original).await.unwrap();
+        storage
+            .blobs
+            .tags()
+            .set(tag.hash.to_string(), tag.hash_and_format())
+            .await
+            .unwrap();
+    }
+    assert!(
+        app.state
+            .storage
+            .read()
+            .await
+            .blob_available(&document_id)
+            .await
+            .unwrap(),
+        "the original's bytes are complete locally now"
+    );
+    let summary = app
+        .research()
+        .document(namespace, &document_id)
+        .await
+        .unwrap()
+        .expect("the member is listed");
+    assert_eq!(summary.status, DocumentStatus::Pending);
+    let read = app
+        .research()
+        .read(namespace, &document_id, None, 0, 10)
+        .await;
+    assert!(
+        matches!(&read, Err(ResearchError::NotExtracted { .. })),
+        "a local original with no result is genuinely un-extracted: {read:?}"
+    );
+
+    app.stop().await;
+}
+
+// =============================================================================
+// Exact quotes through the whole read path
+// =============================================================================
+
+/// A ranked hit on text the tokenizer normalizes resolves to the exact matched
+/// bytes of the stored evidence, whatever normalization did: accents before and
+/// inside the hit, an expanded ligature, a compatibility ligature, a match that
+/// spans several tokens, and non-Latin text. Opening each citation returns the
+/// same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
+    let app = App::new().await;
+    let namespace = app.collection("Quotes").await;
+    let text = "Résumé déjà vu: le café de l'Œuvre, ﬁnalement, à Tokyo et 東京, \
+                the state-of-the-art system.";
+    let document_id = app
+        .known_document(
+            namespace,
+            "unicode.txt",
+            b"original bytes for the quote test",
+            text_extraction(text),
+        )
+        .await;
+    app.reindex(namespace).await;
+
+    for (query, expected) in [
+        ("café", "café"),
+        ("œuvre", "Œuvre"),
+        ("finalement", "ﬁnalement"),
+        ("東京", "東京"),
+        ("Résumé", "Résumé"),
+        ("\"state of the art\"", "state-of-the-art"),
+    ] {
+        let response = app.wait_for_hits(namespace, query, 1).await;
+        let hit = &response.hits[0];
+        assert_eq!(hit.document_id, document_id, "{query:?}");
+        let quote = hit
+            .quote
+            .as_ref()
+            .unwrap_or_else(|| panic!("{query:?} is a body match"));
+        assert_eq!(quote.revision, hit.revision, "{query:?}");
+        assert_eq!(
+            &text[quote.start_byte..quote.end_byte],
+            expected,
+            "{query:?} quotes exactly the stored bytes it matched"
+        );
+        assert!(
+            text.is_char_boundary(quote.start_byte) && text.is_char_boundary(quote.end_byte),
+            "{query:?} quotes whole characters"
+        );
+
+        let opened = app.research().citation(namespace, quote, 20).await.unwrap();
+        assert_eq!(opened.quote(), expected, "{query:?}");
+        assert_eq!(opened.citation.revision, quote.revision);
+        assert!(opened.citation.start_byte <= quote.start_byte);
+        assert!(opened.citation.end_byte >= quote.end_byte);
+    }
+
+    // A combining mark that normalization drops is not invented back into the
+    // quote: the quote is the stored bytes of the matched word, and the
+    // citation resolves to them.
+    let combining = "Le cafe\u{301} est bon.";
+    let combining_document = app
+        .known_document(
+            namespace,
+            "combining.txt",
+            b"original bytes with a decomposed accent",
+            text_extraction(combining),
+        )
+        .await;
+    app.reindex(namespace).await;
+    let response = app.wait_for_hits(namespace, "café", 2).await;
+    let hit = response
+        .hits
+        .iter()
+        .find(|hit| hit.document_id == combining_document)
+        .expect("the decomposed word matched");
+    let quote = hit.quote.as_ref().expect("a body match");
+    assert_eq!(&combining[quote.start_byte..quote.end_byte], "cafe");
+    let opened = app.research().citation(namespace, quote, 0).await.unwrap();
+    assert_eq!(opened.quote(), "cafe");
+    assert_eq!(opened.citation.document_id, combining_document);
+
+    app.stop().await;
 }

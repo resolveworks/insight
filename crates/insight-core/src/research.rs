@@ -160,7 +160,9 @@ impl From<&Membership> for MembershipView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DocumentStatus {
-    /// The document is known, but a record's content has not arrived yet.
+    /// The document is known, but content it needs has not arrived yet: its
+    /// membership record, or the evidence of a published result, or — for a
+    /// member with no result at all — its original.
     WaitingForContent,
     /// The document is an accepted original with no extraction result yet.
     Pending,
@@ -324,6 +326,19 @@ pub enum ResearchError {
         message: String,
     },
 
+    /// A figure is larger than one response may carry.
+    #[error(
+        "figure {document_id}'s image is {len} bytes, larger than the {limit}-byte figure limit"
+    )]
+    FigureTooLarge {
+        /// The document whose figure was asked for.
+        document_id: String,
+        /// The figure's complete size in bytes.
+        len: u64,
+        /// The largest figure this operation serves.
+        limit: u64,
+    },
+
     /// A storage read failed.
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
@@ -336,7 +351,8 @@ impl ResearchError {
             Self::NotFound { document_id }
             | Self::NotExtracted { document_id, .. }
             | Self::WaitingForContent { document_id }
-            | Self::StaleRevision { document_id, .. } => Some(document_id),
+            | Self::StaleRevision { document_id, .. }
+            | Self::FigureTooLarge { document_id, .. } => Some(document_id),
             Self::InvalidRange { .. } | Self::Storage(_) => None,
         }
     }
@@ -364,6 +380,15 @@ pub const MAX_FIND_MATCHES: usize = 100;
 
 /// Largest number of ranked hits one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
+
+/// Largest figure one operation materializes.
+///
+/// The bound is applied to the figure blob's complete size, before its bytes
+/// are read: an over-large image is refused with
+/// [`ResearchError::FigureTooLarge`] instead of being loaded and then
+/// rejected, so neither the chat tool nor the desktop boundary can be made to
+/// allocate an arbitrary image.
+pub const MAX_FIGURE_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Research {
     /// Build the operations over a search index and storage.
@@ -414,9 +439,14 @@ impl Research {
                     Some(evidence) => storage.blob_available(evidence).await?,
                     None => false,
                 };
+                let original_available = match head.result {
+                    ResultState::Pending => storage.blob_available(&head.id).await?,
+                    _ => false,
+                };
                 documents.push(summary_of(
                     &head,
                     evidence_available,
+                    original_available,
                     indexed.get(&head.id).copied(),
                 ));
             }
@@ -440,18 +470,24 @@ impl Research {
         };
 
         let collection_id = collection.to_string();
-        let evidence_available = match head.evidence() {
-            Some(evidence) => {
-                let storage = self.storage.read().await;
-                storage.blob_available(evidence).await?
-            }
-            None => false,
+        let (evidence_available, original_available) = {
+            let storage = self.storage.read().await;
+            let evidence_available = match head.evidence() {
+                Some(evidence) => storage.blob_available(evidence).await?,
+                None => false,
+            };
+            let original_available = match head.result {
+                ResultState::Pending => storage.blob_available(&head.id).await?,
+                _ => false,
+            };
+            (evidence_available, original_available)
         };
         let partially_indexed =
             search::is_partially_indexed(&self.index, &collection_id, &head.id)?;
         Ok(Some(summary_of(
             &head,
             evidence_available,
+            original_available,
             partially_indexed,
         )))
     }
@@ -733,6 +769,14 @@ impl Research {
     }
 
     /// A figure's bytes, checked against the document's current revision.
+    ///
+    /// The figure is addressed by document, revision and occurrence: the
+    /// occurrence is resolved against the current evidence, and the image is
+    /// bounded by [`MAX_FIGURE_BYTES`] from the blob store's own size *before*
+    /// its bytes are read. An image that is still downloading, one that is
+    /// larger than the bound, an occurrence the evidence does not have and a
+    /// revision that is no longer current are four different answers; a
+    /// storage failure is never turned into any of them.
     pub async fn figure(
         &self,
         collection: NamespaceId,
@@ -741,74 +785,45 @@ impl Research {
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
         let storage = self.storage.read().await;
-        let figure = storage
-            .figure(collection, document_id, revision, occurrence)
-            .await?;
-        match figure {
-            Some(figure) => Ok(FigurePayload {
-                mime: figure.mime,
-                unit: figure.unit,
-                bytes: figure.bytes,
-            }),
-            None => Err(self
-                .figure_error(collection, document_id, revision, occurrence)
-                .await),
-        }
-    }
+        let head = Self::checked_head(&storage, collection, document_id, Some(revision)).await?;
+        let evidence = storage.evidence(collection, &head).await?.ok_or_else(|| {
+            ResearchError::WaitingForContent {
+                document_id: document_id.to_string(),
+            }
+        })?;
 
-    /// Explain why a figure could not be served.
-    ///
-    /// A document that is current and readable but has no such occurrence is
-    /// told so as an out-of-range request, not as content that is still
-    /// arriving.
-    async fn figure_error(
-        &self,
-        collection: NamespaceId,
-        document_id: &str,
-        revision: &str,
-        occurrence: usize,
-    ) -> ResearchError {
-        let storage = self.storage.read().await;
-        let head = match storage.document_head(collection, document_id).await {
-            Err(error) => return ResearchError::Storage(error),
-            Ok(None) => {
-                return ResearchError::NotFound {
-                    document_id: document_id.to_string(),
-                }
-            }
-            Ok(Some(head)) if head.record.is_none() => {
-                return ResearchError::WaitingForContent {
-                    document_id: document_id.to_string(),
-                }
-            }
-            Ok(Some(head)) if !head.is_active() => {
-                return ResearchError::NotFound {
-                    document_id: document_id.to_string(),
-                }
-            }
-            Ok(Some(head)) => head,
+        let Some(figure) = evidence.figures.get(occurrence) else {
+            return Err(ResearchError::InvalidRange {
+                message: format!(
+                    "document {document_id} has {} figure(s); occurrence {occurrence} is not one",
+                    evidence.figures.len()
+                ),
+            });
         };
-        match head.revision() {
-            None => ResearchError::NotExtracted {
+
+        match storage.blob_len(&figure.blob).await? {
+            // The evidence names this image, so the figure exists at this
+            // occurrence; its bytes are simply not here yet.
+            None => Err(ResearchError::WaitingForContent {
                 document_id: document_id.to_string(),
-                message: "no extraction result".to_string(),
-            },
-            Some(current) if current != revision => ResearchError::StaleRevision {
+            }),
+            Some(len) if len > MAX_FIGURE_BYTES => Err(ResearchError::FigureTooLarge {
                 document_id: document_id.to_string(),
-                revision: revision.to_string(),
-            },
-            Some(_) => match storage.evidence(collection, &head).await {
-                Err(error) => ResearchError::Storage(error),
-                Ok(None) => ResearchError::WaitingForContent {
-                    document_id: document_id.to_string(),
-                },
-                Ok(Some(evidence)) => ResearchError::InvalidRange {
-                    message: format!(
-                        "document {document_id} has {} figure(s); occurrence {occurrence} is not one",
-                        evidence.figures.len()
-                    ),
-                },
-            },
+                len,
+                limit: MAX_FIGURE_BYTES,
+            }),
+            Some(_) => {
+                let bytes = storage.blob(&figure.blob).await?.ok_or_else(|| {
+                    ResearchError::WaitingForContent {
+                        document_id: document_id.to_string(),
+                    }
+                })?;
+                Ok(FigurePayload {
+                    mime: figure.mime.clone(),
+                    unit: figure.unit,
+                    bytes,
+                })
+            }
         }
     }
 
@@ -816,15 +831,22 @@ impl Research {
     // Shared resolution
     // =====================================================================
 
-    /// Resolve an active document's current evidence, optionally checking that
-    /// the caller is reading the revision it thinks it is.
-    async fn ready_document(
-        &self,
+    /// Resolve an active document's current head, optionally checking that the
+    /// caller is reading the revision it thinks it is.
+    ///
+    /// This is the one place membership, result state and current revision are
+    /// decided: every scoped read — the passage reads, the find, the outline
+    /// and the figure read — goes through it, so they answer a trashed
+    /// document, a member still downloading, an unpublished extraction and a
+    /// stale citation the same way. It reads no evidence, so a caller that does
+    /// not need the text (the figure read resolves one occurrence first) does
+    /// not parse it twice.
+    async fn checked_head(
+        storage: &Storage,
         collection: NamespaceId,
         document_id: &str,
         revision: Option<&str>,
-    ) -> Result<(DocumentHead, Evidence), ResearchError> {
-        let storage = self.storage.read().await;
+    ) -> Result<DocumentHead, ResearchError> {
         let head = storage
             .document_head(collection, document_id)
             .await?
@@ -847,10 +869,18 @@ impl Research {
 
         match &head.result {
             ResultState::Pending => {
+                // A member whose original has not finished downloading has no
+                // work to report: nothing can be said about its extraction
+                // until those bytes are here.
+                if storage.blob_len(&head.id).await?.is_none() {
+                    return Err(ResearchError::WaitingForContent {
+                        document_id: document_id.to_string(),
+                    });
+                }
                 return Err(ResearchError::NotExtracted {
                     document_id: document_id.to_string(),
                     message: "no extraction result yet".to_string(),
-                })
+                });
             }
             ResultState::Unknown { .. } => {
                 return Err(ResearchError::WaitingForContent {
@@ -866,7 +896,10 @@ impl Research {
             ResultState::Ready { .. } => {}
         }
 
-        if let (Some(expected), Some(current)) = (revision, head.revision()) {
+        if let Some(expected) = revision {
+            let current = head
+                .revision()
+                .expect("a ready result record names its evidence revision");
             if expected != current {
                 return Err(ResearchError::StaleRevision {
                     document_id: document_id.to_string(),
@@ -875,6 +908,19 @@ impl Research {
             }
         }
 
+        Ok(head)
+    }
+
+    /// Resolve an active document's current evidence, optionally checking that
+    /// the caller is reading the revision it thinks it is.
+    async fn ready_document(
+        &self,
+        collection: NamespaceId,
+        document_id: &str,
+        revision: Option<&str>,
+    ) -> Result<(DocumentHead, Evidence), ResearchError> {
+        let storage = self.storage.read().await;
+        let head = Self::checked_head(&storage, collection, document_id, revision).await?;
         let evidence = storage.evidence(collection, &head).await?.ok_or_else(|| {
             ResearchError::WaitingForContent {
                 document_id: document_id.to_string(),
@@ -886,12 +932,15 @@ impl Research {
 
 /// Build one document's listing summary.
 ///
-/// `evidence_available` is whether the evidence blob is complete locally, and
-/// `partially_indexed` is whether the document has an index record with partial
-/// coverage (`None` when it has no index record).
+/// `evidence_available` is whether the evidence blob is complete locally,
+/// `original_available` is whether the original of a document with no result
+/// yet is complete locally, and `partially_indexed` is whether the document has
+/// an index record with partial coverage (`None` when it has no index record).
+/// No evidence text and no image bytes are read to build it.
 fn summary_of(
     head: &DocumentHead,
     evidence_available: bool,
+    original_available: bool,
     partially_indexed: Option<bool>,
 ) -> DocumentSummary {
     let membership = head
@@ -901,6 +950,10 @@ fn summary_of(
 
     let status = match (&head.record, &head.result) {
         (None, _) | (_, ResultState::Unknown { .. }) => DocumentStatus::WaitingForContent,
+        // An accepted member whose original has not finished downloading has
+        // nothing to report about its extraction yet: that is waiting for
+        // content, not an empty result. Only a local original is pending work.
+        (_, ResultState::Pending) if !original_available => DocumentStatus::WaitingForContent,
         (_, ResultState::Pending) => DocumentStatus::Pending,
         (_, ResultState::Ready { mime, units, .. }) => {
             if evidence_available {

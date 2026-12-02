@@ -24,10 +24,12 @@ pub mod search;
 pub mod storage;
 pub mod tools;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use milli::update::IndexerConfig;
@@ -81,6 +83,181 @@ pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};
 pub use storage::{CollectionCounts, Storage};
 
+/// One active chat run, as the lifecycle registry needs it.
+struct ActiveChatRun {
+    /// Identifies this run so cleanup never removes a newer run's entry.
+    id: u64,
+    cancel: CancellationToken,
+    /// Set when the run's task has finished, including on panic.
+    done: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct ChatRunsState {
+    /// Whether shutdown has stopped new runs from being admitted.
+    admitting: bool,
+    next_id: u64,
+    active: HashMap<String, ActiveChatRun>,
+}
+
+/// The lifecycle of the conversation runs a chat command starts.
+///
+/// A run is registered before its task is spawned, so shutdown cannot miss one
+/// between admission and execution. Shutdown stops admission first, then
+/// cancels and joins every registered run; a later start fails instead of
+/// racing the stores closed. A completed run removes only its own entry, so
+/// cleanup can never drop a newer registration under the same conversation.
+#[derive(Clone)]
+struct ChatRuns {
+    inner: Arc<Mutex<ChatRunsState>>,
+}
+
+impl Default for ChatRuns {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ChatRunsState {
+                admitting: true,
+                next_id: 0,
+                active: HashMap::new(),
+            })),
+        }
+    }
+}
+
+/// A registered chat run's completion.
+///
+/// Awaiting it returns after the run's task has finished. Any number of callers
+/// may wait; none of them observes completion early.
+pub struct ChatRunCompletion {
+    done: watch::Receiver<bool>,
+}
+
+impl ChatRunCompletion {
+    /// Wait until the run's task has finished.
+    pub async fn wait(mut self) {
+        let _ = self.done.wait_for(|done| *done).await;
+    }
+}
+
+impl ChatRuns {
+    /// Register and spawn a run for `conversation_id`.
+    ///
+    /// Fails when the app is shutting down, or when the conversation already
+    /// has an active run: two runs for one conversation would race the
+    /// transcript, and replacing the registration would leave the first run
+    /// untracked.
+    fn start<F, Fut>(&self, conversation_id: String, run: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handle =
+            tokio::runtime::Handle::try_current().context("a chat run requires a tokio runtime")?;
+        let cancel = CancellationToken::new();
+        let (done, done_rx) = watch::channel(false);
+        let run_id = {
+            let mut runs = self.inner.lock().expect("chat run registry lock poisoned");
+            anyhow::ensure!(
+                runs.admitting,
+                "the app is shutting down and accepts no new chat runs"
+            );
+            anyhow::ensure!(
+                !runs.active.contains_key(&conversation_id),
+                "conversation {conversation_id} already has an active chat run"
+            );
+            runs.next_id += 1;
+            let id = runs.next_id;
+            runs.active.insert(
+                conversation_id.clone(),
+                ActiveChatRun {
+                    id,
+                    cancel: cancel.clone(),
+                    done: done_rx,
+                },
+            );
+            id
+        };
+
+        let registry = self.clone();
+        handle.spawn(async move {
+            let _completion = ChatRunGuard {
+                registry,
+                conversation_id,
+                run_id,
+                done,
+            };
+            run(cancel).await;
+        });
+        Ok(())
+    }
+
+    /// Cancel `conversation_id`'s active run and return its completion.
+    ///
+    /// `None` means the conversation has no active run. The completion is
+    /// returned even when the run had already been cancelled, so a caller that
+    /// is deleting the conversation waits for the same task everyone else
+    /// does.
+    fn cancel(&self, conversation_id: &str) -> Option<ChatRunCompletion> {
+        let runs = self.inner.lock().expect("chat run registry lock poisoned");
+        runs.active.get(conversation_id).map(|run| {
+            run.cancel.cancel();
+            ChatRunCompletion {
+                done: run.done.clone(),
+            }
+        })
+    }
+
+    /// Stop admitting runs, cancel every active run and return their
+    /// completions.
+    fn stop_admission(&self) -> Vec<ChatRunCompletion> {
+        let mut runs = self.inner.lock().expect("chat run registry lock poisoned");
+        runs.admitting = false;
+        runs.active
+            .values()
+            .map(|run| {
+                run.cancel.cancel();
+                ChatRunCompletion {
+                    done: run.done.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Remove a finished run's own registration, then signal every waiter.
+struct ChatRunGuard {
+    registry: ChatRuns,
+    conversation_id: String,
+    run_id: u64,
+    done: watch::Sender<bool>,
+}
+
+impl Drop for ChatRunGuard {
+    fn drop(&mut self) {
+        {
+            let mut runs = self
+                .registry
+                .inner
+                .lock()
+                .expect("chat run registry lock poisoned");
+            let is_this_run = runs
+                .active
+                .get(&self.conversation_id)
+                .is_some_and(|run| run.id == self.run_id);
+            if is_this_run {
+                runs.active.remove(&self.conversation_id);
+            }
+        }
+        let _ = self.done.send(true);
+    }
+}
+
+/// Why a shutdown was never completed, so a later caller knows whether it has
+/// to do the work.
+struct ShutdownState {
+    completed: bool,
+}
+
 /// Application state shared across Tauri commands.
 #[derive(Clone)]
 pub struct AppState {
@@ -96,10 +273,13 @@ pub struct AppState {
     pub index_worker: IndexWorkerHandle,
     /// File-backed conversation memory (messages + metadata sidecars).
     pub memory: Arc<FileConversationMemory>,
-    /// Cancellation tokens for active generations.
-    pub active_generations: Arc<RwLock<std::collections::HashMap<String, CancellationToken>>>,
     /// Import, extraction and indexing pipeline.
     pub pipeline: Arc<Pipeline>,
+    /// The conversation runs this state admits, cancels and joins.
+    chat_runs: ChatRuns,
+    /// Serializes shutdown so every concurrent caller returns only after the
+    /// one performing it has finished.
+    shutdown: Arc<tokio::sync::Mutex<ShutdownState>>,
 }
 
 impl AppState {
@@ -136,8 +316,9 @@ impl AppState {
                 search,
                 index_worker,
                 memory,
-                active_generations: Arc::new(RwLock::new(Default::default())),
                 pipeline: Arc::new(pipeline),
+                chat_runs: ChatRuns::default(),
+                shutdown: Arc::new(tokio::sync::Mutex::new(ShutdownState { completed: false })),
             },
             events_rx,
         ))
@@ -148,12 +329,38 @@ impl AppState {
         Research::new(self.search.clone(), self.storage.clone())
     }
 
+    /// Register and start a chat run for one conversation.
+    ///
+    /// The run is owned by this state from the moment this returns: shutdown
+    /// stops admitting new runs, cancels this one and waits for it to finish
+    /// before any store closes. Starting a second run for the same conversation
+    /// while one is active is an error, and a start after shutdown has begun is
+    /// an error; neither replaces or loses a registration.
+    pub fn start_chat_run<F, Fut>(&self, conversation_id: &str, run: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.chat_runs.start(conversation_id.to_string(), run)
+    }
+
+    /// Cancel a conversation's active chat run.
+    ///
+    /// Returns its completion so a caller that is about to delete the
+    /// conversation can wait for the run to stop writing its transcript. `None`
+    /// means no run is active.
+    pub fn cancel_chat_run(&self, conversation_id: &str) -> Option<ChatRunCompletion> {
+        self.chat_runs.cancel(conversation_id)
+    }
+
     /// Stop the app: every background task, then the endpoint and the stores.
     ///
     /// This is the app's shutdown contract, and the counterpart of
     /// [`AppState::new`]. It
     ///
-    /// 1. cancels the generations a chat run is still streaming,
+    /// 1. stops admitting chat runs, cancels the ones still streaming and waits
+    ///    for their tasks to finish, so no run can persist a transcript or read
+    ///    storage after teardown starts,
     /// 2. stops the pipeline — collection watchers close their replicas, content
     ///    recovery stops, and the extract, index and relay tasks are joined, so
     ///    no extraction or index write can publish after storage closes,
@@ -163,28 +370,30 @@ impl AppState {
     ///    endpoint, in that order, which flushes the stores to disk and releases
     ///    the files they hold.
     ///
-    /// Afterwards the app's data directory can be opened again in this process,
-    /// which is what makes a restart observable without a process boundary.
-    /// The state must not be used after this returns, and calling it more than
-    /// once is a no-op.
+    /// Concurrent callers are serialized: each returns only after the one
+    /// performing the shutdown has completed, never as soon as another caller
+    /// has taken the tasks. Afterwards the app's data directory can be opened
+    /// again in this process, which is what makes a restart observable without
+    /// a process boundary. The state must not be used after this returns, and
+    /// calling it again after a successful shutdown is a no-op.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
+        let mut shutdown = self.shutdown.lock().await;
+        if shutdown.completed {
+            return Ok(());
+        }
+
         tracing::info!("Shutting the app down");
 
-        let generations: Vec<CancellationToken> = self
-            .active_generations
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect();
-        for token in generations {
-            token.cancel();
+        let runs = self.chat_runs.stop_admission();
+        for run in runs {
+            run.wait().await;
         }
 
         self.pipeline.shutdown_and_join().await?;
         self.index_worker.shutdown().await?;
         self.storage.read().await.shutdown().await?;
 
+        shutdown.completed = true;
         tracing::info!("App shut down");
         Ok(())
     }
@@ -336,8 +545,11 @@ impl AppState {
 
         let summaries = self.memory.list_summaries(&collection_id).await?;
         for summary in summaries {
-            if let Some(token) = self.active_generations.write().await.remove(&summary.id) {
-                token.cancel();
+            if let Some(run) = self.chat_runs.cancel(&summary.id) {
+                // A run can still be writing this conversation's transcript;
+                // deleting it underneath the run would let the commit recreate
+                // it after the collection is gone.
+                run.wait().await;
             }
         }
 

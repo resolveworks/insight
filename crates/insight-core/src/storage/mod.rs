@@ -6,20 +6,29 @@
 //! document's original, evidence and figures. The key layout and the stored
 //! record shapes live in the `records` module.
 //!
+//! Bytes belong to the collection for its lifetime. A blob is protected while
+//! the collection's entries name it — either directly by a `blob/` entry or as
+//! the record body of a mutable key — and the staged tags this node writes
+//! cover the window between storing a blob and publishing the entry that names
+//! it, so an interrupted write keeps its bytes until the collection is
+//! deleted. Deleting a collection drops its entries and its staged tags, and
+//! the blob store's next garbage-collection run frees the bytes no other
+//! collection names.
+//!
 //! Listing a collection is a read of its lightweight entries: membership and
-//! result records are small, [`Storage::document_page`] selects one bounded
-//! page of them without reading an evidence body, and the record cache keeps
-//! the records already parsed keyed by the content hash that produced them, so
-//! an unchanged collection entry costs nothing to list again.
+//! result records are small, and the per-collection projection keeps the
+//! parsed records keyed by the content hash that produced them, so an unchanged
+//! entry of a large collection costs one entry scan rather than one record
+//! read.
 
-mod cache;
+mod listing;
 mod records;
 mod sharing;
 
-use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::Stream;
@@ -28,19 +37,24 @@ use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::api::proto::{BlobStatus, ImportMode};
+use iroh_blobs::api::TempTag;
+use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::store::GcConfig;
 use iroh_blobs::BlobFormat;
 use iroh_blobs::Hash;
 use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::DocsApi;
 pub use iroh_docs::engine::LiveEvent;
+use iroh_docs::engine::ProtectCallbackHandler;
 use iroh_docs::net::ALPN as DOCS_ALPN;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
+pub use listing::DocumentHeadPage;
 pub use records::{
     blob_hash_from_key, blob_key, doc_key, document_id_from_key, result_key, CollectionMetadata,
     DocumentHead, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord, ResultState,
@@ -50,9 +64,39 @@ pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
 };
 
-use crate::extraction::{Extraction, FailureKind, UnitSet, MAX_ORIGINAL_BYTES};
+use crate::extraction::{Extraction, FailureKind, MAX_ORIGINAL_BYTES};
 
-use cache::RecordCache;
+use listing::Projections;
+
+// =============================================================================
+// Retention
+// =============================================================================
+
+/// How often the blob store reclaims unreferenced bytes when a caller does not
+/// choose otherwise.
+///
+/// Collecting is a full mark and sweep of the store, so the interval bounds
+/// how long deleted or superseded bytes stay on disk rather than how long a
+/// write waits: nothing a collection still names is collected at any interval.
+///
+/// This interval is scheduled from the *end* of one run to the start of the
+/// next, so a store whose collections change constantly is collected at most
+/// this often, and a collection's live bytes are never at risk.
+pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The tag prefix that stages one namespace's unpublished bytes.
+///
+/// Each staged blob is named by its hash under this prefix, so the tag is
+/// unique per namespace and blob, and deleting a collection releases exactly
+/// its own staged bytes and no other collection's.
+fn staging_prefix(namespace_id: NamespaceId) -> String {
+    format!("staging/{namespace_id}/")
+}
+
+/// The tag that holds one staged blob until its entry is published.
+fn staging_tag(namespace_id: NamespaceId, hash: Hash) -> String {
+    format!("{}{}", staging_prefix(namespace_id), hash.to_hex())
+}
 
 // =============================================================================
 // Import
@@ -129,19 +173,11 @@ pub struct Storage {
     mutations: tokio::sync::Mutex<()>,
     /// Live sharing state fed by the collection watcher.
     sharing: SharingTracker,
-    /// Records already parsed, keyed by the content hash that produced them.
-    records: RecordCache,
+    /// Each collection's lightweight rows, keyed by the entry hashes they were
+    /// read from.
+    projections: Projections,
     /// Whether the endpoint, protocols and blob store have been shut down.
     closed: tokio::sync::Mutex<bool>,
-}
-
-/// One bounded page of a collection's documents, ordered by display name.
-#[derive(Debug, Clone, Default)]
-pub struct DocumentHeadPage {
-    /// Documents matching the listing's filter, before pagination.
-    pub total: usize,
-    /// The requested page, in display order.
-    pub heads: Vec<DocumentHead>,
 }
 
 /// What a collection's summary needs, read without touching any document body.
@@ -201,8 +237,21 @@ fn parse_endpoint_key(bytes: &[u8], key_path: &Path) -> Result<SecretKey> {
 impl Storage {
     /// Initialize storage at the given path.
     ///
-    /// Sets up the iroh networking stack and spawns the docs engine.
+    /// Sets up the iroh networking stack and spawns the docs engine, with the
+    /// production garbage-collection interval.
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with_gc_interval(path, DEFAULT_GC_INTERVAL).await
+    }
+
+    /// Initialize storage at the given path with explicit retention options.
+    ///
+    /// With a garbage-collection interval, the blob store collects the bytes
+    /// no collection entry names and no staged write holds. The two halves of
+    /// that protection are wired together here and nowhere else: the store's
+    /// collect run asks the docs engine which hashes its entries name, and the
+    /// docs engine answers from every namespace it has a replica for. Enabling
+    /// one half without the other would collect the collections themselves.
+    pub async fn open_with_gc_interval(path: &Path, interval: Duration) -> Result<Self> {
         std::fs::create_dir_all(path)?;
 
         let blobs_path = path.join("blobs");
@@ -211,7 +260,13 @@ impl Storage {
         // Ensure docs directory exists (required by Docs::persistent).
         std::fs::create_dir_all(&docs_path)?;
 
-        let blobs = FsStore::load(&blobs_path)
+        let mut blobs_options = FsStoreOptions::new(&blobs_path);
+        let (protect, protect_cb) = ProtectCallbackHandler::new();
+        blobs_options.gc = Some(GcConfig {
+            interval,
+            add_protected: Some(protect_cb),
+        });
+        let blobs = FsStore::load_with_opts(blobs_path.join("blobs.db"), blobs_options)
             .await
             .context("Failed to open blob store")?;
 
@@ -229,6 +284,7 @@ impl Storage {
 
         let blobs_api = (*blobs).clone();
         let docs = Docs::persistent(docs_path)
+            .protect_handler(protect)
             .spawn(endpoint.clone(), blobs_api.clone(), gossip.clone())
             .await
             .context("Failed to spawn docs engine")?;
@@ -265,7 +321,7 @@ impl Storage {
             author_id,
             mutations: tokio::sync::Mutex::new(()),
             sharing: SharingTracker::new(),
-            records: RecordCache::default(),
+            projections: Projections::default(),
             closed: tokio::sync::Mutex::new(false),
         })
     }
@@ -370,34 +426,62 @@ impl Storage {
     // Blobs
     // =========================================================================
 
-    /// Store bytes and keep them alive for the collection's lifetime.
+    /// Store bytes for a collection and hold them until an entry names them.
     ///
-    /// Each distinct blob is held by exactly one tag, named by its hash, so
-    /// re-storing identical bytes (a repeated record, a figure on two units)
-    /// neither adds a tag nor drops the blob. The tag is this node's statement
-    /// that the bytes belong to the collection: it covers the window between
-    /// writing a blob and publishing the entry that references it, and it keeps
-    /// staged and downloaded bytes from being reclaimed, because the blob store
-    /// runs no garbage collection.
+    /// The bytes are written under a tag scoped to the collection, so they
+    /// survive a write that is interrupted or cancelled before its entry is
+    /// published, and they are released when the collection is deleted. That
+    /// is the whole retention rule: a collection's bytes belong to the
+    /// collection for its lifetime, and nothing outside it keeps them alive.
     ///
-    /// Not running one is deliberate: iroh only reclaims safely when the
-    /// collection's entries are consulted for protection, and that protection
-    /// is not wired here. The consequence is honest and visible: deleting a
-    /// collection removes its entries and its index records, but its bytes stay
-    /// on disk.
-    async fn tag_blob(&self, hash: Hash, hash_and_format: iroh_blobs::HashAndFormat) -> Result<()> {
+    /// The tag is set before the store's in-process hold is dropped, so there
+    /// is no moment at which a collect run sees the bytes as unreferenced.
+    async fn stage_blob(&self, namespace_id: NamespaceId, data: &[u8]) -> Result<(Hash, u64)> {
+        let temp = self.blobs.add_slice(data).temp_tag().await?;
+        self.stage(namespace_id, &temp).await?;
+        Ok((temp.hash(), data.len() as u64))
+    }
+
+    /// Stream one file into the store under the collection's staged tag.
+    async fn stage_path(&self, namespace_id: NamespaceId, path: &Path) -> Result<Hash> {
+        let temp = self
+            .blobs
+            .add_path_with_opts(AddPathOptions {
+                path: path.to_path_buf(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::Copy,
+            })
+            .temp_tag()
+            .await?;
+        self.stage(namespace_id, &temp).await?;
+        Ok(temp.hash())
+    }
+
+    /// Give `temp`'s content a tag that belongs to the collection.
+    async fn stage(&self, namespace_id: NamespaceId, temp: &TempTag) -> Result<()> {
         self.blobs
             .tags()
-            .set(hash.to_string(), hash_and_format)
+            .set(
+                staging_tag(namespace_id, temp.hash()),
+                temp.hash_and_format(),
+            )
             .await?;
         Ok(())
     }
 
-    /// Store bytes under the tag that holds them.
-    async fn store_blob(&self, data: &[u8]) -> Result<(Hash, u64)> {
-        let temp = self.blobs.add_slice(data).temp_tag().await?;
-        self.tag_blob(temp.hash(), temp.hash_and_format()).await?;
-        Ok((temp.hash(), data.len() as u64))
+    /// Release a blob's staged tag once an entry of the collection names it.
+    ///
+    /// Publishing is what makes the bytes the collection's: from here on the
+    /// entry protects them, and a `blob/` entry is never removed. Releasing the
+    /// tag of a blob whose publication failed would drop the only reference to
+    /// bytes the collection may still finish writing, so a failed or cancelled
+    /// publication keeps its tag until the collection is deleted.
+    async fn release_staged(&self, namespace_id: NamespaceId, hash: Hash) -> Result<()> {
+        self.blobs
+            .tags()
+            .delete(staging_tag(namespace_id, hash))
+            .await?;
+        Ok(())
     }
 
     /// A blob's complete size, or `None` when its content is not local yet.
@@ -586,8 +670,7 @@ impl Storage {
         let namespace_id = doc.id();
 
         let metadata_bytes = serde_json::to_vec(&metadata)?;
-        let (hash, len) = self.store_blob(&metadata_bytes).await?;
-        doc.set_hash(self.author_id, COLLECTION_KEY.to_vec(), hash, len)
+        self.publish_record(namespace_id, &doc, COLLECTION_KEY.to_vec(), metadata_bytes)
             .await?;
 
         doc.close().await?;
@@ -657,11 +740,29 @@ impl Storage {
         }
     }
 
-    /// Delete a collection and its entries.
+    /// Delete a collection, its entries and its staged bytes.
+    ///
+    /// This is what frees a collection's disk: dropping the namespace removes
+    /// the entries that protected its blobs, releasing the staged tags frees
+    /// the bytes an interrupted write had not published yet, and the blob
+    /// store's next collect run reclaims whatever no other collection names.
+    /// Bytes another collection shares stay, because that collection's entries
+    /// still name them.
+    ///
+    /// The staged tags are released last, once the namespace is gone, so no
+    /// collect run can observe a collection whose bytes are neither staged nor
+    /// referenced by a replica that still exists.
     pub async fn delete_collection(&self, namespace_id: NamespaceId) -> Result<()> {
+        let _mutation = self.mutations.lock().await;
         self.docs.api().drop_doc(namespace_id).await?;
         self.sharing.clear(namespace_id).await;
-        tracing::info!("Deleted collection {}", namespace_id);
+        self.projections.forget(namespace_id);
+        let released = self
+            .blobs
+            .tags()
+            .delete_prefix(staging_prefix(namespace_id))
+            .await?;
+        tracing::info!("Deleted collection {namespace_id} ({released} staged blob tags released)");
         Ok(())
     }
 
@@ -776,339 +877,27 @@ impl Storage {
     // Entry reads
     // =========================================================================
 
-    /// Latest entry per key under `prefix`, keyed by the full key.
+    /// A document's membership record body, or `None` when it has not synced.
     ///
-    /// A key that is not UTF-8 names nothing the app can address, so it is
-    /// skipped with a warning rather than turned into a lossy key that could
-    /// collide with a real one.
-    async fn latest_entries(
-        &self,
-        doc: &iroh_docs::api::Doc,
-        prefix: &str,
-    ) -> Result<BTreeMap<String, Entry>> {
-        use futures::StreamExt;
-
-        let query = Query::single_latest_per_key().key_prefix(prefix);
-        let stream = doc.get_many(query).await?;
-        tokio::pin!(stream);
-
-        let mut entries = BTreeMap::new();
-        while let Some(result) = stream.next().await {
-            let entry = result?;
-            match std::str::from_utf8(entry.key()) {
-                Ok(key) => {
-                    entries.insert(key.to_string(), entry);
-                }
-                Err(_) => tracing::warn!(
-                    key = ?entry.key(),
-                    "Ignoring a collection entry whose key is not UTF-8"
-                ),
-            }
-        }
-        Ok(entries)
-    }
-
-    /// A record body, or `None` when its content has not synced yet.
-    async fn record_body(&self, hash: Hash) -> Result<Option<Vec<u8>>> {
-        self.blob_by_hash(hash).await
-    }
-
-    /// A document's membership record, or `None` when it has not synced yet.
-    ///
-    /// The parsed record is cached under the entry's content hash: an entry's
-    /// hash is the identity of its bytes, so an unchanged entry never costs a
-    /// second read.
-    async fn document_record(&self, entry: Option<&Entry>) -> Result<Option<DocumentRecord>> {
-        let Some(entry) = entry else {
+    /// The content hash is the identity of exactly these bytes, so a row built
+    /// from this hash can be served again without reading them.
+    async fn read_document_record(&self, hash: Hash) -> Result<Option<DocumentRecord>> {
+        let Some(bytes) = self.blob_by_hash(hash).await? else {
             return Ok(None);
         };
-        let hash = entry.content_hash();
-        if let Some(record) = self.records.document(&hash) {
-            return Ok(Some(record));
-        }
-        let Some(bytes) = self.record_body(hash).await? else {
-            return Ok(None);
-        };
-        let record: DocumentRecord = serde_json::from_slice(&bytes)
+        let record = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid document record {}", hash.to_hex()))?;
-        self.records.put_document(hash, record.clone());
         Ok(Some(record))
     }
 
-    /// A document's result record, or `None` when it has not synced yet.
-    async fn result_record(&self, entry: Option<&Entry>) -> Result<Option<ResultRecord>> {
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let hash = entry.content_hash();
-        if let Some(record) = self.records.result(&hash) {
-            return Ok(Some(record));
-        }
-        let Some(bytes) = self.record_body(hash).await? else {
+    /// A document's result record body, or `None` when it has not synced.
+    async fn read_result_record(&self, hash: Hash) -> Result<Option<ResultRecord>> {
+        let Some(bytes) = self.blob_by_hash(hash).await? else {
             return Ok(None);
         };
         let record: ResultRecord = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid result record {}", hash.to_hex()))?;
-        self.records.put_result(hash, record.clone());
         Ok(Some(record))
-    }
-
-    /// Build one document's head from its latest entries.
-    async fn head_from_entries(
-        &self,
-        document_id: &str,
-        doc_entry: Option<&Entry>,
-        result_entry: Option<&Entry>,
-    ) -> Result<DocumentHead> {
-        let record = self.document_record(doc_entry).await?;
-
-        let result = match result_entry {
-            None => ResultState::Pending,
-            Some(entry) => {
-                let revision = entry.content_hash().to_hex();
-                match self.result_record(Some(entry)).await? {
-                    None => ResultState::Unknown { revision },
-                    Some(ResultRecord::Ready {
-                        evidence,
-                        mime,
-                        units,
-                    }) => ResultState::Ready {
-                        revision,
-                        evidence,
-                        mime,
-                        units,
-                    },
-                    Some(ResultRecord::Failed { kind, message }) => ResultState::Failed {
-                        revision,
-                        kind,
-                        message,
-                    },
-                }
-            }
-        };
-
-        Ok(DocumentHead {
-            id: document_id.to_string(),
-            membership_revision: doc_entry.map(|entry| entry.content_hash().to_hex()),
-            record,
-            result,
-        })
-    }
-
-    /// Every document the collection records, active and trashed.
-    ///
-    /// Reads the collection's small membership and result records in one entry
-    /// scan each; it never reads evidence text or image bytes. Parsed records
-    /// are cached by content hash, so a repeat scan re-reads only the records
-    /// whose entries changed.
-    pub async fn document_heads(&self, namespace_id: NamespaceId) -> Result<Vec<DocumentHead>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(Vec::new());
-        };
-        let docs = self.latest_entries(&doc, DOC_PREFIX).await?;
-        let results = self.latest_entries(&doc, RESULT_PREFIX).await?;
-        doc.close().await?;
-
-        let mut ids: Vec<&str> = docs
-            .keys()
-            .filter_map(|key| document_id_from_key(key))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-
-        let mut heads = Vec::with_capacity(ids.len());
-        for id in ids {
-            let doc_entry = docs.get(&doc_key(id));
-            let result_entry = results.get(&result_key(id));
-            heads.push(self.head_from_entries(id, doc_entry, result_entry).await?);
-        }
-        Ok(heads)
-    }
-
-    /// One document's head, or `None` when the collection does not record it.
-    pub async fn document_head(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<DocumentHead>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(None);
-        };
-        let head = self.head_locked(&doc, document_id).await?;
-        doc.close().await?;
-        Ok(head)
-    }
-
-    /// The heads of several documents, in one replica open.
-    ///
-    /// A sync burst touches many documents at once; reading their records
-    /// together keeps the burst from costing one replica open per document.
-    pub async fn document_heads_for(
-        &self,
-        namespace_id: NamespaceId,
-        document_ids: &[String],
-    ) -> Result<Vec<DocumentHead>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(Vec::new());
-        };
-        let mut heads = Vec::with_capacity(document_ids.len());
-        for document_id in document_ids {
-            if let Some(head) = self.head_locked(&doc, document_id).await? {
-                heads.push(head);
-            }
-        }
-        doc.close().await?;
-        Ok(heads)
-    }
-
-    /// One document's head on an already-open replica.
-    async fn head_locked(
-        &self,
-        doc: &iroh_docs::api::Doc,
-        document_id: &str,
-    ) -> Result<Option<DocumentHead>> {
-        let doc_entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
-            .await?;
-        if doc_entry.is_none() {
-            return Ok(None);
-        }
-        let result_entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(result_key(document_id).as_bytes()))
-            .await?;
-        self.head_from_entries(document_id, doc_entry.as_ref(), result_entry.as_ref())
-            .await
-            .map(Some)
-    }
-
-    /// One bounded page of a collection's documents, ordered by display name.
-    ///
-    /// The page is built from the collection's lightweight entries only:
-    /// membership records for the ordering, and one result entry per document
-    /// of the returned page. No evidence text and no image bytes are read, and
-    /// an unchanged membership record is served from the record cache, so a
-    /// warm page of a large collection reads no record bodies at all.
-    ///
-    /// Selection keeps at most `offset + limit` candidates in memory, so the
-    /// page's cost does not grow with the collection beyond the entry scan.
-    ///
-    /// A document whose membership record has not arrived yet is listed: its
-    /// entry is durable, the collection knows the document, and a reader shows
-    /// it waiting for content. It has no membership to filter on, so it is
-    /// included in the active listing.
-    pub async fn document_page(
-        &self,
-        namespace_id: NamespaceId,
-        include_trashed: bool,
-        offset: usize,
-        limit: usize,
-    ) -> Result<DocumentHeadPage> {
-        use futures::StreamExt;
-
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(DocumentHeadPage::default());
-        };
-
-        let capacity = offset.saturating_add(limit);
-        let query = Query::single_latest_per_key().key_prefix(DOC_PREFIX);
-        let stream = doc.get_many(query).await?;
-        tokio::pin!(stream);
-
-        let mut total = 0usize;
-        let mut smallest: BinaryHeap<(u8, String, String)> = BinaryHeap::new();
-        while let Some(result) = stream.next().await {
-            let entry = result?;
-            let Ok(key) = std::str::from_utf8(entry.key()) else {
-                tracing::warn!(key = ?entry.key(), "Ignoring a document key that is not UTF-8");
-                continue;
-            };
-            let Some(document_id) = document_id_from_key(key) else {
-                continue;
-            };
-            let record = self.document_record(Some(&entry)).await?;
-            if !include_trashed && record.as_ref().is_some_and(|record| !record.is_active()) {
-                continue;
-            }
-            total += 1;
-            if capacity == 0 {
-                continue;
-            }
-            // Documents whose membership has not arrived have no name yet;
-            // they are listed after the named ones rather than ahead of them.
-            let sort_key = match &record {
-                Some(record) => (0u8, record.name.to_lowercase(), document_id.to_string()),
-                None => (1u8, String::new(), document_id.to_string()),
-            };
-            keep_smallest(&mut smallest, capacity, sort_key);
-        }
-
-        let mut selected: Vec<(u8, String, String)> = smallest.into_vec();
-        selected.sort_unstable();
-        let page = selected
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(_, _, document_id)| document_id)
-            .collect::<Vec<_>>();
-
-        let mut heads = Vec::with_capacity(page.len());
-        for id in &page {
-            heads.push(
-                self.head_locked(&doc, id)
-                    .await?
-                    .context("a selected document's membership entry disappeared")?,
-            );
-        }
-        doc.close().await?;
-
-        Ok(DocumentHeadPage { total, heads })
-    }
-
-    /// What a collection's summary needs: visible members and their units.
-    ///
-    /// Reads membership and result records only; no evidence text, no image
-    /// bytes. `units` is `None` when no visible document reports units.
-    pub async fn collection_counts(&self, namespace_id: NamespaceId) -> Result<CollectionCounts> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(CollectionCounts::default());
-        };
-        let docs = self.latest_entries(&doc, DOC_PREFIX).await?;
-        let results = self.latest_entries(&doc, RESULT_PREFIX).await?;
-        doc.close().await?;
-
-        let mut visible = std::collections::HashSet::new();
-        for (key, entry) in &docs {
-            let Some(document_id) = document_id_from_key(key) else {
-                continue;
-            };
-            let record = self.document_record(Some(entry)).await?;
-            if record.as_ref().is_some_and(|record| !record.is_active()) {
-                continue;
-            }
-            visible.insert(document_id.to_string());
-        }
-
-        let mut units: Option<usize> = None;
-        for (key, entry) in &results {
-            let Some(document_id) = document_id_from_key(key) else {
-                continue;
-            };
-            if !visible.contains(document_id) {
-                continue;
-            }
-            if let Some(ResultRecord::Ready {
-                units: Some(UnitSet { total, .. }),
-                ..
-            }) = self.result_record(Some(entry)).await?
-            {
-                *units.get_or_insert(0) += total as usize;
-            }
-        }
-
-        Ok(CollectionCounts {
-            documents: visible.len(),
-            units,
-        })
     }
 
     /// A document's evidence, when its result is ready and its bytes are local.
@@ -1164,35 +953,21 @@ impl Storage {
             "{name} is {len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
         );
 
-        let temp = self
-            .blobs
-            .add_path_with_opts(AddPathOptions {
-                path: path.to_path_buf(),
-                format: BlobFormat::Raw,
-                mode: ImportMode::Copy,
-            })
-            .temp_tag()
-            .await?;
-        let hash = temp.hash();
-        self.tag_blob(hash, temp.hash_and_format()).await?;
+        let _mutation = self.mutations.lock().await;
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let hash = self.stage_path(namespace_id, path).await?;
         let len = self
             .blob_size(hash)
             .await?
             .context("an imported original is complete in the blob store")?;
 
-        let _mutation = self.mutations.lock().await;
-
-        let doc = self
-            .docs
-            .api()
-            .open(namespace_id)
-            .await?
-            .context("Collection not found")?;
-
-        self.reference_blob(&doc, hash, len).await?;
+        self.publish_blob(namespace_id, &doc, hash, len).await?;
 
         let document_id = hash.to_hex();
-        if let Some(head) = self.head_locked(&doc, &document_id).await? {
+        if let Some(head) = self.head_locked(namespace_id, &doc, &document_id).await? {
             doc.close().await?;
             return Ok(ImportOutcome {
                 document: head,
@@ -1206,10 +981,10 @@ impl Storage {
             imported_at: chrono::Utc::now().to_rfc3339(),
             membership: Membership::Active,
         };
-        self.write_document_record(&doc, &document_id, &record)
+        self.write_document_record(namespace_id, &doc, &document_id, &record)
             .await?;
         let head = self
-            .head_locked(&doc, &document_id)
+            .head_locked(namespace_id, &doc, &document_id)
             .await?
             .context("newly written membership entry read back as absent")?;
         doc.close().await?;
@@ -1281,8 +1056,10 @@ impl Storage {
         let doc_entry = doc
             .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
             .await?;
+        let entry = doc_entry
+            .with_context(|| format!("Document {document_id} has no readable membership"))?;
         let record: DocumentRecord = self
-            .document_record(doc_entry.as_ref())
+            .read_document_record(entry.content_hash())
             .await?
             .with_context(|| format!("Document {document_id} has no readable membership"))?;
 
@@ -1291,7 +1068,7 @@ impl Storage {
             membership,
             ..record
         };
-        self.write_document_record(&doc, document_id, &updated)
+        self.write_document_record(namespace_id, &doc, document_id, &updated)
             .await?;
         doc.close().await?;
 
@@ -1445,15 +1222,19 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        if self.head_locked(&doc, document_id).await?.is_none() {
+        if self
+            .head_locked(namespace_id, &doc, document_id)
+            .await?
+            .is_none()
+        {
             doc.close().await?;
             return Ok(CommitOutcome::NoDocument);
         }
 
         let mut figures = Vec::with_capacity(extraction.figures.len());
         for figure in extraction.figures {
-            let (hash, len) = self.store_blob(&figure.bytes).await?;
-            self.reference_blob(&doc, hash, len).await?;
+            let (hash, len) = self.stage_blob(namespace_id, &figure.bytes).await?;
+            self.publish_blob(namespace_id, &doc, hash, len).await?;
             figures.push(FigureRef {
                 blob: hash.to_hex(),
                 mime: figure.mime,
@@ -1469,8 +1250,8 @@ impl Storage {
             diagnostics: extraction.diagnostics,
         };
         let evidence_bytes = serde_json::to_vec(&evidence)?;
-        let (evidence_hash, evidence_len) = self.store_blob(&evidence_bytes).await?;
-        self.reference_blob(&doc, evidence_hash, evidence_len)
+        let (evidence_hash, evidence_len) = self.stage_blob(namespace_id, &evidence_bytes).await?;
+        self.publish_blob(namespace_id, &doc, evidence_hash, evidence_len)
             .await?;
 
         let result = ResultRecord::Ready {
@@ -1478,7 +1259,8 @@ impl Storage {
             mime: extraction.mime,
             units: evidence.units,
         };
-        self.write_result_record(&doc, document_id, &result).await?;
+        self.write_result_record(namespace_id, &doc, document_id, &result)
+            .await?;
         doc.close().await?;
 
         tracing::info!(document_id = %document_id, "Published extraction result");
@@ -1505,7 +1287,11 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        if self.head_locked(&doc, document_id).await?.is_none() {
+        if self
+            .head_locked(namespace_id, &doc, document_id)
+            .await?
+            .is_none()
+        {
             doc.close().await?;
             return Ok(CommitOutcome::NoDocument);
         }
@@ -1514,7 +1300,8 @@ impl Storage {
             kind,
             message: message.to_string(),
         };
-        self.write_result_record(&doc, document_id, &result).await?;
+        self.write_result_record(namespace_id, &doc, document_id, &result)
+            .await?;
         doc.close().await?;
 
         tracing::info!(document_id = %document_id, "Published extraction failure");
@@ -1556,12 +1343,27 @@ impl Storage {
     // Entry writes
     // =========================================================================
 
+    /// Publish the `blob/` entry that names `hash`, then release its staged
+    /// tag.
+    async fn publish_blob(
+        &self,
+        namespace_id: NamespaceId,
+        doc: &iroh_docs::api::Doc,
+        hash: Hash,
+        len: u64,
+    ) -> Result<()> {
+        self.reference_blob(doc, hash, len).await?;
+        self.release_staged(namespace_id, hash).await
+    }
+
     /// Publish a `blob/` entry that makes iroh sync and retain `hash`.
     ///
     /// The entry points directly at the blob and carries its length, which is
     /// what asks iroh to sync and retain the bytes. Its key is the blob's own
     /// hash, so an entry naming other content is a broken record: reading one
-    /// back validates the pair instead of trusting it.
+    /// back validates the pair instead of trusting it. An entry is never
+    /// removed, so publishing it is the moment the bytes become the
+    /// collection's for good.
     async fn reference_blob(&self, doc: &iroh_docs::api::Doc, hash: Hash, len: u64) -> Result<()> {
         let key = blob_key(&hash.to_hex());
         let existing = doc
@@ -1581,37 +1383,57 @@ impl Storage {
         Ok(())
     }
 
-    /// Write a document's membership record.
+    /// Publish one mutable record, staged until its entry names its bytes.
+    ///
+    /// A record body is protected by the entry that names it. Once a newer
+    /// entry for the same key is published the old body is unreferenced, and
+    /// the next collect run reclaims it: superseded record bodies are garbage,
+    /// not history.
+    async fn publish_record(
+        &self,
+        namespace_id: NamespaceId,
+        doc: &iroh_docs::api::Doc,
+        key: Vec<u8>,
+        bytes: Vec<u8>,
+    ) -> Result<Hash> {
+        let (hash, len) = self.stage_blob(namespace_id, &bytes).await?;
+        doc.set_hash(self.author_id, key, hash, len).await?;
+        self.release_staged(namespace_id, hash).await?;
+        Ok(hash)
+    }
+
+    /// Write a document's membership record and report its content hash.
     async fn write_document_record(
         &self,
+        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
         document_id: &str,
         record: &DocumentRecord,
-    ) -> Result<()> {
-        let bytes = serde_json::to_vec(record)?;
-        let (hash, len) = self.store_blob(&bytes).await?;
-        doc.set_hash(self.author_id, doc_key(document_id).into_bytes(), hash, len)
-            .await?;
-        Ok(())
+    ) -> Result<Hash> {
+        self.publish_record(
+            namespace_id,
+            doc,
+            doc_key(document_id).into_bytes(),
+            serde_json::to_vec(record)?,
+        )
+        .await
     }
 
-    /// Write a document's result record.
+    /// Write a document's result record and report its content hash.
     async fn write_result_record(
         &self,
+        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
         document_id: &str,
         result: &ResultRecord,
-    ) -> Result<()> {
-        let bytes = serde_json::to_vec(result)?;
-        let (hash, len) = self.store_blob(&bytes).await?;
-        doc.set_hash(
-            self.author_id,
+    ) -> Result<Hash> {
+        self.publish_record(
+            namespace_id,
+            doc,
             result_key(document_id).into_bytes(),
-            hash,
-            len,
+            serde_json::to_vec(result)?,
         )
-        .await?;
-        Ok(())
+        .await
     }
 }
 
@@ -1635,24 +1457,6 @@ fn validate_blob_entry(entry: &Entry, hash: Hash) -> Result<()> {
         entry.content_hash().to_hex()
     );
     Ok(())
-}
-
-/// Keep the `capacity` smallest items of `item` and everything seen so far.
-///
-/// Selecting a bounded page costs one comparison per candidate and holds at
-/// most `capacity` items, so paging does not keep the collection in memory.
-fn keep_smallest<T: Ord>(smallest: &mut BinaryHeap<T>, capacity: usize, item: T) {
-    if capacity == 0 {
-        return;
-    }
-    if smallest.len() < capacity {
-        smallest.push(item);
-        return;
-    }
-    if smallest.peek().is_some_and(|largest| item < *largest) {
-        smallest.pop();
-        smallest.push(item);
-    }
 }
 
 /// A figure's bytes with the metadata the evidence recorded for it.

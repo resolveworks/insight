@@ -3,7 +3,6 @@ pub mod core;
 pub mod error;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use tauri::Manager;
 use tauri_plugin_log::{log::LevelFilter, Target, TargetKind};
@@ -12,13 +11,6 @@ use tokio_util::sync::CancellationToken;
 use crate::commands::collections::SharingStatusChanged;
 use crate::commands::documents::CollectionInvalidated;
 use crate::core::{AppEvent, AppState, Config};
-
-/// How long exit waits for the app's background work before it stops waiting.
-///
-/// The wait is bounded so a worker that never returns delays the exit instead of
-/// hanging it: an exit that is prevented and never completed would leave the
-/// process running with no window and no way to stop it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether the app's background work has been stopped, so the exit the shutdown
 /// requests is not deferred a second time.
@@ -111,7 +103,7 @@ fn forward<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: AppEvent) {
 ///
 /// The core's shutdown cancels its workers and watchers, awaits them and
 /// flushes storage; the forwarder this boundary owns is stopped here too. The
-/// whole wait is bounded by [`SHUTDOWN_TIMEOUT`].
+/// wait completes before requesting exit; it never cuts a store flush short.
 async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     let state = app_handle.state::<AppState>();
     let forwarder = app_handle.state::<EventForwarder>();
@@ -124,15 +116,11 @@ async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R
         forwarder.stop().await;
         shutdown
     };
-    match tokio::time::timeout(SHUTDOWN_TIMEOUT, stopping).await {
-        Ok(Ok(())) => tracing::info!("Stopped background work; exiting"),
-        Ok(Err(error)) => {
+    match stopping.await {
+        Ok(()) => tracing::info!("Stopped background work; exiting"),
+        Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "Failed to stop background work; exiting")
         }
-        Err(_) => tracing::warn!(
-            timeout = ?SHUTDOWN_TIMEOUT,
-            "Background work did not stop in time; exiting"
-        ),
     }
 }
 

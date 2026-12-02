@@ -29,6 +29,7 @@ use crate::storage::{
 
 use super::extract_queue::ExtractQueue;
 use super::index_queue::IndexQueue;
+use super::recovery::RecoveryQueue;
 use super::workers::WaitingContent;
 use super::AppEvent;
 
@@ -47,8 +48,8 @@ pub struct JobSenders {
     pub sharing: SharingTracker,
     /// Documents waiting for content.
     pub waiting: WaitingContent,
-    /// Asks content recovery to look at a collection again.
-    pub recovery: mpsc::UnboundedSender<NamespaceId>,
+    /// Asks content recovery to reconcile a collection's entries.
+    pub recovery: RecoveryQueue,
 }
 
 /// Watches a collection for peer events and dispatches document work.
@@ -355,13 +356,13 @@ async fn flush(
     invalidate(namespace_id, senders);
 }
 
-/// Ask content recovery to look at this collection again.
+/// Ask content recovery to reconcile this collection's entries.
 ///
 /// The request is only a hint: recovery asks the connected peers for exactly
-/// the blobs the collection's entries name and this peer does not hold, so a
-/// redundant hint costs one check and never a wrong download.
+/// the blobs the collection's entries name and this peer does not hold, and a
+/// burst of hints coalesces into one pending scan for the collection.
 fn trigger_recovery(namespace_id: NamespaceId, senders: &JobSenders) {
-    let _ = senders.recovery.send(namespace_id);
+    senders.recovery.request_scan(namespace_id);
 }
 
 /// Tell the application layer that a peer changed this collection's entries.
@@ -425,17 +426,16 @@ mod tests {
         WaitingContent,
     ) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let progress = ProgressTracker::new(events_tx.clone());
+        let progress = ProgressTracker::new(events_tx.clone(), CancellationToken::new());
         let queue = IndexQueue::new(progress.clone());
         let waiting = WaitingContent::default();
-        let (recovery, _recovery_rx) = mpsc::unbounded_channel();
         let senders = JobSenders {
             extract: ExtractQueue::new(progress),
             index: queue.clone(),
             events: events_tx,
             sharing: SharingTracker::new(),
             waiting: waiting.clone(),
-            recovery,
+            recovery: RecoveryQueue::default(),
         };
         (senders, queue, events_rx, waiting)
     }

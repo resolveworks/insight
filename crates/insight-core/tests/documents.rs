@@ -1032,6 +1032,49 @@ async fn a_shutdown_can_be_repeated_and_the_directory_reopens() {
     reopened.stop().await;
 }
 
+/// Concurrent shutdown calls all return only after the one doing the work has
+/// flushed the stores, so the directory reopens immediately afterwards.
+///
+/// This is the desktop app's exit path: the exit callback can race a second
+/// exit request, and neither may close the stores while the other is still
+/// joining the app's tasks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+
+    let app = App::at(&data).await;
+    let namespace = app.collection("Concurrent shutdown").await;
+    let path = app.path("text.pdf", TEXT_PDF);
+    let outcome = app
+        .state
+        .storage
+        .read()
+        .await
+        .import_original(namespace, &path)
+        .await
+        .unwrap();
+    let document_id = outcome.document.id;
+
+    let state = app.state.clone();
+    let (first, second) = tokio::join!(state.shutdown(), state.shutdown());
+    first.unwrap();
+    second.unwrap();
+    drop(state);
+    drop(app);
+
+    let reopened = App::at(&data).await;
+    let head = reopened.head(namespace, &document_id).await;
+    assert!(head.is_active(), "membership survived the concurrent stop");
+    assert_eq!(head.result, ResultState::Pending);
+    assert_eq!(
+        reopened.original(namespace, &document_id).await,
+        Some(TEXT_PDF.to_vec()),
+        "the accepted original is flushed before every shutdown caller returns"
+    );
+    reopened.stop().await;
+}
+
 /// Stopping the app during an extraction leaves a consistent document behind.
 ///
 /// The shutdown cancels the extraction in flight without waiting for Xberg, so

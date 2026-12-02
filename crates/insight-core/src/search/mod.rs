@@ -24,7 +24,7 @@ use milli::documents::mmap_from_objects;
 use milli::heed::EnvOpenOptions;
 use milli::progress::{EmbedderStats, Progress};
 use milli::score_details::ScoringStrategy;
-use milli::tokenizer::{SeparatorKind, TokenKind, Tokenizer};
+use milli::tokenizer::{SeparatorKind, TokenKind};
 use milli::update::new::indexer::{self, IndexOperations};
 use milli::update::new::tokenizer_builder;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
@@ -120,7 +120,7 @@ pub fn open_index(path: &Path) -> Result<Index> {
 /// The same document ID can occur in multiple collections, so the collection
 /// is part of the identity.
 pub fn document_external_id(collection_id: &str, document_id: &str) -> String {
-    format!("{collection_id}_{document_id}")
+    format!("{}{document_id}", collection_prefix(collection_id))
 }
 
 /// One document to be indexed.
@@ -489,26 +489,23 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     let dictionary: Option<Vec<_>> = dictionary
         .as_ref()
         .map(|dictionary| dictionary.iter().map(String::as_str).collect());
-    // The matcher owns the tokenizer it analyzes the text with; reading the
-    // lemmas a match ended in needs a second one with the same settings.
+    // The matcher owns the tokenizer it analyzes the text with. A tokenizer
+    // that records each token's char map makes milli measure a match's length
+    // in the stored text's own bytes: with a char map it sums the original
+    // bytes of the matched characters instead of the normalized lemma's.
     let mut matcher_settings = tokenizer_builder(
         stop_words.as_ref(),
         separators.as_deref(),
         dictionary.as_deref(),
     );
+    matcher_settings.create_char_map(true);
     let matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
-    let mut match_settings = tokenizer_builder(
-        stop_words.as_ref(),
-        separators.as_deref(),
-        dictionary.as_deref(),
-    );
-    let match_tokenizer = match_settings.build();
 
     let mut hits = Vec::with_capacity(result.documents_ids.len());
     for (doc_id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
         let document = get_indexed_document(index, &rtxn, doc_id)?
             .with_context(|| format!("search hit references missing indexed document {doc_id}"))?;
-        let excerpt = excerpt_around_match(&matcher_builder, &match_tokenizer, &document.content);
+        let excerpt = excerpt_around_match(&matcher_builder, &document.content);
 
         hits.push(SearchHit {
             doc_id,
@@ -574,44 +571,25 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
 
 /// The end of the match milli reported at `start`.
 ///
-/// milli's match bounds are two different measures: `start` is a byte offset
-/// of this text, the first byte of the first matched token, while `length` is
-/// the byte length of the matched characters of the *normalized* lemma the
-/// tokenizer produced. With diacritics stripped and the text lowercased, `café`
-/// is five bytes here and four there, so adding `length` to `start` ends inside
-/// `é`: milli's own highlighting has to map a character count back onto the
-/// text for the same reason. The character count is recovered by walking the
-/// tokenizer's lemmas from `start` until they have covered `length` bytes — the
-/// prefix sum milli built the length from — and the end is then that many
-/// characters of this text, so it is always a character boundary.
-fn match_end(text: &str, tokenizer: &Tokenizer<'_>, start: usize, length: usize) -> Option<usize> {
-    let remaining = text.get(start..)?;
-    let mut covered = 0;
-    let mut characters = 0;
-    'tokens: for token in tokenizer.tokenize(remaining) {
-        for character in token.lemma().chars() {
-            if covered >= length {
-                break 'tokens;
-            }
-            covered += character.len_utf8();
-            characters += 1;
-        }
-    }
-
-    let end = remaining
-        .char_indices()
-        .nth(characters)
-        .map_or(text.len(), |(index, _)| start + index);
-    (end > start).then_some(end)
+/// `start` is a byte offset of this text — the first byte of the first matched
+/// token — and `length` is the byte length milli measured for the match. That
+/// length is a length of *this* text only because the matcher's tokenizer
+/// records a char map: milli then sums the original bytes of the matched
+/// characters (`calc_byte_length` prefers `char_map` over the normalized
+/// lemma), so the end is exact for diacritics, ligature expansions, combining
+/// marks, prefixes and multi-token matches alike. A length that does not land
+/// inside the text, or that lands inside a character, cannot be mapped back to
+/// stored bytes; the match is then reported as having no body quote rather than
+/// as a wrong one.
+fn match_end(text: &str, start: usize, length: usize) -> Option<usize> {
+    let end = start.checked_add(length)?;
+    (end > start && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end))
+        .then_some(end)
 }
 
 /// A bounded excerpt around the first content match, or `None` when the
 /// document matched only by its name.
-fn excerpt_around_match(
-    builder: &MatcherBuilder<'_>,
-    tokenizer: &Tokenizer<'_>,
-    text: &str,
-) -> Option<SearchExcerpt> {
+fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<SearchExcerpt> {
     let mut matcher = builder.build(text, None);
     let bounds = matcher.matches(&[]);
     let first = bounds.first()?;
@@ -619,7 +597,7 @@ fn excerpt_around_match(
     let start_byte = first.start;
     // A match longer than one excerpt is quoted up to the excerpt's reach: the
     // passage stays bounded and the quote stays bytes of this text.
-    let end_byte = match_end(text, tokenizer, start_byte, first.length)?.min(floor_boundary(
+    let end_byte = match_end(text, start_byte, first.length)?.min(floor_boundary(
         text,
         start_byte.saturating_add(EXCERPT_BYTES),
     ));
@@ -765,17 +743,114 @@ pub fn partially_indexed_documents<'a>(
     Ok(statuses)
 }
 
-/// Internal IDs of every indexed document in exactly `collection_id`.
-fn indexed_document_ids_in_collection(index: &Index, collection_id: &str) -> Result<Vec<u32>> {
-    let rtxn = index.read_txn()?;
-    let result = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?;
-    Ok(result.documents_ids)
+/// The ID prefix every index record of one collection shares.
+///
+/// Collection and document IDs are content hashes in hexadecimal, so neither
+/// contains the separator and a record's collection is unambiguous.
+fn collection_prefix(collection_id: &str) -> String {
+    format!("{collection_id}_")
+}
+
+/// External IDs of every index record in exactly `collection_id`.
+///
+/// The index's external-ID key space *is* the list of its records, so a
+/// collection's records are found by their ID prefix: no placeholder query is
+/// ranked, no score vector is built, and no document body is read for the
+/// documents that are only being compared against storage.
+fn collection_external_ids(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    collection_id: &str,
+) -> Result<Vec<String>> {
+    let prefix = collection_prefix(collection_id);
+    let external_ids = index.external_documents_ids();
+    let mut ids = Vec::new();
+    for result in external_ids.iter(rtxn)? {
+        let (external_id, _) = result?;
+        if external_id.starts_with(&prefix) {
+            ids.push(external_id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// The identity fields one index record holds.
+struct IndexedIdentity {
+    /// The document's original hash.
+    document_id: String,
+    /// The filename the record was written with.
+    document_name: String,
+    /// Content hash of the result record the text came from.
+    result_revision: String,
+}
+
+/// Every index record in exactly `collection_id`, with only its identity
+/// fields.
+///
+/// The records are enumerated from the index's external IDs, so this reads one
+/// lightweight row per document in one transaction. The stored evidence content
+/// — the largest field by far — is never deserialized.
+fn collection_identities(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    collection_id: &str,
+) -> Result<Vec<IndexedIdentity>> {
+    let external_ids = collection_external_ids(index, rtxn, collection_id)?;
+    if external_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let external_documents_ids = index.external_documents_ids();
+    let mut internal = Vec::with_capacity(external_ids.len());
+    for external_id in &external_ids {
+        let doc_id = external_documents_ids
+            .get(rtxn, external_id)?
+            .with_context(|| format!("index record {external_id} has no internal id"))?;
+        internal.push(doc_id);
+    }
+
+    let fields = index.fields_ids_map(rtxn)?;
+    let document_id = fields
+        .id("document_id")
+        .context("missing indexed document_id field")?;
+    let document_name = fields
+        .id("document_name")
+        .context("missing indexed document_name field")?;
+    let result_revision = fields
+        .id("result_revision")
+        .context("missing indexed result_revision field")?;
+
+    index
+        .documents(rtxn, internal)?
+        .into_iter()
+        .map(|(_, stored)| {
+            Ok(IndexedIdentity {
+                document_id: serde_json::from_slice(
+                    stored
+                        .get(document_id)
+                        .context("missing indexed document ID")?,
+                )?,
+                document_name: serde_json::from_slice(
+                    stored
+                        .get(document_name)
+                        .context("missing indexed document name")?,
+                )?,
+                result_revision: serde_json::from_slice(
+                    stored
+                        .get(result_revision)
+                        .context("missing indexed result revision")?,
+                )?,
+            })
+        })
+        .collect()
 }
 
 /// Source document IDs that are currently indexed in exactly `collection_id`.
 pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
-    Ok(indexed_revisions(index, collection_id)?
-        .into_keys()
+    let rtxn = index.read_txn()?;
+    Ok(collection_identities(index, &rtxn, collection_id)?
+        .into_iter()
+        .map(|identity| identity.document_id)
         .collect())
 }
 
@@ -790,80 +865,25 @@ pub fn indexed_identities(
     collection_id: &str,
 ) -> Result<HashMap<String, (String, String)>> {
     let rtxn = index.read_txn()?;
-    let ids = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?.documents_ids;
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let fields = index.fields_ids_map(&rtxn)?;
-    let document_id = fields
-        .id("document_id")
-        .context("missing indexed document_id field")?;
-    let document_name = fields
-        .id("document_name")
-        .context("missing indexed document_name field")?;
-    let result_revision = fields
-        .id("result_revision")
-        .context("missing indexed result_revision field")?;
-    index
-        .documents(&rtxn, ids)?
+    Ok(collection_identities(index, &rtxn, collection_id)?
         .into_iter()
-        .map(|(_, fields)| {
-            Ok((
-                serde_json::from_slice(
-                    fields
-                        .get(document_id)
-                        .context("missing indexed document ID")?,
-                )?,
-                (
-                    serde_json::from_slice(
-                        fields
-                            .get(result_revision)
-                            .context("missing indexed result revision")?,
-                    )?,
-                    serde_json::from_slice(
-                        fields
-                            .get(document_name)
-                            .context("missing indexed document name")?,
-                    )?,
-                ),
-            ))
+        .map(|identity| {
+            (
+                identity.document_id,
+                (identity.result_revision, identity.document_name),
+            )
         })
-        .collect()
+        .collect())
 }
 
 /// Result revisions for a collection's indexed documents, without reading their
 /// text. A warm start compares these against storage's lightweight heads.
 pub fn indexed_revisions(index: &Index, collection_id: &str) -> Result<HashMap<String, String>> {
     let rtxn = index.read_txn()?;
-    let ids = execute_search(index, &rtxn, "", usize::MAX, 0, collection_id)?.documents_ids;
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let fields = index.fields_ids_map(&rtxn)?;
-    let document_id = fields
-        .id("document_id")
-        .context("missing indexed document_id field")?;
-    let result_revision = fields
-        .id("result_revision")
-        .context("missing indexed result_revision field")?;
-    index
-        .documents(&rtxn, ids)?
+    Ok(collection_identities(index, &rtxn, collection_id)?
         .into_iter()
-        .map(|(_, fields)| {
-            Ok((
-                serde_json::from_slice(
-                    fields
-                        .get(document_id)
-                        .context("missing indexed document ID")?,
-                )?,
-                serde_json::from_slice(
-                    fields
-                        .get(result_revision)
-                        .context("missing indexed result revision")?,
-                )?,
-            ))
-        })
-        .collect()
+        .map(|identity| (identity.document_id, identity.result_revision))
+        .collect())
 }
 
 /// The revision and filename an index record currently holds for one document.
@@ -946,26 +966,13 @@ pub fn delete_documents_by_collection(
     indexer_config: &IndexerConfig,
     collection_id: &str,
 ) -> Result<usize> {
-    let ids = indexed_document_ids_in_collection(index, collection_id)?;
-    if ids.is_empty() {
+    let external_ids = {
+        let rtxn = index.read_txn()?;
+        collection_external_ids(index, &rtxn, collection_id)?
+    };
+    if external_ids.is_empty() {
         return Ok(0);
     }
-
-    let rtxn = index.read_txn()?;
-    let external_ids: Vec<String> = ids
-        .iter()
-        .map(|&doc_id| {
-            get_document(index, &rtxn, doc_id).and_then(|document| {
-                document
-                    .context("indexed document row is missing")?
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .context("indexed document has no id")
-            })
-        })
-        .collect::<Result<_>>()?;
-    drop(rtxn);
 
     let count = external_ids.len();
     delete_documents_by_id(index, indexer_config, &external_ids)?;
@@ -1355,6 +1362,157 @@ mod tests {
                     && excerpt.quote.end_byte <= excerpt.end_byte,
                 "{query}: the quote is inside the excerpt"
             );
+        }
+    }
+
+    /// A quote is the stored bytes of the match, not the tokenizer's
+    /// normalized lemma, whatever normalization did to the text around and
+    /// inside the match: stripped diacritics, an expanded ligature, a
+    /// compatibility ligature, a dropped combining mark, a non-Latin word, a
+    /// prefix of a longer word and a match that spans several tokens.
+    #[test]
+    fn test_quotes_are_the_stored_bytes_after_any_normalization() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = open_index(temp_dir.path()).unwrap();
+        let config = test_indexer_config();
+
+        let documents = vec![
+            make_document(
+                "diacritics",
+                "resume.pdf",
+                "Résumé déjà vu: le café arrive.",
+                "col1",
+            ),
+            make_document(
+                "ligature",
+                "oeuvre.pdf",
+                "L'Œuvre complète, une œuvre mineure.",
+                "col1",
+            ),
+            make_document(
+                "compatibility",
+                "ligature.pdf",
+                "The ﬁnding is ﬂowing.",
+                "col1",
+            ),
+            make_document(
+                "combining",
+                "combining.pdf",
+                "Le cafe\u{301} est bon.",
+                "col1",
+            ),
+            make_document(
+                "non_latin",
+                "tokyo.pdf",
+                "東京の報告書にはneedleが含まれる",
+                "col1",
+            ),
+            make_document(
+                "multi_token",
+                "phrase.pdf",
+                "the state-of-the-art system works",
+                "col1",
+            ),
+        ];
+        index_documents_batch(&index, &config, documents).unwrap();
+
+        let quote = |document_id: &str, query: &str| {
+            let results = search(&index, "col1", query);
+            let hit = results
+                .hits
+                .iter()
+                .find(|hit| hit.document_id == document_id)
+                .unwrap_or_else(|| panic!("{document_id} never matched {query:?}"));
+            let excerpt = hit
+                .excerpt
+                .as_ref()
+                .unwrap_or_else(|| panic!("{document_id} matched only by name"));
+            excerpt.quote.clone()
+        };
+
+        // A word whose lemma lost its diacritics quotes the stored bytes.
+        let diacritics = quote("diacritics", "café");
+        assert_eq!(diacritics.text, "café");
+        assert_eq!(diacritics.end_byte - diacritics.start_byte, "café".len());
+
+        // `Œ` normalizes to two normalized characters: the quote is the one
+        // stored character those bytes came from.
+        let ligature = quote("ligature", "œuvre");
+        assert_eq!(ligature.text, "Œuvre");
+        let prefix = quote("ligature", "œuv");
+        assert_eq!(prefix.text, "Œuv");
+
+        // A compatibility ligature decomposes into two letters; the quote is
+        // still the ligature character the text stores.
+        let compatibility = quote("compatibility", "find");
+        assert_eq!(compatibility.text, "ﬁnd");
+
+        // A combining mark normalization drops is not invented back into the
+        // quote: the quote is the bytes of the normalized match.
+        let combining = quote("combining", "café");
+        assert_eq!(combining.text, "cafe");
+        assert_eq!(combining.start_byte, 3);
+        assert_eq!(combining.end_byte, 7);
+
+        // A non-Latin word is quoted whole, in its own bytes.
+        let non_latin = quote("non_latin", "東京");
+        assert_eq!(non_latin.text, "東京");
+        assert_eq!(non_latin.end_byte - non_latin.start_byte, 6);
+
+        // A query that milli matches across several tokens quotes the stored
+        // span of those tokens, separators included.
+        let multi_token = quote("multi_token", "\"state of the art\"");
+        assert_eq!(multi_token.text, "state-of-the-art");
+    }
+
+    /// Every quote is an exact slice of its document's stored text, at
+    /// character boundaries, and inside the excerpt that reports it.
+    #[test]
+    fn test_every_quote_is_an_exact_slice_of_its_own_text() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = open_index(temp_dir.path()).unwrap();
+        let config = test_indexer_config();
+
+        let content = "Résumé déjà vu: le café de l'Œuvre, ﬁnalement, à Tokyo et 東京. \
+                       Another café and one œuvre later.";
+        let document = make_document("doc1", "unicode.pdf", content, "col1");
+        index_documents_batch(&index, &config, vec![document]).unwrap();
+
+        for query in [
+            "café",
+            "caf",
+            "déjà",
+            "œuvre",
+            "ŒUVRE",
+            "finalement",
+            "東京",
+            "Résumé",
+        ] {
+            let results = search(&index, "col1", query);
+            let Some(hit) = results.hits.first() else {
+                panic!("{query:?} never matched");
+            };
+            let excerpt = hit.excerpt.as_ref().expect("the body matched");
+            assert_eq!(
+                excerpt.quote.text,
+                content[excerpt.quote.start_byte..excerpt.quote.end_byte],
+                "{query:?}"
+            );
+            assert!(
+                content.is_char_boundary(excerpt.quote.start_byte)
+                    && content.is_char_boundary(excerpt.quote.end_byte),
+                "{query:?} quotes whole characters"
+            );
+            assert!(
+                excerpt.start_byte <= excerpt.quote.start_byte
+                    && excerpt.quote.end_byte <= excerpt.end_byte,
+                "{query:?}: the quote is inside its excerpt"
+            );
+            assert!(
+                excerpt.end_byte - excerpt.start_byte <= EXCERPT_BYTES,
+                "{query:?}: the excerpt stays bounded"
+            );
+            assert_eq!(excerpt.text, content[excerpt.start_byte..excerpt.end_byte]);
         }
     }
 
