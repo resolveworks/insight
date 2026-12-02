@@ -11,9 +11,9 @@
 //! the record body of a mutable key — and the staged tags this node writes
 //! cover the window between storing a blob and publishing the entry that names
 //! it, so an interrupted write keeps its bytes until the collection is
-//! deleted. Deleting a collection drops its entries and its staged tags, and
-//! the blob store's next garbage-collection run frees the bytes no other
-//! collection names.
+//! deleted. Deleting a collection drops its entries and its staged tags.
+//! Garbage collection is disabled until a compatible iroh-blobs release fixes
+//! HashSeq retention, so unreferenced bytes currently remain in the store.
 //!
 //! Listing a collection is a read of its lightweight entries: membership and
 //! result records are small, and the per-collection projection keeps the
@@ -28,7 +28,6 @@ mod sharing;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::Stream;
@@ -40,14 +39,12 @@ use iroh_blobs::api::proto::{BlobStatus, ImportMode};
 use iroh_blobs::api::TempTag;
 use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::store::GcConfig;
 use iroh_blobs::BlobFormat;
 use iroh_blobs::Hash;
 use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::DocsApi;
 pub use iroh_docs::engine::LiveEvent;
-use iroh_docs::engine::ProtectCallbackHandler;
 use iroh_docs::net::ALPN as DOCS_ALPN;
 use iroh_docs::protocol::Docs;
 use iroh_docs::store::Query;
@@ -71,18 +68,6 @@ use listing::Projections;
 // =============================================================================
 // Retention
 // =============================================================================
-
-/// How often the blob store reclaims unreferenced bytes when a caller does not
-/// choose otherwise.
-///
-/// Collecting is a full mark and sweep of the store, so the interval bounds
-/// how long deleted or superseded bytes stay on disk rather than how long a
-/// write waits: nothing a collection still names is collected at any interval.
-///
-/// This interval is scheduled from the *end* of one run to the start of the
-/// next, so a store whose collections change constantly is collected at most
-/// this often, and a collection's live bytes are never at risk.
-pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// The tag prefix that stages one namespace's unpublished bytes.
 ///
@@ -237,21 +222,9 @@ fn parse_endpoint_key(bytes: &[u8], key_path: &Path) -> Result<SecretKey> {
 impl Storage {
     /// Initialize storage at the given path.
     ///
-    /// Sets up the iroh networking stack and spawns the docs engine, with the
-    /// production garbage-collection interval.
+    /// Sets up the iroh networking stack and spawns the docs engine without
+    /// garbage collection.
     pub async fn open(path: &Path) -> Result<Self> {
-        Self::open_with_gc_interval(path, DEFAULT_GC_INTERVAL).await
-    }
-
-    /// Initialize storage at the given path with explicit retention options.
-    ///
-    /// With a garbage-collection interval, the blob store collects the bytes
-    /// no collection entry names and no staged write holds. The two halves of
-    /// that protection are wired together here and nowhere else: the store's
-    /// collect run asks the docs engine which hashes its entries name, and the
-    /// docs engine answers from every namespace it has a replica for. Enabling
-    /// one half without the other would collect the collections themselves.
-    pub async fn open_with_gc_interval(path: &Path, interval: Duration) -> Result<Self> {
         std::fs::create_dir_all(path)?;
 
         let blobs_path = path.join("blobs");
@@ -261,11 +234,9 @@ impl Storage {
         std::fs::create_dir_all(&docs_path)?;
 
         let mut blobs_options = FsStoreOptions::new(&blobs_path);
-        let (protect, protect_cb) = ProtectCallbackHandler::new();
-        blobs_options.gc = Some(GcConfig {
-            interval,
-            add_protected: Some(protect_cb),
-        });
+        // Re-enable only with fixed HashSeq GC and the docs protection callback:
+        // https://github.com/n0-computer/iroh-blobs/pull/317
+        blobs_options.gc = None;
         let blobs = FsStore::load_with_opts(blobs_path.join("blobs.db"), blobs_options)
             .await
             .context("Failed to open blob store")?;
@@ -284,7 +255,6 @@ impl Storage {
 
         let blobs_api = (*blobs).clone();
         let docs = Docs::persistent(docs_path)
-            .protect_handler(protect)
             .spawn(endpoint.clone(), blobs_api.clone(), gossip.clone())
             .await
             .context("Failed to spawn docs engine")?;
@@ -740,14 +710,11 @@ impl Storage {
         }
     }
 
-    /// Delete a collection, its entries and its staged bytes.
+    /// Delete a collection, its entries and its staged blob references.
     ///
-    /// This is what frees a collection's disk: dropping the namespace removes
-    /// the entries that protected its blobs, releasing the staged tags frees
-    /// the bytes an interrupted write had not published yet, and the blob
-    /// store's next collect run reclaims whatever no other collection names.
-    /// Bytes another collection shares stay, because that collection's entries
-    /// still name them.
+    /// Dropping the namespace and releasing its staged tags makes bytes no
+    /// other collection names eligible for reclamation. The bytes remain on
+    /// disk while garbage collection is disabled.
     ///
     /// The staged tags are released last, once the namespace is gone, so no
     /// collect run can observe a collection whose bytes are neither staged nor
@@ -1386,9 +1353,8 @@ impl Storage {
     /// Publish one mutable record, staged until its entry names its bytes.
     ///
     /// A record body is protected by the entry that names it. Once a newer
-    /// entry for the same key is published the old body is unreferenced, and
-    /// the next collect run reclaims it: superseded record bodies are garbage,
-    /// not history.
+    /// entry for the same key is published the old body is unreferenced and
+    /// eligible for reclamation once garbage collection is enabled.
     async fn publish_record(
         &self,
         namespace_id: NamespaceId,
