@@ -9,9 +9,8 @@
 //!
 //! The search index is only a way to find documents. Every quote, passage and
 //! figure is served from storage against the revision the hit was indexed
-//! from, so a stale index cannot disclose a trashed document and a citation
-//! from older evidence is explicitly unavailable instead of being applied to
-//! another text.
+//! from, so a stale index cannot disclose a trashed document and offsets are
+//! never silently applied to another extraction.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,15 +20,15 @@ use iroh_docs::NamespaceId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::extraction::{Diagnostics, FailureKind};
+use crate::extraction::Diagnostics;
 use crate::search::{self, SearchParams};
 use crate::storage::{DocumentHead, DocumentHeadPage, Evidence, Membership, ResultState, Storage};
 
 /// The collection, document, revision and byte range one passage came from.
 ///
-/// The revision is the content hash of the `result/<document>` record that
-/// named the evidence text, so a citation is only ever resolved against the
-/// exact bytes it was taken from.
+/// The revision is the immutable artifact root that holds the evidence text,
+/// so a citation is only ever resolved against the exact bytes it was taken
+/// from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
     /// The collection the document belongs to.
@@ -38,7 +37,7 @@ pub struct Citation {
     pub document_id: String,
     /// The document's filename at the time it was read.
     pub document_name: String,
-    /// The evidence revision the offsets belong to.
+    /// The artifact root the evidence was read from.
     pub revision: String,
     /// Start byte of the cited text (inclusive).
     pub start_byte: usize,
@@ -149,24 +148,15 @@ impl From<&Membership> for MembershipView {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DocumentStatus {
     /// The document is known, but content it needs has not arrived yet: its
-    /// membership record, or the evidence of a published result, or — for a
-    /// member with no result at all — its original.
+    /// membership record, or the extraction an import or a peer published.
     WaitingForContent,
-    /// The document is an accepted original with no extraction result yet.
-    Pending,
-    /// The document is extracted, but its evidence bytes have not arrived.
+    /// The document's extraction is published, but its artifact is not
+    /// complete locally.
     WaitingForEvidence,
-    /// The document's extraction is published.
+    /// The document's extraction is published and readable.
     Ready {
         /// The MIME type the extractor detected for the original.
         mime: String,
-    },
-    /// The document's bytes could not be extracted.
-    Failed {
-        /// Why the input could not be extracted.
-        kind: FailureKind,
-        /// The extractor's message.
-        message: String,
     },
 }
 
@@ -383,13 +373,15 @@ impl Research {
     /// One page of a collection's documents, sorted by name.
     ///
     /// The page is built from the collection's lightweight entries: membership
-    /// records for ordering and one result entry per listed document. No
-    /// evidence text and no image bytes are read, and index coverage is read
-    /// for the returned page in one transaction.
+    /// records for ordering and the selected extraction per listed document.
+    /// No evidence text and no image bytes are read; a ready document's whole
+    /// artifact is probed for completeness, and index coverage is read for the
+    /// returned page in one transaction.
     ///
-    /// A document whose membership record has not synced yet is listed as
-    /// waiting for content: its entry is durable, so the collection knows the
-    /// document, and hiding it would make a known document disappear.
+    /// A document whose membership record, extraction or evidence has not
+    /// synced yet is listed as waiting for content or evidence: its entry is
+    /// durable, so the collection knows the document, and hiding it would make
+    /// a known document disappear.
     pub async fn documents(
         &self,
         collection: NamespaceId,
@@ -415,18 +407,15 @@ impl Research {
         {
             let storage = self.storage.read().await;
             for head in heads {
-                let evidence_available = match head.evidence() {
-                    Some(evidence) => storage.blob_available(evidence).await?,
-                    None => false,
-                };
-                let original_available = match head.result {
-                    ResultState::Pending => storage.blob_available(&head.id).await?,
-                    _ => false,
+                let evidence_available = match &head.result {
+                    ResultState::Ready { revision, .. } => {
+                        storage.artifact_complete(revision).await?
+                    }
+                    ResultState::Pending | ResultState::Unknown { .. } => false,
                 };
                 documents.push(summary_of(
                     &head,
                     evidence_available,
-                    original_available,
                     indexed.get(&head.id).copied(),
                 ));
             }
@@ -450,24 +439,18 @@ impl Research {
         };
 
         let collection_id = collection.to_string();
-        let (evidence_available, original_available) = {
+        let evidence_available = {
             let storage = self.storage.read().await;
-            let evidence_available = match head.evidence() {
-                Some(evidence) => storage.blob_available(evidence).await?,
-                None => false,
-            };
-            let original_available = match head.result {
-                ResultState::Pending => storage.blob_available(&head.id).await?,
-                _ => false,
-            };
-            (evidence_available, original_available)
+            match &head.result {
+                ResultState::Ready { revision, .. } => storage.artifact_complete(revision).await?,
+                ResultState::Pending | ResultState::Unknown { .. } => false,
+            }
         };
         let partially_indexed =
             search::is_partially_indexed(&self.index, &collection_id, &head.id)?;
         Ok(Some(summary_of(
             &head,
             evidence_available,
-            original_available,
             partially_indexed,
         )))
     }
@@ -479,7 +462,8 @@ impl Research {
     /// Ranked search over one collection's active, ready documents.
     ///
     /// Each hit is re-checked against storage: a document that has been
-    /// trashed, re-extracted or whose evidence is not local is not returned.
+    /// trashed, whose selection changed, or whose artifact is not local is not
+    /// returned.
     pub async fn search(
         &self,
         collection: NamespaceId,
@@ -504,8 +488,9 @@ impl Research {
                 .await
             {
                 Ok(resolved) => resolved,
-                // A stale or hidden document is not disclosed; a storage
-                // failure is not a verdict about the query.
+                // A hidden document and content that is not here are not
+                // disclosed; a storage failure is not a verdict about the
+                // query.
                 Err(
                     ResearchError::NotFound { .. }
                     | ResearchError::NotExtracted { .. }
@@ -571,9 +556,8 @@ impl Research {
 
     /// Read a bounded window of a document's current evidence.
     ///
-    /// `revision` is checked when the caller has one: a citation from other
-    /// evidence is [`ResearchError::StaleRevision`], never silently applied to
-    /// this text.
+    /// `revision` is checked when the caller has one: offsets are never applied
+    /// to another extraction.
     pub async fn read(
         &self,
         collection: NamespaceId,
@@ -621,8 +605,7 @@ impl Research {
     /// Open a citation: the cited bytes with bounded context around them.
     ///
     /// The citation's revision and the document's membership are checked when
-    /// the passage is served, so a citation from older evidence, or from a
-    /// document that has since been trashed, is explicitly unavailable.
+    /// the passage is served.
     pub async fn citation(
         &self,
         collection: NamespaceId,
@@ -747,13 +730,8 @@ impl Research {
 
     /// A figure's bytes, checked against the document's current revision.
     ///
-    /// The figure is addressed by document, revision and occurrence: the
-    /// occurrence is resolved against the current evidence, and the image is
-    /// bounded by [`MAX_FIGURE_BYTES`] from the blob store's own size *before*
-    /// its bytes are read. An image that is still downloading, one that is
-    /// larger than the bound, an occurrence the evidence does not have and a
-    /// revision that is no longer current are four different answers; a
-    /// storage failure is never turned into any of them.
+    /// The image is bounded by [`MAX_FIGURE_BYTES`] from the blob store's own
+    /// size before its bytes are read.
     pub async fn figure(
         &self,
         collection: NamespaceId,
@@ -807,16 +785,8 @@ impl Research {
     // Shared resolution
     // =====================================================================
 
-    /// Resolve an active document's current head, optionally checking that the
-    /// caller is reading the revision it thinks it is.
-    ///
-    /// This is the one place membership, result state and current revision are
-    /// decided: every scoped read — the passage reads, the find, the outline
-    /// and the figure read — goes through it, so they answer a trashed
-    /// document, a member still downloading, an unpublished extraction and a
-    /// stale citation the same way. It reads no evidence, so a caller that does
-    /// not need the text (the figure read resolves one occurrence first) does
-    /// not parse it twice.
+    /// Resolve active membership and the current extraction, checking the
+    /// caller's revision before any offsets or figure occurrences are used.
     async fn checked_head(
         storage: &Storage,
         collection: NamespaceId,
@@ -843,40 +813,8 @@ impl Research {
             });
         }
 
-        match &head.result {
-            ResultState::Pending => {
-                // A member whose original has not finished downloading has no
-                // work to report: nothing can be said about its extraction
-                // until those bytes are here.
-                if storage.blob_len(&head.id).await?.is_none() {
-                    return Err(ResearchError::WaitingForContent {
-                        document_id: document_id.to_string(),
-                    });
-                }
-                return Err(ResearchError::NotExtracted {
-                    document_id: document_id.to_string(),
-                    message: "no extraction result yet".to_string(),
-                });
-            }
-            ResultState::Unknown { .. } => {
-                return Err(ResearchError::WaitingForContent {
-                    document_id: document_id.to_string(),
-                })
-            }
-            ResultState::Failed { kind, message, .. } => {
-                return Err(ResearchError::NotExtracted {
-                    document_id: document_id.to_string(),
-                    message: format!("extraction failed ({}): {message}", kind.label()),
-                })
-            }
-            ResultState::Ready { .. } => {}
-        }
-
         if let Some(expected) = revision {
-            let current = head
-                .revision()
-                .expect("a ready result record names its evidence revision");
-            if expected != current {
+            if head.revision() != Some(expected) {
                 return Err(ResearchError::StaleRevision {
                     document_id: document_id.to_string(),
                     revision: expected.to_string(),
@@ -884,11 +822,24 @@ impl Research {
             }
         }
 
+        match &head.result {
+            // The collection knows the document but has no extraction for it:
+            // nothing was published, so there is no text to read.
+            ResultState::Pending => Err(ResearchError::NotExtracted {
+                document_id: document_id.to_string(),
+                message: "no extraction has been published for it".to_string(),
+            }),
+            // The extraction is named but its content has not arrived.
+            ResultState::Unknown { .. } => Err(ResearchError::WaitingForContent {
+                document_id: document_id.to_string(),
+            }),
+            ResultState::Ready { .. } => Ok(()),
+        }?;
+
         Ok(head)
     }
 
-    /// Resolve an active document's current evidence, optionally checking that
-    /// the caller is reading the revision it thinks it is.
+    /// Resolve an active document's current evidence.
     async fn ready_document(
         &self,
         collection: NamespaceId,
@@ -908,15 +859,13 @@ impl Research {
 
 /// Build one document's listing summary.
 ///
-/// `evidence_available` is whether the evidence blob is complete locally,
-/// `original_available` is whether the original of a document with no result
-/// yet is complete locally, and `partially_indexed` is whether the document has
-/// an index record with partial coverage (`None` when it has no index record).
-/// No evidence text and no image bytes are read to build it.
+/// `evidence_available` is whether the selected extraction's whole artifact is
+/// complete locally and `partially_indexed` is whether the document has an
+/// index record with partial coverage (`None` when it has no index record). No
+/// evidence text and no image bytes are read to build it.
 fn summary_of(
     head: &DocumentHead,
     evidence_available: bool,
-    original_available: bool,
     partially_indexed: Option<bool>,
 ) -> DocumentSummary {
     let membership = head
@@ -925,12 +874,12 @@ fn summary_of(
         .map(|record| MembershipView::from(&record.membership));
 
     let status = match (&head.record, &head.result) {
-        (None, _) | (_, ResultState::Unknown { .. }) => DocumentStatus::WaitingForContent,
-        // An accepted member whose original has not finished downloading has
-        // nothing to report about its extraction yet: that is waiting for
-        // content, not an empty result. Only a local original is pending work.
-        (_, ResultState::Pending) if !original_available => DocumentStatus::WaitingForContent,
-        (_, ResultState::Pending) => DocumentStatus::Pending,
+        // A member whose membership record or extraction has not synced yet,
+        // and one with no published extraction at all, show no readable
+        // content: the listing says so instead of inventing a blank document.
+        (None, _) | (_, ResultState::Pending) | (_, ResultState::Unknown { .. }) => {
+            DocumentStatus::WaitingForContent
+        }
         (_, ResultState::Ready { mime, .. }) => {
             if evidence_available {
                 DocumentStatus::Ready { mime: mime.clone() }
@@ -938,10 +887,6 @@ fn summary_of(
                 DocumentStatus::WaitingForEvidence
             }
         }
-        (_, ResultState::Failed { kind, message, .. }) => DocumentStatus::Failed {
-            kind: *kind,
-            message: message.clone(),
-        },
     };
 
     DocumentSummary {
@@ -1440,18 +1385,17 @@ mod tests {
 
         let path = temp.path().join("note.txt");
         std::fs::write(&path, &extraction.text).unwrap();
-        let document_id = storage
+        let prepared = storage
             .write()
             .await
-            .import_original(namespace, &path)
+            .prepare_import(namespace, &path)
             .await
-            .unwrap()
-            .document
-            .id;
+            .unwrap();
+        let document_id = prepared.document_id.clone();
         storage
             .write()
             .await
-            .commit_extraction(namespace, &document_id, extraction)
+            .publish_import(namespace, prepared, extraction)
             .await
             .unwrap();
 
@@ -1606,17 +1550,28 @@ mod tests {
             .await
             .unwrap();
 
-        for (name, bytes) in [
-            ("b.txt", b"b".to_vec()),
-            ("a.txt", b"a".to_vec()),
-            ("c.txt", b"c".to_vec()),
-        ] {
+        for (name, text) in [("b.txt", "b"), ("a.txt", "a"), ("c.txt", "c")] {
             let path = temp.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let prepared = storage
+                .write()
+                .await
+                .prepare_import(namespace, &path)
+                .await
+                .unwrap();
             storage
                 .write()
                 .await
-                .import_original(namespace, &path)
+                .publish_import(
+                    namespace,
+                    prepared,
+                    Extraction {
+                        mime: "text/plain".into(),
+                        text: text.to_string(),
+                        figures: Vec::new(),
+                        diagnostics: Diagnostics::default(),
+                    },
+                )
                 .await
                 .unwrap();
         }

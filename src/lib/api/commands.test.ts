@@ -11,6 +11,7 @@ import {
 	shareCollection,
 } from './collection';
 import {
+	createExtraction,
 	findInDocument,
 	getDocument,
 	getDocumentFigure,
@@ -19,11 +20,9 @@ import {
 	getPipelineProgress,
 	listDocuments,
 	openDocumentOriginal,
-	processPending,
 	readDocument,
 	resolveCitation,
 	restoreDocument,
-	retryExtraction,
 	searchDocuments,
 	startImport,
 	trashDocument,
@@ -436,22 +435,17 @@ describe('Document commands', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});
 
-	it('re-reads the collection after an explicit extraction retry', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'retry_extraction') return null;
+	it('re-reads the collection after creating another extraction', async () => {
+		const invoked: unknown[] = [];
+		mockIPC((cmd, args) => {
+			if (cmd === 'create_extraction') {
+				invoked.push(args);
+				return null;
+			}
 		});
 
-		await retryExtraction('col1', 'doc1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
-	});
-
-	it('re-reads the collection after processing a pending original', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'process_pending') return null;
-		});
-
-		await processPending('col1', 'doc1');
+		await createExtraction('col1', 'doc1');
+		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});

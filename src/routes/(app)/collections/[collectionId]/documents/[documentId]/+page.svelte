@@ -13,11 +13,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import SectionHeading from '#lib/components/SectionHeading.svelte';
-	import {
-		openDocumentOriginal,
-		processPending,
-		retryExtraction,
-	} from '#lib/api/document.js';
+	import { openDocumentOriginal } from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { describeReaderFailure } from '#lib/components/document-reader.js';
 	import { formatTimestamp } from '#lib/format.js';
@@ -28,8 +24,6 @@
 
 	let openingOriginal = $state(false);
 	let originalError = $state<string | null>(null);
-	let pendingAction = $state<'retry' | 'process' | null>(null);
-	let actionError = $state<string | null>(null);
 
 	/** How many window starts one visit remembers before the oldest is dropped. */
 	const TRAIL_LIMIT = 32;
@@ -183,30 +177,6 @@
 			openingOriginal = false;
 		}
 	}
-
-	async function retryDocument() {
-		pendingAction = 'retry';
-		actionError = null;
-		try {
-			await retryExtraction(collectionId, documentId);
-		} catch (e) {
-			actionError = `Failed to retry the extraction: ${describeError(e)}`;
-		} finally {
-			pendingAction = null;
-		}
-	}
-
-	async function processDocument() {
-		pendingAction = 'process';
-		actionError = null;
-		try {
-			await processPending(collectionId, documentId);
-		} catch (e) {
-			actionError = `Failed to process this document: ${describeError(e)}`;
-		} finally {
-			pendingAction = null;
-		}
-	}
 </script>
 
 {#snippet readFromStartAction()}
@@ -219,28 +189,6 @@
 	<ButtonLink href={currentTextUrl} variant="outline" size="sm">
 		Open the current text
 	</ButtonLink>
-{/snippet}
-
-{#snippet processAction()}
-	<Button
-		variant="outline"
-		size="sm"
-		disabled={pendingAction !== null}
-		onclick={processDocument}
-	>
-		{pendingAction === 'process' ? 'Processing…' : 'Process document'}
-	</Button>
-{/snippet}
-
-{#snippet retryAction()}
-	<Button
-		variant="outline"
-		size="sm"
-		disabled={pendingAction !== null}
-		onclick={retryDocument}
-	>
-		{pendingAction === 'retry' ? 'Retrying…' : 'Retry extraction'}
-	</Button>
 {/snippet}
 
 <Page measure="prose">
@@ -286,9 +234,6 @@
 	{#if originalError}
 		<Alert>{originalError}</Alert>
 	{/if}
-	{#if actionError}
-		<Alert>{actionError}</Alert>
-	{/if}
 
 	{#if trashed !== null}
 		<Alert>
@@ -316,19 +261,6 @@
 		<Alert variant="warning">
 			<p class="font-medium">Waiting for content</p>
 			<p>The text and figures have not downloaded yet.</p>
-		</Alert>
-	{:else if status.status === 'pending'}
-		<Alert variant="warning" action={processAction}>
-			<p class="font-medium">Not extracted yet</p>
-			<p>
-				This original has no extraction. Processing it reads the stored original
-				on this machine.
-			</p>
-		</Alert>
-	{:else if status.status === 'failed'}
-		<Alert action={retryAction}>
-			<p class="font-medium">Extraction failed ({status.kind})</p>
-			<p>{status.message}</p>
 		</Alert>
 	{:else if outlineProblem !== null}
 		<Alert>

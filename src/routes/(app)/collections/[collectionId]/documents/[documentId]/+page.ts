@@ -87,7 +87,7 @@ function citationOf(
  * Load a document's reader view.
  *
  * The summary says what the document is and what state its evidence is in, so a
- * member whose content has not synced, a pending extraction, a failed one and a
+ * member whose content has not synced, one still waiting for content and a
  * trashed one are all reported without a read. Only a readable document is
  * asked for its outline, and exactly one read follows: the citation the URL
  * names, the window it starts at, or the literal find it asks for.

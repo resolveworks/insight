@@ -749,7 +749,7 @@ mod tests {
 
         assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
 
-        let path = _source_dir.path().join("after-delete.pdf");
+        let path = _source_dir.path().join("after-delete.txt");
         std::fs::write(&path, b"written after the re-import").unwrap();
         let imported = source.pipeline.import_files(collection, vec![path]).await;
         assert!(imported.failed.is_empty(), "{:?}", imported.failed);
@@ -765,7 +765,7 @@ mod tests {
                     .unwrap();
                 if let Some(head) = heads.first() {
                     if let Some(record) = &head.record {
-                        if record.name == "after-delete.pdf" {
+                        if record.name == "after-delete.txt" {
                             break;
                         }
                     }

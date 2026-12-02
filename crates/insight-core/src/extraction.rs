@@ -284,6 +284,15 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
     Ok(project(documents.remove(0)))
 }
 
+/// Parser identity and the extraction configuration this build uses.
+pub fn provenance() -> serde_json::Value {
+    serde_json::json!({
+        "identity": "xberg",
+        "version": "1.5.5+a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1",
+        "configuration": profile(),
+    })
+}
+
 /// The extraction profile this build ships.
 fn profile() -> ExtractionConfig {
     ExtractionConfig {

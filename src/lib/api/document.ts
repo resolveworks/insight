@@ -137,21 +137,12 @@ export async function openDocumentOriginal(
 	await invoke('open_document_original', { collectionId, documentId });
 }
 
-/** Re-extract a document whose extraction failed, then re-read the collection. */
-export async function retryExtraction(
+/** Create another extraction of a document's stored original, then re-read. */
+export async function createExtraction(
 	collectionId: string,
 	documentId: string,
 ): Promise<void> {
-	await invoke('retry_extraction', { collectionId, documentId });
-	await refreshCollection(collectionId);
-}
-
-/** Extract a pending original whose importer is unavailable, then re-read. */
-export async function processPending(
-	collectionId: string,
-	documentId: string,
-): Promise<void> {
-	await invoke('process_pending', { collectionId, documentId });
+	await invoke('create_extraction', { collectionId, documentId });
 	await refreshCollection(collectionId);
 }
 

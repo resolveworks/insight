@@ -2,21 +2,22 @@
 //!
 //! [`Storage`] owns the iroh endpoint, the blob store and the docs engine, and
 //! the collection operations built on top of them: import an original, trash
-//! and restore membership, publish and read an extraction result, and read a
+//! and restore membership, publish and select an extraction, and read a
 //! document's original, evidence and figures. The key layout and the stored
 //! record shapes live in the `records` module.
 //!
-//! Bytes belong to the collection for its lifetime. A blob is protected while
-//! the collection's entries name it — either directly by a `blob/` entry or as
-//! the record body of a mutable key — and the staged tags this node writes
-//! cover the window between storing a blob and publishing the entry that names
-//! it, so an interrupted write keeps its bytes until the collection is
-//! deleted. Deleting a collection drops its entries and its staged tags.
-//! Garbage collection is disabled until a compatible iroh-blobs release fixes
-//! HashSeq retention, so unreferenced bytes currently remain in the store.
+//! An extraction is an independently immutable iroh-blobs `Collection`: its
+//! root names the original bytes, the canonical content, the ordered figures
+//! and the app metadata that describes them. The collection's `extraction/`
+//! entries are the catalog of roots a document has ever produced, and the
+//! mutable `selection/` entry names the one the reader presents. Bytes belong to
+//! the collection while its catalog entries and retained roots name them, and
+//! deleting a collection releases exactly its own tags. Garbage collection is
+//! disabled until a compatible iroh-blobs release fixes HashSeq retention, so
+//! unreferenced bytes currently remain in the store.
 //!
 //! Listing a collection is a read of its lightweight entries: membership and
-//! result records are small, and the per-collection projection keeps the
+//! selection records are small, and the per-collection projection keeps the
 //! parsed records keyed by the content hash that produced them, so an unchanged
 //! entry of a large collection costs one entry scan rather than one record
 //! read.
@@ -25,6 +26,7 @@ mod listing;
 mod records;
 mod sharing;
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -37,54 +39,72 @@ use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::api::proto::{BlobStatus, ImportMode};
 use iroh_blobs::api::TempTag;
+use iroh_blobs::format::collection::Collection;
 use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::BlobFormat;
-use iroh_blobs::Hash;
+use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::DocsApi;
 pub use iroh_docs::engine::LiveEvent;
 use iroh_docs::net::ALPN as DOCS_ALPN;
 use iroh_docs::protocol::Docs;
-use iroh_docs::store::Query;
+use iroh_docs::store::{DownloadPolicy, Query};
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
 pub use listing::DocumentHeadPage;
 pub use records::{
-    blob_hash_from_key, blob_key, doc_key, document_id_from_key, result_key, CollectionMetadata,
-    DocumentHead, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord, ResultState,
-    BLOB_PREFIX, COLLECTION_KEY, DOC_PREFIX, RESULT_PREFIX,
+    doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
+    ArtifactMetadata, CollectionMetadata, DocumentHead, DocumentRecord, Evidence, FigureMeta,
+    FigureRef, Membership, ResultState, SelectionRecord, COLLECTION_KEY, DOC_PREFIX,
+    EXTRACTION_PREFIX, SELECTION_PREFIX,
 };
 pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
 };
 
-use crate::extraction::{Extraction, FailureKind, MAX_ORIGINAL_BYTES};
+use crate::extraction::{Extraction, MAX_ORIGINAL_BYTES};
 
 use listing::Projections;
 
 // =============================================================================
-// Retention
+// Artifact layout and retention
 // =============================================================================
 
-/// The tag prefix that stages one namespace's unpublished bytes.
+/// The extraction collection entry holding the original bytes.
+const ORIGINAL_NAME: &str = "original";
+
+/// The extraction collection entry holding the canonical content.
+const CONTENT_NAME: &str = "content";
+
+/// The extraction collection entry holding the app metadata.
+const METADATA_NAME: &str = "metadata";
+
+/// The prefix of extraction collection entries holding figures.
+const FIGURE_PREFIX: &str = "figure/";
+
+/// The tag prefix that retains one namespace's extraction roots.
 ///
-/// Each staged blob is named by its hash under this prefix, so the tag is
-/// unique per namespace and blob, and deleting a collection releases exactly
-/// its own staged bytes and no other collection's.
-fn staging_prefix(namespace_id: NamespaceId) -> String {
-    format!("staging/{namespace_id}/")
+/// Each root is named under this prefix, so deleting a collection releases
+/// exactly its own roots and no other collection's. The tag carries the
+/// `HashSeq` format, which is what retains the root and the content it names.
+fn artifact_prefix(namespace_id: NamespaceId) -> String {
+    format!("artifact/{namespace_id}/")
 }
 
-/// The tag that holds one staged blob until its entry is published.
-fn staging_tag(namespace_id: NamespaceId, hash: Hash) -> String {
-    format!("{}{}", staging_prefix(namespace_id), hash.to_hex())
+/// The tag that retains one extraction root for its collection.
+fn artifact_tag(namespace_id: NamespaceId, root: Hash) -> String {
+    format!("{}{}", artifact_prefix(namespace_id), root.to_hex())
+}
+
+/// The collection entry name of the figure at `occurrence`.
+fn figure_name(occurrence: usize) -> String {
+    format!("{FIGURE_PREFIX}{occurrence}")
 }
 
 // =============================================================================
-// Import
+// Import and publication
 // =============================================================================
 
 /// One file's import outcome: membership is what makes a document exist.
@@ -97,38 +117,89 @@ pub struct ImportOutcome {
     pub duplicate: bool,
 }
 
-/// What this node decided to do with a document's extraction.
-#[derive(Debug, Clone)]
-pub enum ExtractionInput {
-    /// Nothing to extract: no membership, trashed membership, or a result that
-    /// is already published.
-    Idle(&'static str),
-    /// The stored original is larger than [`MAX_ORIGINAL_BYTES`].
-    TooLarge {
-        /// The original's size in bytes.
-        len: u64,
-    },
-    /// The original's content has not arrived yet.
-    Waiting {
-        /// The original blob's hex hash.
-        hash: String,
-    },
-    /// The bytes to extract and the basename they were imported under.
-    Source {
-        /// The basename, which names the file for the extractor.
-        name: String,
-        /// The stored bytes, verbatim.
-        bytes: Vec<u8>,
-    },
+/// A stored original whose extraction has not been published yet.
+///
+/// The original's bytes are protected for as long as this value is held. No
+/// membership exists until [`Storage::publish_import`] succeeds: a file the
+/// extractor rejects is rejected by dropping this value, never by publishing a
+/// membership without content.
+#[derive(Debug)]
+pub struct PreparedImport {
+    /// The basename the original was imported under.
+    pub name: String,
+    /// The original's blob hash, as a hex string. This is the document id.
+    pub document_id: String,
+    /// Whether these bytes were already a member when they were stored.
+    pub duplicate: bool,
+    /// Keeps the stored original alive until the extraction is published.
+    _original: TempTag,
 }
 
-/// Outcome of publishing a document's extraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitOutcome {
-    /// The result record was written.
-    Written,
-    /// No membership record exists for the document.
-    NoDocument,
+/// One extraction collection as this build reads it.
+struct Artifact {
+    collection: Collection,
+    metadata: ArtifactMetadata,
+}
+
+impl Artifact {
+    /// One named collection entry's hash.
+    fn hash(&self, name: &str) -> Result<Hash> {
+        self.collection
+            .iter()
+            .find(|(entry_name, _)| entry_name == name)
+            .map(|(_, hash)| *hash)
+            .with_context(|| format!("extraction collection has no {name} entry"))
+    }
+
+    /// The original bytes' hash.
+    fn original(&self) -> Result<Hash> {
+        self.hash(ORIGINAL_NAME)
+    }
+
+    /// The canonical content's hash.
+    fn content(&self) -> Result<Hash> {
+        self.hash(CONTENT_NAME)
+    }
+
+    /// Check the collection is internally consistent and belongs to its source.
+    fn validate(&self) -> Result<()> {
+        let mut names = HashSet::new();
+        for (name, _) in self.collection.iter() {
+            anyhow::ensure!(
+                names.insert(name.as_str()),
+                "extraction collection has a duplicate {name} entry"
+            );
+        }
+        for required in [ORIGINAL_NAME, CONTENT_NAME, METADATA_NAME] {
+            self.hash(required)?;
+        }
+        anyhow::ensure!(
+            self.original()?.to_hex() == self.metadata.source,
+            "extraction metadata names source {}, but its original is {}",
+            self.metadata.source,
+            self.original()?.to_hex()
+        );
+        self.content()?;
+
+        let mut figures = HashSet::new();
+        for figure in &self.metadata.figures {
+            anyhow::ensure!(
+                figures.insert(figure.name.as_str()),
+                "extraction metadata names figure {} twice",
+                figure.name
+            );
+            self.hash(&figure.name)?;
+        }
+        for (name, _) in self.collection.iter() {
+            if let Some(occurrence) = name.strip_prefix(FIGURE_PREFIX) {
+                anyhow::ensure!(
+                    figures.contains(name.as_str()),
+                    "extraction collection has an unlisted figure {occurrence}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 // =============================================================================
@@ -140,7 +211,7 @@ pub enum CommitOutcome {
 /// Uses `iroh_docs::Engine` through the Docs protocol wrapper for native event
 /// subscriptions, so the collection watcher observes entries as they arrive.
 pub struct Storage {
-    /// Content-addressed blob storage (originals, evidence, figures, records).
+    /// Content-addressed blob storage (originals, extraction collections).
     pub blobs: FsStore,
     /// Docs protocol wrapper containing the Engine.
     docs: Docs,
@@ -153,7 +224,7 @@ pub struct Storage {
     downloader: Downloader,
     /// Default author ID for this node.
     author_id: AuthorId,
-    /// Serializes local membership and result mutations so each observes one
+    /// Serializes local membership and selection mutations so each observes one
     /// consistent state. Never held across an extraction.
     mutations: tokio::sync::Mutex<()>,
     /// Live sharing state fed by the collection watcher.
@@ -393,64 +464,6 @@ impl Storage {
     // Blobs
     // =========================================================================
 
-    /// Store bytes for a collection and hold them until an entry names them.
-    ///
-    /// The bytes are written under a tag scoped to the collection, so they
-    /// survive a write that is interrupted or cancelled before its entry is
-    /// published, and they are released when the collection is deleted. That
-    /// is the whole retention rule: a collection's bytes belong to the
-    /// collection for its lifetime, and nothing outside it keeps them alive.
-    ///
-    /// The tag is set before the store's in-process hold is dropped, so there
-    /// is no moment at which a collect run sees the bytes as unreferenced.
-    async fn stage_blob(&self, namespace_id: NamespaceId, data: &[u8]) -> Result<(Hash, u64)> {
-        let temp = self.blobs.add_slice(data).temp_tag().await?;
-        self.stage(namespace_id, &temp).await?;
-        Ok((temp.hash(), data.len() as u64))
-    }
-
-    /// Stream one file into the store under the collection's staged tag.
-    async fn stage_path(&self, namespace_id: NamespaceId, path: &Path) -> Result<Hash> {
-        let temp = self
-            .blobs
-            .add_path_with_opts(AddPathOptions {
-                path: path.to_path_buf(),
-                format: BlobFormat::Raw,
-                mode: ImportMode::Copy,
-            })
-            .temp_tag()
-            .await?;
-        self.stage(namespace_id, &temp).await?;
-        Ok(temp.hash())
-    }
-
-    /// Give `temp`'s content a tag that belongs to the collection.
-    async fn stage(&self, namespace_id: NamespaceId, temp: &TempTag) -> Result<()> {
-        self.blobs
-            .tags()
-            .set(
-                staging_tag(namespace_id, temp.hash()),
-                temp.hash_and_format(),
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Release a blob's staged tag once an entry of the collection names it.
-    ///
-    /// Publishing is what makes the bytes the collection's: from here on the
-    /// entry protects them, and a `blob/` entry is never removed. Releasing the
-    /// tag of a blob whose publication failed would drop the only reference to
-    /// bytes the collection may still finish writing, so a failed or cancelled
-    /// publication keeps its tag until the collection is deleted.
-    async fn release_staged(&self, namespace_id: NamespaceId, hash: Hash) -> Result<()> {
-        self.blobs
-            .tags()
-            .delete(staging_tag(namespace_id, hash))
-            .await?;
-        Ok(())
-    }
-
     /// A blob's complete size, or `None` when its content is not local yet.
     ///
     /// A partially downloaded blob is not readable: iroh keeps it apart from
@@ -478,10 +491,7 @@ impl Storage {
     /// A blob's bytes, when its content is complete locally.
     pub async fn blob(&self, hash_hex: &str) -> Result<Option<Vec<u8>>> {
         let hash = parse_blob_hash(hash_hex)?;
-        match self.blob_size(hash).await? {
-            None => Ok(None),
-            Some(_) => Ok(Some(self.blobs.get_bytes(hash).await?.to_vec())),
-        }
+        self.blob_by_hash(hash).await
     }
 
     /// A blob's bytes, when its content is complete locally.
@@ -507,81 +517,62 @@ impl Storage {
     }
 
     // =========================================================================
-    // Content recovery
+    // Extraction collections
     // =========================================================================
 
-    /// The content hashes this collection's entries name but this peer does
-    /// not hold completely.
+    /// Whether every byte of an extraction collection is local.
     ///
-    /// The collection's entries are the durable record of what its members are
-    /// made of: every `blob/` entry names one original, evidence or figure
-    /// blob, and the `doc/`, `result/` and `collection` records are themselves
-    /// blobs. Reading them back tells a peer — including one that was
-    /// interrupted mid-download — exactly which content to ask for, with no
-    /// job database and no reannouncement by the peer that published them.
-    ///
-    /// The scan streams the collection's lightweight entries and checks each
-    /// named blob's local status once, so the answer is grouped by hash rather
-    /// than by document, and a partially downloaded blob is reported as
-    /// missing so its download resumes.
-    pub async fn missing_content(&self, namespace_id: NamespaceId) -> Result<Vec<Hash>> {
-        use futures::StreamExt;
+    /// This is the whole-request completeness the blob store answers for a
+    /// `HashSeq`: root, metadata and every named child, not one status at a
+    /// time. A collection whose root is here but whose content is not is not
+    /// complete.
+    pub async fn artifact_complete(&self, root: &str) -> Result<bool> {
+        let root = parse_blob_hash(root)?;
+        let local = self
+            .blobs
+            .remote()
+            .local(HashAndFormat::hash_seq(root))
+            .await?;
+        Ok(local.is_complete())
+    }
 
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(Vec::new());
+    /// Retain one extraction root for its collection.
+    async fn retain_artifact(&self, namespace_id: NamespaceId, root: Hash) -> Result<()> {
+        self.blobs
+            .tags()
+            .set(
+                artifact_tag(namespace_id, root),
+                HashAndFormat::hash_seq(root),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Read and validate an extraction collection when all its content is
+    /// local.
+    async fn read_artifact(&self, root: Hash) -> Result<Option<Artifact>> {
+        if !self.artifact_complete(&root.to_hex()).await? {
+            return Ok(None);
+        }
+        let collection = Collection::load(root, self.blobs.as_ref())
+            .await
+            .with_context(|| format!("invalid extraction collection {root}"))?;
+        let metadata_hash = collection
+            .iter()
+            .find(|(name, _)| name == METADATA_NAME)
+            .map(|(_, hash)| *hash)
+            .with_context(|| {
+                format!("extraction collection {root} has no {METADATA_NAME} entry")
+            })?;
+        let metadata_bytes = self.blobs.get_bytes(metadata_hash).await?;
+        let metadata: ArtifactMetadata = serde_json::from_slice(&metadata_bytes)
+            .with_context(|| format!("invalid extraction metadata in {root}"))?;
+        let artifact = Artifact {
+            collection,
+            metadata,
         };
-
-        let mut named: std::collections::BTreeSet<Hash> = std::collections::BTreeSet::new();
-
-        let query = Query::single_latest_per_key().key_prefix(BLOB_PREFIX);
-        let blobs = doc.get_many(query).await?;
-        tokio::pin!(blobs);
-        while let Some(result) = blobs.next().await {
-            let entry = result?;
-            let Ok(key) = std::str::from_utf8(entry.key()) else {
-                tracing::warn!(key = ?entry.key(), "Ignoring a blob key that is not UTF-8");
-                continue;
-            };
-            let Some(hash) = blob_hash_from_key(key) else {
-                continue;
-            };
-            // A `blob/` entry must point at the blob its key names; one that
-            // does not is a broken record, not a request for other content.
-            match hash.parse::<Hash>() {
-                Ok(hash) if hash == entry.content_hash() => {
-                    named.insert(hash);
-                }
-                _ => tracing::warn!(
-                    key,
-                    content = %entry.content_hash().to_hex(),
-                    "Ignoring a blob entry that does not point at its own hash"
-                ),
-            }
-        }
-
-        for prefix in [DOC_PREFIX, RESULT_PREFIX] {
-            let query = Query::single_latest_per_key().key_prefix(prefix);
-            let records = doc.get_many(query).await?;
-            tokio::pin!(records);
-            while let Some(result) = records.next().await {
-                named.insert(result?.content_hash());
-            }
-        }
-        if let Some(entry) = doc
-            .get_one(Query::single_latest_per_key().key_exact(COLLECTION_KEY))
-            .await?
-        {
-            named.insert(entry.content_hash());
-        }
-        doc.close().await?;
-
-        let mut missing = Vec::new();
-        for hash in named {
-            if self.blob_size(hash).await?.is_none() {
-                missing.push(hash);
-            }
-        }
-        Ok(missing)
+        artifact.validate()?;
+        Ok(Some(artifact))
     }
 
     /// The peers that can serve this collection's content right now.
@@ -608,20 +599,6 @@ impl Storage {
         Ok(peers)
     }
 
-    /// Fetch one blob's content from `peers`, resuming a partial download.
-    ///
-    /// The download is complete when this returns: the blob store verifies
-    /// every byte against the hash, so a caller that reads the blob afterwards
-    /// reads exactly the content the collection named. A provider that cannot
-    /// serve it is reported as an error and leaves the blob as it was, to be
-    /// asked for again when peers or content change.
-    pub async fn fetch_content(&self, hash: Hash, peers: &[EndpointId]) -> Result<()> {
-        self.downloader
-            .download(hash, peers.to_vec())
-            .await
-            .map_err(|error| anyhow::anyhow!("Failed to download {hash}: {error}"))
-    }
-
     // =========================================================================
     // Collections
     // =========================================================================
@@ -635,9 +612,11 @@ impl Storage {
 
         let doc = self.docs.api().create().await?;
         let namespace_id = doc.id();
+        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+            .await?;
 
         let metadata_bytes = serde_json::to_vec(&metadata)?;
-        self.publish_record(namespace_id, &doc, COLLECTION_KEY.to_vec(), metadata_bytes)
+        self.publish_record(&doc, COLLECTION_KEY.to_vec(), metadata_bytes)
             .await?;
 
         doc.close().await?;
@@ -707,14 +686,14 @@ impl Storage {
         }
     }
 
-    /// Delete a collection, its entries and its staged blob references.
+    /// Delete a collection, its entries and its retained roots.
     ///
-    /// Dropping the namespace and releasing its staged tags makes bytes no
+    /// Dropping the namespace and releasing its artifact tags makes bytes no
     /// other collection names eligible for reclamation. The bytes remain on
     /// disk while garbage collection is disabled.
     ///
-    /// The staged tags are released last, once the namespace is gone, so no
-    /// collect run can observe a collection whose bytes are neither staged nor
+    /// The tags are released last, once the namespace is gone, so no collect
+    /// run can observe a collection whose bytes are neither retained nor
     /// referenced by a replica that still exists.
     pub async fn delete_collection(&self, namespace_id: NamespaceId) -> Result<()> {
         let _mutation = self.mutations.lock().await;
@@ -724,9 +703,9 @@ impl Storage {
         let released = self
             .blobs
             .tags()
-            .delete_prefix(staging_prefix(namespace_id))
+            .delete_prefix(artifact_prefix(namespace_id))
             .await?;
-        tracing::info!("Deleted collection {namespace_id} ({released} staged blob tags released)");
+        tracing::info!("Deleted collection {namespace_id} ({released} artifact tags released)");
         Ok(())
     }
 
@@ -774,6 +753,8 @@ impl Storage {
             .api()
             .import_namespace(ticket.capability.clone())
             .await?;
+        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+            .await?;
         let namespace_id = doc.id();
         doc.close().await?;
 
@@ -789,6 +770,8 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
+        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+            .await?;
 
         doc.start_sync(ticket.nodes.clone()).await?;
         doc.close().await?;
@@ -806,6 +789,8 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
+        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+            .await?;
         doc.start_sync(Vec::new()).await?;
         doc.close().await?;
 
@@ -841,6 +826,27 @@ impl Storage {
     // Entry reads
     // =========================================================================
 
+    /// Every current entry of a collection, all keys and contexts.
+    ///
+    /// This is the acquisition worker's input: one lightweight scan names every
+    /// record body and extraction root the collection holds, and each entry is
+    /// then acquired on its own.
+    pub async fn catalog_entries(&self, namespace_id: NamespaceId) -> Result<Vec<Entry>> {
+        use futures::StreamExt;
+
+        let Some(doc) = self.open_collection(namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+        let stream = doc.get_many(Query::single_latest_per_key()).await?;
+        tokio::pin!(stream);
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await {
+            entries.push(entry?);
+        }
+        doc.close().await?;
+        Ok(entries)
+    }
+
     /// A document's membership record body, or `None` when it has not synced.
     ///
     /// The content hash is the identity of exactly these bytes, so a row built
@@ -854,122 +860,93 @@ impl Storage {
         Ok(Some(record))
     }
 
-    /// A document's result record body, or `None` when it has not synced.
-    async fn read_result_record(&self, hash: Hash) -> Result<Option<ResultRecord>> {
+    /// A document's selection record body, or `None` when it has not synced.
+    async fn read_selection_record(&self, hash: Hash) -> Result<Option<SelectionRecord>> {
         let Some(bytes) = self.blob_by_hash(hash).await? else {
             return Ok(None);
         };
-        let record: ResultRecord = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid result record {}", hash.to_hex()))?;
+        let record: SelectionRecord = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid selection record {}", hash.to_hex()))?;
         Ok(Some(record))
     }
 
-    /// A document's evidence, when its result is ready and its bytes are local.
+    /// A document's evidence, when its selected extraction is complete locally.
     pub async fn evidence(
         &self,
         namespace_id: NamespaceId,
         head: &DocumentHead,
     ) -> Result<Option<Evidence>> {
-        let Some(evidence_hash) = head.evidence() else {
+        let ResultState::Ready { revision, .. } = &head.result else {
             return Ok(None);
         };
-        let Some(bytes) = self.blob(evidence_hash).await? else {
+        let root = parse_blob_hash(revision)?;
+        let Some(artifact) = self.read_artifact(root).await? else {
             return Ok(None);
         };
-        let evidence: Evidence = serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "invalid evidence for document {} in collection {namespace_id}",
-                head.id
-            )
-        })?;
-        Ok(Some(evidence))
-    }
-
-    // =========================================================================
-    // Import and membership
-    // =========================================================================
-
-    /// Stream one original into the collection and publish its membership.
-    ///
-    /// The bytes are streamed into the blob store, so a large file is never
-    /// held in memory. The `blob/` entry is published first and the `doc/`
-    /// entry second: the file is accepted when its membership is durable, and
-    /// its extraction follows independently.
-    ///
-    /// The document's id is the original's hash, so importing identical bytes
-    /// again reports the existing member — even when it is trashed — without
-    /// renaming or restoring it.
-    pub async fn import_original(
-        &self,
-        namespace_id: NamespaceId,
-        path: &Path,
-    ) -> Result<ImportOutcome> {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .with_context(|| format!("Path {} has no file name", path.display()))?;
-        let len = tokio::fs::metadata(path)
-            .await
-            .with_context(|| format!("Failed to read {}'s size", path.display()))?
-            .len();
         anyhow::ensure!(
-            len <= MAX_ORIGINAL_BYTES,
-            "{name} is {len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
+            artifact.metadata.source == head.id,
+            "extraction {root} belongs to {}, not to {} in collection {namespace_id}",
+            artifact.metadata.source,
+            head.id
         );
-
-        let _mutation = self.mutations.lock().await;
-        let doc = self
-            .open_collection(namespace_id)
-            .await?
-            .context("Collection not found")?;
-        let hash = self.stage_path(namespace_id, path).await?;
-        let len = self
-            .blob_size(hash)
-            .await?
-            .context("an imported original is complete in the blob store")?;
-
-        self.publish_blob(namespace_id, &doc, hash, len).await?;
-
-        let document_id = hash.to_hex();
-        if let Some(head) = self.head_locked(namespace_id, &doc, &document_id).await? {
-            doc.close().await?;
-            return Ok(ImportOutcome {
-                document: head,
-                duplicate: true,
+        let content_hash = artifact.content()?;
+        let Some(bytes) = self.blob_by_hash(content_hash).await? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("extraction {root} content is not UTF-8"))?;
+        let mut figures = Vec::with_capacity(artifact.metadata.figures.len());
+        for figure in &artifact.metadata.figures {
+            figures.push(FigureRef {
+                blob: artifact.hash(&figure.name)?.to_hex(),
+                mime: figure.mime.clone(),
             });
         }
-
-        let record = DocumentRecord {
-            name: name.clone(),
-            imported_by: self.author_id,
-            imported_at: chrono::Utc::now().to_rfc3339(),
-            membership: Membership::Active,
-        };
-        self.write_document_record(namespace_id, &doc, &document_id, &record)
-            .await?;
-        let head = self
-            .head_locked(namespace_id, &doc, &document_id)
-            .await?
-            .context("newly written membership entry read back as absent")?;
-        doc.close().await?;
-
-        tracing::info!(
-            document_id = %document_id,
-            name = %name,
-            "Imported original into {}",
-            namespace_id
-        );
-
-        Ok(ImportOutcome {
-            document: head,
-            duplicate: false,
-        })
+        Ok(Some(Evidence {
+            text,
+            figures,
+            diagnostics: artifact.metadata.diagnostics.clone(),
+        }))
     }
+
+    /// A figure's bytes and media type from one extraction root of an active
+    /// document.
+    pub async fn figure(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        root: &str,
+        occurrence: usize,
+    ) -> Result<Option<FigureRecord>> {
+        let Some(head) = self.document_head(namespace_id, document_id).await? else {
+            return Ok(None);
+        };
+        if !head.is_active() || head.revision() != Some(root) {
+            return Ok(None);
+        }
+        let Some(evidence) = self.evidence(namespace_id, &head).await? else {
+            return Ok(None);
+        };
+        let Some(figure) = evidence.figures.get(occurrence) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.blob(&figure.blob).await? else {
+            return Ok(None);
+        };
+        Ok(Some(FigureRecord {
+            mime: figure.mime.clone(),
+            bytes,
+        }))
+    }
+
+    // =========================================================================
+    // Membership
+    // =========================================================================
 
     /// Trash a document: hide it from listings, search and research tools.
     ///
-    /// Only the membership record changes; the original, its evidence and its
-    /// figures stay in the collection. Trash is reversible, not secure erasure.
+    /// Only the membership record changes; the original and every extraction
+    /// root stay in the collection. Trash is reversible, not secure erasure.
     pub async fn trash_document(&self, namespace_id: NamespaceId, document_id: &str) -> Result<()> {
         self.set_membership(namespace_id, document_id, |record| {
             anyhow::ensure!(
@@ -984,8 +961,8 @@ impl Storage {
         .await
     }
 
-    /// Restore a trashed document: its evidence is exposed again without
-    /// extracting anything.
+    /// Restore a trashed document: its selected extraction is exposed again
+    /// without extracting anything.
     pub async fn restore_document(
         &self,
         namespace_id: NamespaceId,
@@ -1032,7 +1009,7 @@ impl Storage {
             membership,
             ..record
         };
-        self.write_document_record(namespace_id, &doc, document_id, &updated)
+        self.write_document_record(&doc, document_id, &updated)
             .await?;
         doc.close().await?;
 
@@ -1041,14 +1018,14 @@ impl Storage {
     }
 
     // =========================================================================
-    // Original and extraction reads
+    // Original reads
     // =========================================================================
 
     /// A document's original bytes, when it is an active member and the bytes
     /// are complete locally.
     ///
     /// Read independently of extraction: an accepted original can be opened
-    /// whether its extraction is pending, failed, or not started. The whole
+    /// whether its extraction is pending, selected, or not started. The whole
     /// file is returned, so a caller serving a large original to a client uses
     /// [`Self::original_reader`] instead.
     pub async fn original(
@@ -1088,156 +1065,269 @@ impl Storage {
         Ok(Some(self.blob_reader(hash)))
     }
 
-    /// The size of a document's stored original, from its validated blob
-    /// entry.
-    ///
-    /// The entry is the collection's statement that these bytes belong to the
-    /// document, so its hash must be the key's hash: an entry naming other
-    /// content is a broken record, not a smaller document.
+    /// The size of a document's stored original, when its content is complete
+    /// locally.
     pub async fn original_len(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> Result<Option<u64>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
+        let Some(head) = self.document_head(namespace_id, document_id).await? else {
             return Ok(None);
         };
-        let entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(blob_key(document_id).as_bytes()))
-            .await?;
-        doc.close().await?;
-        let Some(entry) = entry else {
+        if !head.is_active() {
             return Ok(None);
-        };
-        let hash = parse_blob_hash(document_id)?;
-        validate_blob_entry(&entry, hash)?;
-        Ok(Some(entry.content_len()))
+        }
+        self.blob_len(document_id).await
     }
 
-    /// What the pipeline should extract for one document.
+    // =========================================================================
+    // Import and extraction
+    // =========================================================================
+
+    /// Store one original and wait for the parser before membership exists.
     ///
-    /// A document is work when it is an active member, has no published
-    /// result, and its original's complete bytes are local. A trashed document
-    /// is never extracted, and a document that already has a result — ready or
-    /// failed — is not re-extracted unless the caller explicitly retries it.
-    ///
-    /// The size bound comes from the `blob/` entry, so an over-large original
-    /// is reported without reading it.
-    pub async fn extraction_input(
+    /// The bytes are streamed into the blob store under a temporary hold, so a
+    /// large file is never held in memory. The document id is the original's
+    /// hash, so importing identical bytes again reports the existing member —
+    /// even when it is trashed — without writing anything.
+    pub async fn prepare_import(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
-        retry_failed: bool,
-    ) -> Result<ExtractionInput> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(ExtractionInput::Idle("no membership"));
-        };
-        let Some(record) = head.record.as_ref() else {
-            return Ok(ExtractionInput::Idle("membership content not local"));
-        };
-        if !record.is_active() {
-            return Ok(ExtractionInput::Idle("trashed"));
-        }
-        match &head.result {
-            ResultState::Pending => {}
-            ResultState::Failed { .. } if retry_failed => {}
-            ResultState::Failed { .. } => return Ok(ExtractionInput::Idle("already failed")),
-            _ => return Ok(ExtractionInput::Idle("already has a result")),
-        }
+        path: &Path,
+    ) -> Result<PreparedImport> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .with_context(|| format!("Path {} has no file name", path.display()))?;
+        let len = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("Failed to read {}'s size", path.display()))?
+            .len();
+        anyhow::ensure!(
+            len <= MAX_ORIGINAL_BYTES,
+            "{name} is {len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
+        );
 
-        let hash = document_id.to_string();
-        let Some(len) = self.original_len(namespace_id, document_id).await? else {
-            return Ok(ExtractionInput::Waiting { hash });
-        };
-        if len > MAX_ORIGINAL_BYTES {
-            return Ok(ExtractionInput::TooLarge { len });
-        }
-        let Some(bytes) = self.blob(&hash).await? else {
-            return Ok(ExtractionInput::Waiting { hash });
-        };
+        let temp = self
+            .blobs
+            .add_path_with_opts(AddPathOptions {
+                path: path.to_path_buf(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::Copy,
+            })
+            .temp_tag()
+            .await?;
+        let stored_len = self
+            .blob_size(temp.hash())
+            .await?
+            .context("an imported original must be complete")?;
+        anyhow::ensure!(
+            stored_len <= MAX_ORIGINAL_BYTES,
+            "{name} stored {stored_len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
+        );
+        let document_id = temp.hash().to_hex();
 
-        Ok(ExtractionInput::Source {
-            name: record.name.clone(),
-            bytes,
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let duplicate = doc
+            .get_one(Query::single_latest_per_key().key_exact(doc_key(&document_id).as_bytes()))
+            .await?
+            .is_some();
+        doc.close().await?;
+
+        Ok(PreparedImport {
+            name,
+            document_id,
+            duplicate,
+            _original: temp,
         })
     }
 
-    /// Publish an extraction: figures, then evidence, then the small result.
+    /// Publish a prepared original together with the extraction it produced.
     ///
-    /// Every figure and the evidence blob get their own `blob/` entry before
-    /// the result record that names them, so a peer that receives the result
-    /// knows exactly which content to fetch. The result record is one entry, so
-    /// two peers completing the same document leave one complete outcome.
+    /// The extraction is stored first, then membership is written: a file the
+    /// extractor rejected never becomes a member. A duplicate import leaves the
+    /// existing member, its name, its trash state and its selection untouched.
+    pub async fn publish_import(
+        &self,
+        namespace_id: NamespaceId,
+        prepared: PreparedImport,
+        extraction: Extraction,
+    ) -> Result<ImportOutcome> {
+        let PreparedImport {
+            name,
+            document_id,
+            duplicate,
+            _original,
+        } = prepared;
+        anyhow::ensure!(
+            _original.hash().to_hex() == document_id,
+            "prepared original {} does not match document {document_id}",
+            _original.hash()
+        );
+        let mime = extraction.mime.clone();
+        let root = self
+            .publish_extraction(namespace_id, &document_id, extraction)
+            .await?;
+
+        let _mutation = self.mutations.lock().await;
+        let doc = self
+            .docs
+            .api()
+            .open(namespace_id)
+            .await?
+            .context("Collection not found")?;
+
+        let existing = doc
+            .get_one(Query::single_latest_per_key().key_exact(doc_key(&document_id).as_bytes()))
+            .await?
+            .is_some();
+        let duplicate = duplicate || existing;
+        if !existing {
+            let record = DocumentRecord {
+                name,
+                imported_by: self.author_id,
+                imported_at: chrono::Utc::now().to_rfc3339(),
+                membership: Membership::Active,
+            };
+            self.write_document_record(&doc, &document_id, &record)
+                .await?;
+            let selection = SelectionRecord {
+                root: root.clone(),
+                mime,
+            };
+            self.write_selection_record(&doc, &document_id, &selection)
+                .await?;
+        }
+
+        let document = self
+            .head_locked(namespace_id, &doc, &document_id)
+            .await?
+            .context("newly written membership entry read back as absent")?;
+        doc.close().await?;
+
+        tracing::info!(
+            document_id = %document_id,
+            duplicate,
+            "Published import into {namespace_id}"
+        );
+
+        Ok(ImportOutcome {
+            document,
+            duplicate,
+        })
+    }
+
+    /// Publish one immutable extraction collection and catalog its root.
     ///
-    /// The document's membership is never written here: an extraction that
-    /// finishes after the document was trashed leaves it trashed.
-    pub async fn commit_extraction(
+    /// The collection names the original, the canonical content, the ordered
+    /// figures and one app metadata record. Publishing never touches membership
+    /// or selection: a late extraction of a trashed document stays stored
+    /// without making the document visible again.
+    ///
+    /// The returned root is the collection's `HashSeq` hash. Every completed
+    /// run is independently identifiable — even identical output from the same
+    /// parser has its own completion time — so two runs leave two cataloged
+    /// roots rather than being assumed to be the same artifact.
+    pub async fn publish_extraction(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
         extraction: Extraction,
-    ) -> Result<CommitOutcome> {
-        let _mutation = self.mutations.lock().await;
-
-        let doc = self
-            .docs
-            .api()
-            .open(namespace_id)
+    ) -> Result<String> {
+        let source = parse_blob_hash(document_id)?;
+        let source_len = self
+            .blob_size(source)
             .await?
-            .context("Collection not found")?;
+            .with_context(|| format!("original {document_id} is not complete locally"))?;
+        anyhow::ensure!(
+            source_len <= MAX_ORIGINAL_BYTES,
+            "original {document_id} is {source_len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
+        );
 
-        if self
-            .head_locked(namespace_id, &doc, document_id)
-            .await?
-            .is_none()
-        {
-            doc.close().await?;
-            return Ok(CommitOutcome::NoDocument);
-        }
-
-        let mut figures = Vec::with_capacity(extraction.figures.len());
-        for figure in extraction.figures {
-            let (hash, len) = self.stage_blob(namespace_id, &figure.bytes).await?;
-            self.publish_blob(namespace_id, &doc, hash, len).await?;
-            figures.push(FigureRef {
-                blob: hash.to_hex(),
-                mime: figure.mime,
-            });
-        }
-
-        let evidence = Evidence {
-            text: extraction.text,
-            figures,
-            diagnostics: extraction.diagnostics,
-        };
-        let evidence_bytes = serde_json::to_vec(&evidence)?;
-        let (evidence_hash, evidence_len) = self.stage_blob(namespace_id, &evidence_bytes).await?;
-        self.publish_blob(namespace_id, &doc, evidence_hash, evidence_len)
-            .await?;
-
-        let result = ResultRecord::Ready {
-            evidence: evidence_hash.to_hex(),
+        let metadata = ArtifactMetadata {
+            source: document_id.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            parser: crate::extraction::provenance(),
             mime: extraction.mime,
+            diagnostics: extraction.diagnostics,
+            figures: extraction
+                .figures
+                .iter()
+                .enumerate()
+                .map(|(occurrence, figure)| FigureMeta {
+                    name: figure_name(occurrence),
+                    mime: figure.mime.clone(),
+                })
+                .collect(),
         };
-        self.write_result_record(namespace_id, &doc, document_id, &result)
-            .await?;
-        doc.close().await?;
+        let metadata_bytes = serde_json::to_vec(&metadata)?;
 
-        tracing::info!(document_id = %document_id, "Published extraction result");
-        Ok(CommitOutcome::Written)
+        // Holding every child in one batch scope keeps it alive until the root
+        // is stored and retained by the collection's tag.
+        let batch = self.blobs.batch().await?;
+        let content = batch
+            .add_slice(extraction.text.as_bytes())
+            .temp_tag()
+            .await?;
+        let mut figures = Vec::with_capacity(extraction.figures.len());
+        for figure in &extraction.figures {
+            figures.push(batch.add_slice(&figure.bytes).temp_tag().await?);
+        }
+        let metadata_hold = batch.add_slice(&metadata_bytes).temp_tag().await?;
+
+        let mut collection = Collection::default();
+        collection.push(ORIGINAL_NAME.to_string(), source);
+        collection.push(CONTENT_NAME.to_string(), content.hash());
+        for (occurrence, figure) in figures.iter().enumerate() {
+            collection.push(figure_name(occurrence), figure.hash());
+        }
+        collection.push(METADATA_NAME.to_string(), metadata_hold.hash());
+
+        let root_hold = collection.store(self.blobs.as_ref()).await?;
+        let root = root_hold.hash();
+        let root_len = self
+            .blob_size(root)
+            .await?
+            .context("a freshly stored extraction root is complete")?;
+
+        {
+            let _mutation = self.mutations.lock().await;
+            let doc = self
+                .docs
+                .api()
+                .open(namespace_id)
+                .await?
+                .context("Collection not found")?;
+            self.publish_extraction_entry(&doc, document_id, root, root_len)
+                .await?;
+            doc.close().await?;
+        }
+        self.retain_artifact(namespace_id, root).await?;
+
+        tracing::info!(
+            document_id = %document_id,
+            root = %root,
+            "Published extraction collection"
+        );
+        Ok(root.to_hex())
     }
 
-    /// Publish an extraction failure as the document's result.
+    /// Select one cataloged extraction root as the document's current result.
     ///
-    /// An extraction failure is a verdict about the input: it is stored once
-    /// and not retried on every restart. It never touches membership.
-    pub async fn commit_failure(
+    /// The catalog entry is the collection's statement that this root belongs
+    /// to this source, so selecting an uncataloged or mismatched root is an
+    /// error. Selection never touches membership.
+    pub async fn select_extraction(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
-        kind: FailureKind,
-        message: &str,
-    ) -> Result<CommitOutcome> {
+        root: &str,
+    ) -> Result<()> {
+        let root = parse_blob_hash(root)?;
         let _mutation = self.mutations.lock().await;
 
         let doc = self
@@ -1246,130 +1336,217 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
-
-        if self
-            .head_locked(namespace_id, &doc, document_id)
+        let entry = doc
+            .get_one(
+                Query::single_latest_per_key()
+                    .key_exact(extraction_key(document_id, &root.to_hex()).as_bytes()),
+            )
             .await?
-            .is_none()
-        {
-            doc.close().await?;
-            return Ok(CommitOutcome::NoDocument);
-        }
+            .with_context(|| format!("extraction {root} is not cataloged for {document_id}"))?;
+        validate_extraction_entry(&entry, document_id, root)?;
 
-        let result = ResultRecord::Failed {
-            kind,
-            message: message.to_string(),
+        let artifact = self
+            .read_artifact(root)
+            .await?
+            .with_context(|| format!("extraction {root} is not complete locally"))?;
+        anyhow::ensure!(
+            artifact.metadata.source == document_id,
+            "extraction {root} belongs to {}, not to {document_id}",
+            artifact.metadata.source
+        );
+        let selection = SelectionRecord {
+            root: root.to_hex(),
+            mime: artifact.metadata.mime,
         };
-        self.write_result_record(namespace_id, &doc, document_id, &result)
+        self.write_selection_record(&doc, document_id, &selection)
             .await?;
         doc.close().await?;
 
-        tracing::info!(document_id = %document_id, "Published extraction failure");
-        Ok(CommitOutcome::Written)
+        tracing::info!(document_id = %document_id, root = %root, "Selected extraction");
+        Ok(())
     }
 
-    /// A figure's bytes and media type, checked against the document's current
-    /// result revision and active membership.
-    pub async fn figure(
+    /// Every cataloged `(source, root)` pair in a collection.
+    ///
+    /// The key is validated against the entry: the root in the key must be the
+    /// entry's content, and both the source and the root must be hashes.
+    pub async fn extraction_roots(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, String)>> {
+        use futures::StreamExt;
+
+        let Some(doc) = self.open_collection(namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+        let stream = doc
+            .get_many(Query::single_latest_per_key().key_prefix(EXTRACTION_PREFIX))
+            .await?;
+        tokio::pin!(stream);
+        let mut roots = Vec::new();
+        while let Some(entry) = stream.next().await {
+            let entry = entry?;
+            let key = std::str::from_utf8(entry.key())
+                .with_context(|| format!("extraction key {:?} is not UTF-8", entry.key()))?;
+            let Some((source, root)) = extraction_key_parts(key) else {
+                tracing::warn!(key, "Ignoring an extraction key that is not source/root");
+                continue;
+            };
+            let root_hash = validate_extraction_entry(&entry, source, parse_blob_hash(root)?)?;
+            roots.push((source.to_string(), root_hash.to_hex()));
+        }
+        doc.close().await?;
+        Ok(roots)
+    }
+
+    /// Acquire one catalog entry's content.
+    ///
+    /// An extraction entry is a `HashSeq` root and is fetched as a whole
+    /// collection; every other entry is a small metadata body. Local
+    /// completeness is checked before any peer is asked, so a peer that already
+    /// holds the content does no network work.
+    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<()> {
+        let key = std::str::from_utf8(entry.key())
+            .with_context(|| format!("entry key {:?} is not UTF-8", entry.key()))?;
+        if let Some((source, root)) = extraction_key_parts(key) {
+            let root = parse_blob_hash(root)?;
+            anyhow::ensure!(
+                entry.content_hash() == root,
+                "extraction entry {key} names {}, not {root}",
+                entry.content_hash()
+            );
+            return self.acquire_root(namespace_id, source, root).await;
+        }
+        self.acquire_raw(namespace_id, entry.content_hash()).await
+    }
+
+    /// Download one extraction root as a whole and retain it.
+    async fn acquire_root(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
-        revision: &str,
-        occurrence: usize,
-    ) -> Result<Option<FigureRecord>> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        if !head.is_active() || head.revision() != Some(revision) {
-            return Ok(None);
+        root: Hash,
+    ) -> Result<()> {
+        if !self.artifact_complete(&root.to_hex()).await? {
+            // Retain before any transfer: a root this collection is acquiring
+            // belongs to it even if the download is interrupted.
+            self.retain_artifact(namespace_id, root).await?;
+            let peers = self.content_peers(namespace_id).await?;
+            anyhow::ensure!(
+                !peers.is_empty(),
+                "no peer can serve extraction {root} of {document_id}"
+            );
+            let batch = self.blobs.batch().await?;
+            let _hold = batch.temp_tag(HashAndFormat::hash_seq(root)).await?;
+            self.downloader
+                .download(HashAndFormat::hash_seq(root), peers)
+                .await
+                .with_context(|| format!("failed to download extraction {root}"))?;
+            anyhow::ensure!(
+                self.artifact_complete(&root.to_hex()).await?,
+                "extraction {root} is still incomplete after download"
+            );
         }
-        let Some(evidence) = self.evidence(namespace_id, &head).await? else {
-            return Ok(None);
-        };
-        let Some(figure) = evidence.figures.get(occurrence) else {
-            return Ok(None);
-        };
-        let Some(bytes) = self.blob(&figure.blob).await? else {
-            return Ok(None);
-        };
-        Ok(Some(FigureRecord {
-            mime: figure.mime.clone(),
-            bytes,
-        }))
+
+        let artifact = self
+            .read_artifact(root)
+            .await?
+            .with_context(|| format!("extraction {root} is not complete locally"))?;
+        anyhow::ensure!(
+            artifact.metadata.source == document_id,
+            "extraction {root} belongs to {}, not to {document_id}",
+            artifact.metadata.source
+        );
+        self.retain_artifact(namespace_id, root).await?;
+        Ok(())
+    }
+
+    /// Fetch one raw metadata body from the collection's peers.
+    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<()> {
+        if self.raw_complete(hash).await? {
+            return Ok(());
+        }
+        let peers = self.content_peers(namespace_id).await?;
+        anyhow::ensure!(
+            !peers.is_empty(),
+            "no peer can serve metadata {hash} in {namespace_id}"
+        );
+        let batch = self.blobs.batch().await?;
+        let _hold = batch.temp_tag(HashAndFormat::raw(hash)).await?;
+        self.downloader
+            .download(HashAndFormat::raw(hash), peers)
+            .await
+            .with_context(|| format!("failed to download metadata {hash}"))?;
+        anyhow::ensure!(
+            self.raw_complete(hash).await?,
+            "metadata {hash} is still incomplete after download"
+        );
+        Ok(())
+    }
+
+    /// Whether one raw blob is complete locally.
+    async fn raw_complete(&self, hash: Hash) -> Result<bool> {
+        let local = self.blobs.remote().local(HashAndFormat::raw(hash)).await?;
+        Ok(local.is_complete())
     }
 
     // =========================================================================
     // Entry writes
     // =========================================================================
 
-    /// Publish the `blob/` entry that names `hash`, then release its staged
-    /// tag.
-    async fn publish_blob(
+    /// Publish the extraction catalog entry for one source and root.
+    async fn publish_extraction_entry(
         &self,
-        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
-        hash: Hash,
-        len: u64,
+        document_id: &str,
+        root: Hash,
+        root_len: u64,
     ) -> Result<()> {
-        self.reference_blob(doc, hash, len).await?;
-        self.release_staged(namespace_id, hash).await
-    }
-
-    /// Publish a `blob/` entry that makes iroh sync and retain `hash`.
-    ///
-    /// The entry points directly at the blob and carries its length, which is
-    /// what asks iroh to sync and retain the bytes. Its key is the blob's own
-    /// hash, so an entry naming other content is a broken record: reading one
-    /// back validates the pair instead of trusting it. An entry is never
-    /// removed, so publishing it is the moment the bytes become the
-    /// collection's for good.
-    async fn reference_blob(&self, doc: &iroh_docs::api::Doc, hash: Hash, len: u64) -> Result<()> {
-        let key = blob_key(&hash.to_hex());
+        let key = extraction_key(document_id, &root.to_hex());
         let existing = doc
             .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
             .await?;
         if let Some(entry) = existing {
-            validate_blob_entry(&entry, hash)?;
+            validate_extraction_entry(&entry, document_id, root)?;
             anyhow::ensure!(
-                entry.content_len() == len,
-                "blob entry {key} is {} bytes, but the blob is {len} bytes",
+                entry.content_len() == root_len,
+                "extraction entry {key} is {} bytes, but the root is {root_len} bytes",
                 entry.content_len()
             );
             return Ok(());
         }
-        doc.set_hash(self.author_id, key.into_bytes(), hash, len)
+        doc.set_hash(self.author_id, key.into_bytes(), root, root_len)
             .await?;
         Ok(())
     }
 
-    /// Publish one mutable record, staged until its entry names its bytes.
+    /// Publish one mutable record, its bytes protected until the entry names
+    /// them.
     ///
     /// A record body is protected by the entry that names it. Once a newer
     /// entry for the same key is published the old body is unreferenced and
     /// eligible for reclamation once garbage collection is enabled.
     async fn publish_record(
         &self,
-        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
         key: Vec<u8>,
         bytes: Vec<u8>,
     ) -> Result<Hash> {
-        let (hash, len) = self.stage_blob(namespace_id, &bytes).await?;
-        doc.set_hash(self.author_id, key, hash, len).await?;
-        self.release_staged(namespace_id, hash).await?;
+        let temp = self.blobs.add_slice(&bytes).temp_tag().await?;
+        let hash = temp.hash();
+        doc.set_hash(self.author_id, key, hash, bytes.len() as u64)
+            .await?;
         Ok(hash)
     }
 
     /// Write a document's membership record and report its content hash.
     async fn write_document_record(
         &self,
-        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
         document_id: &str,
         record: &DocumentRecord,
     ) -> Result<Hash> {
         self.publish_record(
-            namespace_id,
             doc,
             doc_key(document_id).into_bytes(),
             serde_json::to_vec(record)?,
@@ -1377,19 +1554,17 @@ impl Storage {
         .await
     }
 
-    /// Write a document's result record and report its content hash.
-    async fn write_result_record(
+    /// Write a document's selection record and report its content hash.
+    async fn write_selection_record(
         &self,
-        namespace_id: NamespaceId,
         doc: &iroh_docs::api::Doc,
         document_id: &str,
-        result: &ResultRecord,
+        selection: &SelectionRecord,
     ) -> Result<Hash> {
         self.publish_record(
-            namespace_id,
             doc,
-            result_key(document_id).into_bytes(),
-            serde_json::to_vec(result)?,
+            selection_key(document_id).into_bytes(),
+            serde_json::to_vec(selection)?,
         )
         .await
     }
@@ -1402,22 +1577,24 @@ fn parse_blob_hash(hash_hex: &str) -> Result<Hash> {
         .with_context(|| format!("{hash_hex} is not a blob hash"))
 }
 
-/// Check that a `blob/` entry points at the blob its key names.
+/// Check that an extraction entry names exactly the source and root its key
+/// says it does.
 ///
-/// The collection's blobs are addressed by their content hash, so an entry
-/// whose content hash differs from the hash in its key is a broken record: its
-/// length and its bytes are not the document's.
-fn validate_blob_entry(entry: &Entry, hash: Hash) -> Result<()> {
+/// The entry's content is the root collection and its key names both the
+/// source and that root, so an entry whose content differs is a broken record:
+/// its bytes are not that root.
+fn validate_extraction_entry(entry: &Entry, source: &str, root: Hash) -> Result<Hash> {
+    parse_blob_hash(source).with_context(|| format!("extraction source {source} is not a hash"))?;
     anyhow::ensure!(
-        entry.content_hash() == hash,
-        "blob entry {} points at {}, not at itself",
-        blob_key(&hash.to_hex()),
-        entry.content_hash().to_hex()
+        entry.content_hash() == root,
+        "extraction entry {} names {}, not {root}",
+        extraction_key(source, &root.to_hex()),
+        entry.content_hash()
     );
-    Ok(())
+    Ok(root)
 }
 
-/// A figure's bytes with the metadata the evidence recorded for it.
+/// A figure's bytes with the metadata the extraction recorded for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FigureRecord {
     /// The figure's media type.
@@ -1428,7 +1605,7 @@ pub struct FigureRecord {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use futures::StreamExt;
 
     use super::*;
     use crate::extraction::{Diagnostics, Extraction};
@@ -1451,450 +1628,374 @@ mod tests {
         }
     }
 
+    fn extraction(text: &str, mime: &str) -> Extraction {
+        Extraction {
+            mime: mime.to_string(),
+            text: text.to_string(),
+            figures: Vec::new(),
+            diagnostics: Diagnostics::default(),
+        }
+    }
+
     impl TestStorage {
-        /// Import bytes under `name`, as the product path does.
+        /// Store `bytes` under `name` and publish the extraction.
         async fn import(&self, name: &str, bytes: &[u8]) -> String {
             let path = self._temp.path().join(name);
             std::fs::write(&path, bytes).unwrap();
+            let prepared = self
+                .storage
+                .prepare_import(self.namespace, &path)
+                .await
+                .unwrap();
             self.storage
-                .import_original(self.namespace, &path)
+                .publish_import(
+                    self.namespace,
+                    prepared,
+                    extraction(std::str::from_utf8(bytes).unwrap(), "text/plain"),
+                )
                 .await
                 .unwrap()
                 .document
                 .id
         }
 
-        /// Publish a membership entry whose record content is not local, as a
-        /// peer's entry looks before its bytes arrive.
-        async fn membership_without_content(&self, name: &str) -> String {
-            let document_id = Hash::new(name.as_bytes()).to_hex();
-            let record = DocumentRecord {
-                name: name.to_string(),
-                imported_by: self.storage.author_id(),
-                imported_at: chrono::Utc::now().to_rfc3339(),
-                membership: Membership::Active,
-            };
-            let record_bytes = serde_json::to_vec(&record).unwrap();
-            let missing = Hash::new(b"record content that has not arrived");
-
-            let doc = self
-                .storage
-                .docs
-                .api()
-                .open(self.namespace)
+        async fn tag_count(&self, namespace: NamespaceId) -> usize {
+            self.storage
+                .blobs
+                .tags()
+                .list_prefix(artifact_prefix(namespace))
                 .await
                 .unwrap()
-                .unwrap();
-            doc.set_hash(
-                self.storage.author_id(),
-                doc_key(&document_id).into_bytes(),
-                missing,
-                record_bytes.len() as u64,
+                .count()
+                .await
+        }
+    }
+
+    /// A published extraction is the default selection; another root coexists
+    /// in the catalog without changing what the reader presents until selected.
+    #[tokio::test]
+    async fn selection_defaults_and_coexists_with_historical_roots() {
+        let test = test_storage().await;
+        let path = test._temp.path().join("doc.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let prepared = test
+            .storage
+            .prepare_import(test.namespace, &path)
+            .await
+            .unwrap();
+        let document_id = prepared.document_id.clone();
+        let imported = test
+            .storage
+            .publish_import(
+                test.namespace,
+                prepared,
+                extraction("first text", "text/plain"),
             )
             .await
             .unwrap();
-            doc.close().await.unwrap();
-            document_id
-        }
-    }
-
-    fn names(page: &DocumentHeadPage) -> Vec<Option<String>> {
-        page.heads
-            .iter()
-            .map(|head| head.record.as_ref().map(|record| record.name.clone()))
-            .collect()
-    }
-
-    /// A page is ordered by display name, counts everything that matches the
-    /// filter, and pages without repeating a document.
-    #[tokio::test]
-    async fn pages_are_name_ordered_and_bounded() {
-        let test = test_storage().await;
-        for name in ["delta.txt", "Alpha.txt", "charlie.txt", "bravo.txt"] {
-            test.import(name, name.as_bytes()).await;
-        }
-
-        let first = test
-            .storage
-            .document_page(test.namespace, false, 0, 2)
-            .await
-            .unwrap();
-        assert_eq!(first.total, 4, "total counts every match, not the page");
-        assert_eq!(
-            names(&first),
-            vec![Some("Alpha.txt".to_string()), Some("bravo.txt".to_string())],
-            "ordering is case-insensitive by name"
-        );
+        assert!(!imported.duplicate);
+        let first = match imported.document.result {
+            ResultState::Ready { revision, .. } => revision,
+            other => panic!("expected Ready, got {other:?}"),
+        };
 
         let second = test
             .storage
-            .document_page(test.namespace, false, 2, 2)
+            .publish_extraction(
+                test.namespace,
+                &document_id,
+                extraction("second text", "text/markdown"),
+            )
             .await
             .unwrap();
-        assert_eq!(second.total, 4);
-        assert_eq!(
-            names(&second),
-            vec![
-                Some("charlie.txt".to_string()),
-                Some("delta.txt".to_string())
-            ]
-        );
+        assert_ne!(first, second, "different content has a different root");
 
-        let past_the_end = test
-            .storage
-            .document_page(test.namespace, false, 10, 5)
-            .await
-            .unwrap();
-        assert_eq!(past_the_end.total, 4);
-        assert!(past_the_end.heads.is_empty());
-
-        let none = test
-            .storage
-            .document_page(test.namespace, false, 0, 0)
-            .await
-            .unwrap();
-        assert_eq!(none.total, 4, "a zero page still counts the collection");
-        assert!(none.heads.is_empty());
-    }
-
-    /// A known document whose membership content has not arrived is still
-    /// listed while it waits; a trashed document only appears when asked for.
-    #[tokio::test]
-    async fn waiting_content_is_listed_and_trash_is_filtered() {
-        let test = test_storage().await;
-        test.import("visible.txt", b"visible").await;
-        let trashed = test.import("hidden.txt", b"hidden").await;
-        let waiting = test.membership_without_content("arriving.txt").await;
-
-        test.storage
-            .trash_document(test.namespace, &trashed)
-            .await
-            .unwrap();
-
-        let active = test
-            .storage
-            .document_page(test.namespace, false, 0, 10)
-            .await
-            .unwrap();
-        assert_eq!(active.total, 2);
-        let listed = active
-            .heads
-            .iter()
-            .map(|head| head.id.as_str())
-            .collect::<Vec<_>>();
-        assert!(listed.contains(&waiting.as_str()), "{listed:?}");
-        assert!(!listed.contains(&trashed.as_str()), "trash is hidden");
-        let awaiting = active.heads.iter().find(|head| head.id == waiting).unwrap();
-        assert!(
-            awaiting.record.is_none(),
-            "membership is not invented for content that has not arrived"
-        );
-
-        let all = test
-            .storage
-            .document_page(test.namespace, true, 0, 10)
-            .await
-            .unwrap();
-        assert_eq!(all.total, 3);
-    }
-
-    /// Counts cover visible members, without reading any evidence.
-    #[tokio::test]
-    async fn counts_cover_visible_members() {
-        let test = test_storage().await;
-        let first = test.import("first.txt", b"first").await;
-        let second = test.import("second.txt", b"second").await;
-        let trashed = test.import("third.txt", b"third").await;
-        let waiting = test.membership_without_content("arriving.txt").await;
-
-        let extraction = |text: &str| Extraction {
-            mime: "text/plain".into(),
-            text: text.to_string(),
-            figures: Vec::new(),
-            diagnostics: Diagnostics::default(),
-        };
-        test.storage
-            .commit_extraction(test.namespace, &first, extraction("first"))
-            .await
-            .unwrap();
-        test.storage
-            .commit_extraction(test.namespace, &second, extraction("second"))
-            .await
-            .unwrap();
-        test.storage
-            .commit_extraction(test.namespace, &trashed, extraction("third"))
-            .await
-            .unwrap();
-        test.storage
-            .trash_document(test.namespace, &trashed)
-            .await
-            .unwrap();
-
-        let counts = test
-            .storage
-            .collection_counts(test.namespace)
-            .await
-            .unwrap();
-        assert_eq!(
-            counts,
-            CollectionCounts { documents: 3 },
-            "the trashed document is not counted"
-        );
-        let waiting_head = test
-            .storage
-            .document_head(test.namespace, &waiting)
-            .await
-            .unwrap()
-            .expect("a waiting document is a known document");
-        assert!(waiting_head.record.is_none());
-        assert_eq!(waiting_head.result, ResultState::Pending);
-    }
-
-    /// A `blob/` entry that names other content is a broken record: the
-    /// document's stored size is refused instead of trusted.
-    #[tokio::test]
-    async fn a_blob_entry_naming_other_content_is_refused() {
-        let test = test_storage().await;
-        let document_id = test.import("original.txt", b"the original bytes").await;
-        assert_eq!(
-            test.storage
-                .original_len(test.namespace, &document_id)
-                .await
-                .unwrap(),
-            Some(b"the original bytes".len() as u64)
-        );
-
-        let doc = test
-            .storage
-            .docs
-            .api()
-            .open(test.namespace)
-            .await
-            .unwrap()
-            .unwrap();
-        doc.set_hash(
-            test.storage.author_id(),
-            blob_key(&document_id).into_bytes(),
-            Hash::new(b"some other blob"),
-            16,
-        )
-        .await
-        .unwrap();
-        doc.close().await.unwrap();
-
-        let error = test
-            .storage
-            .original_len(test.namespace, &document_id)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("points at"), "{error}");
-    }
-
-    /// The reader streams the stored original, and a trashed document's
-    /// original is not served.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_original_streams_and_trash_hides_it() {
-        use tokio::io::AsyncReadExt;
-
-        let test = test_storage().await;
-        let bytes = vec![7u8; 200_000];
-        let document_id = test.import("large.bin", &bytes).await;
-
-        let mut reader = test
-            .storage
-            .original_reader(test.namespace, &document_id)
-            .await
-            .unwrap()
-            .expect("the imported original is readable");
-        let mut read = Vec::new();
-        reader.read_to_end(&mut read).await.unwrap();
-        assert_eq!(read, bytes);
-
-        test.storage
-            .trash_document(test.namespace, &document_id)
-            .await
-            .unwrap();
-        assert!(test
-            .storage
-            .original_reader(test.namespace, &document_id)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    /// Waiting for a collection, dropping it, and forgetting its waits leaves
-    /// nothing behind for a later import of the same collection.
-    #[tokio::test]
-    async fn a_deleted_collection_can_be_recreated_and_used() {
-        let test = test_storage().await;
-        let document_id = test.import("kept.txt", b"kept").await;
-        assert!(test
+        let head = test
             .storage
             .document_head(test.namespace, &document_id)
             .await
             .unwrap()
-            .is_some());
+            .unwrap();
+        assert_eq!(
+            head.result,
+            ResultState::Ready {
+                revision: first.clone(),
+                mime: "text/plain".to_string()
+            },
+            "publishing alone does not change the selection"
+        );
+
+        let roots = test.storage.extraction_roots(test.namespace).await.unwrap();
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert!(roots.contains(&(document_id.clone(), first.clone())));
+        assert!(roots.contains(&(document_id.clone(), second.clone())));
 
         test.storage
-            .delete_collection(test.namespace)
+            .select_extraction(test.namespace, &document_id, &second)
             .await
             .unwrap();
+        let head = test
+            .storage
+            .document_head(test.namespace, &document_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            head.result,
+            ResultState::Ready {
+                revision: second.clone(),
+                mime: "text/markdown".to_string()
+            }
+        );
+        let evidence = test
+            .storage
+            .evidence(test.namespace, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.text, "second text");
+
+        test.storage
+            .select_extraction(test.namespace, &document_id, &first)
+            .await
+            .unwrap();
+        assert!(test.storage.artifact_complete(&second).await.unwrap());
+    }
+
+    /// Storing an original without publishing it creates no document.
+    #[tokio::test]
+    async fn a_prepared_import_is_not_a_member() {
+        let test = test_storage().await;
+        let path = test._temp.path().join("rejected.txt");
+        std::fs::write(&path, b"rejected").unwrap();
+        let prepared = test
+            .storage
+            .prepare_import(test.namespace, &path)
+            .await
+            .unwrap();
+        let document_id = prepared.document_id.clone();
+        assert!(!prepared.duplicate);
+        drop(prepared);
+
         assert!(test
             .storage
             .document_head(test.namespace, &document_id)
             .await
             .unwrap()
             .is_none());
-        assert!(test
-            .storage
-            .document_page(test.namespace, true, 0, 10)
-            .await
-            .unwrap()
-            .heads
-            .is_empty());
         assert_eq!(
             test.storage
                 .collection_counts(test.namespace)
                 .await
-                .unwrap(),
-            CollectionCounts::default()
+                .unwrap()
+                .documents,
+            0
         );
+    }
 
-        // A new collection is independent: the deleted one's documents are
-        // gone, and the store still takes work.
-        let (other, _) = test
+    /// Retained roots are scoped to their collection, and deleting a collection
+    /// releases only its own.
+    #[tokio::test]
+    async fn retained_roots_are_scoped_to_their_collection() {
+        let test = test_storage().await;
+        let (other, _) = test.storage.create_collection("Other").await.unwrap();
+        test.import("first.txt", b"first").await;
+        let other_path = test._temp.path().join("second.txt");
+        std::fs::write(&other_path, b"second").unwrap();
+        let prepared = test
             .storage
-            .create_collection("Listing again")
+            .prepare_import(other, &other_path)
             .await
             .unwrap();
-        let path = test._temp.path().join("new.txt");
-        std::fs::write(&path, b"new").unwrap();
-        let replacement = test
-            .storage
-            .import_original(other, &path)
-            .await
-            .unwrap()
-            .document
-            .id;
-        let page = test
-            .storage
-            .document_page(other, false, 0, 10)
+        test.storage
+            .publish_import(other, prepared, extraction("second", "text/plain"))
             .await
             .unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.heads[0].id, replacement);
+
+        assert_eq!(test.tag_count(test.namespace).await, 1);
+        assert_eq!(test.tag_count(other).await, 1);
+
+        test.storage.delete_collection(other).await.unwrap();
+        assert_eq!(test.tag_count(other).await, 0);
+        assert_eq!(
+            test.tag_count(test.namespace).await,
+            1,
+            "deleting one collection does not release another's roots"
+        );
         assert!(test
             .storage
-            .document_page(test.namespace, true, 0, 10)
+            .extraction_roots(other)
             .await
             .unwrap()
-            .heads
             .is_empty());
     }
 
-    /// The cache never changes what a caller reads: trash, restore and a
-    /// rewritten record are all visible on the next read.
+    /// The size bound is checked against the actual file before any of it is
+    /// stored.
     #[tokio::test]
-    async fn membership_changes_are_visible_immediately() {
+    async fn an_original_over_the_size_bound_is_rejected_before_storage() {
         let test = test_storage().await;
-        let document_id = test.import("doc.txt", b"doc").await;
+        let path = test._temp.path().join("huge.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_ORIGINAL_BYTES + 1).unwrap();
+        drop(file);
 
-        let before = test
+        let error = test
             .storage
-            .document_head(test.namespace, &document_id)
+            .prepare_import(test.namespace, &path)
             .await
-            .unwrap()
-            .unwrap();
-        assert!(before.is_active());
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("larger than"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            test.storage
+                .collection_counts(test.namespace)
+                .await
+                .unwrap()
+                .documents,
+            0
+        );
+    }
 
+    /// An extraction that finishes after the document was trashed stores its
+    /// root and selection without making the document visible again.
+    #[tokio::test]
+    async fn a_late_extraction_does_not_restore_a_trashed_document() {
+        let test = test_storage().await;
+        let document_id = test.import("hidden.txt", b"hidden bytes").await;
         test.storage
             .trash_document(test.namespace, &document_id)
             .await
             .unwrap();
-        let trashed = test
-            .storage
-            .document_head(test.namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!trashed.is_active());
 
+        let root = test
+            .storage
+            .publish_extraction(
+                test.namespace,
+                &document_id,
+                extraction("hidden text", "text/plain"),
+            )
+            .await
+            .unwrap();
         test.storage
-            .restore_document(test.namespace, &document_id)
+            .select_extraction(test.namespace, &document_id, &root)
             .await
             .unwrap();
-        let restored = test
+
+        let head = test
             .storage
             .document_head(test.namespace, &document_id)
             .await
             .unwrap()
             .unwrap();
-        assert!(restored.is_active());
-        assert_eq!(restored.record.unwrap().name, "doc.txt");
+        assert!(!head.is_active(), "late extraction must not restore");
+        assert_eq!(head.revision(), Some(root.as_str()));
+        assert_eq!(
+            test.storage
+                .document_page(test.namespace, false, 0, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
     }
 
-    /// Two imports of the same bytes in flight at once leave exactly one
-    /// member, and neither renames the other.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn concurrent_duplicate_imports_leave_one_member() {
+    /// Two runs with the same source, parser and output are still separate
+    /// immutable artifacts, while identical figure bytes are stored once.
+    #[tokio::test]
+    async fn independent_runs_are_cataloged_and_figures_share_bytes() {
         let test = test_storage().await;
-        let first_path = test._temp.path().join("first.txt");
-        let second_path = test._temp.path().join("second.txt");
-        std::fs::write(&first_path, b"the same bytes").unwrap();
-        std::fs::write(&second_path, b"the same bytes").unwrap();
+        let document_id = test.import("doc.txt", b"original").await;
 
-        let (first, second) = tokio::join!(
-            test.storage.import_original(test.namespace, &first_path),
-            test.storage.import_original(test.namespace, &second_path),
-        );
-        let first = first.unwrap();
-        let second = second.unwrap();
-        assert_eq!(
-            first.document.id, second.document.id,
-            "one member per bytes"
-        );
-        assert_ne!(
-            first.duplicate, second.duplicate,
-            "exactly one import created the member"
-        );
-        let imported = if first.duplicate { &second } else { &first };
-        let duplicate = if first.duplicate { &first } else { &second };
-        assert_eq!(
-            duplicate
-                .document
-                .record
-                .as_ref()
-                .map(|record| record.name.as_str()),
-            imported
-                .document
-                .record
-                .as_ref()
-                .map(|record| record.name.as_str()),
-            "a duplicate import does not rename the member"
-        );
+        let figure = crate::extraction::ExtractedFigure {
+            bytes: b"same figure bytes".to_vec(),
+            mime: "image/png".to_string(),
+        };
+        let mut run = extraction("same text", "text/plain");
+        run.figures = vec![figure.clone(), figure];
 
-        let page = test
+        let first = test
             .storage
-            .document_page(test.namespace, true, 0, 10)
+            .publish_extraction(test.namespace, &document_id, run.clone())
             .await
             .unwrap();
-        assert_eq!(page.total, 1);
+        let second = test
+            .storage
+            .publish_extraction(test.namespace, &document_id, run)
+            .await
+            .unwrap();
+        assert_ne!(
+            first, second,
+            "each completed run is independently identifiable"
+        );
+
+        let roots = test.storage.extraction_roots(test.namespace).await.unwrap();
+        assert_eq!(
+            roots.len(),
+            3,
+            "initial extraction and both explicit runs: {roots:?}"
+        );
+        assert!(roots.contains(&(document_id.clone(), first.clone())));
+        assert!(roots.contains(&(document_id.clone(), second.clone())));
+        assert!(test.storage.artifact_complete(&first).await.unwrap());
+        assert!(test.storage.artifact_complete(&second).await.unwrap());
+
+        let artifact = Collection::load(
+            parse_blob_hash(&first).unwrap(),
+            test.storage.blobs.as_ref(),
+        )
+        .await
+        .unwrap();
+        let child = |name: &str| artifact.iter().find(|(key, _)| key == name).unwrap().1;
+        assert_eq!(child("original").to_hex(), document_id);
+        assert_eq!(
+            child("figure/0"),
+            child("figure/1"),
+            "the publication references identical figures by the same hash"
+        );
+        test.storage
+            .select_extraction(test.namespace, &document_id, &first)
+            .await
+            .unwrap();
+        assert_eq!(
+            test.storage
+                .figure(test.namespace, &document_id, &first, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"same figure bytes"
+        );
     }
 
-    /// Importing bytes that are already a trashed member reports the member
-    /// without restoring it or renaming it.
+    /// A duplicate import reports the existing member without renaming it,
+    /// restoring it, or replacing its selection.
     #[tokio::test]
-    async fn a_duplicate_import_does_not_restore_or_rename() {
+    async fn a_duplicate_import_changes_nothing() {
         let test = test_storage().await;
         let original = test._temp.path().join("original.txt");
         std::fs::write(&original, b"trashed bytes").unwrap();
         let first = test
             .storage
-            .import_original(test.namespace, &original)
+            .prepare_import(test.namespace, &original)
             .await
             .unwrap();
+        let document_id = first.document_id.clone();
+        let root = match test
+            .storage
+            .publish_import(test.namespace, first, extraction("text", "text/plain"))
+            .await
+            .unwrap()
+            .document
+            .result
+        {
+            ResultState::Ready { revision, .. } => revision,
+            other => panic!("expected Ready, got {other:?}"),
+        };
         test.storage
-            .trash_document(test.namespace, &first.document.id)
+            .trash_document(test.namespace, &document_id)
             .await
             .unwrap();
 
@@ -1902,167 +2003,31 @@ mod tests {
         std::fs::write(&renamed, b"trashed bytes").unwrap();
         let again = test
             .storage
-            .import_original(test.namespace, &renamed)
+            .prepare_import(test.namespace, &renamed)
             .await
             .unwrap();
-        assert!(again.duplicate);
-        let record = again.document.record.expect("the member's record");
-        assert_eq!(record.name, "original.txt");
-        assert!(
-            !record.is_active(),
-            "an import of a trashed member does not restore it"
-        );
-    }
-
-    /// Waiting for a collection's content is bounded per collection: an
-    /// unrestricted timeout here would be a hang, not a slow test.
-    #[tokio::test]
-    async fn imports_report_membership_before_any_extraction() {
-        let test = test_storage().await;
-        let outcome = {
-            let path = test._temp.path().join("pending.txt");
-            std::fs::write(&path, b"pending text").unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                test.storage.import_original(test.namespace, &path),
+        assert!(again.duplicate, "the second import sees the member");
+        let outcome = test
+            .storage
+            .publish_import(
+                test.namespace,
+                again,
+                extraction("other text", "text/markdown"),
             )
             .await
-            .expect("import must not wait for extraction")
-            .unwrap()
-        };
-        assert!(!outcome.duplicate);
-        assert_eq!(outcome.document.result, ResultState::Pending);
-        assert_eq!(
-            outcome
-                .document
-                .record
-                .as_ref()
-                .map(|record| record.name.as_str()),
-            Some("pending.txt")
-        );
-
-        let duplicate = {
-            let path = test._temp.path().join("pending.txt");
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                test.storage.import_original(test.namespace, &path),
-            )
-            .await
-            .expect("a duplicate import must not wait")
-            .unwrap()
-        };
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.document.id, outcome.document.id);
-    }
-
-    /// A known blob entry whose content this peer does not hold is what content
-    /// recovery asks its peers for, and it stops being missing once the bytes
-    /// are here.
-    #[tokio::test]
-    async fn missing_content_is_read_from_the_collection_entries() {
-        let test = test_storage().await;
-
-        let record = DocumentRecord {
-            name: "arriving.txt".to_string(),
-            imported_by: test.storage.author_id(),
-            imported_at: chrono::Utc::now().to_rfc3339(),
-            membership: Membership::Active,
-        };
-        let record_bytes = serde_json::to_vec(&record).unwrap();
-        let record_hash = Hash::new(&record_bytes);
-        let evidence = b"evidence bytes that have not arrived";
-        let evidence_hash = Hash::new(evidence);
-        let document_id = record_hash.to_hex();
-
-        // A peer's entries: the `blob/` entry names the evidence, the `doc/`
-        // entry names the membership record. Neither body is here yet.
-        {
-            let doc = test
-                .storage
-                .docs
-                .api()
-                .open(test.namespace)
-                .await
-                .unwrap()
-                .unwrap();
-            for (key, hash, len) in [
-                (
-                    blob_key(&evidence_hash.to_hex()),
-                    evidence_hash,
-                    evidence.len() as u64,
-                ),
-                (
-                    doc_key(&document_id),
-                    record_hash,
-                    record_bytes.len() as u64,
-                ),
-            ] {
-                doc.set_hash(test.storage.author_id(), key.into_bytes(), hash, len)
-                    .await
-                    .unwrap();
-            }
-            doc.close().await.unwrap();
-        }
-
-        let missing = test.storage.missing_content(test.namespace).await.unwrap();
-        assert!(missing.contains(&evidence_hash), "{missing:?}");
-        assert!(missing.contains(&record_hash), "{missing:?}");
-
-        // Both bodies arrive. Nothing changed in the collection; the content
-        // is simply here now.
-        test.storage
-            .blobs
-            .add_slice(record_bytes.as_slice())
-            .await
             .unwrap();
-        test.storage
-            .blobs
-            .add_slice(evidence.as_slice())
-            .await
-            .unwrap();
-        let still_missing = test.storage.missing_content(test.namespace).await.unwrap();
-        assert!(
-            still_missing.is_empty(),
-            "nothing is missing once the content arrived: {still_missing:?}"
-        );
-    }
-
-    /// Shutting storage down releases the data directory, so the same path can
-    /// be opened again in this process; a repeated shutdown is a no-op.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn shutdown_releases_the_directory_for_a_reopen() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("iroh");
-
-        let storage = Storage::open(&path).await.unwrap();
-        let (namespace, _) = storage.create_collection("Closed").await.unwrap();
-        let original = path.join("original.txt");
-        std::fs::write(&original, b"bytes that outlive the process").unwrap();
-        let document_id = storage
-            .import_original(namespace, &original)
-            .await
-            .unwrap()
+        assert!(outcome.duplicate);
+        let record = outcome
             .document
-            .id;
-
-        storage.shutdown().await.unwrap();
-        storage.shutdown().await.unwrap();
-        drop(storage);
-
-        let reopened = Storage::open(&path).await.unwrap();
-        assert!(reopened.collection_exists(namespace).await.unwrap());
-        let page = reopened
-            .document_page(namespace, false, 0, 10)
-            .await
-            .unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.heads[0].id, document_id);
+            .record
+            .as_ref()
+            .expect("the member's record");
+        assert_eq!(record.name, "original.txt", "a duplicate does not rename");
+        assert!(!record.is_active(), "a duplicate does not restore");
         assert_eq!(
-            reopened.blob(&document_id).await.unwrap().as_deref(),
-            Some(b"bytes that outlive the process".as_slice()),
-            "the original is complete after the shutdown persisted the store"
+            outcome.document.revision(),
+            Some(root.as_str()),
+            "a duplicate does not replace the selection"
         );
-
-        reopened.shutdown().await.unwrap();
     }
 }

@@ -4,9 +4,8 @@
 //! Everything here goes through public operations: [`AppState`], [`Storage`]
 //! and [`Research`]. The record helpers write entries through public iroh
 //! interfaces to construct states a peer would deliver (a membership whose
-//! content has not arrived, a result whose evidence is still downloading, a
-//! document imported by another author); they are not test-only production
-//! APIs, and nothing here mocks app code.
+//! content has not arrived); they are not test-only production APIs, and
+//! nothing here mocks app code.
 //!
 //! The fixture bytes are the ones the extractor tests use: a digital PDF, a
 //! blank page, a page with an embedded JPEG, a native/scan mix, a scan, a PNG,
@@ -19,13 +18,10 @@ use std::time::Duration;
 
 use insight_core::extraction::Extraction;
 use insight_core::research::{DocumentOutline, DocumentPage, Research, SearchResponse};
-use insight_core::storage::{
-    blob_key, doc_key, result_key, DocumentHead, DocumentRecord, Membership, ResultRecord,
-    ResultState,
-};
+use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership, ResultState};
 use insight_core::{AppState, Config, ImportReport};
 use iroh_blobs::Hash;
-use iroh_docs::{AuthorId, NamespaceId};
+use iroh_docs::NamespaceId;
 use tempfile::TempDir;
 
 /// A digital one-page PDF whose text is `text.pdf`'s.
@@ -205,22 +201,6 @@ impl App {
         }
     }
 
-    /// Wait for a failed result and return it.
-    pub async fn wait_for_failure(&self, namespace: NamespaceId, document_id: &str) -> ResultState {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let result = self.head(namespace, document_id).await.result;
-            if matches!(result, ResultState::Failed { .. }) {
-                return result;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "document {document_id} never recorded a failure; last result {result:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
     /// A document's reader projection.
     pub async fn outline(&self, namespace: NamespaceId, document_id: &str) -> DocumentOutline {
         self.research()
@@ -270,11 +250,10 @@ impl App {
 
     /// Import an original and publish a known extraction for it.
     ///
-    /// Nothing is extracted: the original's membership is written by the
-    /// import and the known evidence is committed by the caller's fixture, so
-    /// a test can state the exact text, ranges, figures and revision it
-    /// expects. `Storage::commit_extraction` is a public operation, not a
-    /// test-only API.
+    /// Nothing is extracted: the caller's fixture states the exact text,
+    /// ranges and figures it expects, and the import publishes them as the
+    /// document's extraction artifact. `Storage::publish_import` is a public
+    /// operation, not a test-only API.
     pub async fn known_document(
         &self,
         namespace: NamespaceId,
@@ -283,58 +262,36 @@ impl App {
         extraction: Extraction,
     ) -> String {
         let path = self.path(name, original);
-        let outcome = self
-            .state
-            .storage
-            .read()
-            .await
-            .import_original(namespace, &path)
-            .await
-            .unwrap();
-        assert!(!outcome.duplicate, "{name} was already a member");
-        let document_id = outcome.document.id;
-        let committed = self
-            .state
-            .storage
-            .read()
-            .await
-            .commit_extraction(namespace, &document_id, extraction)
+        let storage = self.state.storage.read().await;
+        let prepared = storage.prepare_import(namespace, &path).await.unwrap();
+        assert!(!prepared.duplicate, "{name} was already a member");
+        let document_id = prepared.document_id.clone();
+        let outcome = storage
+            .publish_import(namespace, prepared, extraction)
             .await
             .unwrap();
-        assert_eq!(
-            committed,
-            insight_core::storage::CommitOutcome::Written,
-            "{name}'s known evidence was not published"
-        );
+        assert!(!outcome.duplicate, "{name}'s extraction was not published");
         document_id
     }
 
-    /// Replace a document's evidence with known text.
+    /// Publish known text as a document's extraction and select it, returning
+    /// the artifact root a citation must name.
     pub async fn commit_text(
         &self,
         namespace: NamespaceId,
         document_id: &str,
         text: &str,
     ) -> String {
-        let extraction = text_extraction(text);
-        let committed = self
-            .state
-            .storage
-            .read()
-            .await
-            .commit_extraction(namespace, document_id, extraction)
+        let storage = self.state.storage.read().await;
+        let root = storage
+            .publish_extraction(namespace, document_id, text_extraction(text))
             .await
             .unwrap();
-        assert_eq!(
-            committed,
-            insight_core::storage::CommitOutcome::Written,
-            "{document_id}'s evidence was not published"
-        );
-        self.head(namespace, document_id)
+        storage
+            .select_extraction(namespace, document_id, &root)
             .await
-            .revision()
-            .unwrap()
-            .to_string()
+            .unwrap();
+        root
     }
 
     /// Queue the index writes a startup would queue, without extracting.
@@ -405,40 +362,6 @@ impl App {
     // Records a peer delivers, written through public iroh interfaces
     // ------------------------------------------------------------------
 
-    /// Store bytes and publish them as a `blob/` entry, as an import does.
-    async fn reference_bytes(&self, namespace: NamespaceId, bytes: &[u8]) -> Hash {
-        let tag = self
-            .state
-            .storage
-            .read()
-            .await
-            .blobs
-            .add_slice(bytes)
-            .await
-            .unwrap();
-        self.state
-            .storage
-            .read()
-            .await
-            .blobs
-            .tags()
-            .set(tag.hash.to_string(), tag.hash_and_format())
-            .await
-            .unwrap();
-        let document = self.open_replica(namespace).await;
-        document
-            .set_hash(
-                self.state.storage.read().await.author_id(),
-                blob_key(&tag.hash.to_hex()).into_bytes(),
-                tag.hash,
-                bytes.len() as u64,
-            )
-            .await
-            .unwrap();
-        document.close().await.unwrap();
-        tag.hash
-    }
-
     /// Open a replica of the collection.
     async fn open_replica(&self, namespace: NamespaceId) -> iroh_docs::api::Doc {
         self.state
@@ -452,50 +375,11 @@ impl App {
             .expect("collection exists")
     }
 
-    /// Write one entry under `author`, publishing `bytes` first and pointing
-    /// the entry at them.
-    async fn write_entry(&self, namespace: NamespaceId, author: AuthorId, key: &str, bytes: &[u8]) {
-        let hash = self.reference_bytes(namespace, bytes).await;
-        let document = self.open_replica(namespace).await;
-        document
-            .set_hash(author, key.as_bytes().to_vec(), hash, bytes.len() as u64)
-            .await
-            .unwrap();
-        document.close().await.unwrap();
-    }
-
-    /// Record a document as a synced peer's import: the original and its
-    /// membership are local, but a different author imported it, so this node
-    /// does not extract it on its own.
-    pub async fn peer_import(&self, namespace: NamespaceId, name: &str, bytes: &[u8]) -> String {
-        let author = self
-            .state
-            .storage
-            .read()
-            .await
-            .docs()
-            .author_create()
-            .await
-            .unwrap();
-        let hash = self.reference_bytes(namespace, bytes).await;
-        let document_id = hash.to_hex();
-        let record = DocumentRecord {
-            name: name.to_string(),
-            imported_by: author,
-            imported_at: chrono::Utc::now().to_rfc3339(),
-            membership: Membership::Active,
-        };
-        let record_bytes = serde_json::to_vec(&record).unwrap();
-        self.write_entry(namespace, author, &doc_key(&document_id), &record_bytes)
-            .await;
-        document_id
-    }
-
     /// A document whose membership entry arrived but whose record content has
     /// not.
     ///
     /// The `doc/` key is known, so the document is a member, but nothing can be
-    /// said about its name or membership until the blob arrives.
+    /// said about its name or membership until the content arrives.
     pub async fn membership_without_content(&self, namespace: NamespaceId, name: &str) -> String {
         let original = format!("original bytes for {name}");
         let record = DocumentRecord {
@@ -519,77 +403,6 @@ impl App {
             .unwrap();
         document.close().await.unwrap();
         document_id
-    }
-
-    /// An active document whose result entry arrived but whose result content
-    /// has not.
-    pub async fn result_without_content(&self, namespace: NamespaceId, name: &str) -> String {
-        let document_id = self
-            .import_pending(namespace, name, b"bytes for a pending result")
-            .await;
-        let result = ResultRecord::Ready {
-            evidence: Hash::new(b"evidence that has not arrived").to_hex(),
-            mime: "application/pdf".to_string(),
-        };
-        let result_bytes = serde_json::to_vec(&result).unwrap();
-        let missing_hash = Hash::new(&result_bytes);
-        let document = self.open_replica(namespace).await;
-        document
-            .set_hash(
-                self.state.storage.read().await.author_id(),
-                result_key(&document_id).into_bytes(),
-                missing_hash,
-                result_bytes.len() as u64,
-            )
-            .await
-            .unwrap();
-        document.close().await.unwrap();
-        document_id
-    }
-
-    /// An active document whose published result names evidence bytes that
-    /// have not been downloaded.
-    pub async fn ready_result_without_evidence(
-        &self,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> String {
-        let document_id = self
-            .import_pending(namespace, name, b"bytes for pending evidence")
-            .await;
-        let result = ResultRecord::Ready {
-            evidence: Hash::new(b"evidence bytes that are not local").to_hex(),
-            mime: "application/pdf".to_string(),
-        };
-        let result_bytes = serde_json::to_vec(&result).unwrap();
-        self.write_entry(
-            namespace,
-            self.state.storage.read().await.author_id(),
-            &result_key(&document_id),
-            &result_bytes,
-        )
-        .await;
-        document_id
-    }
-
-    /// Write an active membership without extracting anything.
-    async fn import_pending(&self, namespace: NamespaceId, name: &str, bytes: &[u8]) -> String {
-        let path = self.path(name, bytes);
-        let outcome = self
-            .state
-            .storage
-            .read()
-            .await
-            .import_original(namespace, &path)
-            .await
-            .unwrap();
-        assert!(!outcome.duplicate);
-        assert_eq!(
-            outcome.document.result,
-            ResultState::Pending,
-            "membership alone is not a result"
-        );
-        outcome.document.id
     }
 }
 

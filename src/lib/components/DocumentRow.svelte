@@ -6,55 +6,28 @@
 	import type {
 		DocumentStatus,
 		DocumentSummary,
-		FailureKind,
 	} from '#lib/types/documents.js';
 
 	interface Props {
 		document: DocumentSummary;
 		href: string;
 		onTrash: (document: DocumentSummary) => void;
-		onRetry: (document: DocumentSummary) => void;
-		onProcess: (document: DocumentSummary) => void;
 		busy?: boolean;
 	}
 
-	let {
-		document,
-		href,
-		onTrash,
-		onRetry,
-		onProcess,
-		busy = false,
-	}: Props = $props();
+	let { document, href, onTrash, busy = false }: Props = $props();
 
 	const name = $derived(displayName(document.id, document.name));
 	const active = $derived(document.membership?.state === 'active');
-
-	function failureLabel(kind: FailureKind): string {
-		switch (kind) {
-			case 'too_large':
-				return 'file too large';
-			case 'unsupported':
-				return 'unsupported format';
-			case 'corrupt':
-				return 'unreadable file';
-			case 'extractor':
-				return 'extraction error';
-		}
-	}
 
 	function statusLine(status: DocumentStatus): string {
 		switch (status.status) {
 			case 'waiting_for_content':
 				return 'Waiting for content';
-			case 'pending':
-				return 'Pending extraction';
 			case 'waiting_for_evidence':
 				return 'Waiting for content';
 			case 'ready':
 				return 'Extracted';
-			case 'failed':
-				return `Extraction failed (${failureLabel(status.kind)}): ${status.message}`;
 		}
 	}
 </script>
@@ -70,34 +43,11 @@
 			</span>
 		{/if}
 	</div>
-	<p
-		class="mt-1 text-xs {document.status.status === 'failed'
-			? 'text-neutral-700'
-			: 'text-neutral-500'}"
-	>
+	<p class="mt-1 text-xs text-neutral-500">
 		{statusLine(document.status)}
 	</p>
 	{#snippet actions()}
 		<div class="flex items-center gap-2">
-			{#if document.status.status === 'failed'}
-				<Button
-					variant="outline"
-					size="sm"
-					disabled={busy}
-					onclick={() => onRetry(document)}
-				>
-					Retry extraction
-				</Button>
-			{:else if document.status.status === 'pending'}
-				<Button
-					variant="outline"
-					size="sm"
-					disabled={busy}
-					onclick={() => onProcess(document)}
-				>
-					Process
-				</Button>
-			{/if}
 			{#if active}
 				<Button
 					size="icon"

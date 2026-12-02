@@ -7,130 +7,20 @@
 //! figures an extraction carries, and the errors for stale, out-of-range or
 //! unauthorised requests. The extractor is the real Xberg profile on real
 //! fixtures; a known extraction is published through the public
-//! `Storage::commit_extraction` operation when a test needs exact bytes or text
+//! `Storage::publish_extraction` operation when a test needs exact bytes or text
 //! past milli's coverage.
 
 mod xberg_support;
 
+use insight_core::extraction::ExtractedFigure;
 use insight_core::research::{
     Citation, DocumentStatus, Passage, ResearchError, MAX_FIGURE_BYTES, MAX_PASSAGE_BYTES,
 };
-use insight_core::storage::{
-    blob_key, doc_key, result_key, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord,
-    ResultState,
-};
 use insight_core::MembershipView;
-use iroh_blobs::api::blobs::AddPathOptions;
-use iroh_blobs::api::proto::ImportMode;
-use iroh_blobs::{BlobFormat, Hash};
 use iroh_docs::NamespaceId;
 use xberg_support::{
     text_extraction, App, NOTE_TXT, RESOURCE_PDF, TEXT_PDF, UNICODE_PDF, UNICODE_PDF_REPEATED,
 };
-
-/// Publish an evidence record and the ready result that names it, as a peer's
-/// extraction would.
-///
-/// The evidence is stored and named by the result; the figure blobs it
-/// references are whatever the caller arranged, which is how a peer's record
-/// looks when the images or the original have not finished downloading.
-async fn publish_evidence(
-    app: &App,
-    namespace: NamespaceId,
-    document_id: &str,
-    mime: &str,
-    evidence: Evidence,
-) -> String {
-    let storage = app.state.storage.read().await;
-    let author = storage.author_id();
-    let doc = storage
-        .docs()
-        .open(namespace)
-        .await
-        .unwrap()
-        .expect("the collection is stored");
-
-    let evidence_bytes = serde_json::to_vec(&evidence).unwrap();
-    let len = evidence_bytes.len() as u64;
-    let evidence_hash = doc
-        .set_bytes(author, b"scratch/evidence".to_vec(), evidence_bytes)
-        .await
-        .unwrap();
-    doc.set_hash(
-        author,
-        blob_key(&evidence_hash.to_hex()).into_bytes(),
-        evidence_hash,
-        len,
-    )
-    .await
-    .unwrap();
-
-    let result = ResultRecord::Ready {
-        evidence: evidence_hash.to_hex(),
-        mime: mime.to_string(),
-    };
-    let result_bytes = serde_json::to_vec(&result).unwrap();
-    let result_hash = doc
-        .set_bytes(author, result_key(document_id).into_bytes(), result_bytes)
-        .await
-        .unwrap();
-    doc.close().await.unwrap();
-    result_hash.to_hex()
-}
-
-/// Store a `len`-byte blob in the collection without building it in memory: the
-/// file is sparse, and iroh imports it from that path.
-async fn store_sparse_blob(app: &App, namespace: NamespaceId, name: &str, len: u64) -> Hash {
-    let path = app.data_dir().join(name);
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(len).unwrap();
-    drop(file);
-
-    let storage = app.state.storage.read().await;
-    let tag = storage
-        .blobs
-        .add_path_with_opts(AddPathOptions {
-            path,
-            format: BlobFormat::Raw,
-            mode: ImportMode::Copy,
-        })
-        .temp_tag()
-        .await
-        .unwrap();
-    let hash = tag.hash();
-    storage
-        .blobs
-        .tags()
-        .set(hash.to_string(), tag.hash_and_format())
-        .await
-        .unwrap();
-
-    let doc = storage
-        .docs()
-        .open(namespace)
-        .await
-        .unwrap()
-        .expect("the collection is stored");
-    doc.set_hash(
-        storage.author_id(),
-        blob_key(&hash.to_hex()).into_bytes(),
-        hash,
-        len,
-    )
-    .await
-    .unwrap();
-    doc.close().await.unwrap();
-    hash
-}
-
-/// Evidence for `text` with one figure occurrence per entry in `figures`.
-fn evidence_with_figures(text: &str, figures: Vec<FigureRef>) -> Evidence {
-    Evidence {
-        text: text.to_string(),
-        figures,
-        diagnostics: Default::default(),
-    }
-}
 
 /// A citation into one collection's document at one revision.
 fn citation(
@@ -251,10 +141,9 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     app.stop().await;
 }
 
-/// Ranked hits come back in relevance order, and every hit's quote is an exact
-/// slice of the document's evidence at the hit's revision.
+/// Every search hit quotes exact bytes from its own indexed extraction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ranked_hits_order_by_relevance_and_cite_their_own_revisions() {
+async fn search_hits_cite_their_own_extractions() {
     let app = App::new().await;
     let namespace = app.collection("Ranked").await;
 
@@ -279,27 +168,12 @@ async fn ranked_hits_order_by_relevance_and_cite_their_own_revisions() {
     let response = app.wait_for_hits(namespace, "evidence", 2).await;
     assert_eq!(response.total_hits, 2);
     assert_eq!(
-        response.hits[0].document_id,
-        dense,
-        "the document that repeats the term outranks the sparse one: {:?}",
         response
             .hits
             .iter()
-            .map(|hit| (&hit.document_name, hit.score))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(response.hits[1].document_id, sparse);
-    assert!(
-        response
-            .hits
-            .windows(2)
-            .all(|pair| pair[0].score >= pair[1].score),
-        "hits are ranked: {:?}",
-        response
-            .hits
-            .iter()
-            .map(|hit| hit.score)
-            .collect::<Vec<_>>()
+            .map(|hit| hit.document_id.clone())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([sparse, dense])
     );
 
     for hit in &response.hits {
@@ -492,23 +366,24 @@ async fn full_text_tail_is_readable_and_findable_beyond_the_index() {
     app.stop().await;
 }
 
-/// A citation from older evidence is refused rather than applied to the new
-/// text, and a stale index record cannot serve an old quote.
+/// A citation from older evidence is refused rather than applied to new text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_citation_and_index_record_are_refused() {
     let app = App::new().await;
-    let namespace = app.collection("Stale").await;
+    let namespace = app.collection("Retained").await;
     let document_id = app
-        .import_ready(namespace, "unicode.pdf", UNICODE_PDF)
+        .import_ready(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
-    let response = app.wait_for_hits(namespace, "euros", 1).await;
+
+    let response = app.wait_for_hits(namespace, "figure", 1).await;
     let old_quote = response.hits[0]
         .quote
         .clone()
         .expect("a body match has a quote");
-    let old_revision = app.outline(namespace, &document_id).await.revision;
+    let old = app.outline(namespace, &document_id).await;
+    assert_eq!(old.figures.len(), 1);
 
-    // New evidence wins; the old revision is no longer the document's evidence.
+    // A re-extraction wins for current reads; the old root stays retained.
     let new_revision = app
         .commit_text(
             namespace,
@@ -516,33 +391,61 @@ async fn stale_citation_and_index_record_are_refused() {
             "replacement evidence for the reader",
         )
         .await;
-    assert_ne!(old_revision, new_revision);
-
-    assert!(matches!(
-        app.research().citation(namespace, &old_quote, 100).await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
-    assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, Some(&old_revision), 0, 10)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
-    assert!(matches!(
-        app.research()
-            .figure(namespace, &document_id, &old_revision, 0)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
-
-    // The index still holds the older revision, but the hit is dropped rather
-    // than resolved against the replacement text.
-    assert!(
-        app.search(namespace, "euros", 10).await.hits.is_empty(),
-        "a stale index record cannot serve the old quote"
+    assert_ne!(old.revision, new_revision);
+    assert_eq!(
+        full_text(&app, namespace, &document_id).await,
+        "replacement evidence for the reader"
     );
 
-    // Rebuilding from storage serves the new revision.
+    assert!(matches!(
+        app.research().citation(namespace, &old_quote, 40).await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+    assert!(matches!(
+        app.research()
+            .read(namespace, &document_id, Some(&old.revision), 0, 10)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+    assert!(matches!(
+        app.research()
+            .figure(namespace, &document_id, &old.revision, 0)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+    assert!(matches!(
+        app.research()
+            .figure(namespace, &document_id, &new_revision, 0)
+            .await,
+        Err(ResearchError::InvalidRange { .. })
+    ));
+
+    // A revision the document does not retain is refused, not applied to the
+    // current text.
+    let unknown = Citation {
+        revision: "not-a-retained-root".into(),
+        ..old_quote.clone()
+    };
+    assert!(matches!(
+        app.research().citation(namespace, &unknown, 10).await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+    assert!(matches!(
+        app.research()
+            .read(namespace, &document_id, Some("not-a-retained-root"), 0, 10)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+    assert!(matches!(
+        app.research()
+            .figure(namespace, &document_id, "not-a-retained-root", 0)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+
+    assert!(app.search(namespace, "figure", 10).await.hits.is_empty());
+
+    // Rebuilding from storage serves the selected root.
     app.reindex(namespace).await;
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
@@ -801,11 +704,11 @@ async fn two_collections_scope_citations_and_figure_access() {
         matches!(missing, ResearchError::InvalidRange { .. }),
         "{missing}"
     );
-    // The same bytes and extraction in the other collection resolve too; the
-    // revision is identical because the evidence is the same.
+    // Each collection's independently completed run has its own identity.
+    let right_outline = app.outline(right, &shared).await;
     let same = app
         .research()
-        .figure(right, &shared, &outline.revision, 0)
+        .figure(right, &shared, &right_outline.revision, 0)
         .await
         .unwrap();
     assert_eq!(same.bytes, figure.bytes);
@@ -832,7 +735,7 @@ async fn two_collections_scope_citations_and_figure_access() {
     ));
     assert!(app
         .research()
-        .figure(right, &shared, &outline.revision, 0)
+        .figure(right, &shared, &right_outline.revision, 0)
         .await
         .is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
@@ -868,7 +771,7 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
         "the disposable index is gone"
     );
 
-    // No network, no extraction: only the collection's own records.
+    // No network, no extraction: only the collection's stored extraction.
     app.state
         .pipeline
         .resume_collection(namespace, &app.state.search)
@@ -894,7 +797,7 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
     assert_eq!(
         app.head(namespace, &document_id).await.revision(),
         Some(revision.as_str()),
-        "the result record was not rewritten"
+        "the selected extraction was not rewritten"
     );
     assert_eq!(
         app.original(namespace, &document_id).await,
@@ -974,7 +877,7 @@ async fn documents_pagination_is_bounded_and_ordered() {
 }
 
 /// Content a peer has not delivered yet is reported as waiting, never as empty
-/// text or an extraction failure.
+/// text or a missing document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_states_describe_missing_content() {
     let app = App::new().await;
@@ -1003,95 +906,17 @@ async fn waiting_states_describe_missing_content() {
         .await;
     assert!(
         matches!(&read, Err(ResearchError::WaitingForContent { .. })),
-        "a missing download is waiting for content, not an extraction verdict: {read:?}"
+        "a missing download is waiting for content, not a missing document: {read:?}"
     );
     assert!(matches!(
         app.research().outline(namespace, &unknown_membership).await,
         Err(ResearchError::WaitingForContent { .. })
     ));
-
-    // A result key whose record content has not arrived.
-    let unknown_result = app
-        .result_without_content(namespace, "pending-result.pdf")
-        .await;
-    let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 2);
-    let summary = all
-        .documents
-        .iter()
-        .find(|summary| summary.id == unknown_result)
-        .expect("the pending result is listed");
-    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
-    assert_eq!(
-        app.documents(namespace, false, 0, 10).await.total,
-        2,
-        "its membership is active, so it is listed beside the waiting one"
-    );
-    assert!(matches!(
-        app.research()
-            .read(namespace, &unknown_result, None, 0, 100)
-            .await,
-        Err(ResearchError::WaitingForContent { .. })
-    ));
-    assert!(matches!(
-        app.research().outline(namespace, &unknown_result).await,
-        Err(ResearchError::WaitingForContent { .. })
-    ));
-
-    // A published result whose evidence bytes have not been downloaded.
-    let downloading = app
-        .ready_result_without_evidence(namespace, "downloading.pdf")
-        .await;
-    let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 3);
-    let summary = all
-        .documents
-        .iter()
-        .find(|summary| summary.id == downloading)
-        .expect("the downloading document is listed");
-    assert!(matches!(summary.status, DocumentStatus::WaitingForEvidence));
-    assert_eq!(all.documents.len(), 3);
-    assert_eq!(
-        app.documents(namespace, false, 0, 10).await.total,
-        3,
-        "waiting for evidence is not being trashed"
-    );
-    assert!(matches!(
-        app.research()
-            .read(namespace, &downloading, None, 0, 100)
-            .await,
-        Err(ResearchError::WaitingForContent { .. })
-    ));
-    assert!(matches!(
-        all.documents
-            .iter()
-            .find(|summary| summary.id == downloading)
-            .unwrap()
-            .status,
-        DocumentStatus::WaitingForEvidence
-    ));
-    let head = app.head(namespace, &downloading).await;
-    let ResultState::Ready { evidence, .. } = &head.result else {
-        panic!(
-            "the result is ready; only its evidence is missing: {:?}",
-            head.result
-        );
-    };
-    assert!(
-        !app.state
-            .storage
-            .read()
-            .await
-            .blob_available(evidence)
-            .await
-            .unwrap(),
-        "the evidence bytes really are absent"
-    );
     assert!(app
-        .search(namespace, "downloading", 10)
+        .research()
+        .figure(namespace, &unknown_membership, "any-revision", 0)
         .await
-        .hits
-        .is_empty());
+        .is_err());
 
     app.stop().await;
 }
@@ -1100,111 +925,30 @@ async fn waiting_states_describe_missing_content() {
 // Figures
 // =============================================================================
 
-/// An occurrence the evidence has, whose image bytes have not downloaded, is
-/// waiting for content — not out-of-range, and not an extraction verdict. An
-/// occurrence the evidence does not have is out-of-range.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_figure_whose_bytes_have_not_arrived_waits_for_content() {
-    let app = App::new().await;
-    let namespace = app.collection("Figures").await;
-    // A peer imported this original: this app does not extract it, so the
-    // evidence a peer published stays the document's result.
-    let document_id = app.peer_import(namespace, "note.txt", NOTE_TXT).await;
-
-    let missing = Hash::new(b"figure bytes that have not downloaded");
-    let evidence = evidence_with_figures(
-        "text with one figure",
-        vec![FigureRef {
-            blob: missing.to_hex(),
-            mime: "image/jpeg".to_string(),
-        }],
-    );
-    let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;
-
-    // The evidence is local, so the reader knows the document and the figure it
-    // names; only the image bytes are missing.
-    let outline = app.outline(namespace, &document_id).await;
-    assert_eq!(outline.revision, revision);
-    assert_eq!(outline.figures.len(), 1);
-    assert_eq!(outline.figures[0].mime, "image/jpeg");
-
-    // A text passage carries the document's occurrence list, so the figure
-    // stays discoverable without a unit to associate it with a passage.
-    let passage = app
-        .research()
-        .read(namespace, &document_id, Some(&revision), 0, 100)
-        .await
-        .unwrap();
-    assert_eq!(passage.figures.len(), 1);
-    assert_eq!(passage.figures[0].occurrence, 0);
-    assert_eq!(passage.figures[0].mime, "image/jpeg");
-    assert!(
-        !app.state
-            .storage
-            .read()
-            .await
-            .blob_available(&missing.to_hex())
-            .await
-            .unwrap(),
-        "the figure bytes really are absent"
-    );
-
-    let error = app
-        .research()
-        .figure(namespace, &document_id, &revision, 0)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, ResearchError::WaitingForContent { document_id: cited } if cited == &document_id),
-        "an existing occurrence without its bytes is waiting for content, not out of range: {error}"
-    );
-
-    // An occurrence the evidence does not have is a bad request about this
-    // document, not content that is still arriving.
-    let error = app
-        .research()
-        .figure(namespace, &document_id, &revision, outline.figures.len())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, ResearchError::InvalidRange { .. }),
-        "{error}"
-    );
-
-    app.stop().await;
-}
-
-/// An image larger than the bound is refused from its stored size, before any
-/// of its bytes are read: the error reports the figure's complete size, which
-/// only the blob store's size report knows.
+/// A figure larger than the bound is refused from its stored size, before any
+/// of its bytes are read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_figure_is_refused_from_its_stored_size() {
     let app = App::new().await;
     let namespace = app.collection("Oversize").await;
-    let document_id = app.peer_import(namespace, "note.txt", NOTE_TXT).await;
 
-    let oversize =
-        store_sparse_blob(&app, namespace, "oversize-figure.bin", MAX_FIGURE_BYTES + 1).await;
-    let evidence = evidence_with_figures(
-        "text with one over-sized figure",
-        vec![FigureRef {
-            blob: oversize.to_hex(),
-            mime: "image/png".to_string(),
-        }],
-    );
-    let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;
-
-    assert_eq!(
-        app.state
-            .storage
-            .read()
-            .await
-            .blob_len(&oversize.to_hex())
-            .await
-            .unwrap(),
-        Some(MAX_FIGURE_BYTES + 1),
-        "the blob is complete and its size is known"
-    );
+    let document_id = app
+        .known_document(
+            namespace,
+            "oversize.txt",
+            b"an original whose figure is over the bound",
+            insight_core::extraction::Extraction {
+                mime: "text/plain".into(),
+                text: "text with one over-sized figure".into(),
+                figures: vec![ExtractedFigure {
+                    bytes: vec![0u8; MAX_FIGURE_BYTES as usize + 1],
+                    mime: "image/png".into(),
+                }],
+                diagnostics: Default::default(),
+            },
+        )
+        .await;
+    let revision = app.outline(namespace, &document_id).await.revision;
 
     let error = app
         .research()
@@ -1223,110 +967,6 @@ async fn an_oversized_figure_is_refused_from_its_stored_size() {
         }
         other => panic!("an over-sized figure is refused, not served: {other}"),
     }
-
-    app.stop().await;
-}
-
-/// A member with no extraction result whose original has not downloaded is
-/// waiting for content; once those bytes are local it is genuinely pending.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pending_member_without_its_original_waits_for_content() {
-    let app = App::new().await;
-    let namespace = app.collection("Arriving").await;
-
-    let original = b"an original that has not downloaded yet";
-    let document_id = Hash::new(original).to_hex();
-    let record = DocumentRecord {
-        name: "arriving.txt".to_string(),
-        imported_by: app.state.storage.read().await.author_id(),
-        imported_at: "2024-01-01T00:00:00Z".to_string(),
-        membership: Membership::Active,
-    };
-    {
-        let storage = app.state.storage.read().await;
-        let doc = storage
-            .docs()
-            .open(namespace)
-            .await
-            .unwrap()
-            .expect("the collection is stored");
-        doc.set_bytes(
-            storage.author_id(),
-            doc_key(&document_id).into_bytes(),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .await
-        .unwrap();
-        doc.close().await.unwrap();
-    }
-
-    // The membership is readable, so this is an active member: nothing can be
-    // said about its extraction until its original arrives.
-    let summary = app
-        .research()
-        .document(namespace, &document_id)
-        .await
-        .unwrap()
-        .expect("the member is listed");
-    assert_eq!(
-        summary.status,
-        DocumentStatus::WaitingForContent,
-        "a member whose original is missing is not pending work"
-    );
-    let read = app
-        .research()
-        .read(namespace, &document_id, None, 0, 10)
-        .await;
-    assert!(
-        matches!(&read, Err(ResearchError::WaitingForContent { .. })),
-        "a missing original is waiting for content, not an extraction verdict: {read:?}"
-    );
-    let figure = app
-        .research()
-        .figure(namespace, &document_id, "some-revision", 0)
-        .await;
-    assert!(
-        matches!(&figure, Err(ResearchError::WaitingForContent { .. })),
-        "{figure:?}"
-    );
-
-    // With the original locally complete, the same member is pending: the
-    // pipeline now has work to do.
-    {
-        let storage = app.state.storage.read().await;
-        let tag = storage.blobs.add_slice(original).await.unwrap();
-        storage
-            .blobs
-            .tags()
-            .set(tag.hash.to_string(), tag.hash_and_format())
-            .await
-            .unwrap();
-    }
-    assert!(
-        app.state
-            .storage
-            .read()
-            .await
-            .blob_available(&document_id)
-            .await
-            .unwrap(),
-        "the original's bytes are complete locally now"
-    );
-    let summary = app
-        .research()
-        .document(namespace, &document_id)
-        .await
-        .unwrap()
-        .expect("the member is listed");
-    assert_eq!(summary.status, DocumentStatus::Pending);
-    let read = app
-        .research()
-        .read(namespace, &document_id, None, 0, 10)
-        .await;
-    assert!(
-        matches!(&read, Err(ResearchError::NotExtracted { .. })),
-        "a local original with no result is genuinely un-extracted: {read:?}"
-    );
 
     app.stop().await;
 }

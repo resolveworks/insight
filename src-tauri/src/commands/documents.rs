@@ -1,10 +1,10 @@
 //! Document listing, reading, citation, figure, original and import commands.
 //!
 //! Every read is the scoped [`crate::core::Research`] operation the chat tools use: the
-//! collection, the document's current membership and the evidence revision are
+//! collection, the document's current membership and the extraction root are
 //! checked in Rust, text is sliced in Rust, and the boundary returns app-owned
 //! summaries, passages, citations and transports. Offsets are UTF-8 byte
-//! offsets into one revision's text; no client uses them as character or
+//! offsets into one extraction's text; no client uses them as character or
 //! UTF-16 indices.
 //!
 //! Byte-sized inputs are bounded here: a listing page, a search result set, a
@@ -15,7 +15,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use iroh_docs::NamespaceId;
 use serde::Serialize;
 use tauri::ipc::Response;
 use tauri::{Manager, State};
@@ -24,7 +23,6 @@ use tauri_plugin_opener::OpenerExt;
 use super::CollectionId;
 use crate::core::extraction::{supported_extensions, MAX_ORIGINAL_BYTES};
 use crate::core::research::MAX_PASSAGE_BYTES;
-use crate::core::storage::ResultState;
 use crate::core::{
     AppState, Citation, DocumentOutline, DocumentPage, DocumentSummary, Passage, PipelineProgress,
     SearchResponse,
@@ -121,12 +119,13 @@ pub async fn get_document_outline(
 // Reading
 // =============================================================================
 
-/// Read a bounded window of a document's current evidence.
+/// Read a bounded window of a document's evidence.
 ///
-/// `revision` is checked when the caller has one: a citation from other
-/// evidence is `stale_revision`, never silently applied to this text. A
-/// document with no readable extraction is `not_extracted`; a member whose
-/// evidence has not downloaded is `waiting_for_content`.
+/// `revision` names the extraction root to read; omitted, the document's
+/// current extraction is read. A root the document does not retain is
+/// `stale_revision`, never silently applied to another text. A document with
+/// no readable extraction is `not_extracted`; a member whose evidence has not
+/// downloaded is `waiting_for_content`.
 #[tauri::command]
 pub async fn read_document(
     collection_id: CollectionId,
@@ -151,9 +150,9 @@ pub async fn read_document(
 
 /// Open a citation: the cited bytes with bounded context around them.
 ///
-/// The citation's collection, document, revision and range are checked when the
-/// passage is served, so a citation from a stale run, another collection or a
-/// trashed document is explicitly unavailable.
+/// The citation is served from the extraction root it names, so an older
+/// extraction still opens the bytes it cited. A root the document does not
+/// retain, another collection or a trashed document is explicitly unavailable.
 #[tauri::command]
 pub async fn resolve_citation(
     collection_id: CollectionId,
@@ -221,7 +220,7 @@ pub async fn search_documents(
 // Figures
 // =============================================================================
 
-/// A figure's bytes, checked against the document's current revision.
+/// A figure's bytes, read from the extraction root the caller names.
 ///
 /// The response is raw bytes: the media type comes from the figure handle in
 /// the document's outline, so the frontend builds the `Blob` without a base64
@@ -262,8 +261,8 @@ pub async fn get_document_figure(
 
 /// Open a document's stored original in the OS default handler.
 ///
-/// An accepted original is openable whether its extraction is pending, ready or
-/// failed: membership and the stored bytes are the only requirements. The bytes
+/// An accepted original is openable whatever its extraction state: membership
+/// and the stored bytes are the only requirements. The bytes
 /// are streamed from the collection's validated blob entry into a staging copy
 /// named after the imported basename, so a large original is never buffered and
 /// a name without an extension is opened as it is.
@@ -483,9 +482,9 @@ fn prune_staged(root: &Path) {
 
 /// A file this import accepted, with the member it produced.
 ///
-/// Acceptance means membership is durable; the summary says what is known about
-/// the document's extraction at that moment, so a caller can show a pending or
-/// already-present member without re-reading the listing.
+/// Acceptance means the file was extracted and its membership published; the
+/// summary says what is known about the document at that moment, so a caller
+/// can show a waiting or already-present member without re-reading the listing.
 #[derive(Debug, Clone, Serialize)]
 pub struct AcceptedImport {
     /// The imported path.
@@ -523,11 +522,9 @@ pub struct ImportReport {
 
 /// Import files into a collection.
 ///
-/// Each original is streamed into blobs and published with its membership, and
-/// extraction follows independently: a failed or slow extraction never loses
-/// an accepted file. An unsupported or corrupt file is accepted here and then
-/// reported as a failed extraction, which is a verdict about the input and not
-/// about the import.
+/// Each original is streamed into blobs, extracted and only then published
+/// with its membership, so an accepted file is readable. An unsupported or
+/// corrupt file is reported as a failed import and leaves no member behind.
 #[tauri::command]
 pub async fn start_import(
     paths: Vec<String>,
@@ -623,57 +620,22 @@ pub async fn get_pipeline_progress(
     Ok(state.pipeline.get_all_progress().await)
 }
 
-/// Re-extract a document whose extraction failed.
+/// Create another extraction of a document's stored original.
 ///
-/// The retry is explicit: nothing re-runs a recorded failure on its own.
+/// The extraction is explicit and records a new immutable result; it never
+/// mutates or selects an earlier one. Nothing extracts again on its own.
 #[tauri::command]
-pub async fn retry_extraction(
+pub async fn create_extraction(
     collection_id: CollectionId,
     document_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Retrying extraction of {document_id} in {namespace_id}");
-    if let Err(error) = state
+    tracing::info!("Creating extraction of {document_id} in {namespace_id}");
+    state
         .pipeline
-        .retry_extraction(namespace_id, &document_id)
-        .await
-    {
-        return Err(action_error(
-            &state,
-            namespace_id,
-            &document_id,
-            ActionNeeds::Original,
-            error,
-        )
-        .await);
-    }
-    Ok(())
-}
-
-/// Extract a pending original whose importer is unavailable.
-#[tauri::command]
-pub async fn process_pending(
-    collection_id: CollectionId,
-    document_id: String,
-    state: State<'_, AppState>,
-) -> CommandResult<()> {
-    let namespace_id = collection_id.namespace();
-    tracing::info!("Processing pending document {document_id} in {namespace_id}");
-    if let Err(error) = state
-        .pipeline
-        .process_pending(namespace_id, &document_id)
-        .await
-    {
-        return Err(action_error(
-            &state,
-            namespace_id,
-            &document_id,
-            ActionNeeds::Original,
-            error,
-        )
-        .await);
-    }
+        .create_extraction(namespace_id, &document_id)
+        .await?;
     Ok(())
 }
 
@@ -687,20 +649,10 @@ pub async fn trash_document(
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
     tracing::info!("Trashing document {document_id} in {namespace_id}");
-    if let Err(error) = state
+    state
         .pipeline
         .trash_document(namespace_id, &document_id)
-        .await
-    {
-        return Err(action_error(
-            &state,
-            namespace_id,
-            &document_id,
-            ActionNeeds::Membership,
-            error,
-        )
-        .await);
-    }
+        .await?;
     Ok(())
 }
 
@@ -714,94 +666,9 @@ pub async fn restore_document(
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
     tracing::info!("Restoring document {document_id} in {namespace_id}");
-    if let Err(error) = state
+    state
         .pipeline
         .restore_document(namespace_id, &document_id)
-        .await
-    {
-        return Err(action_error(
-            &state,
-            namespace_id,
-            &document_id,
-            ActionNeeds::Membership,
-            error,
-        )
-        .await);
-    }
+        .await?;
     Ok(())
-}
-
-/// What a pipeline action needs from a document besides its membership record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActionNeeds {
-    /// Only the membership record changes.
-    Membership,
-    /// The action reads the stored original.
-    Original,
-}
-
-/// Classify a refused pipeline action by the document's current state.
-///
-/// The pipeline is the authority on what work it will accept; this only turns a
-/// refusal into the same structured states the reads use, so the caller can say
-/// "not in this collection" or "content has not downloaded" instead of showing
-/// an operation message. A document that is missing, trashed, still downloading
-/// its membership, or — for an action that reads the bytes — waiting for an
-/// original the pipeline would otherwise accept is a state of the document.
-/// Everything else is an operational failure of the action itself, never a
-/// verdict about the file.
-async fn action_error(
-    state: &AppState,
-    namespace_id: NamespaceId,
-    document_id: &str,
-    needs: ActionNeeds,
-    error: anyhow::Error,
-) -> CommandError {
-    let storage = state.storage.read().await;
-    let head = match storage.document_head(namespace_id, document_id).await {
-        Ok(head) => head,
-        Err(read_error) => {
-            return CommandError::storage(format!(
-                "{error:#}; reading its state failed: {read_error:#}"
-            ))
-        }
-    };
-    let Some(head) = head else {
-        return CommandError::document_not_found(document_id);
-    };
-    if head.record.is_none() {
-        return CommandError::waiting_for_content(
-            document_id,
-            format!("document {document_id}'s membership has not downloaded yet"),
-        );
-    }
-    if !head.is_active() {
-        return CommandError::document_not_found(document_id);
-    }
-
-    // An action that reads the original is refused for missing content only
-    // when that is the one thing missing: the result state has to accept the
-    // action anyway, or the refusal is about the document's extraction state.
-    let accepted_state = matches!(
-        head.result,
-        ResultState::Pending | ResultState::Failed { .. }
-    );
-    if needs == ActionNeeds::Original && accepted_state {
-        match storage.blob_available(document_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return CommandError::waiting_for_content(
-                    document_id,
-                    format!("document {document_id}'s original has not downloaded yet"),
-                )
-            }
-            Err(read_error) => {
-                return CommandError::storage(format!(
-                    "{error:#}; reading its state failed: {read_error:#}"
-                ))
-            }
-        }
-    }
-
-    CommandError::storage(format!("{error:#}"))
 }

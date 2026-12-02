@@ -79,7 +79,7 @@ const trashed = summary({
 		by: 'a1b2c3d4e5f6a7b8',
 		at: '2024-02-20T14:45:00Z',
 	},
-	status: { status: 'pending' },
+	status: { status: 'waiting_for_content' },
 });
 
 const activeProgress: PipelineProgress = {
@@ -345,61 +345,16 @@ describe('Collection documents page', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('renders pending extraction with a process action', async () => {
-		const invoked: unknown[] = [];
-		mockIPC((cmd, args) => {
-			if (cmd === 'process_pending') {
-				invoked.push(args);
-				return null;
-			}
-		});
-
+	it('renders a document waiting for content without a processing action', () => {
 		renderPage({
-			documents: [summary({ status: { status: 'pending' } })],
+			documents: [summary({ status: { status: 'waiting_for_content' } })],
 			total: 1,
 		});
 
-		expect(screen.getByText('Pending extraction')).toBeInTheDocument();
-		await fireEvent.click(screen.getByRole('button', { name: 'Process' }));
-
-		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
-		);
-		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
-	});
-
-	it('renders a failed extraction with its reason, retry action and a partial index badge', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'retry_extraction') return null;
-		});
-
-		renderPage({
-			documents: [
-				summary({
-					status: {
-						status: 'failed',
-						kind: 'corrupt',
-						message: 'not a readable document',
-					},
-					partially_indexed: true,
-				}),
-			],
-			total: 1,
-		});
-
+		expect(screen.getByText('Waiting for content')).toBeInTheDocument();
 		expect(
-			screen.getByText(
-				'Extraction failed (unreadable file): not a readable document',
-			),
-		).toBeInTheDocument();
-		expect(screen.getByText('Partial search coverage')).toBeInTheDocument();
-
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Retry extraction' }),
-		);
-		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
-		);
+			screen.queryByRole('button', { name: 'Process' }),
+		).not.toBeInTheDocument();
 	});
 
 	it('explains that trashing is reversible and visible to peers', async () => {
@@ -650,27 +605,22 @@ describe('Collection documents page', () => {
 
 	it('shows why a document action failed', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'retry_extraction') throw new Error('importer unavailable');
+			if (cmd === 'trash_document') throw new Error('not writable');
 		});
 
-		renderPage({
-			documents: [
-				summary({
-					status: {
-						status: 'failed',
-						kind: 'extractor',
-						message: 'failed',
-					},
-				}),
-			],
-			total: 1,
-		});
+		renderPage();
 
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Retry extraction' }),
+			screen.getByRole('button', { name: 'Trash document' }),
+		);
+		await fireEvent.click(
+			within(screen.getByRole('dialog', { name: 'Trash document' })).getByRole(
+				'button',
+				{ name: 'Trash document' },
+			),
 		);
 
-		expect(await screen.findByText('importer unavailable')).toBeInTheDocument();
+		expect(await screen.findByText('not writable')).toBeInTheDocument();
 	});
 
 	it('shows the route’s initial pipeline progress', async () => {

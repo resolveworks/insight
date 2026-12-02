@@ -1,8 +1,7 @@
-//! Listings use only current membership/result entries, even after the parsed
-//! records have been reused across pages or content arrives behind the same hash.
+//! Listings use only current membership entries, even after the parsed records
+//! have been reused across pages or content arrives behind the same hash.
 
-use insight_core::extraction::FailureKind;
-use insight_core::storage::{doc_key, result_key, DocumentRecord, Membership, ResultRecord};
+use insight_core::storage::{doc_key, DocumentRecord, Membership};
 use insight_core::Storage;
 use iroh_blobs::Hash;
 use iroh_docs::store::Query;
@@ -34,17 +33,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
         .unwrap();
     }
     let id = Hash::new(b"0").to_hex();
-    let ready = ResultRecord::Ready {
-        evidence: Hash::new(b"not downloaded").to_hex(),
-        mime: "text/plain".to_string(),
-    };
-    doc.set_bytes(
-        author,
-        result_key(&id).into_bytes(),
-        serde_json::to_vec(&ready).unwrap(),
-    )
-    .await
-    .unwrap();
     doc.close().await.unwrap();
 
     for offset in [0, 25, COUNT - 25, 0] {
@@ -97,33 +85,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
             .documents,
         COUNT
     );
-    storage
-        .commit_failure(namespace, &id, FailureKind::Corrupt, "cannot extract")
-        .await
-        .unwrap();
-    assert_eq!(
-        storage
-            .collection_counts(namespace)
-            .await
-            .unwrap()
-            .documents,
-        COUNT
-    );
-
-    // A result key can disappear, too: a cached Ready/Failed is not history.
-    let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-    doc.del(author, result_key(&id).into_bytes()).await.unwrap();
-    doc.close().await.unwrap();
-    let head = storage
-        .document_page(namespace, true, 0, 1)
-        .await
-        .unwrap()
-        .heads
-        .remove(0);
-    assert!(matches!(
-        head.result,
-        insight_core::storage::ResultState::Pending
-    ));
 
     storage.delete_collection(namespace).await.unwrap();
     assert_eq!(

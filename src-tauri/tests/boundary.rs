@@ -18,9 +18,8 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
-use insight_lib::core::storage::{
-    blob_key, doc_key, result_key, DocumentRecord, Evidence, FigureRef, Membership, ResultRecord,
-};
+use insight_lib::core::extraction::ExtractedFigure;
+use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
 use insight_lib::core::{AppEvent, AppState, Config, Storage};
 
 /// How long a test waits for the pipeline to extract and index a file.
@@ -72,8 +71,7 @@ impl Boundary {
                 commands::documents::get_pipeline_progress,
                 commands::documents::trash_document,
                 commands::documents::restore_document,
-                commands::documents::retry_extraction,
-                commands::documents::process_pending,
+                commands::documents::create_extraction,
                 commands::documents::open_document_original,
             ])
             .build(mock_context(noop_assets()))
@@ -141,7 +139,8 @@ impl Boundary {
         path
     }
 
-    /// Import files and return the import report.
+    /// Import files and return the report; an accepted file already has its
+    /// extraction published, while a parser failure is reported separately.
     fn import(&self, collection: &str, paths: &[PathBuf]) -> Value {
         self.call(
             "start_import",
@@ -260,126 +259,36 @@ impl Boundary {
         });
     }
 
-    /// Publish a document's `blob/` entry pointing at other content, as a broken
-    /// record from a peer would.
-    fn repoint_original_entry(&self, collection: &str, document_id: &str) {
-        let doc = self.collection_doc(collection);
-        let author = self.author();
-        tauri::async_runtime::block_on(async move {
-            let other = doc
-                .set_bytes(
-                    author,
-                    b"scratch/other-content".to_vec(),
-                    b"this is not the original".to_vec(),
-                )
-                .await
-                .expect("writing other content should succeed");
-            doc.set_hash(author, blob_key(document_id).into_bytes(), other, 23)
-                .await
-                .expect("rewriting the original entry should succeed");
-            doc.close()
-                .await
-                .expect("closing the replica should succeed");
-        });
-    }
-
-    /// Store a `len`-byte sparse file as a member of `collection`, so its bytes
-    /// are complete in the collection's blob store, and return its hash.
-    ///
-    /// The member is trashed immediately: the bytes are here for a figure to
-    /// reference, and the pipeline has nothing to extract from them. The file is
-    /// sparse and imported from its path, so it is never built in memory.
-    fn store_sparse_blob(&self, collection: &str, name: &str, len: u64) -> String {
-        let path = self._data.path().join(name);
-        let file = std::fs::File::create(&path).expect("a sparse file");
-        file.set_len(len).expect("a sparse file of len bytes");
-        drop(file);
-
-        let namespace = NamespaceId::from_str(collection).expect("a collection id");
-        tauri::async_runtime::block_on(async move {
-            let state = self._app.state::<AppState>();
-            let storage = state.storage.read().await;
-            let outcome = storage
-                .import_original(namespace, &path)
-                .await
-                .expect("the sparse original is accepted");
-            storage
-                .trash_document(namespace, &outcome.document.id)
-                .await
-                .expect("the sparse member is trashed");
-            outcome.document.id
-        })
-    }
-
-    /// Publish an evidence record and the ready result that names it, as a
-    /// peer's extraction would, and return the revision citations must name.
-    ///
-    /// The figure blobs the evidence references are whatever the caller
-    /// arranged, which is how a peer's record looks while images download.
     fn publish_evidence(
         &self,
         collection: &str,
         document_id: &str,
         text: &str,
-        figures: Vec<FigureRef>,
+        figures: Vec<ExtractedFigure>,
     ) -> String {
-        let evidence = Evidence {
-            text: text.to_string(),
-            figures,
-            diagnostics: Default::default(),
-        };
-        let doc = self.collection_doc(collection);
-        let author = self.author();
-        tauri::async_runtime::block_on(async move {
-            let evidence_bytes = serde_json::to_vec(&evidence).expect("evidence serializes");
-            let len = evidence_bytes.len() as u64;
-            let evidence_hash = doc
-                .set_bytes(author, b"scratch/evidence".to_vec(), evidence_bytes)
+        let namespace = NamespaceId::from_str(collection).unwrap();
+        tauri::async_runtime::block_on(async {
+            let state = self._app.state::<AppState>();
+            let storage = state.storage.read().await;
+            let root = storage
+                .publish_extraction(
+                    namespace,
+                    document_id,
+                    insight_lib::core::Extraction {
+                        mime: "text/plain".into(),
+                        text: text.into(),
+                        figures,
+                        diagnostics: Default::default(),
+                    },
+                )
                 .await
-                .expect("the evidence is stored");
-            doc.set_hash(
-                author,
-                blob_key(&evidence_hash.to_hex()).into_bytes(),
-                evidence_hash,
-                len,
-            )
-            .await
-            .expect("the evidence blob entry is published");
-
-            let result = ResultRecord::Ready {
-                evidence: evidence_hash.to_hex(),
-                mime: "text/plain".to_string(),
-            };
-            let result_bytes = serde_json::to_vec(&result).expect("the result serializes");
-            let result_hash = doc
-                .set_bytes(author, result_key(document_id).into_bytes(), result_bytes)
+                .unwrap();
+            storage
+                .select_extraction(namespace, document_id, &root)
                 .await
-                .expect("the result is published");
-            doc.close()
-                .await
-                .expect("closing the replica should succeed");
-            result_hash.to_hex()
+                .unwrap();
+            root
         })
-    }
-
-    /// Publish an active membership record for a document whose original bytes
-    /// are not in this app's store, as a peer's entry looks before its content
-    /// arrives.
-    fn publish_member_without_original(&self, collection: &str, name: &str) -> String {
-        let document_id = "b".repeat(64);
-        let key = doc_key(&document_id).into_bytes();
-        let record = self.member_record(name);
-        let doc = self.collection_doc(collection);
-        let author = self.author();
-        tauri::async_runtime::block_on(async move {
-            doc.set_bytes(author, key, record)
-                .await
-                .expect("the membership record is stored");
-            doc.close()
-                .await
-                .expect("closing the replica should succeed");
-        });
-        document_id
     }
 }
 
@@ -467,19 +376,21 @@ fn collections_report_lightweight_counts() {
     assert_eq!(collections[0]["document_count"], 0);
     assert!(collections[0]["created_at"].is_string());
 
-    // A file that fails extraction is still a member.
+    // A file that cannot be parsed is refused at import and leaves no member.
     let broken = boundary.write_file("broken.pdf", b"this is not a document");
-    let report = boundary.import(&collection, &[broken]);
-    assert!(report["failed"].as_array().unwrap().is_empty());
-    assert_eq!(report["accepted"].as_array().unwrap().len(), 1);
-    let broken_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &broken_id, "failed");
+    let refused = boundary.import(&collection, &[broken]);
+    assert!(
+        refused["accepted"].as_array().unwrap().is_empty(),
+        "an unreadable file does not become a member: {refused}"
+    );
+    let failed = refused["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
+    assert!(!failed[0]["message"].as_str().unwrap().is_empty());
 
-    // A successful blank extraction is also counted as a member.
+    // A successful blank extraction is a member.
     let blank = boundary.import(&collection, &[fixture_path("blank.pdf")]);
+    assert!(blank["failed"].as_array().unwrap().is_empty());
     let blank_id = blank["accepted"][0]["document_id"]
         .as_str()
         .unwrap()
@@ -493,7 +404,10 @@ fn collections_report_lightweight_counts() {
             .clone()
     };
     let after_import = counts(&boundary);
-    assert_eq!(after_import["document_count"], 2);
+    assert_eq!(
+        after_import["document_count"], 1,
+        "only the file with a published extraction is a member"
+    );
 
     // Trash hides a document from the summary, restore brings it back; neither
     // re-extracts anything.
@@ -504,7 +418,7 @@ fn collections_report_lightweight_counts() {
         )
         .expect("trash_document should succeed");
     let trashed = counts(&boundary);
-    assert_eq!(trashed["document_count"], 1, "trash is not visible");
+    assert_eq!(trashed["document_count"], 0, "trash is not visible");
 
     boundary
         .call(
@@ -519,27 +433,15 @@ fn collections_report_lightweight_counts() {
         .expect("get_pipeline_progress should succeed");
     assert!(progress.is_array());
 
-    // Explicit pipeline actions on a document that is not in that state are
-    // refused, not silently queued. The document's bytes are local, so the
-    // refusal is about the action, not about missing content.
-    let not_pending = boundary.call_err(
-        "process_pending",
-        json!({ "collectionId": collection, "documentId": broken_id }),
-    );
-    assert_eq!(not_pending["code"], "storage_error");
-    assert!(not_pending["message"]
-        .as_str()
-        .unwrap()
-        .contains("has no pending extraction"));
-
-    // A failed document can be retried explicitly; that is the one action that
-    // re-runs a recorded verdict.
+    // Another extraction is explicit and leaves the document ready; it is the
+    // only command that invokes the parser for an existing source.
     boundary
         .call(
-            "retry_extraction",
-            json!({ "collectionId": collection, "documentId": broken_id }),
+            "create_extraction",
+            json!({ "collectionId": collection, "documentId": blank_id }),
         )
-        .expect("retry_extraction should accept a failed document");
+        .expect("create_extraction should accept a ready document");
+    boundary.wait_for_status(&collection, &blank_id, "ready");
 }
 
 #[test]
@@ -586,8 +488,8 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     assert_eq!(arriving["name"], Value::Null, "no name is invented");
     assert_eq!(arriving["membership"], Value::Null, "no state is invented");
 
-    // Opening the original, and any action that would read it, says the content
-    // is still coming: that is a document state, not a failed operation.
+    // Opening the original says the content is still coming: that is a
+    // document state, not a failed operation.
     let original = boundary.call_err(
         "open_document_original",
         json!({ "collectionId": collection, "documentId": arriving_id }),
@@ -595,84 +497,12 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     assert_eq!(original["code"], "waiting_for_content");
     assert_eq!(original["document_id"], arriving_id.as_str());
 
-    let pending = boundary.call_err(
-        "process_pending",
-        json!({ "collectionId": collection, "documentId": arriving_id }),
-    );
-    assert_eq!(pending["code"], "waiting_for_content");
-
     // An unknown document is not a waiting one.
     let missing = boundary.call_err(
         "open_document_original",
         json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
     );
     assert_eq!(missing["code"], "document_not_found");
-}
-
-#[test]
-fn an_original_entry_naming_other_content_is_refused() {
-    let boundary = Boundary::new();
-    let collection = boundary.create_collection("Broken original");
-    let text = "The stored original.\n";
-    let path = boundary.write_file("original.txt", text.as_bytes());
-    let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &document_id, "ready");
-
-    // A broken record names content that is not the document's own bytes.
-    boundary.repoint_original_entry(&collection, &document_id);
-
-    let refused = boundary.call_err(
-        "open_document_original",
-        json!({ "collectionId": collection, "documentId": document_id }),
-    );
-    assert_eq!(
-        refused["code"], "storage_error",
-        "a blob entry that names other content is a broken record, not the original"
-    );
-    assert!(
-        refused["message"].as_str().unwrap().contains("points at"),
-        "the refusal says what is wrong: {refused}"
-    );
-
-    // The document itself is unaffected: the broken entry is about its original
-    // bytes only.
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    let revision = outline["revision"].as_str().unwrap().to_string();
-    let read = boundary
-        .call(
-            "read_document",
-            json!({ "collectionId": collection, "documentId": document_id, "revision": revision, "startByte": 0, "maxBytes": 4096 }),
-        )
-        .expect("read_document should succeed");
-    let extracted: String = read["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
-    assert_eq!(extracted.trim_end(), text.trim_end());
-
-    // A trashed document's original is not openable at all.
-    boundary
-        .call(
-            "trash_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("trash_document should succeed");
-    let trashed = boundary.call_err(
-        "open_document_original",
-        json!({ "collectionId": collection, "documentId": document_id }),
-    );
-    assert_eq!(trashed["code"], "document_not_found");
 }
 
 #[test]
@@ -686,6 +516,11 @@ fn import_reports_accepted_and_duplicate_members() {
     assert_eq!(first["duplicate"], false);
     assert_eq!(first["name"], "note.txt");
     assert_eq!(first["summary"]["name"], "note.txt");
+    assert_eq!(
+        first["summary"]["status"],
+        json!({ "status": "ready", "mime": "text/plain" }),
+        "an accepted import has already published its extraction"
+    );
     assert!(first["path"].as_str().unwrap().ends_with("note.txt"));
     let document_id = first["document_id"].as_str().unwrap().to_string();
 
@@ -891,10 +726,10 @@ fn reads_citations_and_finds_share_one_revision() {
 }
 
 #[test]
-fn stale_and_out_of_range_reads_are_structured_errors() {
+fn unavailable_and_out_of_range_reads_are_structured_errors() {
     let boundary = Boundary::new();
-    let collection = boundary.create_collection("Stale");
-    let path = boundary.write_file("stale.txt", "A short note.\n".as_bytes());
+    let collection = boundary.create_collection("Unavailable");
+    let path = boundary.write_file("unavailable.txt", "A short note.\n".as_bytes());
     let report = boundary.import(&collection, &[path]);
     let document_id = report["accepted"][0]["document_id"]
         .as_str()
@@ -902,7 +737,7 @@ fn stale_and_out_of_range_reads_are_structured_errors() {
         .to_string();
     boundary.wait_for_status(&collection, &document_id, "ready");
 
-    let stale = boundary.call_err(
+    let unavailable = boundary.call_err(
         "read_document",
         json!({
             "collectionId": collection,
@@ -912,9 +747,9 @@ fn stale_and_out_of_range_reads_are_structured_errors() {
             "maxBytes": 10,
         }),
     );
-    assert_eq!(stale["code"], "stale_revision");
-    assert_eq!(stale["document_id"], document_id.as_str());
-    assert_eq!(stale["revision"], "not-the-current-revision");
+    assert_eq!(unavailable["code"], "stale_revision");
+    assert_eq!(unavailable["document_id"], document_id.as_str());
+    assert_eq!(unavailable["revision"], "not-the-current-revision");
 
     let out_of_range = boundary.call_err(
         "read_document",
@@ -926,23 +761,6 @@ fn stale_and_out_of_range_reads_are_structured_errors() {
         }),
     );
     assert_eq!(out_of_range["code"], "invalid_range");
-
-    // A successful document is never retried or re-processed implicitly.
-    let not_failed = boundary.call_err(
-        "retry_extraction",
-        json!({ "collectionId": collection, "documentId": document_id }),
-    );
-    assert_eq!(not_failed["code"], "storage_error");
-    assert!(not_failed["message"]
-        .as_str()
-        .unwrap()
-        .contains("has no failed extraction to retry"));
-
-    let not_pending = boundary.call_err(
-        "process_pending",
-        json!({ "collectionId": collection, "documentId": document_id }),
-    );
-    assert_eq!(not_pending["code"], "storage_error");
 
     let missing = boundary.call_err(
         "get_document",
@@ -963,37 +781,32 @@ fn stale_and_out_of_range_reads_are_structured_errors() {
 }
 
 #[test]
-fn failed_extraction_has_no_readable_passage() {
+fn an_unreadable_file_is_refused_at_import_without_a_member() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unreadable");
     let path = boundary.write_file("broken.pdf", b"this is not a document");
 
     let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let summary = boundary.wait_for_status(&collection, &document_id, "failed");
-    assert_eq!(summary["status"]["kind"], "corrupt");
-
-    let read = boundary.call_err(
-        "read_document",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "startByte": 0,
-            "maxBytes": 10,
-        }),
+    assert!(
+        report["accepted"].as_array().unwrap().is_empty(),
+        "a parser failure publishes no member: {report}"
     );
-    assert_eq!(read["code"], "not_extracted");
-    assert_eq!(read["document_id"], document_id.as_str());
-
-    let outline = boundary.call_err(
-        "get_document_outline",
-        json!({ "collectionId": collection, "documentId": document_id }),
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
+    assert!(
+        !failed[0]["message"].as_str().unwrap().is_empty(),
+        "the refusal names why the file was not imported"
     );
-    assert_eq!(outline["code"], "not_extracted");
+
+    let page = boundary
+        .call(
+            "get_documents",
+            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
+        )
+        .expect("get_documents should succeed");
+    assert_eq!(page["total"], 0, "the refused file is not a member");
+    assert_eq!(page["documents"], json!([]));
 }
 
 #[test]
@@ -1157,7 +970,7 @@ fn figures_are_bounded_binary_responses() {
         "the figure is served as a binary response"
     );
 
-    let stale_figure = boundary.call_err(
+    let unavailable_figure = boundary.call_err(
         "get_document_figure",
         json!({
             "collectionId": collection,
@@ -1166,7 +979,7 @@ fn figures_are_bounded_binary_responses() {
             "occurrence": 0,
         }),
     );
-    assert_eq!(stale_figure["code"], "stale_revision");
+    assert_eq!(unavailable_figure["code"], "stale_revision");
 }
 
 #[test]
@@ -1249,13 +1062,12 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
     // An image larger than the read bound, complete in the collection: the
     // response is decided from the blob store's size, so no bytes of it are
     // read into a response.
-    let oversize = boundary.store_sparse_blob(&collection, "oversize.bin", 64 * 1024 * 1024 + 1);
     boundary.publish_evidence(
         &collection,
         &document_id,
         "a document with one over-sized figure",
-        vec![FigureRef {
-            blob: oversize,
+        vec![ExtractedFigure {
+            bytes: vec![0; 64 * 1024 * 1024 + 1],
             mime: "image/png".to_string(),
         }],
     );
@@ -1283,36 +1095,6 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
         message.contains("67108865") && message.contains("67108864"),
         "the error reports the stored size and the bound: {message}"
     );
-
-    // An occurrence whose image has not downloaded is content that is still
-    // arriving, not a bad request and not an extraction verdict.
-    let arriving = "ab".repeat(32);
-    boundary.publish_evidence(
-        &collection,
-        &document_id,
-        "a document with one arriving figure",
-        vec![FigureRef {
-            blob: arriving,
-            mime: "image/jpeg".to_string(),
-        }],
-    );
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    let revision = outline["revision"].as_str().unwrap().to_string();
-    let waiting = boundary.call_err(
-        "get_document_figure",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": revision,
-            "occurrence": 0,
-        }),
-    );
-    assert_eq!(waiting["code"], "waiting_for_content");
 
     // An occurrence the evidence does not have is out of range.
     let out_of_range = boundary.call_err(
@@ -1343,48 +1125,4 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
         }),
     );
     assert_eq!(trashed["code"], "document_not_found");
-}
-
-#[test]
-fn a_member_waiting_for_its_original_is_not_a_failed_extraction() {
-    let boundary = Boundary::new();
-    let collection = boundary.create_collection("Arriving original");
-    let document_id = boundary.publish_member_without_original(&collection, "arriving.txt");
-
-    let summary = boundary
-        .call(
-            "get_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document should succeed");
-    assert_eq!(summary["name"], "arriving.txt");
-    assert_eq!(summary["membership"]["state"], "active");
-    assert_eq!(
-        summary["status"],
-        json!({ "status": "waiting_for_content" }),
-        "a member whose original has not downloaded has nothing to extract yet"
-    );
-
-    let read = boundary.call_err(
-        "read_document",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": Value::Null,
-            "startByte": 0,
-            "maxBytes": 10,
-        }),
-    );
-    assert_eq!(read["code"], "waiting_for_content");
-
-    let figure = boundary.call_err(
-        "get_document_figure",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": "any-revision",
-            "occurrence": 0,
-        }),
-    );
-    assert_eq!(figure["code"], "waiting_for_content");
 }

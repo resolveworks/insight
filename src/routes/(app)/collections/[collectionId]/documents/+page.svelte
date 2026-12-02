@@ -13,9 +13,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import PipelineProgress from '#lib/components/PipelineProgress.svelte';
 	import {
-		processPending,
 		restoreDocument,
-		retryExtraction,
 		startImport,
 		trashDocument,
 	} from '#lib/api/document.js';
@@ -99,14 +97,6 @@
 
 	function restore(document: DocumentSummary) {
 		void runAction(document, () => restoreDocument(collectionId, document.id));
-	}
-
-	function retry(document: DocumentSummary) {
-		void runAction(document, () => retryExtraction(collectionId, document.id));
-	}
-
-	function process(document: DocumentSummary) {
-		void runAction(document, () => processPending(collectionId, document.id));
 	}
 
 	async function runAction(
@@ -234,8 +224,6 @@
 							)}
 							busy={busyDocumentId === document.id}
 							onTrash={requestTrash}
-							onRetry={retry}
-							onProcess={process}
 						/>
 					{/if}
 				{/each}

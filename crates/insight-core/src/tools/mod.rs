@@ -187,7 +187,7 @@ impl Tool for Read {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a document's extracted text as a bounded passage with a citation, or open one of its figures. Pass the revision from a citation when you have one: a citation from older evidence is refused instead of being applied to different text. Every passage lists the document's figures by occurrence: the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
+        "Read a document's extracted text as a bounded passage with a citation, or open one of its figures. Pass the revision from a citation when you have one: its offsets are never applied to a different extraction. Every passage lists the document's figures by occurrence: the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -305,7 +305,7 @@ impl Tool for ListDocuments {
 
     fn description(&self) -> String {
         format!(
-            "List the collection's documents by name with their extraction status (pending, ready, failed or waiting for content). At most {MAX_DOCUMENTS_TO_SHOW} are shown; `total` says how many the collection has. Use search to find documents beyond that."
+            "List the collection's documents by name with their extraction status (ready, waiting for content or waiting for evidence). At most {MAX_DOCUMENTS_TO_SHOW} are shown; `total` says how many the collection has. Use search to find documents beyond that."
         )
     }
 
@@ -547,8 +547,7 @@ mod tests {
         assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "the source's JPEG");
     }
 
-    /// A citation from evidence that is no longer current is refused instead
-    /// of being applied to the new text.
+    /// A citation's offsets are never applied to a different extraction.
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_citation_is_refused() {
         let (temp, app) = app().await;
@@ -558,21 +557,14 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let hit = search(&state, "digital").await.unwrap().hits.remove(0);
-        // Replace the document's result with different evidence, as a peer's
-        // re-extraction would.
-        let head = app
+        let quote = hit.quote.clone().expect("a body match has a quote");
+        // Publish different evidence and select it, as a peer's re-extraction
+        // would.
+        let new_root = app
             .storage
             .read()
             .await
-            .document_head(namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(head.revision().is_some());
-        app.storage
-            .read()
-            .await
-            .commit_extraction(
+            .publish_extraction(
                 namespace,
                 &document_id,
                 crate::Extraction {
@@ -584,13 +576,33 @@ mod tests {
             )
             .await
             .unwrap();
+        app.storage
+            .read()
+            .await
+            .select_extraction(namespace, &document_id, &new_root)
+            .await
+            .unwrap();
 
-        let err = read(
+        let error = read(
             &state,
             ReadArgs {
                 document: document_id.clone(),
                 revision: Some(hit.revision.clone()),
-                offset: Some(hit.passage.citation.start_byte),
+                offset: Some(quote.start_byte),
+                max_bytes: Some(16),
+                figure: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no longer its evidence"));
+
+        let err = read(
+            &state,
+            ReadArgs {
+                document: document_id,
+                revision: Some("not-a-retained-root".into()),
+                offset: Some(0),
                 max_bytes: Some(16),
                 figure: None,
             },

@@ -193,8 +193,7 @@ pub fn run() {
             commands::documents::start_import,
             commands::documents::get_import_capabilities,
             commands::documents::get_pipeline_progress,
-            commands::documents::retry_extraction,
-            commands::documents::process_pending,
+            commands::documents::create_extraction,
             commands::documents::trash_document,
             commands::documents::restore_document,
             // Conversation commands

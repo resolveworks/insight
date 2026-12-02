@@ -1,30 +1,35 @@
 //! The collection's stored records.
 //!
 //! One iroh-docs namespace is one collection. Within it, a document is the
-//! original's blob hash, and four kinds of entry describe the collection:
+//! original blob's hash, and four kinds of entry describe the collection:
 //!
 //! | key | value | written by |
 //! | --- | --- | --- |
 //! | `collection` | collection display metadata | collection editor |
-//! | `doc/<id>` | name, import author and time, and active/trashed membership | import, trash, restore |
-//! | `result/<id>` | `Ready { … }` or `Failed { … }` | extraction |
-//! | `blob/<hash>` | a blob's bytes, referenced directly by the entry | import or extraction |
+//! | `doc/<source>` | name, import author and time, and active/trashed membership | import, trash, restore |
+//! | `extraction/<source>/<root>` | a collection root, referenced directly by the entry | extraction |
+//! | `selection/<source>` | the root this document presents | import, selection |
+//!
+//! A document's extraction is an independently immutable iroh-blobs
+//! `Collection`: its root names the original bytes, the canonical content,
+//! the ordered figures and the app metadata that describes them. The
+//! `extraction/` entry is what retains a root and makes it discoverable to
+//! peers; the mutable `selection/` entry is what the reader presents.
 //!
 //! Every mutable record is one entry, read with iroh's latest-per-key query
 //! across authors: there is no app timestamp comparison and no transaction
-//! spanning keys. Two peers completing the same extraction therefore leave one
-//! complete `result/` record, never text from one run next to figures from
-//! another.
+//! spanning keys. Independently completed runs have distinct roots; the
+//! mutable selection names exactly one of them.
 //!
-//! Blobs are referenced by `set_hash` entries rather than by hashes written
-//! inside JSON, because only an entry asks iroh to sync and retain the bytes:
-//! the original, the evidence and every figure each get their own `blob/`
-//! entry.
+//! A root is referenced by a `set_hash` entry rather than by a hash written
+//! inside JSON, because only an entry asks iroh to sync the content. The key
+//! names both the source and the root, so reading one back validates the pair
+//! instead of trusting it.
 
 use iroh_docs::AuthorId;
 use serde::{Deserialize, Serialize};
 
-use crate::extraction::{Diagnostics, FailureKind};
+use crate::extraction::Diagnostics;
 
 /// Key for the collection's display metadata.
 pub const COLLECTION_KEY: &[u8] = b"collection";
@@ -32,36 +37,45 @@ pub const COLLECTION_KEY: &[u8] = b"collection";
 /// Prefix for document membership records.
 pub const DOC_PREFIX: &str = "doc/";
 
-/// Prefix for extraction results.
-pub const RESULT_PREFIX: &str = "result/";
+/// Prefix for extraction catalog entries.
+pub const EXTRACTION_PREFIX: &str = "extraction/";
 
-/// Prefix for blob references.
-pub const BLOB_PREFIX: &str = "blob/";
+/// Prefix for the mutable selection record.
+pub const SELECTION_PREFIX: &str = "selection/";
 
 /// Build the key for a document's membership record.
 pub fn doc_key(document_id: &str) -> String {
     format!("{DOC_PREFIX}{document_id}")
 }
 
-/// Build the key for a document's extraction result.
-pub fn result_key(document_id: &str) -> String {
-    format!("{RESULT_PREFIX}{document_id}")
+/// Build the key for one extraction root of a source.
+pub fn extraction_key(source: &str, root: &str) -> String {
+    format!("{EXTRACTION_PREFIX}{source}/{root}")
 }
 
-/// Build the key for a blob reference.
-pub fn blob_key(hash: &str) -> String {
-    format!("{BLOB_PREFIX}{hash}")
+/// Build the key for a document's selection.
+pub fn selection_key(source: &str) -> String {
+    format!("{SELECTION_PREFIX}{source}")
 }
 
-/// The document id a key names, when the key is a document or result entry.
+/// The document id a key names, when the key is a membership or selection
+/// entry.
 pub fn document_id_from_key(key: &str) -> Option<&str> {
     key.strip_prefix(DOC_PREFIX)
-        .or_else(|| key.strip_prefix(RESULT_PREFIX))
+        .or_else(|| key.strip_prefix(SELECTION_PREFIX))
 }
 
-/// The blob hash a key names, when the key is a blob entry.
-pub fn blob_hash_from_key(key: &str) -> Option<&str> {
-    key.strip_prefix(BLOB_PREFIX)
+/// The source and root an extraction key names, when it is one.
+///
+/// The key is `extraction/<source>/<root>`: exactly two path segments after the
+/// prefix, neither empty.
+pub fn extraction_key_parts(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(EXTRACTION_PREFIX)?;
+    let (source, root) = rest.split_once('/')?;
+    if source.is_empty() || root.is_empty() || root.contains('/') {
+        return None;
+    }
+    Some((source, root))
 }
 
 /// Collection metadata stored under [`COLLECTION_KEY`].
@@ -108,31 +122,56 @@ impl DocumentRecord {
     }
 }
 
-/// A document's extraction result, stored under `result/<id>`.
+/// A document's current extraction choice, stored under `selection/<id>`.
 ///
-/// The record is the whole outcome: `Ready` names the evidence blob, `Failed`
-/// names why the input could not be extracted. The record's own content hash is
-/// the document's evidence revision.
+/// The root names an immutable extraction collection; the media type is the one
+/// that collection's metadata records, carried here so a listing can report it
+/// without opening the collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ResultRecord {
-    /// The document's evidence is published.
-    Ready {
-        /// Hex hash of the evidence blob.
-        evidence: String,
-        /// The MIME type the extractor detected for the original.
-        mime: String,
-    },
-    /// The document's bytes could not be extracted.
-    Failed {
-        /// Why the input could not be extracted.
-        kind: FailureKind,
-        /// The extractor's message.
-        message: String,
-    },
+pub struct SelectionRecord {
+    /// Hex hash of the selected extraction collection's root.
+    pub root: String,
+    /// The MIME type the extractor detected for the original.
+    pub mime: String,
 }
 
-/// The evidence projection stored in a `blob/` entry behind a `Ready` result.
+/// The app metadata stored inside an extraction collection.
+///
+/// It names the source the collection belongs to, the parser that produced it,
+/// and the ordered figures. The content itself lives beside it as named
+/// collection entries, not inside this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMetadata {
+    /// Hex hash of the original the extraction read.
+    pub source: String,
+    /// When this extraction run completed.
+    ///
+    /// Two runs with the same source, parser and output are still separate
+    /// artifacts: this timestamp makes each independently identifiable instead
+    /// of assuming a source/recipe identity.
+    pub created_at: String,
+    /// The parser's identity, version and configuration.
+    pub parser: serde_json::Value,
+    /// The MIME type the extractor detected for the original.
+    pub mime: String,
+    /// How the text was produced and what could not be read.
+    #[serde(default)]
+    pub diagnostics: Diagnostics,
+    /// Figures in occurrence order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub figures: Vec<FigureMeta>,
+}
+
+/// One figure's name and media type inside an extraction collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FigureMeta {
+    /// The collection entry name holding the figure's bytes.
+    pub name: String,
+    /// The figure's media type.
+    pub mime: String,
+}
+
+/// The evidence projection read from an extraction collection.
 ///
 /// This is what a reader needs and nothing more: the text verbatim, the
 /// figures it returned as blob references with their media types, and the
@@ -158,33 +197,22 @@ pub struct FigureRef {
     pub mime: String,
 }
 
-/// What a collection knows about a document's extraction.
+/// What a collection knows about a document's selected extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultState {
-    /// No result has been published for the document.
+    /// The document has no selection.
     Pending,
-    /// A result entry exists but its content has not arrived yet.
+    /// A selection entry exists but its content has not arrived yet.
     Unknown {
-        /// Content hash of the result entry.
+        /// Content hash of the selection entry.
         revision: String,
     },
-    /// The document's evidence is published.
+    /// The document's selection names a complete extraction collection.
     Ready {
-        /// Content hash of the result entry: the evidence revision.
+        /// Root hash of the selected extraction collection.
         revision: String,
-        /// Hex hash of the evidence blob.
-        evidence: String,
         /// The MIME type the extractor detected for the original.
         mime: String,
-    },
-    /// The document's bytes could not be extracted.
-    Failed {
-        /// Content hash of the result entry.
-        revision: String,
-        /// Why the input could not be extracted.
-        kind: FailureKind,
-        /// The extractor's message.
-        message: String,
     },
 }
 
@@ -203,7 +231,7 @@ pub struct DocumentHead {
     pub membership_revision: Option<String>,
     /// Name, import author and membership, once the record's content is local.
     pub record: Option<DocumentRecord>,
-    /// The document's extraction outcome.
+    /// The document's selected extraction.
     pub result: ResultState,
 }
 
@@ -213,39 +241,12 @@ impl DocumentHead {
         self.record.as_ref().is_some_and(DocumentRecord::is_active)
     }
 
-    /// The content hashes this document is still waiting for.
-    ///
-    /// Empty when the collection's records for it are all local. A waiter
-    /// groups documents by these hashes, so one content-ready event releases
-    /// exactly the documents it makes readable.
-    pub fn awaiting_content(&self) -> Vec<&str> {
-        let mut awaited = Vec::new();
-        if self.record.is_none() {
-            if let Some(revision) = &self.membership_revision {
-                awaited.push(revision.as_str());
-            }
-        }
-        if let ResultState::Unknown { revision } = &self.result {
-            awaited.push(revision.as_str());
-        }
-        awaited
-    }
-
-    /// The document's evidence revision, when a result has been published.
+    /// The document's selected extraction root, when a selection is readable.
     pub fn revision(&self) -> Option<&str> {
         match &self.result {
             ResultState::Pending => None,
-            ResultState::Unknown { revision }
-            | ResultState::Ready { revision, .. }
-            | ResultState::Failed { revision, .. } => Some(revision),
-        }
-    }
-
-    /// The evidence blob's hash, when the result is ready.
-    pub fn evidence(&self) -> Option<&str> {
-        match &self.result {
-            ResultState::Ready { evidence, .. } => Some(evidence),
-            _ => None,
+            ResultState::Unknown { revision } => Some(revision),
+            ResultState::Ready { revision, .. } => Some(revision),
         }
     }
 }

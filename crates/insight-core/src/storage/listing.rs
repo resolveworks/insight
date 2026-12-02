@@ -3,7 +3,7 @@
 //! A collection is expected to hold tens of thousands of documents, so a
 //! listing may not read every document's records on every call. The collection
 //! already keeps two lightweight entries per document — a `doc/` membership
-//! record and a `result/` record — and both are immutable blobs addressed by
+//! record and a `selection/` record — and both are immutable blobs addressed by
 //! content hash. This module keeps one row per document in memory, keyed by the
 //! hashes of the entries that produced it:
 //!
@@ -18,9 +18,9 @@
 //!   candidates.
 //!
 //! The rows are memory, not storage: nothing here survives a restart, and
-//! losing them only costs reading small records again. They never hold evidence
-//! or image bytes — a listing reads neither — and they are dropped with the
-//! collection they describe.
+//! losing them only costs reading small records again. They never hold content
+//! text or image bytes — a listing reads neither — and they are dropped with
+//! the collection they describe.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -31,8 +31,8 @@ use iroh_docs::store::Query;
 use iroh_docs::NamespaceId;
 
 use super::records::{
-    doc_key, document_id_from_key, result_key, DocumentHead, DocumentRecord, ResultRecord,
-    ResultState, DOC_PREFIX, RESULT_PREFIX,
+    doc_key, document_id_from_key, selection_key, DocumentHead, DocumentRecord, ResultState,
+    SelectionRecord, DOC_PREFIX, SELECTION_PREFIX,
 };
 use super::{CollectionCounts, Storage};
 
@@ -60,10 +60,10 @@ struct Row {
     membership_hash: Option<Hash>,
     /// The parsed membership record, `None` while its content is not local.
     membership: Option<DocumentRecord>,
-    /// Content hash of the document's `result/` entry.
-    result_hash: Option<Hash>,
-    /// The parsed result record, `None` while its content is not local.
-    result: Option<ResultRecord>,
+    /// Content hash of the document's `selection/` entry.
+    selection_hash: Option<Hash>,
+    /// The parsed selection, `None` while its content is not local.
+    selection: Option<SelectionRecord>,
     /// This document's place in the display order.
     order: Option<OrderKey>,
 }
@@ -94,20 +94,14 @@ impl Row {
             id: document_id.to_string(),
             membership_revision: self.membership_hash.map(|hash| hash.to_hex()),
             record: self.membership.clone(),
-            result: match (self.result_hash, &self.result) {
+            result: match (self.selection_hash, &self.selection) {
                 (None, _) => ResultState::Pending,
                 (Some(hash), None) => ResultState::Unknown {
                     revision: hash.to_hex(),
                 },
-                (Some(hash), Some(ResultRecord::Ready { evidence, mime })) => ResultState::Ready {
-                    revision: hash.to_hex(),
-                    evidence: evidence.clone(),
-                    mime: mime.clone(),
-                },
-                (Some(hash), Some(ResultRecord::Failed { kind, message })) => ResultState::Failed {
-                    revision: hash.to_hex(),
-                    kind: *kind,
-                    message: message.clone(),
+                (Some(_), Some(selection)) => ResultState::Ready {
+                    revision: selection.root.clone(),
+                    mime: selection.mime.clone(),
                 },
             },
         }
@@ -135,10 +129,10 @@ impl Rows {
         }
     }
 
-    /// Whether the document's result record has to be read again.
-    fn needs_result(&self, document_id: &str, hash: Hash) -> bool {
+    /// Whether the document's selection record has to be read again.
+    fn needs_selection(&self, document_id: &str, hash: Hash) -> bool {
         match self.documents.get(document_id) {
-            Some(row) => row.result_hash != Some(hash) || row.result.is_none(),
+            Some(row) => row.selection_hash != Some(hash) || row.selection.is_none(),
             None => true,
         }
     }
@@ -160,19 +154,19 @@ impl Rows {
         }
     }
 
-    /// Set a document's result entry and the record read from it.
-    fn set_result(&mut self, document_id: &str, hash: Hash, record: Option<ResultRecord>) {
+    /// Set a document's selection entry and the record read from it.
+    fn set_selection(&mut self, document_id: &str, hash: Hash, record: Option<SelectionRecord>) {
         if let Some(row) = self.documents.get_mut(document_id) {
-            row.result_hash = Some(hash);
-            row.result = record;
+            row.selection_hash = Some(hash);
+            row.selection = record;
         }
     }
 
-    /// Record that the collection has no result for the document.
-    fn clear_result(&mut self, document_id: &str) {
+    /// Record that the collection has no selection for the document.
+    fn clear_selection(&mut self, document_id: &str) {
         if let Some(row) = self.documents.get_mut(document_id) {
-            row.result_hash = None;
-            row.result = None;
+            row.selection_hash = None;
+            row.selection = None;
         }
     }
 
@@ -295,8 +289,8 @@ impl CollectionRows {
 impl Storage {
     /// Every document the collection records, active and trashed.
     ///
-    /// Reads the collection's small membership and result records; it never
-    /// reads evidence text or image bytes. Records already parsed are served
+    /// Reads the collection's small membership and selection records; it never
+    /// reads content text or image bytes. Records already parsed are served
     /// from the collection's rows, so a repeat scan reads only the records
     /// whose entries changed.
     pub async fn document_heads(&self, namespace_id: NamespaceId) -> Result<Vec<DocumentHead>> {
@@ -347,8 +341,8 @@ impl Storage {
     /// One document's head on an already-open replica.
     ///
     /// The document's current entries are read every time, so a reader can
-    /// never be served a membership or result that has been replaced; only the
-    /// bodies behind unchanged entries are reused.
+    /// never be served a membership or selection that has been replaced; only
+    /// the bodies behind unchanged entries are reused.
     pub(super) async fn head_locked(
         &self,
         namespace_id: NamespaceId,
@@ -366,8 +360,10 @@ impl Storage {
                 .remove(document_id);
             return Ok(None);
         };
-        let result_entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(result_key(document_id).as_bytes()))
+        let selection_entry = doc
+            .get_one(
+                Query::single_latest_per_key().key_exact(selection_key(document_id).as_bytes()),
+            )
             .await?;
 
         let projection = self.projections.collection(namespace_id);
@@ -379,15 +375,15 @@ impl Storage {
             rows.set_membership(document_id, membership_hash, record);
         }
 
-        match &result_entry {
+        match &selection_entry {
             Some(entry) => {
-                let result_hash = entry.content_hash();
-                if rows.needs_result(document_id, result_hash) {
-                    let record = self.read_result_record(result_hash).await?;
-                    rows.set_result(document_id, result_hash, record);
+                let selection_hash = entry.content_hash();
+                if rows.needs_selection(document_id, selection_hash) {
+                    let record = self.read_selection_record(selection_hash).await?;
+                    rows.set_selection(document_id, selection_hash, record);
                 }
             }
-            None => rows.clear_result(document_id),
+            None => rows.clear_selection(document_id),
         }
 
         Ok(rows.head(document_id))
@@ -396,7 +392,7 @@ impl Storage {
     /// One bounded page of a collection's documents, ordered by display name.
     ///
     /// The page is built from the collection's lightweight entries only: no
-    /// evidence text and no image bytes are read, and a document whose entries
+    /// content text and no image bytes are read, and a document whose entries
     /// have not changed since the last read costs no record read at all.
     /// Selection walks the collection's display order held by its rows, so a
     /// deep page allocates nothing proportional to its offset.
@@ -425,7 +421,7 @@ impl Storage {
     ///
     /// Served from the collection's rows after one verification of its
     /// entries, so a refreshed summary costs an entry scan rather than a parse
-    /// of every membership and result record.
+    /// of every membership and selection record.
     pub async fn collection_counts(&self, namespace_id: NamespaceId) -> Result<CollectionCounts> {
         let projection = self.projections.collection(namespace_id);
         self.verify_collection(namespace_id, &projection).await?;
@@ -436,7 +432,7 @@ impl Storage {
     /// Bring one collection's rows up to date with its entries.
     ///
     /// The collection's lightweight entries are the authority: each `doc/` and
-    /// `result/` entry is compared with the hash its row was built from, and
+    /// `selection/` entry is compared with the hash its row was built from, and
     /// only a changed entry — or one whose content was still missing — has its
     /// body read. A row this pass does not see belongs to an entry that is
     /// gone, so it is dropped.
@@ -455,7 +451,7 @@ impl Storage {
 
         let mut rows = projection.lock().await;
         let memberships = entry_hashes(&doc, DOC_PREFIX).await?;
-        let results = entry_hashes(&doc, RESULT_PREFIX).await?;
+        let selections = entry_hashes(&doc, SELECTION_PREFIX).await?;
         let removed: Vec<_> = rows
             .documents
             .keys()
@@ -470,12 +466,12 @@ impl Storage {
                 let record = self.read_document_record(hash).await?;
                 rows.set_membership(&id, hash, record);
             }
-            match results.get(&id).copied() {
-                Some(hash) if rows.needs_result(&id, hash) => {
-                    let result = self.read_result_record(hash).await?;
-                    rows.set_result(&id, hash, result);
+            match selections.get(&id).copied() {
+                Some(hash) if rows.needs_selection(&id, hash) => {
+                    let selection = self.read_selection_record(hash).await?;
+                    rows.set_selection(&id, hash, selection);
                 }
-                None => rows.clear_result(&id),
+                None => rows.clear_selection(&id),
                 Some(_) => {}
             }
         }

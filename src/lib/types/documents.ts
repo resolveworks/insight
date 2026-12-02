@@ -45,9 +45,6 @@ export interface Diagnostics {
 	ocr_failures?: OcrFailure[];
 }
 
-/** Why an input could not be extracted. */
-export type FailureKind = 'too_large' | 'unsupported' | 'corrupt' | 'extractor';
-
 /** Whether a document is an active member, as the collection records it. */
 export type MembershipView =
 	{ state: 'active' } | { state: 'trashed'; by: string; at: string };
@@ -61,10 +58,8 @@ export type MembershipView =
  */
 export type DocumentStatus =
 	| { status: 'waiting_for_content' }
-	| { status: 'pending' }
 	| { status: 'waiting_for_evidence' }
-	| { status: 'ready'; mime: string }
-	| { status: 'failed'; kind: FailureKind; message: string };
+	| { status: 'ready'; mime: string };
 
 /** One document as a listing reports it. */
 export interface DocumentSummary {
@@ -95,7 +90,7 @@ export interface TextSegment {
 	highlight: boolean;
 }
 
-/** A figure of the current revision, addressed by occurrence. */
+/** A figure of one extraction, addressed by occurrence. */
 export interface FigureHandle {
 	/** The figure's occurrence index within the document's evidence. */
 	occurrence: number;
@@ -120,7 +115,7 @@ export interface Passage {
 export interface DocumentOutline {
 	document_id: string;
 	name: string;
-	/** The revision citations must name. */
+	/** The extraction root citations must name. */
 	revision: string;
 	/** The MIME type the extractor detected for the original. */
 	mime: string;
@@ -138,7 +133,7 @@ export interface DocumentOutline {
 export interface SearchHit {
 	document_id: string;
 	document_name: string;
-	/** The evidence revision the offsets belong to. */
+	/** The extraction root the offsets belong to. */
 	revision: string;
 	score: number;
 	partially_indexed: boolean;

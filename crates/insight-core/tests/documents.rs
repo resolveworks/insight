@@ -1,5 +1,5 @@
 //! Collection documents: import, duplicates, originals, figures, trash and
-//! restore, and what a reader is told about blank, corrupt and partial
+//! restore, and what a reader is told about blank, partial and unreadable
 //! documents.
 //!
 //! Everything here goes through the app's public operations — [`AppState`],
@@ -11,10 +11,10 @@
 
 mod xberg_support;
 
-use insight_core::extraction::{FailureKind, MAX_ORIGINAL_BYTES};
-use insight_core::research::DocumentStatus;
-use insight_core::storage::{CommitOutcome, Membership, ResultState};
-use insight_core::{DocumentOutline, MembershipView, ResearchError};
+use insight_core::extraction::MAX_ORIGINAL_BYTES;
+use insight_core::research::ResearchError;
+use insight_core::storage::{Membership, ResultState};
+use insight_core::MembershipView;
 use xberg_support::{App, BLANK_PDF, IMAGE_PNG, MIXED_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF};
 
 /// A trashed document is still recorded, so a duplicate import of its bytes
@@ -200,75 +200,34 @@ async fn plain_text_is_readable_and_citable() {
     app.stop().await;
 }
 
-/// Membership is durable before extraction, so an accepted original can be
-/// opened even when its extraction fails.
+/// A file the extractor cannot read is a local import failure: nothing is
+/// accepted, so it never becomes a member the reader has to be told about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accepted_original_stays_readable_when_extraction_fails() {
+async fn an_unreadable_file_is_not_imported() {
     let app = App::new().await;
     let namespace = app.collection("Failures").await;
-    let broken = b"this is not a document".to_vec();
 
     let report = app
-        .import(namespace, vec![app.path("broken.pdf", &broken)])
+        .import(
+            namespace,
+            vec![app.path("broken.pdf", b"this is not a document")],
+        )
         .await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    let document_id = report.imported[0].document_id.clone();
-    let ResultState::Failed { kind, message, .. } =
-        app.wait_for_failure(namespace, &document_id).await
-    else {
-        unreachable!("wait_for_failure returned a failure")
-    };
-    assert_eq!(kind, FailureKind::Corrupt);
-    assert!(!message.is_empty(), "the verdict names what went wrong");
-
+    assert!(report.imported.is_empty(), "{:?}", report.imported);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
     assert_eq!(
-        app.original(namespace, &document_id).await,
-        Some(broken),
-        "the accepted original is still the document"
+        app.documents(namespace, true, 0, 10).await.total,
+        0,
+        "a failed import leaves no membership behind"
     );
-
-    let page = app.documents(namespace, false, 0, 10).await;
-    assert_eq!(page.total, 1);
-    assert_eq!(page.documents[0].name.as_deref(), Some("broken.pdf"));
-    assert!(matches!(
-        page.documents[0].status,
-        DocumentStatus::Failed {
-            kind: FailureKind::Corrupt,
-            ..
-        }
-    ));
-
-    let summary = app
-        .research()
-        .document(namespace, &document_id)
-        .await
-        .unwrap()
-        .expect("the document is recorded");
-    assert!(matches!(
-        summary.status,
-        DocumentStatus::Failed {
-            kind: FailureKind::Corrupt,
-            ..
-        }
-    ));
-
-    assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, None, 0, 100)
-            .await,
-        Err(ResearchError::NotExtracted { .. })
-    ));
-    assert!(
-        app.search(namespace, "document", 10).await.hits.is_empty(),
-        "a failed document has no index record"
-    );
+    assert!(app.search(namespace, "document", 10).await.hits.is_empty());
     app.stop().await;
 }
 
-/// One batch holds a blank success, a corrupt failure and a mixed native/OCR
-/// success; each file keeps its own outcome and the batch is not discarded.
+/// One batch holds a blank success and a mixed native/OCR success; each file
+/// keeps its own outcome and the batch is not discarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
+async fn blank_and_mixed_documents_keep_their_own_outcomes() {
     let app = App::new().await;
     let namespace = app.collection("Outcomes").await;
 
@@ -277,13 +236,12 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
             namespace,
             vec![
                 app.path("blank.pdf", BLANK_PDF),
-                app.path("broken.pdf", b"this is not a document"),
                 app.path("mixed.pdf", MIXED_PDF),
             ],
         )
         .await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 3);
+    assert_eq!(report.imported.len(), 2);
     let id_of = |name: &str| {
         report
             .imported
@@ -294,7 +252,6 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
             .clone()
     };
     let blank = id_of("blank.pdf");
-    let broken = id_of("broken.pdf");
     let mixed = id_of("mixed.pdf");
 
     // A blank document is a successful extraction that invents no text.
@@ -310,16 +267,6 @@ async fn blank_corrupt_and_mixed_documents_keep_their_own_outcomes() {
         .await
         .unwrap();
     assert_eq!(passage.text(), "");
-
-    // The corrupt file fails, visibly, with its original still openable.
-    let ResultState::Failed { kind, .. } = app.wait_for_failure(namespace, &broken).await else {
-        unreachable!()
-    };
-    assert_eq!(kind, FailureKind::Corrupt);
-    assert_eq!(
-        app.original(namespace, &broken).await,
-        Some(b"this is not a document".to_vec())
-    );
 
     app.wait_for_ready(namespace, &mixed).await;
     let outline = app.outline(namespace, &mixed).await;
@@ -480,24 +427,6 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
         Some(NOTE_TXT.to_vec())
     );
 
-    // Neither explicit extraction action applies, so restore queued no work.
-    let retry = app
-        .state
-        .pipeline
-        .retry_extraction(namespace, &document_id)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(retry.contains("failed extraction"), "{retry}");
-    let pending = app
-        .state
-        .pipeline
-        .process_pending(namespace, &document_id)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(pending.contains("pending extraction"), "{pending}");
-
     app.wait_for_hits(namespace, "survive", 1).await;
     app.stop().await;
 }
@@ -598,318 +527,9 @@ async fn limits_report_each_file_and_do_not_discard_the_batch() {
     app.stop().await;
 }
 
-/// An extraction that finishes after the document was trashed publishes its
-/// result but cannot make the document active.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_extraction_finishing_after_trash_cannot_reactivate() {
-    let app = App::new().await;
-    let namespace = app.collection("Race").await;
-    let path = app.path("text.pdf", TEXT_PDF);
-
-    // Membership first, as an import leaves it, then trash before any worker
-    // runs.
-    let outcome = app
-        .state
-        .storage
-        .read()
-        .await
-        .import_original(namespace, &path)
-        .await
-        .unwrap();
-    let document_id = outcome.document.id.clone();
-    assert_eq!(outcome.document.result, ResultState::Pending);
-    app.state
-        .pipeline
-        .trash_document(namespace, &document_id)
-        .await
-        .unwrap();
-
-    // A worker that had already read the source commits its result now.
-    let committed = app
-        .state
-        .storage
-        .read()
-        .await
-        .commit_extraction(
-            namespace,
-            &document_id,
-            xberg_support::text_extraction("late evidence"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(committed, CommitOutcome::Written);
-
-    let head = app.head(namespace, &document_id).await;
-    assert!(!head.is_active(), "a late result cannot reactivate");
-    assert!(matches!(head.result, ResultState::Ready { .. }));
-    assert_eq!(app.documents(namespace, false, 0, 10).await.total, 0);
-    let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 1);
-    assert!(matches!(
-        all.documents[0].membership,
-        Some(MembershipView::Trashed { .. })
-    ));
-    assert!(app.search(namespace, "late", 10).await.hits.is_empty());
-
-    // Restoring exposes that late evidence, so it was stored after all.
-    app.state
-        .pipeline
-        .restore_document(namespace, &document_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        app.research()
-            .read(namespace, &document_id, None, 0, usize::MAX)
-            .await
-            .unwrap()
-            .text(),
-        "late evidence"
-    );
-    app.stop().await;
-}
-
-/// Retrying replaces a recorded failure with a real extraction, and only a
-/// failed document can be retried.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_replaces_a_recorded_failure() {
-    let app = App::new().await;
-    let namespace = app.collection("Retry").await;
-    let path = app.path("text.pdf", TEXT_PDF);
-
-    let outcome = app
-        .state
-        .storage
-        .read()
-        .await
-        .import_original(namespace, &path)
-        .await
-        .unwrap();
-    let document_id = outcome.document.id.clone();
-    // A failure recorded by an older run, which the retry must replace.
-    app.state
-        .storage
-        .read()
-        .await
-        .commit_failure(
-            namespace,
-            &document_id,
-            FailureKind::Corrupt,
-            "a recorded failure",
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        app.head(namespace, &document_id).await.result,
-        ResultState::Failed { .. }
-    ));
-
-    app.state
-        .pipeline
-        .retry_extraction(namespace, &document_id)
-        .await
-        .unwrap();
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &document_id).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "application/pdf");
-    assert_eq!(
-        app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital\n"
-    );
-
-    let retry = app
-        .state
-        .pipeline
-        .retry_extraction(namespace, &document_id)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(retry.contains("failed extraction"), "{retry}");
-    let pending = app
-        .state
-        .pipeline
-        .process_pending(namespace, &document_id)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(pending.contains("pending extraction"), "{pending}");
-    app.stop().await;
-}
-
-/// A write-capable peer can process a pending original whose importer is
-/// unavailable, and the document it produces behaves like any other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_original_is_processed_when_its_importer_is_unavailable() {
-    let app = App::new().await;
-    let namespace = app.collection("Peer import").await;
-    let document_id = app.peer_import(namespace, "peer.pdf", TEXT_PDF).await;
-
-    let head = app.head(namespace, &document_id).await;
-    let record = head.record.expect("the synced membership is local");
-    assert_eq!(record.name, "peer.pdf");
-    assert_ne!(
-        record.imported_by,
-        app.state.storage.read().await.author_id(),
-        "the document was imported by another author"
-    );
-    assert_eq!(head.result, ResultState::Pending);
-    let page = app.documents(namespace, false, 0, 10).await;
-    assert_eq!(page.total, 1);
-    assert!(matches!(page.documents[0].status, DocumentStatus::Pending));
-
-    app.state
-        .pipeline
-        .process_pending(namespace, &document_id)
-        .await
-        .unwrap();
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &document_id).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "application/pdf");
-    assert_eq!(
-        app.original(namespace, &document_id).await,
-        Some(TEXT_PDF.to_vec())
-    );
-    assert_eq!(
-        app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital\n"
-    );
-
-    // A trashed pending document is not explicit work either.
-    let second = app
-        .state
-        .storage
-        .read()
-        .await
-        .import_original(namespace, &app.path("trashed.pdf", b"another original"))
-        .await
-        .unwrap()
-        .document
-        .id;
-    app.state
-        .pipeline
-        .trash_document(namespace, &second)
-        .await
-        .unwrap();
-    let pending = app
-        .state
-        .pipeline
-        .process_pending(namespace, &second)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(pending.contains("active member"), "{pending}");
-    app.stop().await;
-}
-
 // =============================================================================
 // Restart recovery in one process
 // =============================================================================
-
-/// An import interrupted after membership is finished by the next startup from
-/// the same directory, with no job database.
-///
-/// The first app is stopped through the public shutdown — the same call the
-/// desktop app makes when it exits — so the second app opens the very directory
-/// the interrupted run left, in this process, with no child process, no
-/// blob-store flush and no settle delay in between.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_import_is_finished_on_reopen() {
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("data");
-
-    let (namespace, document_id) = {
-        let app = App::at(&data).await;
-        let namespace = app.collection("Interrupted").await;
-        let path = app.path("text.pdf", TEXT_PDF);
-
-        // Membership only: the import is stored and its membership is durable,
-        // but no pipeline stage ever runs, so no result exists.
-        let outcome = app
-            .state
-            .storage
-            .read()
-            .await
-            .import_original(namespace, &path)
-            .await
-            .unwrap();
-        assert!(!outcome.duplicate);
-        assert_eq!(
-            outcome.document.result,
-            ResultState::Pending,
-            "the file is accepted before it is extracted"
-        );
-        let document_id = outcome.document.id.clone();
-        app.stop().await;
-        (namespace, document_id)
-    };
-
-    let app = App::at(&data).await;
-    let before = app.head(namespace, &document_id).await;
-    assert_eq!(before.result, ResultState::Pending);
-    assert!(before.is_active());
-    assert_eq!(
-        app.original(namespace, &document_id).await,
-        Some(TEXT_PDF.to_vec()),
-        "membership and the original both survived the restart"
-    );
-
-    app.state.restore_configs_from_settings().await.unwrap();
-
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &document_id).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "application/pdf");
-    assert_eq!(
-        app.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital\n"
-    );
-    app.wait_for_hits(namespace, "digital", 1).await;
-
-    // The reopened app's evidence is the same extraction the original import
-    // would have produced, and the original is still byte-identical.
-    let outline: DocumentOutline = app.outline(namespace, &document_id).await;
-    assert_eq!(outline.name, "text.pdf");
-    assert_eq!(outline.text_bytes, 67);
-    assert_eq!(
-        app.original(namespace, &document_id).await,
-        Some(TEXT_PDF.to_vec())
-    );
-
-    // A second restart is as clean as the first: the finished import is not
-    // extracted again, and the document is readable straight from its records.
-    let revision = app
-        .head(namespace, &document_id)
-        .await
-        .revision()
-        .expect("the reopened app published a result")
-        .to_string();
-    app.stop().await;
-
-    let reopened = App::at(&data).await;
-    reopened
-        .state
-        .restore_configs_from_settings()
-        .await
-        .unwrap();
-    let head = reopened.head(namespace, &document_id).await;
-    assert!(
-        matches!(head.result, ResultState::Ready { .. }),
-        "the result survives the restart: {:?}",
-        head.result
-    );
-    assert_eq!(head.revision(), Some(revision.as_str()));
-    assert_eq!(
-        reopened.full_text(namespace, &document_id).await,
-        "This is a test document with enough characters to count as digital\n",
-        "the evidence is served from what the shutdown left on disk"
-    );
-    assert_eq!(
-        reopened.original(namespace, &document_id).await,
-        Some(TEXT_PDF.to_vec())
-    );
-    reopened.stop().await;
-}
 
 /// An app can be shut down twice and still have its directory reopened.
 ///
@@ -951,16 +571,7 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
 
     let app = App::at(&data).await;
     let namespace = app.collection("Concurrent shutdown").await;
-    let path = app.path("text.pdf", TEXT_PDF);
-    let outcome = app
-        .state
-        .storage
-        .read()
-        .await
-        .import_original(namespace, &path)
-        .await
-        .unwrap();
-    let document_id = outcome.document.id;
+    let document_id = app.import_ready(namespace, "text.pdf", TEXT_PDF).await;
 
     let state = app.state.clone();
     let (first, second) = tokio::join!(state.shutdown(), state.shutdown());
@@ -972,74 +583,19 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
     let reopened = App::at(&data).await;
     let head = reopened.head(namespace, &document_id).await;
     assert!(head.is_active(), "membership survived the concurrent stop");
-    assert_eq!(head.result, ResultState::Pending);
+    assert!(
+        matches!(head.result, ResultState::Ready { .. }),
+        "the published extraction survived the concurrent stop: {:?}",
+        head.result
+    );
     assert_eq!(
         reopened.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec()),
         "the accepted original is flushed before every shutdown caller returns"
     );
-    reopened.stop().await;
-}
-
-/// Stopping the app during an extraction leaves a consistent document behind.
-///
-/// The shutdown cancels the extraction in flight without waiting for Xberg, so
-/// the document must still be exactly what an un-extracted member is: readable
-/// original, membership intact, and either a complete published result or none
-/// at all. The next start finishes the work from the collection's records.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shutdown_during_extraction_leaves_a_consistent_document() {
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("data");
-
-    let (namespace, document_id) = {
-        let app = App::at(&data).await;
-        let namespace = app.collection("Interrupted extraction").await;
-        let report = app
-            .import(namespace, vec![app.path("unicode.pdf", UNICODE_PDF)])
-            .await;
-        assert!(report.failed.is_empty(), "{:?}", report.failed);
-        let document_id = report.imported[0].document_id.clone();
-
-        // No waiting for a result: the app is stopped while its extract worker
-        // is still inside the extractor.
-        app.stop().await;
-        (namespace, document_id)
-    };
-
-    let reopened = App::at(&data).await;
-    let head = reopened.head(namespace, &document_id).await;
-    assert!(head.is_active(), "membership survived the interruption");
     assert_eq!(
-        reopened.original(namespace, &document_id).await,
-        Some(UNICODE_PDF.to_vec()),
-        "the accepted original survived the interruption"
+        reopened.full_text(namespace, &document_id).await,
+        "This is a test document with enough characters to count as digital\n"
     );
-    match head.result {
-        ResultState::Ready { .. } => {
-            // The extraction finished before the shutdown reached it; then its
-            // evidence must be complete and readable, not half-written.
-            let outline = reopened.outline(namespace, &document_id).await;
-            assert_eq!(outline.name, "unicode.pdf");
-            assert_eq!(
-                reopened.full_text(namespace, &document_id).await.len(),
-                outline.text_bytes
-            );
-        }
-        ResultState::Pending => {
-            // The extraction was abandoned, so nothing was published for it.
-            // The next startup finishes it from the imported original.
-            reopened
-                .state
-                .restore_configs_from_settings()
-                .await
-                .unwrap();
-            reopened.wait_for_ready(namespace, &document_id).await;
-            let outline = reopened.outline(namespace, &document_id).await;
-            assert!(outline.text_bytes > 0);
-        }
-        other => panic!("an interrupted extraction published {other:?}"),
-    }
-
     reopened.stop().await;
 }

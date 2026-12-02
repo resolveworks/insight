@@ -343,9 +343,11 @@ describe('Document reader load', () => {
 		expect(calls.read_document).toHaveLength(1);
 	});
 
-	it('reads nothing for a document whose extraction is still pending', async () => {
+	it('reads nothing while document content is arriving', async () => {
 		const calls = serve({
-			get_document: activeSummary({ status: { status: 'pending' } }),
+			get_document: activeSummary({
+				status: { status: 'waiting_for_content' },
+			}),
 		});
 
 		const { data } = await loadData();
@@ -487,55 +489,6 @@ describe('Document reader states', () => {
 		expect(screen.getByText(message)).toBeVisible();
 	});
 
-	it('offers an explicit retry for a failed extraction and names the failure', async () => {
-		const calls = serve({
-			get_document: activeSummary({
-				status: {
-					status: 'failed',
-					kind: 'corrupt',
-					message: 'the file is not a readable document',
-				},
-			}),
-		});
-
-		await openReader();
-
-		expect(screen.getByText('Extraction failed (corrupt)')).toBeVisible();
-		expect(
-			screen.getByText('the file is not a readable document'),
-		).toBeVisible();
-
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Retry extraction' }),
-		);
-
-		await waitFor(() => expect(calls.retry_extraction).toHaveLength(1));
-		expect(calls.retry_extraction[0]).toEqual({
-			collectionId: 'col1',
-			documentId: 'doc1',
-		});
-	});
-
-	it('offers to process a pending original', async () => {
-		const calls = serve({
-			get_document: activeSummary({ status: { status: 'pending' } }),
-		});
-
-		await openReader();
-
-		expect(screen.getByText('Not extracted yet')).toBeVisible();
-
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Process document' }),
-		);
-
-		await waitFor(() => expect(calls.process_pending).toHaveLength(1));
-		expect(calls.process_pending[0]).toEqual({
-			collectionId: 'col1',
-			documentId: 'doc1',
-		});
-	});
-
 	it('says a trashed document is in the trash and does not offer to open it', async () => {
 		serve({
 			get_document: activeSummary({
@@ -568,14 +521,10 @@ describe('Document reader states', () => {
 		expect(screen.getByRole('button', { name: 'Open original' })).toBeEnabled();
 	});
 
-	it('opens the original whatever the extraction state is', async () => {
+	it('opens the original while extracted content is arriving', async () => {
 		const calls = serve({
 			get_document: activeSummary({
-				status: {
-					status: 'failed',
-					kind: 'unsupported',
-					message: 'not handled',
-				},
+				status: { status: 'waiting_for_content' },
 			}),
 		});
 
