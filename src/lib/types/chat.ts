@@ -37,8 +37,6 @@ export interface TranscriptItem {
 	provisional: boolean;
 	/** Tool result failed. */
 	is_error: boolean;
-	/** Tool call whose result has not arrived. */
-	executing: boolean;
 	/** Assistant text receiving deltas. */
 	streaming: boolean;
 	/** Passages this block's tool returned; empty except on cited results. */
@@ -47,7 +45,6 @@ export interface TranscriptItem {
 
 export type ChatEvent =
 	| { type: 'item_upserted'; item: TranscriptItem }
-	| { type: 'item_removed'; key: string }
 	| { type: 'run_finished'; items: TranscriptItem[] }
 	| { type: 'run_failed'; message: string };
 

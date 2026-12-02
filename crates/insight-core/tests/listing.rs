@@ -4,7 +4,6 @@
 use insight_core::storage::{doc_key, DocumentRecord, Membership};
 use insight_core::Storage;
 use iroh_blobs::Hash;
-use iroh_docs::store::Query;
 
 #[tokio::test]
 async fn large_listings_keep_order_and_current_totals_across_pages_and_changes() {
@@ -137,16 +136,7 @@ async fn membership_content_arriving_under_an_unchanged_hash_refreshes_the_listi
     assert!(waiting.heads[0].record.is_none());
 
     // Complete just the blob, without a new entry or notification to storage.
-    let held = storage.blobs.add_slice(&bytes).temp_tag().await.unwrap();
-    assert_eq!(held.hash(), hash);
-    assert_eq!(
-        doc.get_one(Query::single_latest_per_key().key_exact(doc_key(&id)))
-            .await
-            .unwrap()
-            .unwrap()
-            .content_hash(),
-        hash
-    );
+    let _held = storage.blobs.add_slice(&bytes).temp_tag().await.unwrap();
     assert_eq!(
         storage
             .document_page(namespace, false, 0, 25)

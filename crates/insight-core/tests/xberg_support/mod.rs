@@ -6,10 +6,6 @@
 //! interfaces to construct states a peer would deliver (a membership whose
 //! content has not arrived); they are not test-only production APIs, and
 //! nothing here mocks app code.
-//!
-//! The fixture bytes are the ones the extractor tests use: a digital PDF, a
-//! blank page, a page with an embedded JPEG, a native/scan mix, a scan, a PNG,
-//! a plain text note, and a multi-byte document with repeated text and images.
 
 #![allow(dead_code)]
 
@@ -30,10 +26,6 @@ pub const TEXT_PDF: &[u8] = include_bytes!("../fixtures/text.pdf");
 pub const BLANK_PDF: &[u8] = include_bytes!("../fixtures/blank.pdf");
 /// A one-page PDF whose text is followed by a JPEG.
 pub const RESOURCE_PDF: &[u8] = include_bytes!("../fixtures/resource.pdf");
-/// `text.pdf`'s page followed by `scanned.pdf`'s OCR'd page.
-pub const MIXED_PDF: &[u8] = include_bytes!("../fixtures/mixed.pdf");
-/// The same scan-like line of text as `scanned.pdf`, as a standalone PNG.
-pub const IMAGE_PNG: &[u8] = include_bytes!("../fixtures/image.png");
 /// Three native-text pages of accented Latin, the same JPEG on pages 1 and 2,
 /// and one sentence repeated at the end of every page.
 pub const UNICODE_PDF: &[u8] = include_bytes!("../fixtures/unicode.pdf");

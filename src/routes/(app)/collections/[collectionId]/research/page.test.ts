@@ -40,7 +40,6 @@ function mockDefaultIPC() {
 						text: 'Earlier question',
 						provisional: false,
 						is_error: false,
-						executing: false,
 						streaming: false,
 					},
 				],

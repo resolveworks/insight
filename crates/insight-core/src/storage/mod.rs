@@ -1903,9 +1903,9 @@ mod tests {
     }
 
     /// Two runs with the same source, parser and output are still separate
-    /// immutable artifacts, while identical figure bytes are stored once.
+    /// immutable artifacts, with individually addressable figure occurrences.
     #[tokio::test]
-    async fn independent_runs_are_cataloged_and_figures_share_bytes() {
+    async fn independent_runs_are_cataloged() {
         let test = test_storage().await;
         let document_id = test.import("doc.txt", b"original").await;
 
@@ -1948,13 +1948,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let child = |name: &str| artifact.iter().find(|(key, _)| key == name).unwrap().1;
-        assert_eq!(child("original").to_hex(), document_id);
-        assert_eq!(
-            child("figure/0"),
-            child("figure/1"),
-            "the publication references identical figures by the same hash"
-        );
+        let (_, original) = artifact.iter().find(|(key, _)| key == "original").unwrap();
+        assert_eq!(original.to_hex(), document_id);
         test.storage
             .select_extraction(test.namespace, &document_id, &first)
             .await

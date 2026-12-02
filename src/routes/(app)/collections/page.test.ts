@@ -12,22 +12,7 @@ import { page } from '$app/state';
 import Page from './+page.svelte';
 import AppError from '../+error.svelte';
 import { load } from './+layout';
-import { startInvalidationListeners } from '#lib/invalidation.js';
 import type { Collection } from '#lib/types/documents.js';
-
-type EventListener = (event: { payload: unknown }) => void;
-const listeners = new Map<string, EventListener>();
-
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async (name: string, cb: EventListener) => {
-		listeners.set(name, cb);
-		return () => listeners.delete(name);
-	}),
-}));
-
-function emit(name: string, payload: unknown) {
-	listeners.get(name)?.({ payload });
-}
 
 const collection: Collection = {
 	id: 'col1',
@@ -189,24 +174,6 @@ describe('Collections landing page', () => {
 		).toBeInTheDocument();
 		expect(screen.getByText('Waiting for first sync')).toBeInTheDocument();
 		expect(screen.queryByText('0 documents')).not.toBeInTheDocument();
-	});
-
-	it('keeps loaded cards visible while a background refresh is pending', async () => {
-		vi.mocked(invalidate).mockImplementationOnce(
-			() => new Promise<void>(() => {}),
-		);
-
-		renderPage();
-		await startInvalidationListeners();
-
-		emit('collection-invalidated', { collection_id: 'col1' });
-
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(
-			screen.getByRole('heading', { name: 'Climate Research' }),
-		).toBeInTheDocument();
-		expect(screen.getByText('2 documents')).toBeInTheDocument();
-		expect(screen.queryByRole('status')).not.toBeInTheDocument();
 	});
 
 	it('shows a collection list load failure and retries it', async () => {

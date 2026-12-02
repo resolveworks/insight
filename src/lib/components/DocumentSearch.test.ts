@@ -38,7 +38,6 @@ interface SearchOptions {
 	activeMatch?: number;
 	limit?: number;
 	error?: string | null;
-	disabled?: boolean;
 	onfind?: (query: string) => void;
 	onprevious?: () => void;
 	onnext?: () => void;
@@ -235,13 +234,5 @@ describe('DocumentSearch', () => {
 			screen.getByRole('textbox', { name: 'Find in document' }),
 		).toHaveValue('needle');
 		expect(screen.getByRole('status')).toHaveTextContent('1 of 3');
-	});
-
-	it('can be disabled when no text can be read', () => {
-		renderSearch({ disabled: true });
-
-		expect(
-			screen.getByRole('textbox', { name: 'Find in document' }),
-		).toBeDisabled();
 	});
 });

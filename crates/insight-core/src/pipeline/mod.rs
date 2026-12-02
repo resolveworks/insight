@@ -389,16 +389,6 @@ impl Pipeline {
         self.progress.get_all_active().await
     }
 
-    /// The current backend operation counters.
-    pub fn progress_tracker(&self) -> &ProgressTracker {
-        &self.progress
-    }
-
-    /// Request cancellation.
-    pub fn shutdown(&self) {
-        self.cancel.cancel();
-    }
-
     /// Cancel operations and join everything that can access storage.
     pub async fn shutdown_and_join(&self) -> anyhow::Result<()> {
         let mut done = self.shutdown.lock().await;

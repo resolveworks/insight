@@ -8,10 +8,12 @@
 		children: Snippet;
 	}
 
-	let { open = $bindable(false), summary, children }: Props = $props();
+	let { open, summary, children }: Props = $props();
+	// Only a change to the supplied value should override a native toggle.
+	const expanded = $derived(open);
 </script>
 
-<details bind:open class="group">
+<details open={expanded} class="group">
 	<summary
 		class="flex cursor-pointer list-none items-center gap-2 py-2 text-sm [&::-webkit-details-marker]:hidden"
 	>

@@ -57,7 +57,7 @@ pub struct CollectionInfo {
 
 pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 pub use config::{Config, Settings, SettingsError};
-pub use extraction::{Diagnostics, Extraction, FailureKind, Method};
+pub use extraction::{Diagnostics, Extraction, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};

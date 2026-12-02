@@ -187,7 +187,6 @@ pub fn run() {
             commands::documents::read_document,
             commands::documents::resolve_citation,
             commands::documents::find_in_document,
-            commands::documents::search_documents,
             commands::documents::get_document_figure,
             commands::documents::open_document_original,
             commands::documents::start_import,

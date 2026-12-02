@@ -213,6 +213,7 @@
 					{#if document.membership?.state === 'trashed'}
 						<DeletedDocumentRow
 							{document}
+							trashed={document.membership}
 							busy={busyDocumentId === document.id}
 							onRestore={restore}
 						/>

@@ -71,6 +71,5 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 		total: listing.total,
 		documents: listing.documents,
 		capabilities,
-		progress: collectionProgress,
 	};
 };

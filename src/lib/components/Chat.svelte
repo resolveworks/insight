@@ -115,10 +115,9 @@
 				{/if}
 			{:else}
 				<div class="flex flex-col gap-8">
-					<!-- One renderer over the transcript: a run committing only flips
-					     provisional/executing flags — blocks stay in place. A question is
-					     its own turn, so a reply's activity and text sit closer to each
-					     other than to the question that prompted them. -->
+					<!-- One renderer over the transcript: blocks stay in place when a run
+					     commits. A question is its own turn, so a reply's activity and text
+					     sit closer to each other than to the question that prompted them. -->
 					{#each turns as turn (turn.key)}
 						<div class="flex flex-col gap-4">
 							{#each turn.blocks as block (block.key)}

@@ -26,7 +26,6 @@ function item(
 		text: '',
 		provisional: false,
 		is_error: false,
-		executing: false,
 		streaming: false,
 		evidence: [],
 		...fields,
@@ -52,7 +51,6 @@ const searchCall = (key: string, query = 'climate') =>
 	item(key, 'tool_call', {
 		name: 'search',
 		text: JSON.stringify({ query }, null, 2),
-		executing: true,
 	});
 
 const searchResult = (key: string, refs: EvidenceRef[], isError = false) =>
@@ -124,7 +122,6 @@ describe('transcriptBlocks', () => {
 			item('1-0', 'tool_call', {
 				name: 'read',
 				text: JSON.stringify({ document_id: 'doc-1' }, null, 2),
-				executing: true,
 			}),
 			item('2-0', 'tool_result', {
 				name: 'read',
@@ -146,7 +143,6 @@ describe('transcriptBlocks', () => {
 			item('1-0', 'tool_call', {
 				name: 'search',
 				text: JSON.stringify({ query: 'climate' }, null, 2),
-				executing: true,
 			}),
 			item('2-0', 'tool_result', {
 				name: 'search',

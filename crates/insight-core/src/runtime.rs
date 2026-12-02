@@ -249,7 +249,7 @@ async fn run_agent(
                         if let MultiTurnStreamItem::FinalResponse(response) = &item {
                             final_messages = Some(response.messages.clone());
                         }
-                        for event in transcript.apply(item)? {
+                        for event in transcript.apply(item) {
                             on_event(event);
                         }
                         if final_messages.is_some() {
@@ -313,7 +313,6 @@ fn user_item(base: usize, text: &str) -> TranscriptItem {
         text: text.to_string(),
         provisional: true,
         is_error: false,
-        executing: false,
         streaming: false,
         evidence: Vec::new(),
     }
@@ -704,14 +703,6 @@ mod tests {
             )),
             "assistant text streams while it receives deltas"
         );
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                ChatEvent::ItemUpserted { item }
-                    if item.kind == TranscriptKind::ToolCall && item.executing
-            )),
-            "a committed tool call is executing until its result arrives"
-        );
 
         let run_finished = events
             .iter()
@@ -727,9 +718,7 @@ mod tests {
         assert_eq!(run_finished, &stored);
         assert!(run_finished.iter().all(|item| !item.provisional));
         assert!(
-            run_finished
-                .iter()
-                .all(|item| !item.executing && !item.streaming),
+            run_finished.iter().all(|item| !item.streaming),
             "nothing stays live after the run commits: {run_finished:?}"
         );
 

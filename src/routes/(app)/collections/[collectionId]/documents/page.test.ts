@@ -120,14 +120,12 @@ function pageData(
 		total: documents.length,
 		documents,
 		capabilities,
-		progress: undefined,
 		...overrides,
 	};
 }
 
 function renderPage(overrides: Partial<PageProps['data']> = {}) {
 	const data = pageData(overrides);
-	seedPipelineProgress(data.collection.id, data.progress);
 	render(Page, {
 		props: {
 			params: { collectionId: data.collection.id },
@@ -178,7 +176,6 @@ describe('Collection documents load', () => {
 			total: 1,
 			documents: [summary()],
 			capabilities,
-			progress: activeProgress,
 		});
 		expect(pipelineProgressFor('col1')).toEqual(activeProgress);
 	});
@@ -207,7 +204,6 @@ describe('Collection documents load', () => {
 			page: 3,
 			pageSize: 25,
 			total: 60,
-			progress: undefined,
 		});
 	});
 
@@ -624,11 +620,11 @@ describe('Collection documents page', () => {
 	});
 
 	it('shows the route’s initial pipeline progress', async () => {
+		seedPipelineProgress('col1', activeProgress);
 		renderPage({
 			documents: [],
 			total: 0,
 			collection: { ...collection, document_count: 0 },
-			progress: activeProgress,
 		});
 
 		expect(
@@ -645,7 +641,6 @@ describe('Collection documents page', () => {
 			documents: [],
 			total: 0,
 			collection: { ...collection, document_count: 0 },
-			progress: undefined,
 		});
 
 		emit('pipeline-progress', activeProgress);

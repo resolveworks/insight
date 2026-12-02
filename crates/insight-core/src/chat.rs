@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 
-use anyhow::{anyhow, Result};
 use rig::agent::MultiTurnStreamItem;
 use rig::completion::{AssistantContent, Message};
 use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
@@ -63,8 +62,6 @@ pub struct TranscriptItem {
     pub provisional: bool,
     /// Whether a tool result reports a failed tool call.
     pub is_error: bool,
-    /// Whether a committed tool call has no result yet.
-    pub executing: bool,
     /// Whether an assistant text item is currently receiving deltas.
     pub streaming: bool,
     /// Passages this block's tool returned, for opening them from the
@@ -80,11 +77,6 @@ pub enum ChatEvent {
     ItemUpserted {
         /// The item to add or replace.
         item: TranscriptItem,
-    },
-    /// Remove the item with this key.
-    ItemRemoved {
-        /// Key of the removed item.
-        key: String,
     },
     /// The run committed: the items this run appended, at their final keys.
     ///
@@ -124,7 +116,6 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             text: text.text.clone(),
                             provisional: false,
                             is_error: false,
-                            executing: false,
                             streaming: false,
                             evidence: Vec::new(),
                         },
@@ -135,7 +126,6 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             text: tool_result_text(&result.content),
                             provisional: false,
                             is_error: result.is_error,
-                            executing: false,
                             streaming: false,
                             evidence: evidence_in(result.name.as_ref(), &result.content),
                         },
@@ -154,7 +144,6 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             text: text.text.clone(),
                             provisional: false,
                             is_error: false,
-                            executing: false,
                             streaming: false,
                             evidence: Vec::new(),
                         },
@@ -165,7 +154,6 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             text: reasoning.text.clone(),
                             provisional: false,
                             is_error: false,
-                            executing: false,
                             streaming: false,
                             evidence: Vec::new(),
                         },
@@ -176,7 +164,6 @@ pub fn from_messages(messages: &[Message], base: usize) -> Vec<TranscriptItem> {
                             text: tool_call_text(call),
                             provisional: false,
                             is_error: false,
-                            executing: false,
                             streaming: false,
                             evidence: Vec::new(),
                         },
@@ -201,10 +188,7 @@ pub struct RunTranscript {
     block_count: usize,
     result_message: Option<usize>,
     result_block_count: usize,
-    in_segment: bool,
-    streamed_turns: usize,
     blocks: HashMap<usize, Option<String>>,
-    segment_keys: Vec<Vec<String>>,
     calls: HashMap<String, String>,
     streaming_key: Option<String>,
     items: Vec<TranscriptItem>,
@@ -218,10 +202,7 @@ impl RunTranscript {
             block_count: 0,
             result_message: None,
             result_block_count: 0,
-            in_segment: false,
-            streamed_turns: 0,
             blocks: HashMap::new(),
-            segment_keys: Vec::new(),
             calls: HashMap::new(),
             streaming_key: None,
             items: Vec::new(),
@@ -229,22 +210,15 @@ impl RunTranscript {
     }
 
     /// Fold one stream item into transcript events.
-    pub fn apply(&mut self, item: MultiTurnStreamItem) -> Result<Vec<ChatEvent>> {
+    pub fn apply(&mut self, item: MultiTurnStreamItem) -> Vec<ChatEvent> {
         match item {
-            MultiTurnStreamItem::StreamAssistantItem(Item::Event(event)) => {
-                Ok(self.apply_event(event))
-            }
-            MultiTurnStreamItem::StreamAssistantItem(Item::Unknown(_)) => Ok(Vec::new()),
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(event)) => self.apply_event(event),
             MultiTurnStreamItem::ToolCall { tool_call }
             | MultiTurnStreamItem::ToolExecutionCommitted { tool_call } => {
-                Ok(self.tool_call_committed(&tool_call))
+                self.tool_call_committed(&tool_call)
             }
-            MultiTurnStreamItem::ToolResult { tool_result } => Ok(self.tool_result(&tool_result)),
-            MultiTurnStreamItem::ModelTurnRetried { turn } => self.retry(turn),
-            MultiTurnStreamItem::CompletionCall(_) | MultiTurnStreamItem::FinalResponse(_) => {
-                Ok(Vec::new())
-            }
-            _ => Ok(Vec::new()),
+            MultiTurnStreamItem::ToolResult { tool_result } => self.tool_result(&tool_result),
+            _ => Vec::new(),
         }
     }
 
@@ -291,10 +265,7 @@ impl RunTranscript {
             PartKind::Image | PartKind::Opaque => (None, None),
         };
 
-        self.blocks.insert(part, key.clone());
-        if let Some(key) = &key {
-            self.current_segment_keys().push(key.clone());
-        }
+        self.blocks.insert(part, key);
         if let Some(item) = item {
             events.push(self.upsert(item));
         }
@@ -379,7 +350,6 @@ impl RunTranscript {
                 if let Some(item) = self.item_mut(&key) {
                     item.name = call.function.name.to_string();
                     item.text = tool_call_text(call);
-                    item.executing = true;
                     item.streaming = false;
                     events.push(ChatEvent::ItemUpserted { item: item.clone() });
                 }
@@ -387,15 +357,13 @@ impl RunTranscript {
             None => {
                 let block_index = self.start_block();
                 let key = self.new_key(block_index);
-                self.current_segment_keys().push(key.clone());
                 self.calls.insert(id, key.clone());
-                let mut item = self.new_item(
+                let item = self.new_item(
                     key,
                     TranscriptKind::ToolCall,
                     call.function.name.as_ref(),
                     &tool_call_text(call),
                 );
-                item.executing = true;
                 events.push(self.upsert(item));
             }
         }
@@ -408,19 +376,10 @@ impl RunTranscript {
             events.push(event);
         }
 
-        let call_id = result.call.to_string();
-        if let Some(key) = self.calls.get(&call_id).cloned() {
-            if let Some(item) = self.item_mut(&key) {
-                item.executing = false;
-                events.push(ChatEvent::ItemUpserted { item: item.clone() });
-            }
-        }
-
         if self.result_message.is_none() {
             self.result_message = Some(self.assistant_index + 1);
             self.result_block_count = 0;
         }
-        self.in_segment = false;
         let message_index = self
             .result_message
             .expect("tool result message index is set above");
@@ -433,43 +392,11 @@ impl RunTranscript {
             text: tool_result_text(&result.content),
             provisional: true,
             is_error: result.is_error,
-            executing: false,
             streaming: false,
             evidence: evidence_in(result.name.as_ref(), &result.content),
         };
         events.push(self.upsert(item));
         events
-    }
-
-    fn retry(&mut self, turn: usize) -> Result<Vec<ChatEvent>> {
-        let mut events = Vec::new();
-        if let Some(event) = self.clear_streaming() {
-            events.push(event);
-        }
-
-        if turn == self.streamed_turns {
-            let removed = self.segment_keys.pop().ok_or_else(|| {
-                anyhow!("model turn {turn} was retried without a streamed segment")
-            })?;
-            self.in_segment = false;
-            self.blocks.clear();
-            self.block_count = 0;
-            self.calls.retain(|_, key| !removed.contains(key));
-            for key in removed {
-                if let Some(index) = self.items.iter().position(|item| item.key == key) {
-                    self.items.remove(index);
-                    events.push(ChatEvent::ItemRemoved { key });
-                }
-            }
-        } else if turn > self.streamed_turns {
-            // The turn streamed no output; there is no trailing segment to drop.
-        } else {
-            return Err(anyhow!(
-                "model turn {turn} was retried after {} segments had already streamed",
-                self.streamed_turns
-            ));
-        }
-        Ok(events)
     }
 
     /// Remove the live streaming flag from the item that holds it.
@@ -487,12 +414,6 @@ impl RunTranscript {
             self.assistant_index = message_index + 1;
             self.block_count = 0;
             self.blocks.clear();
-            self.in_segment = false;
-        }
-        if !self.in_segment {
-            self.segment_keys.push(Vec::new());
-            self.in_segment = true;
-            self.streamed_turns += 1;
         }
         let block_index = self.block_count;
         self.block_count += 1;
@@ -501,12 +422,6 @@ impl RunTranscript {
 
     fn new_key(&self, block_index: usize) -> String {
         block_key(self.assistant_index, block_index)
-    }
-
-    fn current_segment_keys(&mut self) -> &mut Vec<String> {
-        self.segment_keys
-            .last_mut()
-            .expect("a block starts after its segment is opened")
     }
 
     fn new_item(
@@ -523,7 +438,6 @@ impl RunTranscript {
             text: text.to_string(),
             provisional: true,
             is_error: false,
-            executing: false,
             streaming: false,
             evidence: Vec::new(),
         }
@@ -615,7 +529,6 @@ mod tests {
     use super::*;
     use rig::completion::AssistantMessage;
     use rig::message::{CallId, ToolFunction, ToolName};
-    use rig::streaming::Part;
     use serde_json::json;
 
     #[test]
@@ -636,7 +549,6 @@ mod tests {
             text: "{\"query\":\"climate\"}".into(),
             provisional: true,
             is_error: false,
-            executing: true,
             streaming: false,
             evidence: Vec::new(),
         };
@@ -647,7 +559,6 @@ mod tests {
             "text": "{\"query\":\"climate\"}",
             "provisional": true,
             "is_error": false,
-            "executing": true,
             "streaming": false,
             "evidence": [],
         });
@@ -656,10 +567,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ChatEvent::ItemUpserted { item: item.clone() }).unwrap(),
             json!({ "type": "item_upserted", "item": item_json })
-        );
-        assert_eq!(
-            serde_json::to_value(ChatEvent::ItemRemoved { key: "1-0".into() }).unwrap(),
-            json!({ "type": "item_removed", "key": "1-0" })
         );
         assert_eq!(
             serde_json::to_value(ChatEvent::RunFinished {
@@ -731,7 +638,7 @@ mod tests {
         assert_eq!(items[3].text, "No matching passages.");
 
         assert!(items.iter().all(|item| !item.provisional));
-        assert!(items.iter().all(|item| !item.executing && !item.streaming));
+        assert!(items.iter().all(|item| !item.streaming));
     }
 
     #[test]
@@ -740,79 +647,5 @@ mod tests {
         let items = from_messages(&messages, 7);
         assert_eq!(items[0].key, "7-0");
         assert_eq!(items[1].key, "8-0");
-    }
-
-    fn stream_item(event: StreamEvent) -> MultiTurnStreamItem {
-        MultiTurnStreamItem::StreamAssistantItem(Item::Event(event))
-    }
-
-    #[test]
-    fn retry_drops_the_trailing_segment_and_reuses_its_keys() {
-        let mut transcript = RunTranscript::new(0);
-        let part = Part::new(0);
-
-        let events = transcript
-            .apply(stream_item(StreamEvent::Start {
-                part,
-                kind: PartKind::Text,
-                name: None,
-            }))
-            .unwrap();
-        assert!(matches!(
-            events.as_slice(),
-            [ChatEvent::ItemUpserted { item }] if item.key == "1-0"
-        ));
-
-        let events = transcript
-            .apply(stream_item(StreamEvent::Text {
-                part,
-                text: "provisional".into(),
-            }))
-            .unwrap();
-        assert!(matches!(
-            events.as_slice(),
-            [ChatEvent::ItemUpserted { item }] if item.streaming
-        ));
-
-        let events = transcript
-            .apply(MultiTurnStreamItem::ModelTurnRetried { turn: 1 })
-            .unwrap();
-        assert!(matches!(
-            events.first(),
-            Some(ChatEvent::ItemUpserted { item }) if !item.streaming
-        ));
-        assert!(matches!(
-            events.last(),
-            Some(ChatEvent::ItemRemoved { key }) if key == "1-0"
-        ));
-
-        let events = transcript
-            .apply(stream_item(StreamEvent::Start {
-                part,
-                kind: PartKind::Text,
-                name: None,
-            }))
-            .unwrap();
-        assert!(matches!(
-            events.as_slice(),
-            [ChatEvent::ItemUpserted { item }] if item.key == "1-0"
-        ));
-    }
-
-    #[test]
-    fn retry_below_the_streamed_segment_count_is_an_error() {
-        let mut transcript = RunTranscript::new(0);
-        transcript
-            .apply(stream_item(StreamEvent::Start {
-                part: Part::new(0),
-                kind: PartKind::Text,
-                name: None,
-            }))
-            .unwrap();
-
-        let error = transcript
-            .apply(MultiTurnStreamItem::ModelTurnRetried { turn: 0 })
-            .unwrap_err();
-        assert!(error.to_string().contains("turn 0"));
     }
 }

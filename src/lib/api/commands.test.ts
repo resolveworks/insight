@@ -23,7 +23,6 @@ import {
 	readDocument,
 	resolveCitation,
 	restoreDocument,
-	searchDocuments,
 	startImport,
 	trashDocument,
 } from './document';
@@ -311,24 +310,13 @@ describe('Document commands', () => {
 		]);
 	});
 
-	it('ranks search hits', async () => {
-		const response = { total_hits: 1, hits: [] };
-		mockIPC((cmd) => {
-			if (cmd === 'search_documents') return response;
-		});
-
-		expect(await searchDocuments('col1', 'emissions', 20)).toEqual(response);
-	});
-
-	it('loads a figure as raw bytes', async () => {
-		const bytes = new ArrayBuffer(4);
+	it('requests a figure by revision and occurrence', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_document_figure') return bytes;
 		});
 
-		expect(await getDocumentFigure('col1', 'doc1', 'rev1', 2)).toBe(bytes);
+		await getDocumentFigure('col1', 'doc1', 'rev1', 2);
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_document_figure',

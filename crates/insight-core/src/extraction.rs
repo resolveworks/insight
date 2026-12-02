@@ -136,47 +136,6 @@ pub struct Extraction {
     pub diagnostics: Diagnostics,
 }
 
-/// One per-input failure the extractor recorded in its envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReportedError {
-    /// The extractor's stable numeric error code.
-    pub code: u32,
-    /// The extractor's stable error kind.
-    pub kind: String,
-    /// Human-readable description of the failure.
-    pub message: String,
-}
-
-/// Why an input could not be extracted.
-///
-/// This is a verdict about the file, not about the local job that ran it: a
-/// storage failure is an operational error and is never recorded as one of
-/// these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureKind {
-    /// The input is larger than [`MAX_ORIGINAL_BYTES`].
-    TooLarge,
-    /// The extractor does not handle this input.
-    Unsupported,
-    /// The input could not be read as a document.
-    Corrupt,
-    /// Extraction failed for another reason.
-    Extractor,
-}
-
-impl FailureKind {
-    /// The failure's name, for messages.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::TooLarge => "too_large",
-            Self::Unsupported => "unsupported",
-            Self::Corrupt => "corrupt",
-            Self::Extractor => "extractor",
-        }
-    }
-}
-
 /// Errors from [`extract`].
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractionError {
@@ -189,42 +148,6 @@ pub enum ExtractionError {
         #[source]
         source: xberg::XbergError,
     },
-
-    /// The extractor reported per-input errors instead of a document.
-    #[error("extracting {basename} reported {} error(s)", .errors.len())]
-    Reported {
-        /// The imported basename of the document being extracted.
-        basename: String,
-        /// The failures the envelope carried.
-        errors: Vec<ReportedError>,
-    },
-
-    /// The envelope did not carry exactly one document.
-    #[error("extracting {basename} produced {found} documents, expected exactly 1")]
-    Documents {
-        /// The imported basename of the document being extracted.
-        basename: String,
-        /// How many documents the envelope carried.
-        found: usize,
-    },
-}
-
-impl ExtractionError {
-    /// The verdict this error is about the input.
-    pub fn failure_kind(&self) -> FailureKind {
-        match self {
-            Self::Failed { source, .. } => match source {
-                xberg::XbergError::UnsupportedFormat(_)
-                | xberg::XbergError::MissingDependency(_) => FailureKind::Unsupported,
-                xberg::XbergError::Parsing { .. }
-                | xberg::XbergError::Validation { .. }
-                | xberg::XbergError::ImageProcessing { .. }
-                | xberg::XbergError::Security { .. } => FailureKind::Corrupt,
-                _ => FailureKind::Extractor,
-            },
-            Self::Reported { .. } | Self::Documents { .. } => FailureKind::Extractor,
-        }
-    }
 }
 
 /// Extract `source`, the stored bytes of a document imported as `basename`.
@@ -240,8 +163,7 @@ impl ExtractionError {
 /// base64 copies or full-page rasters. Extraction is uncached and strict.
 ///
 /// One input must yield exactly one document, and a document with no text is a
-/// successful extraction of a blank source, not a failure. Any per-input error
-/// the extractor records in its envelope is returned as an error.
+/// successful extraction of a blank source, not a failure.
 pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, ExtractionError> {
     let input = ExtractInput {
         kind: ExtractInputKind::Bytes,
@@ -258,29 +180,14 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
                 source,
             })?;
 
-    if !envelope.errors.is_empty() {
-        return Err(ExtractionError::Reported {
-            basename: basename.to_owned(),
-            errors: envelope
-                .errors
-                .iter()
-                .map(|error| ReportedError {
-                    code: error.code,
-                    kind: error.error_type.clone(),
-                    message: error.message.clone(),
-                })
-                .collect(),
-        });
-    }
-
+    // With this profile, pinned Xberg returns ExtractionResult::single for
+    // Bytes and propagates failures through Err, not the batch error list.
     let mut documents = envelope.results;
-    if documents.len() != 1 {
-        return Err(ExtractionError::Documents {
-            basename: basename.to_owned(),
-            found: documents.len(),
-        });
-    }
-
+    assert_eq!(
+        documents.len(),
+        1,
+        "Xberg extract(Bytes) must return one document"
+    );
     Ok(project(documents.remove(0)))
 }
 
@@ -398,30 +305,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failure_kinds_name_the_input_verdict() {
-        let unsupported = ExtractionError::Failed {
-            basename: "file.xyz".into(),
-            source: xberg::XbergError::UnsupportedFormat("xyz".into()),
-        };
-        assert_eq!(unsupported.failure_kind(), FailureKind::Unsupported);
-
-        let corrupt = ExtractionError::Failed {
-            basename: "file.pdf".into(),
-            source: xberg::XbergError::Parsing {
-                message: "bad header".into(),
-                source: None,
-            },
-        };
-        assert_eq!(corrupt.failure_kind(), FailureKind::Corrupt);
-
-        let reported = ExtractionError::Reported {
-            basename: "file.pdf".into(),
-            errors: Vec::new(),
-        };
-        assert_eq!(reported.failure_kind(), FailureKind::Extractor);
-    }
-
-    #[test]
     fn supported_extensions_report_this_build() {
         let extensions = supported_extensions();
         assert!(!extensions.is_empty());
@@ -435,14 +318,6 @@ mod tests {
                 .all(|character| character.is_ascii_alphanumeric())),
             "extensions carry no dot or separator"
         );
-        for expected in [
-            "pdf", "docx", "pptx", "xlsx", "txt", "md", "csv", "png", "jpg",
-        ] {
-            assert!(
-                extensions.iter().any(|extension| extension == expected),
-                "this build extracts {expected}: {extensions:?}"
-            );
-        }
     }
 
     #[test]

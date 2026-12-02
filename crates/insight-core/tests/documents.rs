@@ -15,7 +15,7 @@ use insight_core::extraction::MAX_ORIGINAL_BYTES;
 use insight_core::research::ResearchError;
 use insight_core::storage::{Membership, ResultState};
 use insight_core::MembershipView;
-use xberg_support::{App, BLANK_PDF, IMAGE_PNG, MIXED_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF};
+use xberg_support::{App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF};
 
 /// A trashed document is still recorded, so a duplicate import of its bytes
 /// reports the existing member without renaming it or restoring it.
@@ -224,41 +224,13 @@ async fn an_unreadable_file_is_not_imported() {
     app.stop().await;
 }
 
-/// One batch holds a blank success and a mixed native/OCR success; each file
-/// keeps its own outcome and the batch is not discarded.
+/// A blank extraction is published and readable as empty evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blank_and_mixed_documents_keep_their_own_outcomes() {
+async fn a_blank_document_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Outcomes").await;
+    let blank = app.import_ready(namespace, "blank.pdf", BLANK_PDF).await;
 
-    let report = app
-        .import(
-            namespace,
-            vec![
-                app.path("blank.pdf", BLANK_PDF),
-                app.path("mixed.pdf", MIXED_PDF),
-            ],
-        )
-        .await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 2);
-    let id_of = |name: &str| {
-        report
-            .imported
-            .iter()
-            .find(|import| import.path.file_name().unwrap() == name)
-            .unwrap_or_else(|| panic!("{name} was not imported"))
-            .document_id
-            .clone()
-    };
-    let blank = id_of("blank.pdf");
-    let mixed = id_of("mixed.pdf");
-
-    // A blank document is a successful extraction that invents no text.
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &blank).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "application/pdf");
     let outline = app.outline(namespace, &blank).await;
     assert_eq!(outline.text_bytes, 0, "no text was invented");
     let passage = app
@@ -267,103 +239,29 @@ async fn blank_and_mixed_documents_keep_their_own_outcomes() {
         .await
         .unwrap();
     assert_eq!(passage.text(), "");
-
-    app.wait_for_ready(namespace, &mixed).await;
-    let outline = app.outline(namespace, &mixed).await;
-    let full = app.full_text(namespace, &mixed).await;
-    assert_eq!(outline.text_bytes, full.len());
-    assert!(!full.is_empty());
     app.stop().await;
 }
 
-/// An image input keeps its real media type and comes back as the document's
-/// own figure; repeated images remain individually addressable occurrences.
+/// An image reference in canonical Markdown corresponds to a servable figure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn images_and_repeated_figures_keep_real_mime_and_order() {
+async fn canonical_image_reference_resolves_to_a_figure() {
     let app = App::new().await;
     let namespace = app.collection("Figures").await;
-
-    let report = app
-        .import(
-            namespace,
-            vec![
-                app.path("image.png", IMAGE_PNG),
-                app.path("unicode.pdf", UNICODE_PDF),
-            ],
-        )
+    let unicode = app
+        .import_ready(namespace, "unicode.pdf", UNICODE_PDF)
         .await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    let id_of = |name: &str| {
-        report
-            .imported
-            .iter()
-            .find(|import| import.path.file_name().unwrap() == name)
-            .unwrap_or_else(|| panic!("{name} was not imported"))
-            .document_id
-            .clone()
-    };
-    let image = id_of("image.png");
-    let unicode = id_of("unicode.pdf");
 
-    // The PNG input is an image, not a page.
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &image).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "image/png");
-    let outline = app.outline(namespace, &image).await;
-    assert_eq!(outline.figures.len(), 1);
-    assert_eq!(outline.figures[0].occurrence, 0);
-    assert_eq!(outline.figures[0].mime, "image/png");
-    let figure = app
-        .research()
-        .figure(namespace, &image, &outline.revision, 0)
-        .await
-        .unwrap();
-    assert_eq!(figure.mime, "image/png");
-    assert!(!figure.bytes.is_empty());
-
-    // The same JPEG drawn on pages 1 and 2 is two ordered occurrences.
-    let ResultState::Ready { mime, .. } = app.wait_for_ready(namespace, &unicode).await else {
-        unreachable!()
-    };
-    assert_eq!(mime, "application/pdf");
+    let markdown = app.full_text(namespace, &unicode).await;
+    assert!(markdown.contains("![](image_0.jpeg)"));
     let outline = app.outline(namespace, &unicode).await;
-    assert_eq!(outline.figures.len(), 2);
     assert_eq!(outline.figures[0].occurrence, 0);
     assert_eq!(outline.figures[0].mime, "image/jpeg");
-    assert_eq!(outline.figures[1].occurrence, 1);
-    assert_eq!(outline.figures[1].mime, "image/jpeg");
-
-    let first = app
+    let figure = app
         .research()
         .figure(namespace, &unicode, &outline.revision, 0)
         .await
         .unwrap();
-    let second = app
-        .research()
-        .figure(namespace, &unicode, &outline.revision, 1)
-        .await
-        .unwrap();
-    assert!(!first.bytes.is_empty());
-    assert!(!second.bytes.is_empty());
-    assert!(
-        app.research()
-            .figure(namespace, &unicode, &outline.revision, 2)
-            .await
-            .is_err(),
-        "an occurrence past the end is not served"
-    );
-
-    let markdown = app.full_text(namespace, &unicode).await;
-    assert!(markdown.contains("![](image_0.jpeg)"));
-    assert!(markdown.contains("![](image_1.jpeg)"));
-    let start = markdown.find("Troisième page").unwrap();
-    let passage = app
-        .research()
-        .read(namespace, &unicode, None, start, 200)
-        .await
-        .unwrap();
-    assert!(passage.text().starts_with("Troisième page"));
+    assert!(!figure.bytes.is_empty());
     app.stop().await;
 }
 

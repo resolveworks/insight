@@ -9,7 +9,6 @@ import type {
 	ImportReport,
 	Passage,
 	PipelineProgress,
-	SearchResponse,
 } from '#lib/types/documents.js';
 
 /** List one bounded page of a collection's documents. */
@@ -98,19 +97,6 @@ export async function findInDocument(
 		query,
 		limit,
 		contextBytes,
-	});
-}
-
-/** Ranked search over one collection's active, ready documents. */
-export async function searchDocuments(
-	collectionId: string,
-	query: string,
-	limit: number,
-): Promise<SearchResponse> {
-	return invoke<SearchResponse>('search_documents', {
-		collectionId,
-		query,
-		limit,
 	});
 }
 

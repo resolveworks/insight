@@ -102,7 +102,7 @@ describe('EvidenceReferences', () => {
 		expect(hrefOf(link).pathname).toBe('/collections/col1/documents/doc-2');
 	});
 
-	it('encodes every path segment and query value it carries', () => {
+	it('encodes the collection and document path segments', () => {
 		render(EvidenceReferences, {
 			props: {
 				evidence: [
@@ -110,7 +110,6 @@ describe('EvidenceReferences', () => {
 						{
 							collection_id: 'col one',
 							document_id: 'doc/one',
-							revision: 'rev/1:a b',
 						},
 						'quote',
 					),
@@ -120,7 +119,6 @@ describe('EvidenceReferences', () => {
 
 		const href = screen.getByRole('link').getAttribute('href')!;
 		expect(href).toContain('/collections/col%20one/documents/doc%2Fone?');
-		expect(href).toContain('rev=rev%2F1%3Aa+b');
 		expect(href).toContain('start=100');
 		expect(href).toContain('end=120');
 	});

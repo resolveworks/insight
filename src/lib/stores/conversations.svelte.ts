@@ -44,7 +44,6 @@ let activeCollectionId = $state<string | null>(null);
 let activeId = $state<string | null>(null);
 let items = $state<TranscriptItem[]>([]);
 let isGenerating = $state(false);
-let isLoading = $state(false);
 let error = $state<string | null>(null);
 
 let initPromise: Promise<void> | null = null;
@@ -117,10 +116,6 @@ export function applyEvent(event: ChatEvent): void {
 			upsertItem(event.item);
 			break;
 
-		case 'item_removed':
-			items = items.filter((item) => item.key !== event.key);
-			break;
-
 		case 'run_finished':
 			items = [...items.filter((item) => !item.provisional), ...event.items];
 			isGenerating = false;
@@ -141,7 +136,6 @@ async function loadById(
 	opts: { silent?: boolean } = {},
 ): Promise<boolean> {
 	try {
-		isLoading = true;
 		if (!opts.silent) error = null;
 
 		const collectionId = activeCollectionId;
@@ -160,14 +154,11 @@ async function loadById(
 		}
 		console.error('Failed to load conversation:', e);
 		return false;
-	} finally {
-		isLoading = false;
 	}
 }
 
 async function createNew(): Promise<boolean> {
 	try {
-		isLoading = true;
 		error = null;
 
 		const collectionId = activeCollectionId;
@@ -184,8 +175,6 @@ async function createNew(): Promise<boolean> {
 		error = `Failed to start chat: ${e}`;
 		console.error('Failed to start chat:', e);
 		return false;
-	} finally {
-		isLoading = false;
 	}
 }
 
@@ -338,11 +327,6 @@ export async function cancelGeneration(): Promise<void> {
 	}
 }
 
-/** Dismiss the current error banner. */
-export function clearError(): void {
-	error = null;
-}
-
 // =============================================================================
 // Reactive getters
 // =============================================================================
@@ -361,10 +345,6 @@ export function getItems(): TranscriptItem[] {
 
 export function getIsGenerating(): boolean {
 	return isGenerating;
-}
-
-export function getIsLoading(): boolean {
-	return isLoading;
 }
 
 export function getError(): string | null {

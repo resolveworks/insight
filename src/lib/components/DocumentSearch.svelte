@@ -17,7 +17,6 @@
 		/** The most matches one find returns. */
 		limit: number;
 		error: string | null;
-		disabled?: boolean;
 		/** Called once typing settles, with the literal text to find. */
 		onfind: (query: string) => void;
 		onprevious: () => void;
@@ -31,7 +30,6 @@
 		activeMatch,
 		limit,
 		error,
-		disabled = false,
 		onfind,
 		onprevious,
 		onnext,
@@ -102,7 +100,6 @@
 				id="document-find"
 				label="Find in document"
 				placeholder="Find a literal phrase in the whole document"
-				{disabled}
 				value={draft}
 				oninput={schedule}
 			/>

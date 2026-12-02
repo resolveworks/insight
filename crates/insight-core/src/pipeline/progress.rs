@@ -189,11 +189,6 @@ impl ProgressTracker {
             .cloned()
             .collect()
     }
-
-    /// Remove a collection from tracking.
-    pub async fn remove(&self, collection_id: &str) {
-        self.collections.write().await.remove(collection_id);
-    }
 }
 
 /// Coalesce active snapshots by collection until the next flush, but forward

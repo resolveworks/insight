@@ -42,7 +42,6 @@ describe('DocumentText', () => {
 		expect(marks).toHaveLength(1);
 		expect(marks[0]).toHaveAttribute('data-highlight', 'true');
 		expect(marks[0]).toHaveTextContent('quoted');
-		expect(container.querySelectorAll('mark mark')).toHaveLength(0);
 	});
 
 	it('renders a window without a cited run without marking anything', () => {

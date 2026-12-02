@@ -129,26 +129,6 @@ export interface DocumentOutline {
 	partially_indexed: boolean | null;
 }
 
-/** One ranked search hit. */
-export interface SearchHit {
-	document_id: string;
-	document_name: string;
-	/** The extraction root the offsets belong to. */
-	revision: string;
-	score: number;
-	partially_indexed: boolean;
-	/** The passage the hit points at, or the start of the document. */
-	passage: Passage;
-	/** The exact matched text, when the body matched. */
-	quote?: Citation;
-}
-
-/** A ranked search over one collection. */
-export interface SearchResponse {
-	total_hits: number;
-	hits: SearchHit[];
-}
-
 /** Per-stage progress counts. */
 export interface StageProgress {
 	pending: number;

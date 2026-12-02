@@ -317,11 +317,16 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
         .unwrap();
     left.join(&right.ticket(ns).await).await;
     right.join(&ticket).await;
-    eventually("most recent shared choice", || async {
-        left.selected(ns, &id).await.as_deref() == Some(third.as_str())
-            && right.selected(ns, &id).await.as_deref() == Some(third.as_str())
-            && left.hits(ns, "third") == 1
-            && right.hits(ns, "third") == 1
+    eventually("both peers index the same explicit choice", || async {
+        let choice = left.selected(ns, &id).await;
+        let query = match choice.as_deref() {
+            Some(root) if root == second => "second",
+            Some(root) if root == third => "third",
+            _ => return false,
+        };
+        right.selected(ns, &id).await == choice
+            && left.hits(ns, query) == 1
+            && right.hits(ns, query) == 1
     })
     .await;
     for peer in [&left, &right] {

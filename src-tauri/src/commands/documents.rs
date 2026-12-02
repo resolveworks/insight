@@ -7,10 +7,10 @@
 //! offsets into one extraction's text; no client uses them as character or
 //! UTF-16 indices.
 //!
-//! Byte-sized inputs are bounded here: a listing page, a search result set, a
-//! find result set, the context around a citation and a single passage all have
-//! a maximum, so a malformed caller cannot ask the backend to materialise a
-//! collection in one response.
+//! Byte-sized inputs are bounded here: a listing page, a find result set, the
+//! context around a citation and a single passage all have a maximum, so a
+//! malformed caller cannot ask the backend to materialise a collection in one
+//! response.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,15 +25,11 @@ use crate::core::extraction::{supported_extensions, MAX_ORIGINAL_BYTES};
 use crate::core::research::MAX_PASSAGE_BYTES;
 use crate::core::{
     AppState, Citation, DocumentOutline, DocumentPage, DocumentSummary, Passage, PipelineProgress,
-    SearchResponse,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
 /// Largest page a single `get_documents` call returns.
 pub const MAX_DOCUMENT_PAGE: usize = 200;
-
-/// Largest number of ranked hits a single search returns.
-pub const MAX_SEARCH_HITS: usize = 50;
 
 /// Largest number of matches a single find-in-document returns.
 pub const MAX_FIND_MATCHES: usize = 100;
@@ -195,25 +191,6 @@ pub async fn find_in_document(
         )
         .await?;
     Ok(passages)
-}
-
-/// Ranked search over one collection's active, ready documents.
-#[tauri::command]
-pub async fn search_documents(
-    collection_id: CollectionId,
-    query: String,
-    limit: usize,
-    state: State<'_, AppState>,
-) -> CommandResult<SearchResponse> {
-    let response = state
-        .research()
-        .search(
-            collection_id.namespace(),
-            &query,
-            limit.min(MAX_SEARCH_HITS),
-        )
-        .await?;
-    Ok(response)
 }
 
 // =============================================================================

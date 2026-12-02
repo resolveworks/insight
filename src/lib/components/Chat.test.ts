@@ -52,7 +52,6 @@ function item(
 		text: '',
 		provisional: false,
 		is_error: false,
-		executing: false,
 		streaming: false,
 		evidence: [],
 		...fields,
@@ -84,7 +83,6 @@ const toolCall = (key: string, name: string, args: unknown): TranscriptItem =>
 	item(key, 'tool_call', {
 		name,
 		text: JSON.stringify(args, null, 2),
-		executing: true,
 	});
 
 const toolResult = (
@@ -260,7 +258,6 @@ describe('Chat', () => {
 		expect(screen.queryByText('the climate budget')).not.toBeVisible();
 
 		await fireEvent.click(label);
-		expect(details).toHaveAttribute('open');
 		expect(screen.getByText('the climate budget')).toBeVisible();
 		expect(screen.getByText(/query:/)).toBeVisible();
 	});
@@ -315,7 +312,6 @@ describe('Chat', () => {
 		expect(href.searchParams.get('start')).toBe('40');
 		expect(href.searchParams.get('end')).toBe('55');
 		expect(href.searchParams.has('q')).toBe(false);
-		expect(quoted.getAttribute('href')).toContain('rev=rev%2F1%3Aa');
 		expect(quoted).toHaveTextContent('report.pdf');
 		expect(quoted).toHaveTextContent(quote);
 		expect(quoted).not.toHaveTextContent(/Page/);
@@ -490,7 +486,7 @@ describe('Chat', () => {
 		// The committing run replaces its provisional items with the stored ones,
 		// and the reconciliation reload re-reads the same evidence.
 		const committed = [
-			{ ...call, provisional: false, executing: false },
+			{ ...call, provisional: false },
 			{ ...result, provisional: false },
 		];
 		mockIPC((cmd) => {

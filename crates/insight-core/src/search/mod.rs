@@ -452,12 +452,6 @@ const EXCERPT_BYTES: usize = 1_600;
 /// Bytes of context kept before the matching text when possible.
 const EXCERPT_CONTEXT_BEFORE: usize = 400;
 
-/// The number of documents in the index.
-pub fn get_document_count(index: &Index) -> Result<u64> {
-    let rtxn = index.read_txn()?;
-    Ok(index.number_of_documents(&rtxn)?)
-}
-
 /// The global score of a list of score details.
 pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
     milli::score_details::ScoreDetails::global_score(scores.iter())
@@ -876,16 +870,6 @@ pub fn indexed_identities(
         .collect())
 }
 
-/// Result revisions for a collection's indexed documents, without reading their
-/// text. A warm start compares these against storage's lightweight heads.
-pub fn indexed_revisions(index: &Index, collection_id: &str) -> Result<HashMap<String, String>> {
-    let rtxn = index.read_txn()?;
-    Ok(collection_identities(index, &rtxn, collection_id)?
-        .into_iter()
-        .map(|identity| (identity.document_id, identity.result_revision))
-        .collect())
-}
-
 /// The revision and filename an index record currently holds for one document.
 ///
 /// Reads only the two fields the reconciliation compares, not the content, so
@@ -1174,9 +1158,6 @@ mod tests {
         );
         index_documents_batch(&index, &config, vec![document]).unwrap();
 
-        let rtxn = index.read_txn().unwrap();
-        assert_eq!(index.number_of_documents(&rtxn).unwrap(), 1);
-
         let results = search(&index, "collection1", "climate");
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].document_name, "test.pdf");
@@ -1213,18 +1194,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.content, "Annual figures and tables.");
-    }
-
-    #[test]
-    fn test_search_no_results() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let document = make_document("doc1", "test.pdf", "Hello world", "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-
-        assert!(search(&index, "col1", "nonexistent").hits.is_empty());
     }
 
     #[test]
@@ -1544,7 +1513,6 @@ mod tests {
             stored.content, content,
             "the index keeps the complete evidence text"
         );
-        assert!(search(&index, "col1", "tailmarker").hits.is_empty());
     }
 
     #[test]
@@ -1600,9 +1568,6 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        let both = indexed_revisions(&index, "col1").unwrap();
-        assert_eq!(both.len(), 1);
-
         delete_document(&index, &config, "col1", "doc1").unwrap();
         assert!(search(&index, "col1", "alpha").hits.is_empty());
         assert_eq!(search(&index, "col2", "beta").hits.len(), 1);
@@ -1629,28 +1594,6 @@ mod tests {
         let results = search(&index, "col2", "document");
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].document_name, "c.pdf");
-    }
-
-    #[test]
-    fn test_indexed_revisions_are_per_collection() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let mut first = make_document("doc1", "a.pdf", "Alpha", "col1");
-        first.result_revision = "revision-one".to_string();
-        let mut second = make_document("doc1", "a.pdf", "Beta", "col2");
-        second.result_revision = "revision-two".to_string();
-        index_documents_batch(&index, &config, vec![first, second]).unwrap();
-
-        assert_eq!(
-            indexed_revisions(&index, "col1").unwrap().get("doc1"),
-            Some(&"revision-one".to_string())
-        );
-        assert_eq!(
-            indexed_revisions(&index, "col2").unwrap().get("doc1"),
-            Some(&"revision-two".to_string())
-        );
     }
 
     #[test]

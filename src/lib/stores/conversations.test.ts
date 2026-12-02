@@ -54,7 +54,6 @@ function item(
 		text: '',
 		provisional: false,
 		is_error: false,
-		executing: false,
 		streaming: false,
 		evidence: [],
 		...fields,
@@ -81,8 +80,6 @@ const upserted = (value: TranscriptItem): ChatEvent => ({
 	type: 'item_upserted',
 	item: value,
 });
-
-const removed = (key: string): ChatEvent => ({ type: 'item_removed', key });
 
 const finished = (items: TranscriptItem[]): ChatEvent => ({
 	type: 'run_finished',
@@ -199,22 +196,13 @@ describe('conversations store', () => {
 					name: 'search',
 					text: JSON.stringify({ q: 'papers' }, null, 2),
 					provisional: true,
-					executing: true,
 				}),
 			),
 		);
 		expect(store.getItems()[3]).toMatchObject({
 			kind: 'tool_call',
 			name: 'search',
-			executing: true,
 		});
-
-		emit(removed('2-1'));
-		expect(store.getItems().map((entry) => entry.key)).toEqual([
-			'0-0',
-			'1-0',
-			'2-0',
-		]);
 	});
 
 	it('commits a finished run over its provisional items without duplicating it', async () => {
@@ -298,7 +286,6 @@ describe('conversations store', () => {
 					name: 'search',
 					text: JSON.stringify({ query: 'papers' }, null, 2),
 					provisional: true,
-					executing: true,
 				}),
 			),
 		);
@@ -374,9 +361,6 @@ describe('conversations store', () => {
 		});
 		const { invalidate } = await import('$app/navigation');
 		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
-
-		store.clearError();
-		expect(store.getError()).toBeNull();
 	});
 
 	it('ignores events for a conversation that is no longer active', async () => {
