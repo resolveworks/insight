@@ -19,8 +19,6 @@ function match(startByte: number, quote: string): Passage {
 			{ text: quote, highlight: true },
 			{ text: '…', highlight: false },
 		],
-		unit_kind: 'page',
-		labels: [],
 		total_bytes: 10_000,
 		has_more_before: true,
 		has_more_after: true,

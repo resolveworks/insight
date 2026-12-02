@@ -22,12 +22,10 @@ pub struct SharingStatusChanged {
     pub namespace: Option<String>,
 }
 
-/// Get every collection with its visible document count and total units.
+/// Get every collection with its visible document count.
 ///
-/// The counts are core's collection summary, read from the collection's
-/// membership and result records only: a known document whose membership record
-/// has not downloaded is visible and counted, a trashed document is not, and
-/// only documents whose result reports units contribute to `total_units`.
+/// Counts come from membership records: a known document whose membership
+/// record has not downloaded is visible and counted; a trashed document is not.
 #[tauri::command]
 pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<CollectionInfo>> {
     let collections = {
@@ -52,7 +50,6 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
             id: namespace_id.to_string(),
             name,
             document_count: counts.documents,
-            total_units: counts.units,
             created_at,
         });
     }
@@ -80,7 +77,6 @@ pub async fn create_collection(
         id: namespace_id.to_string(),
         name: Some(metadata.name),
         document_count: 0,
-        total_units: None,
         created_at: Some(metadata.created_at),
     })
 }

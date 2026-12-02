@@ -9,7 +9,6 @@
 	import DocumentFigure from '#lib/components/DocumentFigure.svelte';
 	import DocumentPassage from '#lib/components/DocumentPassage.svelte';
 	import DocumentSearch from '#lib/components/DocumentSearch.svelte';
-	import DocumentUnits from '#lib/components/DocumentUnits.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
@@ -20,10 +19,7 @@
 		retryExtraction,
 	} from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
-	import {
-		describeReaderFailure,
-		unitNoun,
-	} from '#lib/components/document-reader.js';
+	import { describeReaderFailure } from '#lib/components/document-reader.js';
 	import { formatTimestamp } from '#lib/format.js';
 	import { WINDOW_BYTES } from './reader-request.js';
 	import type { PageProps } from './$types';
@@ -54,9 +50,6 @@
 	const status = $derived(summary.status);
 	const trashed = $derived(
 		summary.membership?.state === 'trashed' ? summary.membership : null,
-	);
-	const units = $derived(
-		status.status === 'ready' ? (status.units ?? null) : null,
 	);
 	const request = $derived(data.request);
 	const outline = $derived(data.outline);
@@ -278,10 +271,6 @@
 		<div
 			class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-neutral-500"
 		>
-			{#if units !== null}
-				<span>{units.total} {unitNoun(units.kind, units.total)}</span>
-				<span aria-hidden="true">·</span>
-			{/if}
 			{#if summary.imported_at !== null}
 				<span>Added {formatTimestamp(summary.imported_at)}</span>
 			{/if}
@@ -451,20 +440,12 @@
 							{documentId}
 							revision={details.revision}
 							{figure}
-							units={details.units ?? null}
 						/>
 					{/each}
 				</div>
 			</section>
 		{/if}
 
-		{#if details.units != null}
-			<DocumentUnits units={details.units} locations={details.locations} />
-		{/if}
-
-		<DocumentDiagnostics
-			diagnostics={details.diagnostics}
-			units={details.units ?? null}
-		/>
+		<DocumentDiagnostics diagnostics={details.diagnostics} />
 	{/if}
 </Page>

@@ -2,8 +2,8 @@
 	import { untrack } from 'svelte';
 	import Button from './Button.svelte';
 	import { getDocumentFigure } from '#lib/api/document.js';
-	import { figureErrorMessage, unitLabel } from './document-reader.js';
-	import type { FigureHandle, UnitSet } from '#lib/types/documents.js';
+	import { figureErrorMessage } from './document-reader.js';
+	import type { FigureHandle } from '#lib/types/documents.js';
 
 	interface Props {
 		collectionId: string;
@@ -11,11 +11,9 @@
 		/** The revision the handle belongs to; the backend refuses other evidence. */
 		revision: string;
 		figure: FigureHandle;
-		/** The document's units, so a located figure names its unit honestly. */
-		units: UnitSet | null;
 	}
 
-	let { collectionId, documentId, revision, figure, units }: Props = $props();
+	let { collectionId, documentId, revision, figure }: Props = $props();
 
 	/** The figure this component shows, as the document addresses it. */
 	const identity = $derived(
@@ -113,9 +111,6 @@
 >
 	<figcaption class="text-xs text-neutral-500">
 		Figure {figure.occurrence + 1} · {figure.mime}
-		{#if figure.unit != null}
-			· {unitLabel(units?.kind, { number: figure.unit })}
-		{/if}
 	</figcaption>
 	{#if shown !== null}
 		<img

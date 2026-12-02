@@ -35,20 +35,3 @@ export function formatBytes(bytes: number): string {
 		unit === 0 || value >= 10 ? `${Math.round(value)}` : value.toFixed(1);
 	return `${rounded} ${units[unit]}`;
 }
-
-/** The name of a document's units, singular or plural. */
-export function unitKindLabel(
-	kind: 'page' | 'slide' | 'sheet',
-	total: number,
-): string {
-	const name = kind === 'page' ? 'page' : kind === 'slide' ? 'slide' : 'sheet';
-	return total === 1 ? name : `${name}s`;
-}
-
-/** A document's unit count with its kind, e.g. "12 pages" or "3 slides". */
-export function formatUnitCount(units: {
-	kind: 'page' | 'slide' | 'sheet';
-	total: number;
-}): string {
-	return `${units.total} ${unitKindLabel(units.kind, units.total)}`;
-}

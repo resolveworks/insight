@@ -171,9 +171,6 @@ pub struct CollectionCounts {
     /// Visible members: active documents, and known entries whose membership
     /// record has not arrived yet.
     pub documents: usize,
-    /// Total units across the visible documents that report them; `None` when
-    /// no visible document reports units.
-    pub units: Option<usize>,
 }
 
 /// Load the endpoint identity from `<path>/endpoint.key`, creating it on
@@ -1205,14 +1202,11 @@ impl Storage {
             figures.push(FigureRef {
                 blob: hash.to_hex(),
                 mime: figure.mime,
-                unit: figure.unit,
             });
         }
 
         let evidence = Evidence {
             text: extraction.text,
-            units: extraction.units,
-            locations: extraction.locations,
             figures,
             diagnostics: extraction.diagnostics,
         };
@@ -1224,7 +1218,6 @@ impl Storage {
         let result = ResultRecord::Ready {
             evidence: evidence_hash.to_hex(),
             mime: extraction.mime,
-            units: evidence.units,
         };
         self.write_result_record(namespace_id, &doc, document_id, &result)
             .await?;
@@ -1301,7 +1294,6 @@ impl Storage {
         };
         Ok(Some(FigureRecord {
             mime: figure.mime.clone(),
-            unit: figure.unit,
             bytes,
         }))
     }
@@ -1430,8 +1422,6 @@ fn validate_blob_entry(entry: &Entry, hash: Hash) -> Result<()> {
 pub struct FigureRecord {
     /// The figure's media type.
     pub mime: String,
-    /// The 1-based unit it appears on; `None` for a document-level figure.
-    pub unit: Option<u32>,
     /// The encoded image bytes.
     pub bytes: Vec<u8>,
 }
@@ -1441,7 +1431,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::extraction::{Diagnostics, Extraction, Location, UnitKind, UnitSet};
+    use crate::extraction::{Diagnostics, Extraction};
 
     /// A storage over one temporary directory with a collection to work in.
     struct TestStorage {
@@ -1608,42 +1598,31 @@ mod tests {
         assert_eq!(all.total, 3);
     }
 
-    /// Counts cover visible members and their reported units, without reading
-    /// any evidence.
+    /// Counts cover visible members, without reading any evidence.
     #[tokio::test]
-    async fn counts_cover_visible_members_and_units() {
+    async fn counts_cover_visible_members() {
         let test = test_storage().await;
         let first = test.import("first.txt", b"first").await;
         let second = test.import("second.txt", b"second").await;
         let trashed = test.import("third.txt", b"third").await;
         let waiting = test.membership_without_content("arriving.txt").await;
 
-        let extraction = |text: &str, total: u32| Extraction {
+        let extraction = |text: &str| Extraction {
             mime: "text/plain".into(),
             text: text.to_string(),
-            units: Some(UnitSet {
-                kind: UnitKind::Page,
-                total,
-            }),
-            locations: vec![Location {
-                number: 1,
-                start: 0,
-                end: text.len(),
-                sheet: None,
-            }],
             figures: Vec::new(),
             diagnostics: Diagnostics::default(),
         };
         test.storage
-            .commit_extraction(test.namespace, &first, extraction("first", 2))
+            .commit_extraction(test.namespace, &first, extraction("first"))
             .await
             .unwrap();
         test.storage
-            .commit_extraction(test.namespace, &second, extraction("second", 3))
+            .commit_extraction(test.namespace, &second, extraction("second"))
             .await
             .unwrap();
         test.storage
-            .commit_extraction(test.namespace, &trashed, extraction("third", 5))
+            .commit_extraction(test.namespace, &trashed, extraction("third"))
             .await
             .unwrap();
         test.storage
@@ -1658,11 +1637,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             counts,
-            CollectionCounts {
-                documents: 3,
-                units: Some(5),
-            },
-            "the trashed document's units are not counted"
+            CollectionCounts { documents: 3 },
+            "the trashed document is not counted"
         );
         let waiting_head = test
             .storage

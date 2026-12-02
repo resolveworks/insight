@@ -17,31 +17,7 @@ export interface Collection {
 	name: string | null;
 	/** Visible members, including known entries whose membership has not arrived. */
 	document_count: number;
-	/** Total units across visible documents that report them. */
-	total_units: number | null;
 	created_at?: string;
-}
-
-/** What kind of unit a paginated document is divided into. */
-export type UnitKind = 'page' | 'slide' | 'sheet';
-
-/** The units a document is divided into, as the extractor reports them. */
-export interface UnitSet {
-	kind: UnitKind;
-	/** How many units the document has, whether or not each kept text. */
-	total: number;
-}
-
-/** One unit's text, as a half-open UTF-8 byte range of the extracted text. */
-export interface Location {
-	/** 1-based unit number. */
-	number: number;
-	/** Start byte of the unit's text (inclusive). */
-	start: number;
-	/** End byte of the unit's text (exclusive). */
-	end: number;
-	/** The sheet's display name, when the extractor supplied one. */
-	sheet: string | null;
 }
 
 /** A non-fatal warning raised while extracting. */
@@ -50,12 +26,12 @@ export interface Warning {
 	message: string;
 }
 
-/** One unit whose OCR failed while the rest of the document was extracted. */
+/** One page whose OCR failed while the rest of the document was extracted. */
 export interface OcrFailure {
-	/** 1-based unit number. */
-	unit: number;
+	/** The extractor's 1-based page number, for diagnostic context only. */
+	page: number;
 	error: string;
-	/** Whether the unit's content was retained or recovered another way. */
+	/** Whether the page's content was retained or recovered another way. */
 	recovered: boolean;
 }
 
@@ -87,7 +63,7 @@ export type DocumentStatus =
 	| { status: 'waiting_for_content' }
 	| { status: 'pending' }
 	| { status: 'waiting_for_evidence' }
-	| { status: 'ready'; mime: string; units?: UnitSet }
+	| { status: 'ready'; mime: string }
 	| { status: 'failed'; kind: FailureKind; message: string };
 
 /** One document as a listing reports it. */
@@ -119,21 +95,11 @@ export interface TextSegment {
 	highlight: boolean;
 }
 
-/** One unit whose extractor-reported range overlaps a passage. */
-export interface UnitLabel {
-	/** The 1-based page, slide or sheet number. */
-	number: number;
-	/** The sheet's display name, when the extractor supplied one. */
-	sheet?: string;
-}
-
 /** A figure of the current revision, addressed by occurrence. */
 export interface FigureHandle {
 	/** The figure's occurrence index within the document's evidence. */
 	occurrence: number;
 	mime: string;
-	/** The 1-based unit it appears on; missing for a document-level figure. */
-	unit?: number;
 }
 
 /** A bounded passage of one document, with everything needed to show it. */
@@ -142,15 +108,11 @@ export interface Passage {
 	citation: Citation;
 	/** The passage's text, split at the cited range. */
 	segments: TextSegment[];
-	/** What the document's units are, when it is paginated. */
-	unit_kind?: UnitKind;
-	/** The units that cover the passage, in unit order. */
-	labels: UnitLabel[];
 	/** Total evidence text length in bytes. */
 	total_bytes: number;
 	has_more_before: boolean;
 	has_more_after: boolean;
-	/** Figures on the units the passage covers, and document-level figures. */
+	/** Every figure in the document's extraction, in occurrence order. */
 	figures: FigureHandle[];
 }
 
@@ -162,9 +124,6 @@ export interface DocumentOutline {
 	revision: string;
 	/** The MIME type the extractor detected for the original. */
 	mime: string;
-	units?: UnitSet;
-	/** The units that kept a text range. */
-	locations: Location[];
 	/** Figures in document order, one per occurrence. */
 	figures: FigureHandle[];
 	/** How the text was produced and what could not be read. */

@@ -10,7 +10,6 @@ const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 2,
-	total_units: 10,
 };
 
 describe('Collection workspace shell', () => {

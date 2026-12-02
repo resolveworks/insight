@@ -8,8 +8,7 @@
 //! evidence projection the rest of the app stores and reads.
 //!
 //! The evidence is an input to storage, not a second database: the text, the
-//! extractor's byte ranges into it, the figures it returned and what could not
-//! be read.
+//! figures it returned and what could not be read.
 //!
 //! # What this build accepts
 //!
@@ -23,21 +22,16 @@
 //!   over-large original is a visible per-file outcome, never a truncated
 //!   success.
 //! - Xberg's own output can be incomplete in ways this build reports instead of
-//!   repairing: a unit with no reported range keeps no location (a blank page,
-//!   or a spreadsheet that supplies no per-sheet range), and the unit total
-//!   comes from Xberg's page structure rather than from the number of ranges.
-//!   A passage that no reported range covers is still citable by document and
-//!   excerpt.
+//!   repairing: a warning about what could not be read is carried as a
+//!   diagnostic alongside the text that was read.
 //! - milli indexes at most 65,536 token positions per field. That caps *search
 //!   coverage*, not what is stored or read: a document's whole evidence text
 //!   stays readable and findable, and is reported as partially indexed.
 
-use std::ops::Range;
-
 use serde::{Deserialize, Serialize};
 use xberg::{
     ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionMethod, ImageExtractionConfig,
-    OcrStrategy, OutputFormat, PageConfig, PageUnitType,
+    OcrStrategy, OutputFormat,
 };
 
 /// Largest original, in bytes, this build stores and hands to the extractor.
@@ -69,66 +63,6 @@ pub fn supported_extensions() -> Vec<String> {
     extensions
 }
 
-/// The kind of unit a paginated document is divided into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnitKind {
-    /// A document page.
-    Page,
-    /// A presentation slide.
-    Slide,
-    /// A spreadsheet sheet.
-    Sheet,
-}
-
-impl UnitKind {
-    /// The unit's name, for messages and display.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Page => "page",
-            Self::Slide => "slide",
-            Self::Sheet => "sheet",
-        }
-    }
-}
-
-/// The units a document is divided into, as the extractor reports them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitSet {
-    /// What the units are.
-    pub kind: UnitKind,
-    /// How many units the document has, whether or not each kept a text range.
-    pub total: u32,
-}
-
-/// One unit's text, as a half-open UTF-8 byte range of the extracted text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Location {
-    /// 1-based unit number.
-    pub number: u32,
-    /// Start byte of the unit's text (inclusive).
-    pub start: usize,
-    /// End byte of the unit's text (exclusive).
-    pub end: usize,
-    /// The sheet's display name, when the extractor supplies one.
-    pub sheet: Option<String>,
-}
-
-impl Location {
-    /// The unit's byte range.
-    pub fn byte_range(&self) -> Range<usize> {
-        self.start..self.end
-    }
-
-    /// The unit's text within `text`.
-    ///
-    /// The extractor's ranges are validated when the evidence is built, so a
-    /// range that is not a slice of `text` is a broken evidence record.
-    pub fn text<'a>(&self, text: &'a str) -> &'a str {
-        &text[self.byte_range()]
-    }
-}
-
 /// One image the extractor returned, before it is stored as a blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedFigure {
@@ -136,8 +70,6 @@ pub struct ExtractedFigure {
     pub bytes: Vec<u8>,
     /// The image's media type (for example `image/png`).
     pub mime: String,
-    /// The 1-based unit the image is on, or `None` for a document-level image.
-    pub unit: Option<u32>,
 }
 
 /// A non-fatal warning raised while extracting.
@@ -149,14 +81,14 @@ pub struct Warning {
     pub message: String,
 }
 
-/// One unit whose OCR failed while the rest of the document was extracted.
+/// One page whose OCR failed while the rest of the document was extracted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrFailure {
-    /// 1-based unit number.
-    pub unit: u32,
+    /// 1-based page number in the source document.
+    pub page: u32,
     /// The OCR backend's error text.
     pub error: String,
-    /// Whether the unit's content was retained or recovered another way.
+    /// Whether the page's content was retained or recovered another way.
     pub recovered: bool,
 }
 
@@ -168,14 +100,14 @@ pub enum Method {
     Native,
     /// The text came from OCR.
     Ocr,
-    /// Some units came from native text extraction, others from OCR.
+    /// Some content came from native text extraction, others from OCR.
     Mixed,
 }
 
 /// What the extractor reported about the evidence it produced.
 ///
 /// These describe the document's extraction, not the state of a local job: a
-/// readable passage and a warning that other units could not be read are both
+/// readable passage and a warning that other pages could not be read are both
 /// true at once.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
@@ -185,7 +117,7 @@ pub struct Diagnostics {
     /// Non-fatal warnings from the extraction pipeline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
-    /// Units whose OCR failed.
+    /// Pages whose OCR failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ocr_failures: Vec<OcrFailure>,
 }
@@ -197,15 +129,8 @@ pub struct Extraction {
     pub mime: String,
     /// The canonical extracted Markdown, unchanged from the extractor.
     pub text: String,
-    /// The units the document is divided into, when it is paginated at all.
-    pub units: Option<UnitSet>,
-    /// The units that kept a text range, in unit order.
-    ///
-    /// A unit can be counted by [`UnitSet::total`] and still have no location;
-    /// such a unit's text is never guessed.
-    pub locations: Vec<Location>,
-    /// The images the extractor returned, in document order, one per
-    /// occurrence: bytes that appear on two units are two figures.
+    /// The images the extractor returned, in occurrence order: bytes that
+    /// appear twice are two figures.
     pub figures: Vec<ExtractedFigure>,
     /// How the text was produced and what could not be read.
     pub diagnostics: Diagnostics,
@@ -282,32 +207,6 @@ pub enum ExtractionError {
         /// How many documents the envelope carried.
         found: usize,
     },
-
-    /// A reported location is not a byte range of the extracted text.
-    #[error(
-        "extractor reported {unit} {number} as bytes {start}..{end}, which is not a range of the {len}-byte text"
-    )]
-    Location {
-        /// The kind of unit whose range is invalid.
-        unit: &'static str,
-        /// The invalid unit's number.
-        number: u32,
-        /// The reported start byte.
-        start: usize,
-        /// The reported end byte.
-        end: usize,
-        /// The extracted text's length in bytes.
-        len: usize,
-    },
-
-    /// A page content names an image the document's images do not have.
-    #[error("extractor placed an image at index {index} of the {count} it returned")]
-    Figure {
-        /// The index the page content names.
-        index: u32,
-        /// How many images the document returned.
-        count: usize,
-    },
 }
 
 impl ExtractionError {
@@ -323,10 +222,7 @@ impl ExtractionError {
                 | xberg::XbergError::Security { .. } => FailureKind::Corrupt,
                 _ => FailureKind::Extractor,
             },
-            Self::Reported { .. } | Self::Documents { .. } | Self::Location { .. } => {
-                FailureKind::Extractor
-            }
-            Self::Figure { .. } => FailureKind::Extractor,
+            Self::Reported { .. } | Self::Documents { .. } => FailureKind::Extractor,
         }
     }
 }
@@ -339,11 +235,9 @@ impl ExtractionError {
 /// `basename` only names the file: the extractor detects the format from the
 /// bytes and the name, and never reads a path or a URL.
 ///
-/// The profile requests canonical Markdown, per-unit tracking, automatic local
-/// OCR with the embedded English model, and image references plus their bytes,
-/// without base64 copies or full-page rasters. Extraction is uncached and strict.
-/// Unit ranges index that same Markdown; unverifiable ranges are omitted by the
-/// extractor with a diagnostic rather than reconstructed here.
+/// The profile requests canonical Markdown, automatic local OCR with the
+/// embedded English model, and image references plus their bytes, without
+/// base64 copies or full-page rasters. Extraction is uncached and strict.
 ///
 /// One input must yield exactly one document, and a document with no text is a
 /// successful extraction of a blank source, not a failure. Any per-input error
@@ -387,7 +281,7 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
         });
     }
 
-    project(documents.remove(0))
+    Ok(project(documents.remove(0)))
 }
 
 /// The extraction profile this build ships.
@@ -396,14 +290,10 @@ fn profile() -> ExtractionConfig {
         use_cache: false,
         strict_parse: true,
         output_format: OutputFormat::Markdown,
-        // An `ocr` block opts scanned units into OCR and keeps its thresholds;
-        // `Auto` sends only units whose native text fails the quality gate.
+        // An `ocr` block opts scanned pages into OCR and keeps its thresholds;
+        // `Auto` sends only pages whose native text fails the quality gate.
         ocr: Some(xberg::OcrConfig::default()),
         ocr_strategy: OcrStrategy::Auto,
-        pages: Some(PageConfig {
-            extract_pages: true,
-            ..Default::default()
-        }),
         images: Some(ImageExtractionConfig {
             inject_placeholders: true,
             include_data_base64: false,
@@ -415,15 +305,16 @@ fn profile() -> ExtractionConfig {
 }
 
 /// Project one extracted document onto the app-owned evidence.
-fn project(document: xberg::ExtractedDocument) -> Result<Extraction, ExtractionError> {
+fn project(document: xberg::ExtractedDocument) -> Extraction {
     let mime = document.mime_type.to_string();
-    let (units, locations) = units_and_locations(&document, &document.content)?;
-    let figures = figures(&document)?;
+    let figures = figures(&document);
     let diagnostics = Diagnostics {
         method: document.extraction_method.map(method),
         warnings: document
             .processing_warnings
             .iter()
+            // Page-range reconciliation does not describe the content we retain.
+            .filter(|warning| warning.source != "page_boundaries")
             .map(|warning| Warning {
                 source: warning.source.to_string(),
                 message: warning.message.to_string(),
@@ -435,108 +326,35 @@ fn project(document: xberg::ExtractedDocument) -> Result<Extraction, ExtractionE
             .unwrap_or_default()
             .iter()
             .map(|failure| OcrFailure {
-                unit: failure.page,
+                page: failure.page,
                 error: failure.error.clone(),
                 recovered: failure.recovered,
             })
             .collect(),
     };
-    Ok(Extraction {
+    Extraction {
         mime,
         text: document.content,
-        units,
-        locations,
         figures,
         diagnostics,
-    })
-}
-
-/// The document's units and the text range of each unit that kept one.
-fn units_and_locations(
-    document: &xberg::ExtractedDocument,
-    text: &str,
-) -> Result<(Option<UnitSet>, Vec<Location>), ExtractionError> {
-    let Some(structure) = document.metadata.pages.as_ref() else {
-        return Ok((None, Vec::new()));
-    };
-    let units = UnitSet {
-        kind: unit_kind(structure.unit_type),
-        total: structure.total_count,
-    };
-    let boundaries = structure.boundaries.as_deref().unwrap_or_default();
-    let mut locations = Vec::with_capacity(boundaries.len());
-    for boundary in boundaries {
-        let range = boundary.byte_start..boundary.byte_end;
-        if range.start > range.end
-            || range.end > text.len()
-            || !text.is_char_boundary(range.start)
-            || !text.is_char_boundary(range.end)
-        {
-            return Err(ExtractionError::Location {
-                unit: units.kind.label(),
-                number: boundary.page_number,
-                start: range.start,
-                end: range.end,
-                len: text.len(),
-            });
-        }
-        locations.push(Location {
-            number: boundary.page_number,
-            start: range.start,
-            end: range.end,
-            sheet: sheet_name(document, boundary.page_number),
-        });
     }
-    Ok((Some(units), locations))
 }
 
-/// The sheet name the extractor supplies for a unit, when it supplies one.
-fn sheet_name(document: &xberg::ExtractedDocument, unit: u32) -> Option<String> {
+/// The images the extractor returned, as ordered occurrences.
+///
+/// One entry per image the extractor returned, in the order it returned them:
+/// bytes that appear twice are two entries, not one.
+fn figures(document: &xberg::ExtractedDocument) -> Vec<ExtractedFigure> {
     document
-        .pages
+        .images
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .find(|page| page.page_number == unit)
-        .and_then(|page| page.sheet_name.clone())
-}
-
-/// The images the extractor returned, as ordered occurrences with their unit.
-///
-/// One entry per image the extractor returned, in the order it returned them:
-/// bytes that appear on two units are two entries, not one. An occurrence is
-/// placed on the unit whose page content lists it in `image_indices`, which is
-/// the extractor's own per-unit statement of what that unit holds; a
-/// presentation's page contents leave those indices empty and only number the
-/// image itself, so that page number places it. An occurrence neither places is
-/// document-level.
-///
-/// Units are 1-based, so the `0` the EPUB extractor numbers its cover image
-/// with is a document-level placement, not a page.
-fn figures(document: &xberg::ExtractedDocument) -> Result<Vec<ExtractedFigure>, ExtractionError> {
-    let images = document.images.as_deref().unwrap_or_default();
-    let mut listed = vec![None; images.len()];
-    for page in document.pages.as_deref().unwrap_or_default() {
-        for &index in &page.image_indices {
-            let Some(unit) = listed.get_mut(index as usize) else {
-                return Err(ExtractionError::Figure {
-                    index,
-                    count: images.len(),
-                });
-            };
-            *unit = Some(page.page_number);
-        }
-    }
-
-    Ok(images
-        .iter()
-        .zip(listed)
-        .map(|(image, listed)| ExtractedFigure {
+        .map(|image| ExtractedFigure {
             bytes: image.data.to_vec(),
             mime: media_type(&image.format),
-            unit: listed.or(image.page_number).filter(|unit| *unit > 0),
         })
-        .collect())
+        .collect()
 }
 
 /// The media type of an image the extractor returned.
@@ -554,15 +372,6 @@ fn media_type(format: &str) -> String {
         "jp2" | "jpeg2000" => "image/jp2".to_string(),
         "svg" => "image/svg+xml".to_string(),
         other => format!("image/{other}"),
-    }
-}
-
-/// The unit kind of a paginated document.
-fn unit_kind(unit_type: PageUnitType) -> UnitKind {
-    match unit_type {
-        PageUnitType::Page => UnitKind::Page,
-        PageUnitType::Slide => UnitKind::Slide,
-        PageUnitType::Sheet => UnitKind::Sheet,
     }
 }
 

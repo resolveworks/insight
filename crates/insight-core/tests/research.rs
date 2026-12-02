@@ -4,9 +4,9 @@
 //!
 //! Every assertion is about what a caller observes through [`Research`] and
 //! [`Storage`]: the ranked hits, the exact bytes a citation resolves to, the
-//! unit labels that are honestly present, and the errors for stale, out-of-
-//! range or unauthorised requests. The extractor is the real Xberg profile on
-//! real fixtures; a known extraction is published through the public
+//! figures an extraction carries, and the errors for stale, out-of-range or
+//! unauthorised requests. The extractor is the real Xberg profile on real
+//! fixtures; a known extraction is published through the public
 //! `Storage::commit_extraction` operation when a test needs exact bytes or text
 //! past milli's coverage.
 
@@ -25,8 +25,7 @@ use iroh_blobs::api::proto::ImportMode;
 use iroh_blobs::{BlobFormat, Hash};
 use iroh_docs::NamespaceId;
 use xberg_support::{
-    text_extraction, App, NOTE_TXT, OFFICE_XLSX, RESOURCE_PDF, TEXT_PDF, UNICODE_PDF,
-    UNICODE_PDF_REPEATED,
+    text_extraction, App, NOTE_TXT, RESOURCE_PDF, TEXT_PDF, UNICODE_PDF, UNICODE_PDF_REPEATED,
 };
 
 /// Publish an evidence record and the ready result that names it, as a peer's
@@ -69,7 +68,6 @@ async fn publish_evidence(
     let result = ResultRecord::Ready {
         evidence: evidence_hash.to_hex(),
         mime: mime.to_string(),
-        units: evidence.units,
     };
     let result_bytes = serde_json::to_vec(&result).unwrap();
     let result_hash = doc
@@ -125,12 +123,10 @@ async fn store_sparse_blob(app: &App, namespace: NamespaceId, name: &str, len: u
     hash
 }
 
-/// Evidence for `text` with one document-level figure occurrence per `figure`.
+/// Evidence for `text` with one figure occurrence per entry in `figures`.
 fn evidence_with_figures(text: &str, figures: Vec<FigureRef>) -> Evidence {
     Evidence {
         text: text.to_string(),
-        units: None,
-        locations: Vec::new(),
         figures,
         diagnostics: Default::default(),
     }
@@ -183,8 +179,7 @@ fn highlight_start(passage: &Passage) -> usize {
 // Search → read → citation
 // =============================================================================
 
-/// A body hit resolves to exact canonical Markdown bytes, even when the
-/// extractor could not retain page ranges.
+/// A body hit resolves to exact canonical Markdown bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     let app = App::new().await;
@@ -226,8 +221,7 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
         "offsets are UTF-8 bytes, not characters"
     );
 
-    // Open the citation against the same stored Markdown, without inventing
-    // a page label for an extraction that has no unit ranges.
+    // Open the citation against the same stored Markdown.
     let passage = app
         .research()
         .citation(namespace, quote, 400)
@@ -236,9 +230,6 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     assert_eq!(passage.quote(), "euros");
     assert_eq!(passage.citation.revision, outline.revision);
     assert_eq!(passage.citation.document_id, document_id);
-    assert!(outline.locations.is_empty());
-    assert!(passage.labels.is_empty());
-    assert_eq!(passage.unit_kind, Some(insight_core::UnitKind::Page));
 
     // Reading the same range at the same revision returns the same text.
     let exact = app
@@ -364,10 +355,9 @@ async fn filename_only_hit_has_no_body_quote() {
     app.stop().await;
 }
 
-/// Repeated passages have distinct citations into the stored Markdown, even
-/// when the extractor could not map unit ranges.
+/// Repeated passages have distinct citations into the stored Markdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_passages_keep_distinct_utf8_citations_without_inventing_pages() {
+async fn repeated_passages_keep_distinct_utf8_citations() {
     let app = App::new().await;
     let namespace = app.collection("Repeated").await;
     let document_id = app
@@ -375,7 +365,6 @@ async fn repeated_passages_keep_distinct_utf8_citations_without_inventing_pages(
         .await;
     let text = full_text(&app, namespace, &document_id).await;
     let outline = app.outline(namespace, &document_id).await;
-    assert!(outline.locations.is_empty());
 
     let starts: Vec<_> = text
         .match_indices(UNICODE_PDF_REPEATED)
@@ -395,7 +384,6 @@ async fn repeated_passages_keep_distinct_utf8_citations_without_inventing_pages(
         assert_eq!(cited.quote(), UNICODE_PDF_REPEATED);
         assert_eq!(cited.citation.start_byte, start);
         assert_eq!(cited.citation.end_byte, start + UNICODE_PDF_REPEATED.len());
-        assert!(cited.labels.is_empty());
     }
 
     let response = app.wait_for_hits(namespace, "café", 1).await;
@@ -404,40 +392,6 @@ async fn repeated_passages_keep_distinct_utf8_citations_without_inventing_pages(
     let opened = app.research().citation(namespace, quote, 0).await.unwrap();
     assert_eq!(opened.quote(), "café");
     assert_eq!(highlight_start(&opened), quote.start_byte);
-
-    app.stop().await;
-}
-
-/// A spreadsheet's cell text is searchable, but no sheet label is invented when
-/// the extractor reported no sheet unit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unmapped_text_is_citable_without_inventing_a_unit() {
-    let app = App::new().await;
-    let namespace = app.collection("Sheets").await;
-    let document_id = app
-        .import_ready(namespace, "office.xlsx", OFFICE_XLSX)
-        .await;
-    let outline = app.outline(namespace, &document_id).await;
-    assert!(outline.units.is_none());
-    assert!(outline.locations.is_empty());
-
-    let response = app.wait_for_hits(namespace, "Region", 1).await;
-    let quote = response.hits[0]
-        .quote
-        .as_ref()
-        .expect("the cell text is a body match");
-    let passage = app.research().citation(namespace, quote, 40).await.unwrap();
-    assert_eq!(passage.quote(), "Region");
-    assert!(
-        passage.labels.is_empty(),
-        "an unmapped passage claims no page or sheet"
-    );
-    assert!(passage.unit_kind.is_none());
-    assert_eq!(passage.citation.document_id, document_id);
-    assert_eq!(
-        passage.citation.document_name, "office.xlsx",
-        "the passage is still citable by document and excerpt"
-    );
 
     app.stop().await;
 }
@@ -1163,7 +1117,6 @@ async fn a_figure_whose_bytes_have_not_arrived_waits_for_content() {
         vec![FigureRef {
             blob: missing.to_hex(),
             mime: "image/jpeg".to_string(),
-            unit: None,
         }],
     );
     let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;
@@ -1174,6 +1127,17 @@ async fn a_figure_whose_bytes_have_not_arrived_waits_for_content() {
     assert_eq!(outline.revision, revision);
     assert_eq!(outline.figures.len(), 1);
     assert_eq!(outline.figures[0].mime, "image/jpeg");
+
+    // A text passage carries the document's occurrence list, so the figure
+    // stays discoverable without a unit to associate it with a passage.
+    let passage = app
+        .research()
+        .read(namespace, &document_id, Some(&revision), 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(passage.figures.len(), 1);
+    assert_eq!(passage.figures[0].occurrence, 0);
+    assert_eq!(passage.figures[0].mime, "image/jpeg");
     assert!(
         !app.state
             .storage
@@ -1226,7 +1190,6 @@ async fn an_oversized_figure_is_refused_from_its_stored_size() {
         vec![FigureRef {
             blob: oversize.to_hex(),
             mime: "image/png".to_string(),
-            unit: None,
         }],
     );
     let revision = publish_evidence(&app, namespace, &document_id, "text/plain", evidence).await;

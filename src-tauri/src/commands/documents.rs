@@ -102,8 +102,8 @@ pub async fn get_document(
         .ok_or_else(|| CommandError::document_not_found(document_id))
 }
 
-/// A document's reader projection: revision, units, locations, figures and
-/// diagnostics, without its text.
+/// A document's reader projection: revision, figures and diagnostics, without
+/// its text.
 #[tauri::command]
 pub async fn get_document_outline(
     collection_id: CollectionId,

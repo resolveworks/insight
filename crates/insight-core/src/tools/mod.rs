@@ -175,7 +175,8 @@ pub struct ReadArgs {
     /// Maximum bytes to return (default 4000, maximum 32000).
     pub max_bytes: Option<usize>,
     /// Occurrence index of a figure to open instead of text, from a passage's
-    /// `figures`.
+    /// `figures`: the number in the canonical Markdown's
+    /// `image_<occurrence>.<format>` reference.
     pub figure: Option<usize>,
 }
 
@@ -186,7 +187,7 @@ impl Tool for Read {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a document's extracted text as a bounded passage with a citation and its page, slide or sheet labels, or open one of its figures. Pass the revision from a citation when you have one: a citation from older evidence is refused instead of being applied to different text. Figures are addressed by occurrence; a document-level figure has no unit.".to_string()
+        "Read a document's extracted text as a bounded passage with a citation, or open one of its figures. Pass the revision from a citation when you have one: a citation from older evidence is refused instead of being applied to different text. Every passage lists the document's figures by occurrence: the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -256,16 +257,11 @@ impl Read {
             .await
             .map_err(research_error)?;
 
-        let unit = figure
-            .unit
-            .map(|unit| format!("unit {unit}"))
-            .unwrap_or_else(|| "document-level".to_string());
-
         if self.state.native_images {
             if let Some(media_type) = ImageMediaType::sniff(&figure.bytes) {
                 return ToolOutput::content(vec![
                     ToolResultContent::text(format!(
-                        "Figure {occurrence} of document {document} ({unit}, {}).",
+                        "Figure {occurrence} of document {document} ({}). The canonical Markdown references it as image_{occurrence}.<format>.",
                         figure.mime
                     )),
                     ToolResultContent::image_raw(figure.bytes, Some(media_type), None),
@@ -274,9 +270,10 @@ impl Read {
         }
 
         Ok(ToolOutput::text(format!(
-            "Document {document} has a figure at occurrence {occurrence} ({unit}, {}). \
-             This response cannot show images, so read the surrounding text instead: \
-             figures are listed on the passages whose units cover them.",
+            "Document {document} has a figure at occurrence {occurrence} ({}). The canonical \
+             Markdown references it as image_{occurrence}.<format>. This response cannot show \
+             images, so read the surrounding text instead: every passage lists the document's \
+             figures by occurrence.",
             figure.mime
         )))
     }
@@ -431,8 +428,7 @@ mod tests {
         })
     }
 
-    /// A search hit's citation resolves to the same text through `read`, and
-    /// the passage carries the exact quote with its page label.
+    /// A search hit's citation resolves to the same text through `read`.
     #[tokio::test(flavor = "multi_thread")]
     async fn search_hit_citation_reads_the_same_text() {
         let (temp, app) = app().await;
@@ -470,8 +466,6 @@ mod tests {
         .unwrap();
         let passage: Passage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
         assert!(passage.text().starts_with("digital"));
-        assert_eq!(passage.labels.len(), 1);
-        assert_eq!(passage.labels[0].number, 1);
     }
 
     /// A filename-only hit carries no fabricated body quote.
@@ -497,7 +491,26 @@ mod tests {
         std::fs::write(&path, RESOURCE_PDF).unwrap();
         let (namespace, document_id) = import_and_wait(&app, &path, "Figure evidence").await;
 
+        // The figure is discoverable from a plain text passage: the passage
+        // carries the document's occurrence list, not a unit association.
         let text_state = scope(&app, namespace, false);
+        let output = read(
+            &text_state,
+            ReadArgs {
+                document: document_id.clone(),
+                revision: None,
+                offset: None,
+                max_bytes: None,
+                figure: None,
+            },
+        )
+        .await
+        .unwrap();
+        let passage: Passage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        assert_eq!(passage.figures.len(), 1);
+        assert_eq!(passage.figures[0].occurrence, 0);
+        assert_eq!(passage.figures[0].mime, "image/jpeg");
+
         let output = read(
             &text_state,
             ReadArgs {
@@ -565,8 +578,6 @@ mod tests {
                 crate::Extraction {
                     mime: "application/pdf".into(),
                     text: "completely different evidence".into(),
-                    units: None,
-                    locations: Vec::new(),
                     figures: Vec::new(),
                     diagnostics: Default::default(),
                 },

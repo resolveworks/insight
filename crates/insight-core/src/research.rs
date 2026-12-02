@@ -21,7 +21,7 @@ use iroh_docs::NamespaceId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::extraction::{Diagnostics, FailureKind, Location, UnitKind, UnitSet};
+use crate::extraction::{Diagnostics, FailureKind};
 use crate::search::{self, SearchParams};
 use crate::storage::{DocumentHead, DocumentHeadPage, Evidence, Membership, ResultState, Storage};
 
@@ -46,16 +46,6 @@ pub struct Citation {
     pub end_byte: usize,
 }
 
-/// One unit whose extractor-reported range overlaps a passage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitLabel {
-    /// The 1-based page, slide or sheet number.
-    pub number: u32,
-    /// The sheet's display name, when the extractor supplied one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sheet: Option<String>,
-}
-
 /// A run of displayed text, marked when it is the cited part of a passage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextSegment {
@@ -66,15 +56,19 @@ pub struct TextSegment {
 }
 
 /// A figure of the current revision, addressed by occurrence.
+///
+/// The occurrence is the extractor's image index: the canonical Markdown
+/// references the same image as `image_<occurrence>.<format>`. The format is
+/// the extractor's own (for example `jpeg`), which `mime` cannot reconstruct,
+/// so it is left where the canonical text carries it. Figures are addressed by
+/// occurrence because it is the one handle the stored evidence and the
+/// canonical text both carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FigureHandle {
     /// The figure's occurrence index within the document's evidence.
     pub occurrence: usize,
     /// The figure's media type.
     pub mime: String,
-    /// The 1-based unit it appears on; `None` for a document-level figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<u32>,
 }
 
 /// A bounded passage of one document, with everything needed to show it.
@@ -84,18 +78,14 @@ pub struct Passage {
     pub citation: Citation,
     /// The passage's text, split at the cited range.
     pub segments: Vec<TextSegment>,
-    /// What the document's units are, when it is paginated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit_kind: Option<UnitKind>,
-    /// The units that cover the passage, in unit order.
-    pub labels: Vec<UnitLabel>,
     /// Total evidence text length in bytes.
     pub total_bytes: usize,
     /// Whether text exists before the passage.
     pub has_more_before: bool,
     /// Whether text exists after the passage.
     pub has_more_after: bool,
-    /// Figures on the units the passage covers, and document-level figures.
+    /// The document's figures in occurrence order, so a figure stays
+    /// discoverable from any passage.
     pub figures: Vec<FigureHandle>,
 }
 
@@ -123,8 +113,6 @@ impl Passage {
 pub struct FigurePayload {
     /// The figure's media type.
     pub mime: String,
-    /// The 1-based unit it appears on; `None` for a document-level figure.
-    pub unit: Option<u32>,
     /// The encoded image bytes.
     pub bytes: Vec<u8>,
 }
@@ -172,9 +160,6 @@ pub enum DocumentStatus {
     Ready {
         /// The MIME type the extractor detected for the original.
         mime: String,
-        /// The document's units, when it is paginated.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        units: Option<UnitSet>,
     },
     /// The document's bytes could not be extracted.
     Failed {
@@ -236,11 +221,6 @@ pub struct DocumentOutline {
     pub revision: String,
     /// The MIME type the extractor detected for the original.
     pub mime: String,
-    /// The document's units, when it is paginated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub units: Option<UnitSet>,
-    /// The units that kept a text range.
-    pub locations: Vec<Location>,
     /// Figures in document order, one per occurrence.
     pub figures: Vec<FigureHandle>,
     /// How the text was produced and what could not be read.
@@ -750,8 +730,6 @@ impl Research {
             name: record.name.clone(),
             revision,
             mime,
-            units: evidence.units,
-            locations: evidence.locations.clone(),
             figures: evidence
                 .figures
                 .iter()
@@ -759,7 +737,6 @@ impl Research {
                 .map(|(occurrence, figure)| FigureHandle {
                     occurrence,
                     mime: figure.mime.clone(),
-                    unit: figure.unit,
                 })
                 .collect(),
             diagnostics: evidence.diagnostics.clone(),
@@ -820,7 +797,6 @@ impl Research {
                 })?;
                 Ok(FigurePayload {
                     mime: figure.mime.clone(),
-                    unit: figure.unit,
                     bytes,
                 })
             }
@@ -955,12 +931,9 @@ fn summary_of(
         // content, not an empty result. Only a local original is pending work.
         (_, ResultState::Pending) if !original_available => DocumentStatus::WaitingForContent,
         (_, ResultState::Pending) => DocumentStatus::Pending,
-        (_, ResultState::Ready { mime, units, .. }) => {
+        (_, ResultState::Ready { mime, .. }) => {
             if evidence_available {
-                DocumentStatus::Ready {
-                    mime: mime.clone(),
-                    units: *units,
-                }
+                DocumentStatus::Ready { mime: mime.clone() }
             } else {
                 DocumentStatus::WaitingForEvidence
             }
@@ -1117,7 +1090,6 @@ fn window(
         }),
     }
 
-    let covered = start..end;
     Ok(Passage {
         citation: Citation {
             collection_id: collection_id.to_string(),
@@ -1128,79 +1100,19 @@ fn window(
             end_byte: end,
         },
         segments,
-        unit_kind: evidence.units.map(|units| units.kind),
-        labels: labels_in(evidence, covered.clone(), highlight),
         total_bytes: text.len(),
         has_more_before: start > 0,
         has_more_after: end < text.len(),
-        figures: figures_in(evidence, covered, highlight),
+        figures: evidence
+            .figures
+            .iter()
+            .enumerate()
+            .map(|(occurrence, figure)| FigureHandle {
+                occurrence,
+                mime: figure.mime.clone(),
+            })
+            .collect(),
     })
-}
-
-/// The units whose extractor-reported ranges cover the passage or its cited
-/// text.
-///
-/// A label is only derived from a range that actually overlaps: an unmapped
-/// passage keeps an empty label list and is still citable by document and
-/// excerpt.
-fn labels_in(
-    evidence: &Evidence,
-    covered: Range<usize>,
-    highlight: Option<(usize, usize)>,
-) -> Vec<UnitLabel> {
-    let cited = highlight.map(|(start, end)| start..end);
-    evidence
-        .locations
-        .iter()
-        .filter(|location| overlaps(&location.byte_range(), &covered))
-        .filter(|location| match &cited {
-            Some(cited) => overlaps(&location.byte_range(), cited),
-            None => true,
-        })
-        .map(|location| UnitLabel {
-            number: location.number,
-            sheet: location.sheet.clone(),
-        })
-        .collect()
-}
-
-/// Whether two half-open byte ranges intersect. An empty range covers nothing.
-fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
-    a.start < a.end && b.start < b.end && a.start < b.end && b.start < a.end
-}
-
-/// The figures on the units the passage covers, and the document-level ones.
-fn figures_in(
-    evidence: &Evidence,
-    covered: Range<usize>,
-    highlight: Option<(usize, usize)>,
-) -> Vec<FigureHandle> {
-    let cited = highlight.map(|(start, end)| start..end);
-    let units: Vec<u32> = evidence
-        .locations
-        .iter()
-        .filter(|location| overlaps(&location.byte_range(), &covered))
-        .filter(|location| match &cited {
-            Some(cited) => overlaps(&location.byte_range(), cited),
-            None => true,
-        })
-        .map(|location| location.number)
-        .collect();
-
-    evidence
-        .figures
-        .iter()
-        .enumerate()
-        .filter(|(_, figure)| match figure.unit {
-            None => true,
-            Some(unit) => units.contains(&unit),
-        })
-        .map(|(occurrence, figure)| FigureHandle {
-            occurrence,
-            mime: figure.mime.clone(),
-            unit: figure.unit,
-        })
-        .collect()
 }
 
 /// The largest char boundary at or below `index`.
@@ -1442,82 +1354,6 @@ mod tests {
         assert!(found[0].citation.end_byte - found[0].citation.start_byte <= MAX_PASSAGE_BYTES);
     }
 
-    /// A unit whose extractor range is empty covers nothing, and a passage is
-    /// labelled only with the units that actually overlap it.
-    #[tokio::test]
-    async fn labels_come_only_from_units_that_cover_the_passage() {
-        let extraction = Extraction {
-            mime: "text/plain".into(),
-            text: "aaaa".to_string(),
-            units: Some(UnitSet {
-                kind: UnitKind::Page,
-                total: 3,
-            }),
-            locations: vec![
-                Location {
-                    number: 1,
-                    start: 0,
-                    end: 2,
-                    sheet: None,
-                },
-                Location {
-                    number: 2,
-                    start: 2,
-                    end: 2,
-                    sheet: None,
-                },
-                Location {
-                    number: 3,
-                    start: 2,
-                    end: 4,
-                    sheet: Some("Sheet1".to_string()),
-                },
-            ],
-            figures: Vec::new(),
-            diagnostics: Diagnostics::default(),
-        };
-        let (_temp, research, namespace, document_id) = research_with_extraction(extraction).await;
-
-        let whole = research
-            .read(namespace, &document_id, None, 0, usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            whole.labels,
-            vec![
-                UnitLabel {
-                    number: 1,
-                    sheet: None
-                },
-                UnitLabel {
-                    number: 3,
-                    sheet: Some("Sheet1".to_string())
-                }
-            ],
-            "a unit with an empty range covers nothing"
-        );
-
-        let revision = outline_revision(&research, namespace, &document_id).await;
-        let citation = Citation {
-            collection_id: namespace.to_string(),
-            document_id: document_id.clone(),
-            document_name: "note.txt".into(),
-            revision,
-            start_byte: 2,
-            end_byte: 4,
-        };
-        let cited = research.citation(namespace, &citation, 0).await.unwrap();
-        assert_eq!(
-            cited.labels,
-            vec![UnitLabel {
-                number: 3,
-                sheet: Some("Sheet1".to_string())
-            }],
-            "only the unit that covers the cited bytes is named"
-        );
-        assert_eq!(cited.quote(), "aa");
-    }
-
     /// A citation that starts or ends inside a character is refused, not
     /// snapped to whole characters.
     #[tokio::test]
@@ -1567,28 +1403,18 @@ mod tests {
     // Scoped operations over a real collection
     // =================================================================
 
-    use crate::extraction::{Extraction, UnitKind, UnitSet};
+    use crate::extraction::Extraction;
     use crate::storage::Storage;
     use std::sync::Arc;
 
     /// A research over one temporary collection holding one ready document
-    /// with `text` as a single page.
+    /// with the given canonical text.
     async fn research_with_document(
         text: &str,
     ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
         research_with_extraction(Extraction {
             mime: "text/plain".into(),
             text: text.to_string(),
-            units: Some(UnitSet {
-                kind: UnitKind::Page,
-                total: 1,
-            }),
-            locations: vec![Location {
-                number: 1,
-                start: 0,
-                end: text.len(),
-                sheet: None,
-            }],
             figures: Vec::new(),
             diagnostics: Diagnostics::default(),
         })

@@ -35,7 +35,6 @@ use super::records::{
     ResultState, DOC_PREFIX, RESULT_PREFIX,
 };
 use super::{CollectionCounts, Storage};
-use crate::extraction::UnitSet;
 
 /// One bounded page of a collection's documents, ordered by display name.
 #[derive(Debug, Clone, Default)]
@@ -100,18 +99,10 @@ impl Row {
                 (Some(hash), None) => ResultState::Unknown {
                     revision: hash.to_hex(),
                 },
-                (
-                    Some(hash),
-                    Some(ResultRecord::Ready {
-                        evidence,
-                        mime,
-                        units,
-                    }),
-                ) => ResultState::Ready {
+                (Some(hash), Some(ResultRecord::Ready { evidence, mime })) => ResultState::Ready {
                     revision: hash.to_hex(),
                     evidence: evidence.clone(),
                     mime: mime.clone(),
-                    units: *units,
                 },
                 (Some(hash), Some(ResultRecord::Failed { kind, message })) => ResultState::Failed {
                     revision: hash.to_hex(),
@@ -208,24 +199,11 @@ impl Rows {
         self.documents.values().filter(|row| row.visible()).count()
     }
 
-    /// Visible documents and the units they report.
+    /// Visible documents.
     fn counts(&self) -> CollectionCounts {
-        let mut documents = 0;
-        let mut units: Option<usize> = None;
-        for row in self.documents.values() {
-            if !row.visible() {
-                continue;
-            }
-            documents += 1;
-            if let Some(ResultRecord::Ready {
-                units: Some(UnitSet { total, .. }),
-                ..
-            }) = &row.result
-            {
-                *units.get_or_insert(0) += *total as usize;
-            }
+        CollectionCounts {
+            documents: self.total(false),
         }
-        CollectionCounts { documents, units }
     }
 
     /// One page of the display order, without materializing the order.
@@ -443,12 +421,11 @@ impl Storage {
         })
     }
 
-    /// What a collection's summary needs: visible members and their units.
+    /// What a collection's summary needs: its visible members.
     ///
     /// Served from the collection's rows after one verification of its
     /// entries, so a refreshed summary costs an entry scan rather than a parse
-    /// of every membership and result record. `units` is `None` when no visible
-    /// document reports units.
+    /// of every membership and result record.
     pub async fn collection_counts(&self, namespace_id: NamespaceId) -> Result<CollectionCounts> {
         let projection = self.projections.collection(namespace_id);
         self.verify_collection(namespace_id, &projection).await?;

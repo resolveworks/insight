@@ -701,11 +701,10 @@ mod tests {
             .enqueue(test.namespace, document_id.clone(), false)
             .await;
         let result = wait_for_result(&test, &document_id).await;
-        let ResultState::Ready { units, mime, .. } = result else {
+        let ResultState::Ready { mime, .. } = result else {
             panic!("expected a ready result, got {result:?}");
         };
         assert_eq!(mime, "application/pdf");
-        assert_eq!(units.map(|units| units.total), Some(1));
 
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -789,11 +788,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(evidence.text, "");
-        assert!(
-            evidence.locations.is_empty(),
-            "no Markdown range was reported"
-        );
-        assert_eq!(evidence.units.map(|units| units.total), Some(1));
     }
 
     /// Bytes that are not a document publish a `Failed` result, which is a
@@ -932,8 +926,6 @@ mod tests {
 
         let evidence_bytes = serde_json::to_vec(&crate::storage::Evidence {
             text: "the evidence text that arrives later".to_string(),
-            units: None,
-            locations: Vec::new(),
             figures: Vec::new(),
             diagnostics: Default::default(),
         })
@@ -955,7 +947,6 @@ mod tests {
             let result_bytes = serde_json::to_vec(&ResultRecord::Ready {
                 evidence: evidence_hash.to_hex(),
                 mime: "text/plain".to_string(),
-                units: None,
             })
             .unwrap();
             let result_blob = storage.blobs.add_slice(&result_bytes).await.unwrap();
@@ -1103,8 +1094,6 @@ mod tests {
                     crate::extraction::Extraction {
                         mime: "application/pdf".into(),
                         text: "late".into(),
-                        units: None,
-                        locations: Vec::new(),
                         figures: Vec::new(),
                         diagnostics: Default::default(),
                     },

@@ -38,7 +38,7 @@ export async function getDocument(
 	});
 }
 
-/** Read a document's reader projection: revision, units, locations and figures. */
+/** Read a document's reader projection: revision, figures and diagnostics. */
 export async function getDocumentOutline(
 	collectionId: string,
 	documentId: string,

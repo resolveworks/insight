@@ -24,7 +24,7 @@
 use iroh_docs::AuthorId;
 use serde::{Deserialize, Serialize};
 
-use crate::extraction::{Diagnostics, FailureKind, Location, UnitSet};
+use crate::extraction::{Diagnostics, FailureKind};
 
 /// Key for the collection's display metadata.
 pub const COLLECTION_KEY: &[u8] = b"collection";
@@ -110,10 +110,9 @@ impl DocumentRecord {
 
 /// A document's extraction result, stored under `result/<id>`.
 ///
-/// The record is the whole outcome: `Ready` names the evidence blob and what
-/// the extractor reported about the document's units, `Failed` names why the
-/// input could not be extracted. The record's own content hash is the
-/// document's evidence revision.
+/// The record is the whole outcome: `Ready` names the evidence blob, `Failed`
+/// names why the input could not be extracted. The record's own content hash is
+/// the document's evidence revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ResultRecord {
@@ -123,8 +122,6 @@ pub enum ResultRecord {
         evidence: String,
         /// The MIME type the extractor detected for the original.
         mime: String,
-        /// The document's units, when it is paginated at all.
-        units: Option<UnitSet>,
     },
     /// The document's bytes could not be extracted.
     Failed {
@@ -138,20 +135,13 @@ pub enum ResultRecord {
 /// The evidence projection stored in a `blob/` entry behind a `Ready` result.
 ///
 /// This is what a reader needs and nothing more: the text verbatim, the
-/// extractor's byte ranges into it, the figures it returned as blob references
-/// with their media types, and the diagnostics that describe the extraction.
-/// Image bytes are never stored in it.
+/// figures it returned as blob references with their media types, and the
+/// diagnostics that describe the extraction. Image bytes are never stored in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     /// The document's text, verbatim.
     pub text: String,
-    /// The units the document is divided into, when it is paginated at all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub units: Option<UnitSet>,
-    /// The units that kept a text range.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub locations: Vec<Location>,
-    /// Figures in document order, one per occurrence.
+    /// Figures in occurrence order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub figures: Vec<FigureRef>,
     /// How the text was produced and what could not be read.
@@ -166,9 +156,6 @@ pub struct FigureRef {
     pub blob: String,
     /// The figure's media type.
     pub mime: String,
-    /// The 1-based unit it appears on; `None` for a document-level figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<u32>,
 }
 
 /// What a collection knows about a document's extraction.
@@ -189,8 +176,6 @@ pub enum ResultState {
         evidence: String,
         /// The MIME type the extractor detected for the original.
         mime: String,
-        /// The document's units, when it is paginated at all.
-        units: Option<UnitSet>,
     },
     /// The document's bytes could not be extracted.
     Failed {

@@ -28,7 +28,6 @@ const collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 2,
-	total_units: null,
 };
 
 const props = {

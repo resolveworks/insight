@@ -1,17 +1,14 @@
 <script lang="ts">
 	import Card from './Card.svelte';
 	import SectionHeading from './SectionHeading.svelte';
-	import { unitLabel } from './document-reader.js';
-	import type { Diagnostics, UnitSet } from '#lib/types/documents.js';
+	import type { Diagnostics } from '#lib/types/documents.js';
 
 	interface Props {
 		/** What the extractor reported about the evidence it produced. */
 		diagnostics: Diagnostics;
-		/** The document's units, so a failed unit is named as the extractor names it. */
-		units: UnitSet | null;
 	}
 
-	let { diagnostics, units }: Props = $props();
+	let { diagnostics }: Props = $props();
 
 	const METHOD: Record<string, string> = {
 		native: 'The text comes from the file itself.',
@@ -47,7 +44,7 @@
 			<ul class="mt-1 list-disc ps-5 text-sm text-neutral-600">
 				{#each ocrFailures as failure, index (index)}
 					<li>
-						{unitLabel(units?.kind, { number: failure.unit })}:
+						Page {failure.page}:
 						{failure.error}
 						{failure.recovered ? '(content recovered another way)' : ''}
 					</li>

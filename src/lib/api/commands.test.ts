@@ -39,7 +39,6 @@ const collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 2,
-	total_units: 10,
 };
 
 const sharingStatus = {
@@ -65,7 +64,6 @@ const documentSummary = {
 	status: {
 		status: 'ready',
 		mime: 'application/pdf',
-		units: { kind: 'page', total: 12 },
 	},
 	partially_indexed: false,
 };
@@ -77,9 +75,7 @@ const outline = {
 	name: 'report.pdf',
 	revision: 'rev1',
 	mime: 'application/pdf',
-	units: { kind: 'page', total: 12 },
-	locations: [{ number: 1, start: 0, end: 10, sheet: null }],
-	figures: [{ occurrence: 0, mime: 'image/png', unit: 1 }],
+	figures: [{ occurrence: 0, mime: 'image/png' }],
 	diagnostics: { method: 'native' },
 	text_bytes: 10,
 	partially_indexed: false,
@@ -97,8 +93,6 @@ const citation = {
 const passage = {
 	citation,
 	segments: [{ text: 'Report', highlight: true }],
-	unit_kind: 'page',
-	labels: [{ number: 1 }],
 	total_bytes: 10,
 	has_more_before: false,
 	has_more_after: true,

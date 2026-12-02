@@ -50,34 +50,20 @@ pub struct CollectionInfo {
     /// [`Storage::collection_counts`] reads these without touching evidence.
     #[serde(default)]
     pub document_count: usize,
-    /// Total units across the visible documents that report them.
-    /// `None` when no visible document in the collection reports units.
-    #[serde(default)]
-    pub total_units: Option<usize>,
     /// When the collection was created (ISO 8601).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
 
-/// Sum of the known unit counts, or `None` when no document reports units.
-pub fn sum_unit_counts(units: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
-    let mut total = None;
-    for units in units.into_iter().flatten() {
-        *total.get_or_insert(0) += units;
-    }
-    total
-}
-
 pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 pub use config::{Config, Settings, SettingsError};
-pub use extraction::{Diagnostics, Extraction, FailureKind, Location, Method, UnitKind, UnitSet};
+pub use extraction::{Diagnostics, Extraction, FailureKind, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
     Citation, DocumentOutline, DocumentPage, DocumentStatus, DocumentSummary, FigureHandle,
     MembershipView, Passage, Research, ResearchError, SearchHit, SearchResponse, TextSegment,
-    UnitLabel,
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};

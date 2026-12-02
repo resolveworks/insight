@@ -4,11 +4,9 @@ import userEvent from '@testing-library/user-event';
 import { tick } from 'svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import DocumentFigure from './DocumentFigure.svelte';
-import type { FigureHandle, UnitSet } from '#lib/types/documents.js';
+import type { FigureHandle } from '#lib/types/documents.js';
 
-const pages: UnitSet = { kind: 'page', total: 4 };
-
-const figure: FigureHandle = { occurrence: 0, mime: 'image/png', unit: 2 };
+const figure: FigureHandle = { occurrence: 0, mime: 'image/png' };
 
 const otherFigure: FigureHandle = { occurrence: 1, mime: 'image/jpeg' };
 
@@ -24,7 +22,6 @@ function renderFigure(options: FigureOptions = {}) {
 			documentId: 'doc1',
 			revision: options.revision ?? 'rev-1',
 			figure: options.figure ?? figure,
-			units: pages,
 		},
 	});
 }
@@ -35,7 +32,6 @@ function figureProps(options: FigureOptions = {}) {
 		documentId: 'doc1',
 		revision: options.revision ?? 'rev-1',
 		figure: options.figure ?? figure,
-		units: pages,
 	};
 }
 
@@ -109,7 +105,7 @@ describe('DocumentFigure', () => {
 
 		expect(calls).toHaveLength(0);
 		expect(screen.getByRole('button', { name: 'Show figure 1' })).toBeVisible();
-		expect(screen.getByText(/Figure 1 · image\/png · Page 2/)).toBeVisible();
+		expect(screen.getByText('Figure 1 · image/png')).toBeVisible();
 	});
 
 	it('loads the bytes with the media type the handle names', async () => {

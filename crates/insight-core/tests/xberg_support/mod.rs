@@ -10,8 +10,7 @@
 //!
 //! The fixture bytes are the ones the extractor tests use: a digital PDF, a
 //! blank page, a page with an embedded JPEG, a native/scan mix, a scan, a PNG,
-//! a plain text note, minimal Office packages and the multi-byte three-page and
-//! three-slide documents.
+//! a plain text note, and a multi-byte document with repeated text and images.
 
 #![allow(dead_code)]
 
@@ -42,13 +41,8 @@ pub const IMAGE_PNG: &[u8] = include_bytes!("../fixtures/image.png");
 /// Three native-text pages of accented Latin, the same JPEG on pages 1 and 2,
 /// and one sentence repeated at the end of every page.
 pub const UNICODE_PDF: &[u8] = include_bytes!("../fixtures/unicode.pdf");
-/// Three slides of CJK and accented Latin, the same PNG on slides 2 and 3, and
-/// one sentence repeated on every slide.
-pub const UNICODE_PPTX: &[u8] = include_bytes!("../fixtures/unicode.pptx");
-/// A plain text note with no page structure.
+/// A plain text note.
 pub const NOTE_TXT: &[u8] = include_bytes!("../fixtures/note.txt");
-/// A spreadsheet whose cell text is retained without a sheet unit.
-pub const OFFICE_XLSX: &[u8] = include_bytes!("../fixtures/office.xlsx");
 
 /// The sentence repeated on every page of [`UNICODE_PDF`].
 pub const UNICODE_PDF_REPEATED: &str = "Repeated line: the café figures agree.";
@@ -536,7 +530,6 @@ impl App {
         let result = ResultRecord::Ready {
             evidence: Hash::new(b"evidence that has not arrived").to_hex(),
             mime: "application/pdf".to_string(),
-            units: None,
         };
         let result_bytes = serde_json::to_vec(&result).unwrap();
         let missing_hash = Hash::new(&result_bytes);
@@ -567,7 +560,6 @@ impl App {
         let result = ResultRecord::Ready {
             evidence: Hash::new(b"evidence bytes that are not local").to_hex(),
             mime: "application/pdf".to_string(),
-            units: None,
         };
         let result_bytes = serde_json::to_vec(&result).unwrap();
         self.write_entry(
@@ -601,13 +593,11 @@ impl App {
     }
 }
 
-/// Evidence for known text with no units, figures or diagnostics.
+/// Evidence for known text with no figures or diagnostics.
 pub fn text_extraction(text: &str) -> Extraction {
     Extraction {
         mime: "text/plain".to_string(),
         text: text.to_string(),
-        units: None,
-        locations: Vec::new(),
         figures: Vec::new(),
         diagnostics: Default::default(),
     }

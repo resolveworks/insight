@@ -2,7 +2,7 @@
 	import Button from './Button.svelte';
 	import Icon from './Icon.svelte';
 	import ListRow from './ListRow.svelte';
-	import { documentName as displayName, formatUnitCount } from '#lib/format.js';
+	import { documentName as displayName } from '#lib/format.js';
 	import type {
 		DocumentStatus,
 		DocumentSummary,
@@ -52,9 +52,7 @@
 			case 'waiting_for_evidence':
 				return 'Waiting for content';
 			case 'ready':
-				return status.units === undefined
-					? 'Extracted'
-					: formatUnitCount(status.units);
+				return 'Extracted';
 			case 'failed':
 				return `Extraction failed (${failureLabel(status.kind)}): ${status.message}`;
 		}

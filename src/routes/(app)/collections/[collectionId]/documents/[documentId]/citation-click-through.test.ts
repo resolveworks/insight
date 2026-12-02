@@ -46,7 +46,6 @@ function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
 		status: {
 			status: 'ready',
 			mime: 'application/pdf',
-			units: { kind: 'page', total: 4 },
 		},
 		partially_indexed: false,
 		...overrides,
@@ -59,8 +58,6 @@ function outline(overrides: Partial<DocumentOutline> = {}): DocumentOutline {
 		name: 'field-notes.pdf',
 		revision: 'rev-1',
 		mime: 'application/pdf',
-		units: { kind: 'page', total: 4 },
-		locations: [{ number: 2, start: 0, end: END, sheet: null }],
 		figures: [],
 		diagnostics: { method: 'native' },
 		text_bytes: encoder.encode(TEXT).length,
@@ -90,8 +87,6 @@ function citedPassage(): Passage {
 			{ text: QUOTE, highlight: true },
 			{ text: ' at dusk', highlight: false },
 		],
-		unit_kind: 'page',
-		labels: [{ number: 2 }],
 		total_bytes: encoder.encode(TEXT).length,
 		has_more_before: false,
 		has_more_after: false,
@@ -183,7 +178,6 @@ describe('Chat citation click-through', () => {
 		// The rest of the passage is the backend's text, not a re-slice of it.
 		expect(screen.getByText(/the tide/)).toBeInTheDocument();
 		expect(screen.getByText(/at dusk/)).toBeInTheDocument();
-		expect(screen.getAllByText('Page 2').length).toBeGreaterThan(0);
 		expect(screen.getByText('Cited passage')).toBeVisible();
 	});
 
@@ -238,7 +232,7 @@ describe('Chat citation click-through', () => {
 		const url = linkFromConversation();
 
 		await openLinkedCitation(url, {
-			get_document_outline: outline({ text_bytes: 0, locations: [] }),
+			get_document_outline: outline({ text_bytes: 0 }),
 		});
 
 		expect(screen.getByText('No extractable text')).toBeVisible();

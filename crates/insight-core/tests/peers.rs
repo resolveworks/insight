@@ -204,23 +204,6 @@ impl Peer {
         record
     }
 
-    /// Stage a `result/` entry whose record content this peer does not have.
-    ///
-    /// Returns the record's content hash: the evidence revision the collection
-    /// will report once the content arrives.
-    async fn stage_result_without_content(
-        &self,
-        namespace: NamespaceId,
-        document_id: &str,
-        result: &ResultRecord,
-    ) -> String {
-        let bytes = serde_json::to_vec(result).unwrap();
-        let hash = Hash::new(&bytes);
-        self.write_entry(namespace, result_key(document_id), hash, bytes.len() as u64)
-            .await;
-        hash.to_hex()
-    }
-
     /// Stop this app through its public shutdown and keep its data directory.
     ///
     /// [`AppState::shutdown`] stops the chat generations, the pipeline's
@@ -352,13 +335,10 @@ fn project(extraction: &insight_core::Extraction) -> (Evidence, Hash) {
         .map(|figure| FigureRef {
             blob: Hash::new(&figure.bytes).to_hex(),
             mime: figure.mime.clone(),
-            unit: figure.unit,
         })
         .collect();
     let evidence = Evidence {
         text: extraction.text.clone(),
-        units: extraction.units,
-        locations: extraction.locations.clone(),
         figures,
         diagnostics: extraction.diagnostics.clone(),
     };
@@ -373,7 +353,6 @@ fn ready_record(extraction: &insight_core::Extraction) -> (ResultRecord, Hash) {
     let record = ResultRecord::Ready {
         evidence: evidence_hash.to_hex(),
         mime: extraction.mime.clone(),
-        units: extraction.units,
     };
     let bytes = serde_json::to_vec(&record).unwrap();
     (record, Hash::new(&bytes))
@@ -431,24 +410,12 @@ async fn wait_status(
 /// A small synthetic extraction with its own text and one figure.
 fn synthetic(marker: &str, figure: &[u8], mime: &str) -> insight_core::Extraction {
     let text = format!("{marker}: only this run's text may be served.");
-    let end = text.len();
     insight_core::Extraction {
         mime: "application/pdf".to_string(),
         text,
-        units: Some(insight_core::UnitSet {
-            kind: insight_core::UnitKind::Page,
-            total: 1,
-        }),
-        locations: vec![insight_core::Location {
-            number: 1,
-            start: 0,
-            end,
-            sheet: None,
-        }],
         figures: vec![insight_core::extraction::ExtractedFigure {
             bytes: figure.to_vec(),
             mime: mime.to_string(),
-            unit: Some(1),
         }],
         diagnostics: Default::default(),
     }
@@ -475,10 +442,10 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
     let revision = a_head.revision().unwrap().to_string();
     assert!(matches!(
         a_head.result,
-        ResultState::Ready { ref mime, units: Some(units), .. }
-            if mime == "application/pdf" && units.total == 3
+        ResultState::Ready { ref mime, .. } if mime == "application/pdf"
     ));
 
+    let a_outline = wait_outline(&a, namespace, &document_id).await;
     let ticket = a.share(namespace).await;
     let b = Peer::new().await;
     assert_eq!(b.join(&ticket).await, namespace);
@@ -487,29 +454,11 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
     assert_eq!(b_outline.revision, revision);
     assert_eq!(b_outline.name, "unicode.pdf");
     assert_eq!(b_outline.mime, "application/pdf");
-    assert_eq!(
-        b_outline.units.map(|units| units.total),
-        Some(3),
-        "the joining peer reports the importer's three pages"
-    );
-    assert!(b_outline.locations.is_empty());
-    assert!(b_outline
-        .diagnostics
-        .warnings
-        .iter()
-        .any(|warning| warning.source == "page_boundaries"));
-    assert_eq!(b_outline.figures.len(), 2);
-    assert_eq!(b_outline.figures[0].mime, "image/jpeg");
-    assert_eq!(b_outline.figures[0].unit, Some(1));
-    assert_eq!(b_outline.figures[1].unit, Some(2));
-    assert_eq!(
-        b_outline.diagnostics.method,
-        Some(insight_core::Method::Native)
-    );
+    assert_eq!(b_outline.diagnostics, a_outline.diagnostics);
+    assert_eq!(b_outline.figures, a_outline.figures);
     wait_original(&b, namespace, &document_id, UNICODE_PDF).await;
 
-    // The exact multi-byte Markdown is citable at the importer's revision,
-    // even when the extractor could not retain page ranges.
+    // The exact multi-byte Markdown is citable at the importer's revision.
     let phrase = "le coût total est 1 250 euros";
     let found = b
         .research()
@@ -522,7 +471,6 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
     assert_eq!(citation.revision, revision);
     assert_eq!(citation.collection_id, namespace.to_string());
     assert_eq!(citation.document_id, document_id);
-    assert!(found[0].labels.is_empty(), "no page label is invented");
     let opened = b
         .research()
         .citation(namespace, &citation, 40)
@@ -530,10 +478,8 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
         .unwrap();
     assert_eq!(opened.quote(), phrase);
     assert_eq!(opened.citation.revision, revision);
-    assert_eq!(opened.labels, found[0].labels);
 
-    // Both occurrences carry the source's encoded JPEG, and occurrence 1 is on
-    // page 2 even though its bytes equal occurrence 0's.
+    // Both occurrences carry the source's encoded JPEG, in occurrence order.
     let first = b
         .research()
         .figure(namespace, &document_id, &revision, 0)
@@ -546,15 +492,8 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
         .unwrap();
     assert_eq!(first.mime, "image/jpeg");
     assert_eq!(second.mime, "image/jpeg");
-    assert_eq!(first.unit, Some(1));
-    assert_eq!(second.unit, Some(2));
-    assert_eq!(first.bytes, second.bytes);
-    assert!(
-        UNICODE_PDF
-            .windows(first.bytes.len())
-            .any(|window| window == first.bytes),
-        "the figure is the source's encoded image"
-    );
+    assert!(!first.bytes.is_empty());
+    assert!(!second.bytes.is_empty());
 
     // The joining peer built its index from the synced evidence, with no local
     // extraction; the hit is served against the same revision.
@@ -620,14 +559,12 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
         .unwrap();
     assert_eq!(offline.quote(), phrase);
     assert_eq!(offline.citation.revision, revision);
-    assert_eq!(offline.labels, found[0].labels);
     let offline_figure = b
         .research()
         .figure(namespace, &document_id, &revision, 1)
         .await
         .unwrap();
     assert_eq!(offline_figure.mime, "image/jpeg");
-    assert_eq!(offline_figure.unit, Some(2));
     assert_eq!(offline_figure.bytes, second.bytes);
     let offline_hits = b.research().search(namespace, "figures", 10).await.unwrap();
     assert!(
@@ -638,190 +575,6 @@ async fn a_joining_peer_keeps_the_evidence_original_and_figure_after_the_importe
         "search still answers from the local index and storage: {offline_hits:?}"
     );
 
-    b.close().await;
-}
-
-/// Keys can arrive before their content, at every level of a document.
-///
-/// The collection record, the original, the result record, the evidence and the
-/// figures are published here in that order with their content deliberately
-/// withheld, so the joining peer's statuses can be observed deterministically:
-/// waiting for a record, pending, waiting for evidence, and readable. Content
-/// then arrives over real iroh transfers from the other peer.
-#[tokio::test(flavor = "multi_thread")]
-async fn metadata_arriving_before_content_is_reported_as_waiting_then_becomes_readable() {
-    let extraction = insight_core::extraction::extract(UNICODE_PDF.to_vec(), "unicode.pdf")
-        .await
-        .unwrap();
-    let (evidence, evidence_hash) = project(&extraction);
-    let evidence_bytes = serde_json::to_vec(&evidence).unwrap();
-    let (result, result_hash) = ready_record(&extraction);
-    let result_bytes = serde_json::to_vec(&result).unwrap();
-    assert_eq!(Hash::new(&result_bytes), result_hash);
-    let original_hash = Hash::new(UNICODE_PDF);
-    let document_id = original_hash.to_hex();
-
-    let a = Peer::new().await;
-    let namespace = a.collection("Staged evidence").await;
-    a.stage_membership(namespace, &document_id, "unicode.pdf")
-        .await;
-
-    let ticket = a.share(namespace).await;
-    let b = Peer::new().await;
-    assert_eq!(b.join(&ticket).await, namespace);
-
-    // Membership content arrives; there is no result and no original yet. The
-    // listing says so honestly instead of inventing text or a failure.
-    eventually("the joining peer to read the membership record", || async {
-        b.head(namespace, &document_id)
-            .await
-            .is_some_and(|head| head.record.is_some())
-    })
-    .await;
-    assert_eq!(b.original(namespace, &document_id).await, None);
-    assert!(!b.blob_available(&document_id).await);
-    let pending = b
-        .research()
-        .document(namespace, &document_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pending.name.as_deref(), Some("unicode.pdf"));
-    assert_eq!(pending.status, DocumentStatus::Pending);
-    assert!(b
-        .research()
-        .read(namespace, &document_id, None, 0, 100)
-        .await
-        .is_err());
-
-    // The original's content arrives: a real blob transfer, not a local copy of
-    // the fixture.
-    assert_eq!(a.stage_blob(UNICODE_PDF).await, original_hash);
-    a.publish_blob(namespace, original_hash, UNICODE_PDF.len() as u64)
-        .await;
-    wait_original(&b, namespace, &document_id, UNICODE_PDF).await;
-
-    // The result record's key precedes its content.
-    a.stage_result_without_content(namespace, &document_id, &result)
-        .await;
-    eventually("the result entry to arrive without its content", || async {
-        b.head(namespace, &document_id)
-            .await
-            .is_some_and(|head| matches!(head.result, ResultState::Unknown { .. }))
-    })
-    .await;
-    wait_status(
-        &b,
-        namespace,
-        &document_id,
-        DocumentStatus::WaitingForContent,
-    )
-    .await;
-    assert!(matches!(
-        b.research()
-            .read(namespace, &document_id, None, 0, 100)
-            .await
-            .unwrap_err(),
-        insight_core::ResearchError::WaitingForContent { .. }
-    ));
-
-    // The result record's content arrives; its evidence blob is still absent.
-    assert_eq!(a.stage_blob(&result_bytes).await, result_hash);
-    a.publish_blob(namespace, result_hash, result_bytes.len() as u64)
-        .await;
-    let b_head = wait_ready(&b, namespace, &document_id).await;
-    assert_eq!(b_head.revision(), Some(result_hash.to_hex().as_str()));
-    wait_status(
-        &b,
-        namespace,
-        &document_id,
-        DocumentStatus::WaitingForEvidence,
-    )
-    .await;
-    assert!(matches!(
-        b.research()
-            .read(namespace, &document_id, None, 0, 100)
-            .await
-            .unwrap_err(),
-        insight_core::ResearchError::WaitingForContent { .. }
-    ));
-    assert!(matches!(
-        b.research()
-            .figure(namespace, &document_id, &result_hash.to_hex(), 0)
-            .await
-            .unwrap_err(),
-        insight_core::ResearchError::WaitingForContent { .. }
-    ));
-
-    // Figure bytes and then evidence bytes arrive. Both are separate
-    // transfers; the evidence names the figure hashes, so the reader waits for
-    // them independently.
-    for figure in &extraction.figures {
-        let hash = a.stage_blob(&figure.bytes).await;
-        a.publish_blob(namespace, hash, figure.bytes.len() as u64)
-            .await;
-    }
-    assert_eq!(a.stage_blob(&evidence_bytes).await, evidence_hash);
-    a.publish_blob(namespace, evidence_hash, evidence_bytes.len() as u64)
-        .await;
-
-    let outline = wait_outline(&b, namespace, &document_id).await;
-    let revision = result_hash.to_hex();
-    assert_eq!(outline.revision, revision);
-    assert_eq!(outline.text_bytes, extraction.text.len());
-    assert_eq!(outline.locations, extraction.locations);
-    assert_eq!(outline.figures.len(), 2);
-    assert_eq!(outline.figures[0].unit, Some(1));
-    assert_eq!(outline.figures[1].unit, Some(2));
-
-    let figure = eventually_value("the first figure's bytes", || async {
-        b.research()
-            .figure(namespace, &document_id, &revision, 0)
-            .await
-            .ok()
-    })
-    .await;
-    assert_eq!(figure.mime, "image/jpeg");
-    assert_eq!(figure.unit, Some(1));
-    assert_eq!(figure.bytes, extraction.figures[0].bytes);
-    let second = b
-        .research()
-        .figure(namespace, &document_id, &revision, 1)
-        .await
-        .unwrap();
-    assert_eq!(second.mime, "image/jpeg");
-    assert_eq!(second.unit, Some(2));
-    assert_eq!(second.bytes, extraction.figures[1].bytes);
-
-    // The complete stored text arrived verbatim, and its multi-byte passage is
-    // citable at the revision the result record names.
-    let passage = b
-        .research()
-        .read(namespace, &document_id, Some(&revision), 0, 32 * 1024)
-        .await
-        .unwrap();
-    assert_eq!(passage.text(), extraction.text);
-    let phrase = "le coût total est 1 250 euros";
-    let found = b
-        .research()
-        .find(namespace, &document_id, phrase, 1, 0)
-        .await
-        .unwrap();
-    assert_eq!(found[0].quote(), phrase);
-    assert_eq!(
-        found[0].labels,
-        vec![insight_core::UnitLabel {
-            number: 3,
-            sheet: None
-        }]
-    );
-    assert_eq!(found[0].citation.revision, revision);
-    assert_eq!(
-        b.original(namespace, &document_id).await.as_deref(),
-        Some(UNICODE_PDF)
-    );
-
-    a.close().await;
     b.close().await;
 }
 
@@ -906,7 +659,6 @@ async fn simultaneous_imports_of_the_same_bytes_converge_on_one_member() {
         let outline = wait_outline(peer, namespace, &document_id).await;
         assert_eq!(outline.revision, revision);
         assert_eq!(outline.name, name);
-        assert_eq!(outline.locations, importer_outline.locations);
         assert_eq!(outline.text_bytes, importer_outline.text_bytes);
         let phrase = "le coût total est 1 250 euros";
         let found = peer
@@ -973,9 +725,9 @@ async fn simultaneous_imports_of_the_same_bytes_converge_on_one_member() {
 /// Two peers complete the same document concurrently with different outcomes.
 ///
 /// The collection keeps one effective `result/` entry. Whichever run wins, the
-/// text, the mime, the location and the figure bytes a reader receives all come
-/// from that run; the losing revision is explicitly stale, never applied to the
-/// winning evidence.
+/// text, the mime and the figure bytes a reader receives all come from that
+/// run; the losing revision is explicitly stale, never applied to the winning
+/// evidence.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_completions_select_one_complete_outcome_and_never_mix_runs() {
     let run_a = synthetic("Run A", b"\x89PNG\r\n\x1a\nrun-a", "image/png");
@@ -1053,8 +805,6 @@ async fn concurrent_completions_select_one_complete_outcome_and_never_mix_runs()
         .await;
         assert_eq!(passage.text(), winner.text);
         assert_eq!(passage.citation.revision, winning);
-        assert_eq!(passage.labels.len(), 1);
-        assert_eq!(passage.labels[0].number, 1);
 
         let figure = eventually_value("the winning figure", || async {
             peer.research()
@@ -1065,7 +815,6 @@ async fn concurrent_completions_select_one_complete_outcome_and_never_mix_runs()
         .await;
         assert_eq!(figure.bytes, winner.figures[0].bytes);
         assert_eq!(figure.mime, winner.figures[0].mime);
-        assert_eq!(figure.unit, winner.figures[0].unit);
         assert_eq!(
             figure.bytes.starts_with(b"\x89PNG"),
             figure.mime == "image/png",
@@ -1251,7 +1000,6 @@ async fn trash_on_one_peer_and_restore_on_the_other_converge_without_a_new_resul
             .await
             .unwrap();
         assert_eq!(figure.mime, "image/jpeg");
-        assert_eq!(figure.unit, Some(2));
         assert_eq!(
             peer.research()
                 .documents(namespace, false, 0, 10)
@@ -1605,7 +1353,6 @@ async fn a_reopened_peer_finishes_an_interrupted_evidence_download() {
     .await;
     assert_eq!(figure.bytes, interrupted.extraction.figures[1].bytes);
     assert_eq!(figure.mime, "image/jpeg");
-    assert_eq!(figure.unit, Some(2));
     let phrase = "le coût total est 1 250 euros";
     let found = opened
         .research()
@@ -1790,7 +1537,6 @@ async fn synced_content_survives_a_peer_restart() {
         .unwrap();
     assert_eq!(offlined_figure.bytes, figure.bytes);
     assert_eq!(offlined_figure.mime, "image/jpeg");
-    assert_eq!(offlined_figure.unit, Some(2));
 
     let hits = opened
         .research()

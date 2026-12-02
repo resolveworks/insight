@@ -58,7 +58,7 @@ export async function refreshProvider(): Promise<void> {
 /**
  * Peer sync is the one change the local process cannot know about, and a
  * collection's pipeline going idle is when extraction has finished changing
- * unit counts. Both re-read the collection list and the affected collection.
+ * its documents. Both re-read the collection list and the affected collection.
  *
  * This module is the single consumer of `pipeline-progress` and
  * `collection-invalidated`: progress snapshots update the shared display state,

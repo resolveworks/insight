@@ -1,17 +1,15 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, cleanup, screen } from '@testing-library/svelte';
 import DocumentDiagnostics from './DocumentDiagnostics.svelte';
-import type { Diagnostics, UnitSet } from '#lib/types/documents.js';
-
-const pages: UnitSet = { kind: 'page', total: 5 };
+import type { Diagnostics } from '#lib/types/documents.js';
 
 function diagnostics(overrides: Diagnostics = {}): Diagnostics {
 	return {
 		method: 'mixed',
 		warnings: [{ source: 'layout', message: 'Two columns were read as one' }],
 		ocr_failures: [
-			{ unit: 4, error: 'tesseract could not read the page', recovered: false },
-			{ unit: 5, error: 'low confidence', recovered: true },
+			{ page: 4, error: 'tesseract could not read the page', recovered: false },
+			{ page: 5, error: 'low confidence', recovered: true },
 		],
 		...overrides,
 	};
@@ -24,7 +22,7 @@ afterEach(() => {
 describe('DocumentDiagnostics', () => {
 	it('says how the text was produced', () => {
 		render(DocumentDiagnostics, {
-			props: { diagnostics: diagnostics({ method: 'ocr' }), units: pages },
+			props: { diagnostics: diagnostics({ method: 'ocr' }) },
 		});
 
 		expect(
@@ -34,16 +32,16 @@ describe('DocumentDiagnostics', () => {
 
 	it('names each warning with the stage that raised it', () => {
 		render(DocumentDiagnostics, {
-			props: { diagnostics: diagnostics(), units: pages },
+			props: { diagnostics: diagnostics() },
 		});
 
 		expect(screen.getByText(/Two columns were read as one/)).toBeVisible();
 		expect(screen.getByText('(layout)')).toBeVisible();
 	});
 
-	it('names the units OCR could not read, and whether content was recovered', () => {
+	it('names the pages OCR could not read, and whether content was recovered', () => {
 		render(DocumentDiagnostics, {
-			props: { diagnostics: diagnostics(), units: pages },
+			props: { diagnostics: diagnostics() },
 		});
 
 		expect(screen.getByText(/Page 4:/)).toBeVisible();
@@ -52,29 +50,9 @@ describe('DocumentDiagnostics', () => {
 		expect(screen.getByText(/content recovered another way/)).toBeVisible();
 	});
 
-	it('names an OCR failure with the document unit kind', () => {
-		render(DocumentDiagnostics, {
-			props: {
-				diagnostics: diagnostics({ method: 'ocr' }),
-				units: { kind: 'slide', total: 6 },
-			},
-		});
-
-		expect(screen.getByText(/Slide 4:/)).toBeVisible();
-	});
-
-	it('does not call a unit a page when the document has no units', () => {
-		render(DocumentDiagnostics, {
-			props: { diagnostics: diagnostics({ method: 'ocr' }), units: null },
-		});
-
-		expect(screen.getByText(/Unit 4:/)).toBeVisible();
-		expect(screen.queryByText(/Page 4:/)).not.toBeInTheDocument();
-	});
-
 	it('shows nothing when the extractor reported nothing', () => {
 		const { container } = render(DocumentDiagnostics, {
-			props: { diagnostics: {}, units: pages },
+			props: { diagnostics: {} },
 		});
 
 		expect(container.querySelector('*')).toBeNull();
@@ -87,7 +65,6 @@ describe('DocumentDiagnostics', () => {
 					method: undefined,
 					ocr_failures: [],
 				}),
-				units: pages,
 			},
 		});
 

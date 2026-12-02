@@ -1,7 +1,7 @@
 //! Listings use only current membership/result entries, even after the parsed
 //! records have been reused across pages or content arrives behind the same hash.
 
-use insight_core::extraction::{FailureKind, UnitKind, UnitSet};
+use insight_core::extraction::FailureKind;
 use insight_core::storage::{doc_key, result_key, DocumentRecord, Membership, ResultRecord};
 use insight_core::Storage;
 use iroh_blobs::Hash;
@@ -37,10 +37,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
     let ready = ResultRecord::Ready {
         evidence: Hash::new(b"not downloaded").to_hex(),
         mime: "text/plain".to_string(),
-        units: Some(UnitSet {
-            kind: UnitKind::Page,
-            total: 3,
-        }),
     };
     doc.set_bytes(
         author,
@@ -67,7 +63,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
     }
     let counts = storage.collection_counts(namespace).await.unwrap();
     assert_eq!(counts.documents, COUNT);
-    assert_eq!(counts.units, Some(3));
 
     storage.trash_document(namespace, &id).await.unwrap();
     let page = storage.document_page(namespace, false, 0, 1).await.unwrap();
@@ -77,8 +72,12 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
         "document-00001.txt"
     );
     assert_eq!(
-        storage.collection_counts(namespace).await.unwrap().units,
-        None
+        storage
+            .collection_counts(namespace)
+            .await
+            .unwrap()
+            .documents,
+        COUNT - 1
     );
     assert_eq!(
         storage
@@ -91,16 +90,24 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
 
     storage.restore_document(namespace, &id).await.unwrap();
     assert_eq!(
-        storage.collection_counts(namespace).await.unwrap().units,
-        Some(3)
+        storage
+            .collection_counts(namespace)
+            .await
+            .unwrap()
+            .documents,
+        COUNT
     );
     storage
         .commit_failure(namespace, &id, FailureKind::Corrupt, "cannot extract")
         .await
         .unwrap();
     assert_eq!(
-        storage.collection_counts(namespace).await.unwrap().units,
-        None
+        storage
+            .collection_counts(namespace)
+            .await
+            .unwrap()
+            .documents,
+        COUNT
     );
 
     // A result key can disappear, too: a cached Ready/Failed is not history.

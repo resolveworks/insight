@@ -1,14 +1,11 @@
 /**
- * Reader vocabulary: how a scoped read's failure and a document's units are
- * named on screen.
+ * Reader vocabulary: how a scoped read's failure is named on screen.
  *
  * The backend is the authority on what a reader may show. This module turns the
- * command layer's stable error codes and the extractor's unit kinds into the
- * reader's words; it never derives a byte offset, a page or a media type of its
- * own.
+ * command layer's stable error codes into the reader's words; it never derives
+ * a byte offset or a media type of its own.
  */
 import { describeError } from '#lib/api/provider.js';
-import type { UnitKind } from '#lib/types/documents.js';
 
 /** How long a find waits for typing to settle before the page navigates. */
 export const FIND_DEBOUNCE_MS = 250;
@@ -132,46 +129,4 @@ export function figureErrorMessage(error: unknown): string {
 		return 'This figure is too large to show here.';
 	}
 	return `The figure could not be loaded: ${describeError(error)}`;
-}
-
-/** One unit, as the extractor numbered it. */
-export interface UnitLabelLike {
-	/** 1-based unit number. */
-	number: number;
-	/** A spreadsheet sheet's display name, when the extractor supplied one. */
-	sheet?: string | null;
-}
-
-const NOUNS: Record<UnitKind, [string, string]> = {
-	page: ['page', 'pages'],
-	slide: ['slide', 'slides'],
-	sheet: ['sheet', 'sheets'],
-};
-
-/** The plural noun for a count of a document's units. */
-export function unitNoun(kind: UnitKind, count: number): string {
-	const [one, many] = NOUNS[kind];
-	return count === 1 ? one : many;
-}
-
-/**
- * A unit's label, from the extractor's own numbering.
- *
- * A document the extractor did not divide into units keeps the plain number:
- * nothing is named a page that the extractor did not report as one.
- */
-export function unitLabel(
-	kind: UnitKind | undefined,
-	label: UnitLabelLike,
-): string {
-	switch (kind) {
-		case 'page':
-			return `Page ${label.number}`;
-		case 'slide':
-			return `Slide ${label.number}`;
-		case 'sheet':
-			return label.sheet ? `Sheet ${label.sheet}` : `Sheet ${label.number}`;
-		default:
-			return `Unit ${label.number}`;
-	}
 }

@@ -44,7 +44,6 @@ function activeSummary(
 		status: {
 			status: 'ready',
 			mime: 'application/pdf',
-			units: { kind: 'page', total: 4 },
 		},
 		partially_indexed: false,
 		...overrides,
@@ -57,11 +56,6 @@ function outline(overrides: Partial<DocumentOutline> = {}): DocumentOutline {
 		name: 'field-notes.pdf',
 		revision: 'rev-1',
 		mime: 'application/pdf',
-		units: { kind: 'page', total: 4 },
-		locations: [
-			{ number: 1, start: 0, end: 60, sheet: null },
-			{ number: 2, start: 60, end: 120, sheet: null },
-		],
 		figures: [],
 		diagnostics: { method: 'native' },
 		text_bytes: 120,
@@ -86,8 +80,6 @@ function windowPassage(overrides: Partial<Passage> = {}): Passage {
 	return {
 		citation: citation(),
 		segments: [{ text: 'Field notes from the estuary.', highlight: false }],
-		unit_kind: 'page',
-		labels: [{ number: 1 }],
 		total_bytes: 120,
 		has_more_before: false,
 		has_more_after: false,
@@ -104,8 +96,6 @@ function citedPassage(overrides: Partial<Passage> = {}): Passage {
 			{ text: '„kam zweimal“', highlight: true },
 			{ text: ' at dusk', highlight: false },
 		],
-		unit_kind: 'page',
-		labels: [{ number: 2 }],
 		total_bytes: 120,
 		has_more_before: true,
 		has_more_after: true,
@@ -125,8 +115,6 @@ function foundPassage(startByte: number, quote: string): Passage {
 			{ text: quote, highlight: true },
 			{ text: '…', highlight: false },
 		],
-		unit_kind: 'page',
-		labels: [{ number: 3 }],
 		total_bytes: 400_000,
 		has_more_before: true,
 		has_more_after: true,
@@ -424,7 +412,7 @@ describe('Document reader load', () => {
 // =============================================================================
 
 describe('Document reader states', () => {
-	it('names the document with a second-level heading and its summary', async () => {
+	it('names the document with a second-level heading and its import metadata', async () => {
 		serve();
 
 		await openReader();
@@ -433,7 +421,6 @@ describe('Document reader states', () => {
 			screen.getByRole('heading', { level: 2, name: 'field-notes.pdf' }),
 		).toBeVisible();
 		expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
-		expect(screen.getByText('4 pages')).toBeVisible();
 		expect(screen.getByText('journalist-a')).toBeVisible();
 	});
 
@@ -626,17 +613,16 @@ describe('Document reader states', () => {
 });
 
 describe('Document reader text', () => {
-	it('shows the passage the backend sliced, with its units', async () => {
+	it('shows the passage the backend sliced', async () => {
 		serve();
 
 		await openReader();
 
 		expect(screen.getByText('Field notes from the estuary.')).toBeVisible();
 		expect(screen.getByText('Bytes 0–120 of 120')).toBeVisible();
-		expect(screen.getAllByText('Page 1').length).toBeGreaterThan(0);
 	});
 
-	it('shows the cited passage, its highlight and the citation’s units', async () => {
+	it('shows the cited passage and its highlight', async () => {
 		serve();
 
 		await openReader('?rev=rev-1&start=20&end=40');
@@ -991,26 +977,24 @@ describe('Document reader find', () => {
 });
 
 describe('Document reader details', () => {
-	it('shows the document’s units, figures and how the text was produced', async () => {
+	it('shows the document’s figures and how the text was produced', async () => {
 		serve({
 			get_document_outline: outline({
-				figures: [{ occurrence: 0, mime: 'image/png', unit: 2 }],
+				figures: [{ occurrence: 0, mime: 'image/png' }],
 				diagnostics: {
 					method: 'mixed',
 					warnings: [
 						{ source: 'layout', message: 'Two columns were read as one' },
 					],
-					ocr_failures: [{ unit: 3, error: 'low confidence', recovered: true }],
+					ocr_failures: [{ page: 3, error: 'low confidence', recovered: true }],
 				},
 			}),
 		});
 
 		await openReader();
 
-		expect(screen.getByText('Structure')).toBeVisible();
-		expect(screen.getByText('Page 2')).toBeVisible();
 		expect(screen.getByText('Figures')).toBeVisible();
-		expect(screen.getByText(/Figure 1 · image\/png · Page 2/)).toBeVisible();
+		expect(screen.getByText('Figure 1 · image/png')).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Show figure 1' })).toBeVisible();
 		expect(
 			screen.getByText(

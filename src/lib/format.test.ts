@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
 	documentName,
 	formatBytes,
-	formatUnitCount,
 	formatTimestamp,
 	shortenId,
 } from './format';
@@ -46,17 +45,6 @@ describe('formatBytes', () => {
 
 	it('rejects an impossible byte count', () => {
 		expect(() => formatBytes(-1)).toThrow('Cannot format -1 bytes');
-	});
-});
-
-describe('formatUnitCount', () => {
-	it.each([
-		['page', 1, '1 page'],
-		['page', 12, '12 pages'],
-		['slide', 3, '3 slides'],
-		['sheet', 2, '2 sheets'],
-	] as const)('names %s units', (kind, total, expected) => {
-		expect(formatUnitCount({ kind, total })).toBe(expected);
 	});
 });
 

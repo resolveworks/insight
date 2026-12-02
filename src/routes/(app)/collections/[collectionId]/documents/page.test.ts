@@ -46,7 +46,6 @@ const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
 	document_count: 1,
-	total_units: 12,
 };
 
 const providerStatus = { family: null, model: null, error: null };
@@ -66,7 +65,6 @@ function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
 		status: {
 			status: 'ready',
 			mime: 'application/pdf',
-			units: { kind: 'page', total: 12 },
 		},
 		partially_indexed: false,
 		...overrides,
@@ -311,39 +309,18 @@ describe('Collection documents page', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('shows a ready document with its unit kind and a labeled trash action', () => {
+	it('shows a ready document with a labeled trash action', () => {
 		renderPage();
 
 		const link = screen.getByRole('link', { name: /report\.pdf/ });
 		expect(link).toHaveAttribute('href', '/collections/col1/documents/doc1');
-		expect(screen.getByText('12 pages')).toBeInTheDocument();
+		expect(screen.getByText('Extracted')).toBeInTheDocument();
 		expect(
 			screen.getByRole('button', { name: 'Trash document' }),
 		).toBeInTheDocument();
 		expect(
 			screen.queryByText('Partial search coverage'),
 		).not.toBeInTheDocument();
-	});
-
-	it.each([
-		['page', 12, '12 pages'],
-		['slide', 3, '3 slides'],
-		['sheet', 2, '2 sheets'],
-	] as const)('labels ready %s units', (kind, total, expected) => {
-		renderPage({
-			documents: [
-				summary({
-					status: {
-						status: 'ready',
-						mime: 'application/pdf',
-						units: { kind, total },
-					},
-				}),
-			],
-			total: 1,
-		});
-
-		expect(screen.getByText(expected)).toBeInTheDocument();
 	});
 
 	it('renders a known document whose name and membership have not arrived', () => {

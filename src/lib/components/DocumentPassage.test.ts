@@ -19,8 +19,6 @@ function passage(overrides: Partial<Passage> = {}): Passage {
 			end_byte: 160,
 		},
 		segments,
-		unit_kind: 'page',
-		labels: [{ number: 3 }],
 		total_bytes: 4096,
 		has_more_before: true,
 		has_more_after: true,
@@ -34,54 +32,6 @@ afterEach(() => {
 });
 
 describe('DocumentPassage', () => {
-	it('names the units the backend mapped the passage to', () => {
-		render(DocumentPassage, {
-			props: { passage: passage({ labels: [{ number: 3 }, { number: 4 }] }) },
-		});
-
-		expect(screen.getByText('Page 3')).toBeVisible();
-		expect(screen.getByText('Page 4')).toBeVisible();
-	});
-
-	it('names a slide and a sheet by what the extractor reported', () => {
-		const { rerender } = render(DocumentPassage, {
-			props: {
-				passage: passage({ unit_kind: 'slide', labels: [{ number: 12 }] }),
-			},
-		});
-		expect(screen.getByText('Slide 12')).toBeVisible();
-
-		rerender({
-			passage: passage({
-				unit_kind: 'sheet',
-				labels: [{ number: 2, sheet: 'Budget' }, { number: 5 }],
-			}),
-		});
-
-		expect(screen.getByText('Sheet Budget')).toBeVisible();
-		expect(screen.getByText('Sheet 5')).toBeVisible();
-	});
-
-	it('shows no unit at all when the extractor mapped none', () => {
-		const { container } = render(DocumentPassage, {
-			props: { passage: passage({ labels: [], unit_kind: undefined }) },
-		});
-
-		expect(container.querySelectorAll('span')).toHaveLength(0);
-		expect(container.textContent).not.toMatch(/Page|Slide|Sheet|Unit/);
-	});
-
-	it('numbers a unit of an unpaginated document without inventing a page', () => {
-		render(DocumentPassage, {
-			props: {
-				passage: passage({ unit_kind: undefined, labels: [{ number: 7 }] }),
-			},
-		});
-
-		expect(screen.getByText('Unit 7')).toBeVisible();
-		expect(screen.queryByText('Page 7')).not.toBeInTheDocument();
-	});
-
 	it('renders the backend segments as the passage text', () => {
 		const { container } = render(DocumentPassage, {
 			props: { passage: passage() },
