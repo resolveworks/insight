@@ -1,956 +1,452 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-	render,
 	cleanup,
+	render,
 	screen,
-	fireEvent,
 	waitFor,
+	within,
 } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { page } from '$app/state';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goto } from '$app/navigation';
+import { page } from '$app/state';
+import type {
+	DocumentExtraction,
+	DocumentSummary,
+	SourceRange,
+} from '#lib/types/documents.js';
 import { load } from './+page';
 import DocumentPage from './+page.svelte';
 import type { PageProps } from './$types';
-import { FIND_DEBOUNCE_MS } from '#lib/components/document-reader.js';
-import { CONTEXT_BYTES, FIND_LIMIT, WINDOW_BYTES } from './reader-request.js';
-import type { Citation } from '#lib/types/chat.js';
-import type {
-	DocumentOutline,
-	DocumentSummary,
-	Passage,
-} from '#lib/types/documents.js';
 
 vi.mock('@tauri-apps/api/event', () => ({
 	listen: vi.fn(async () => () => {}),
 }));
 
 const params = { collectionId: 'col1', documentId: 'doc1' };
+const readerPath = '/collections/col1/documents/doc1';
+const summary: DocumentSummary = {
+	id: params.documentId,
+	name: 'notes.pdf',
+	membership: { state: 'active' },
+	imported_by: 'Reporter',
+	imported_at: '2024-01-15T10:30:00Z',
+	status: { status: 'ready', mime: 'application/pdf' },
+	partially_indexed: true,
+};
+const trashed: DocumentSummary = {
+	...summary,
+	membership: { state: 'trashed', by: 'Reporter', at: '2024-03-10T01:00:00Z' },
+};
 
-// =============================================================================
-// Backend fixtures
-// =============================================================================
-
-function activeSummary(
-	overrides: Partial<DocumentSummary> = {},
-): DocumentSummary {
+function extraction(
+	markdown = '# Beginning\n\nFull **canonical** text.\n\n## End',
+	overrides: Partial<DocumentExtraction> = {},
+): DocumentExtraction {
 	return {
-		id: 'doc1',
-		name: 'field-notes.pdf',
-		membership: { state: 'active' },
-		imported_by: 'journalist-a',
-		imported_at: '2024-01-15T10:30:00Z',
-		status: {
-			status: 'ready',
-			mime: 'application/pdf',
-		},
-		partially_indexed: false,
-		...overrides,
-	};
-}
-
-function outline(overrides: Partial<DocumentOutline> = {}): DocumentOutline {
-	return {
-		document_id: 'doc1',
-		name: 'field-notes.pdf',
-		revision: 'rev-1',
+		document_id: params.documentId,
+		name: 'notes.pdf',
+		revision: 'current-root',
+		current_revision: 'current-root',
 		mime: 'application/pdf',
+		markdown,
 		figures: [],
-		diagnostics: { method: 'native' },
-		text_bytes: 120,
-		partially_indexed: false,
+		diagnostics: {
+			warnings: [{ source: 'pdf', message: 'A page has low contrast.' }],
+		},
+		partially_indexed: true,
 		...overrides,
 	};
 }
 
-function citation(overrides: Partial<Citation> = {}): Citation {
-	return {
-		collection_id: 'col1',
-		document_id: 'doc1',
-		document_name: 'field-notes.pdf',
-		revision: 'rev-1',
-		start_byte: 0,
-		end_byte: 120,
-		...overrides,
-	};
-}
-
-function windowPassage(overrides: Partial<Passage> = {}): Passage {
-	return {
-		citation: citation(),
-		segments: [{ text: 'Field notes from the estuary.', highlight: false }],
-		total_bytes: 120,
-		has_more_before: false,
-		has_more_after: false,
-		figures: [],
-		...overrides,
-	};
-}
-
-function citedPassage(overrides: Partial<Passage> = {}): Passage {
-	return {
-		citation: citation({ start_byte: 20, end_byte: 40 }),
-		segments: [
-			{ text: 'the tide ', highlight: false },
-			{ text: '„kam zweimal“', highlight: true },
-			{ text: ' at dusk', highlight: false },
-		],
-		total_bytes: 120,
-		has_more_before: true,
-		has_more_after: true,
-		figures: [],
-		...overrides,
-	};
-}
-
-function foundPassage(startByte: number, quote: string): Passage {
-	return {
-		citation: citation({
-			start_byte: startByte,
-			end_byte: startByte + quote.length,
-		}),
-		segments: [
-			{ text: '…', highlight: false },
-			{ text: quote, highlight: true },
-			{ text: '…', highlight: false },
-		],
-		total_bytes: 400_000,
-		has_more_before: true,
-		has_more_after: true,
-		figures: [],
-	};
-}
-
-// =============================================================================
-// Harness
-// =============================================================================
-
-type Handler = unknown | ((payload: never) => unknown);
-
-/**
- * Answer the page's IPC calls, and record every argument it sent. A command a
- * test did not describe is a failure, not a silent `undefined`.
- */
-function serve(overrides: Record<string, Handler> = {}) {
-	const calls: Record<string, unknown[]> = {};
-	const handlers: Record<string, Handler> = {
-		get_document: activeSummary(),
-		get_document_outline: outline(),
-		read_document: () => windowPassage(),
-		resolve_citation: () => citedPassage(),
-		find_in_document: () => [],
-		...overrides,
-	};
-
-	mockIPC((cmd, payload) => {
-		(calls[cmd] ??= []).push(payload);
-		if (!(cmd in handlers)) {
-			throw { code: 'internal_error', message: `unexpected command ${cmd}` };
+function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
+	const call = vi.fn((command: string, payload: unknown) => {
+		if (Object.hasOwn(overrides, command)) return overrides[command](payload);
+		switch (command) {
+			case 'get_document':
+				return summary;
+			case 'get_document_extraction':
+				return extraction();
+			case 'open_document_original':
+				return undefined;
+			default:
+				throw new Error(`Unexpected command ${command}`);
 		}
-		const handler = handlers[cmd];
-		return typeof handler === 'function'
-			? (handler as (payload: unknown) => unknown)(payload)
-			: handler;
 	});
-
-	return calls;
-}
-
-function readerUrl(query = ''): URL {
-	return new URL(`http://localhost/collections/col1/documents/doc1${query}`);
+	mockIPC(call);
+	return call;
 }
 
 async function loadData(query = '') {
-	const url = readerUrl(query);
-	page.url = url;
+	page.url = new URL(readerPath + query, 'http://localhost');
 	const depends = vi.fn();
 	const data = (await load({
 		params,
+		url: page.url,
 		depends,
-		url,
 	} as unknown as Parameters<typeof load>[0])) as PageProps['data'];
 	return { data, depends };
 }
 
 async function openReader(query = '') {
 	const { data, depends } = await loadData(query);
-	const result = render(DocumentPage, { props: { data, params } });
-	return { data, depends, ...result };
+	return { depends, ...render(DocumentPage, { props: { data, params } }) };
+}
+
+/** A fixture's ranges are authored from exact Markdown prefixes, in bytes. */
+function range(prefix: string, cited: string): SourceRange {
+	const encoder = new TextEncoder();
+	return {
+		start_byte: encoder.encode(prefix).length,
+		end_byte: encoder.encode(prefix + cited).length,
+	};
+}
+
+function query(revision: string, ...ranges: SourceRange[]) {
+	const params = new URLSearchParams({ rev: revision });
+	for (const { start_byte, end_byte } of ranges) {
+		params.append('start', String(start_byte));
+		params.append('end', String(end_byte));
+	}
+	return `?${params}`;
 }
 
 beforeEach(() => {
-	page.url = readerUrl();
+	page.state = {};
 });
 
 afterEach(() => {
 	cleanup();
-	vi.useRealTimers();
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 });
 
-// =============================================================================
-// The load
-// =============================================================================
-
-describe('Document reader load', () => {
-	it('registers the collection dependency and reads summary, outline and window', async () => {
+describe('Document reader', () => {
+	it('opens the current extraction at the top and keeps the normal document actions', async () => {
 		const calls = serve();
-
-		const { data, depends } = await loadData();
+		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+		const { depends } = await openReader();
 
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
-		expect(calls.get_document).toEqual([
-			{ collectionId: 'col1', documentId: 'doc1' },
-		]);
-		expect(calls.get_document_outline).toEqual([
-			{ collectionId: 'col1', documentId: 'doc1' },
-		]);
-		expect(calls.read_document).toEqual([
-			{
-				collectionId: 'col1',
-				documentId: 'doc1',
-				// The window is read from the evidence the outline described.
-				revision: 'rev-1',
-				startByte: 0,
-				maxBytes: WINDOW_BYTES,
-			},
-		]);
-		expect(data.summary.name).toBe('field-notes.pdf');
-		expect(data.outline?.revision).toBe('rev-1');
-		expect(data.passage?.segments).toEqual(windowPassage().segments);
-	});
-
-	it('forwards a citation’s revision and exact bytes, never a derived index', async () => {
-		const calls = serve();
-
-		const { data } = await loadData('?rev=rev-1&start=1000&end=1004');
-
-		expect(calls.resolve_citation).toEqual([
-			{
-				collectionId: 'col1',
-				citation: {
-					collection_id: 'col1',
-					document_id: 'doc1',
-					document_name: 'field-notes.pdf',
-					revision: 'rev-1',
-					start_byte: 1000,
-					end_byte: 1004,
-				},
-				contextBytes: CONTEXT_BYTES,
-			},
-		]);
-		expect(calls.read_document).toBeUndefined();
-		expect(data.request).toEqual({
-			kind: 'citation',
-			revision: 'rev-1',
-			startByte: 1000,
-			endByte: 1004,
+		expect(calls).toHaveBeenCalledWith('get_document', params);
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			...params,
+			revision: null,
+			ranges: [],
 		});
-	});
-
-	it('finds literally over the whole document with bounded results', async () => {
-		const calls = serve({
-			find_in_document: () => [foundPassage(399_000, 'the last line')],
-		});
-
-		const { data } = await loadData('?find=the%20last%20line');
-
-		expect(calls.find_in_document).toEqual([
-			{
-				collectionId: 'col1',
-				documentId: 'doc1',
-				query: 'the last line',
-				limit: FIND_LIMIT,
-				contextBytes: CONTEXT_BYTES,
-			},
-		]);
-		expect(calls.read_document).toBeUndefined();
-		expect(data.matches).toHaveLength(1);
-	});
-
-	it('reads a window from the byte the URL names, at the outline’s revision', async () => {
-		const calls = serve();
-
-		await loadData('?start=40000');
-
-		expect(calls.read_document).toEqual([
-			{
-				collectionId: 'col1',
-				documentId: 'doc1',
-				revision: 'rev-1',
-				startByte: 40000,
-				maxBytes: WINDOW_BYTES,
-			},
-		]);
-	});
-
-	it('reads the window against the revision the outline reported', async () => {
-		const calls = serve({
-			get_document_outline: outline({ revision: 'rev-2' }),
-		});
-
-		const { data } = await loadData('?start=40000');
-
-		expect(calls.read_document[0]).toMatchObject({ revision: 'rev-2' });
-		expect(data.outline?.revision).toBe('rev-2');
-	});
-
-	it('reports a window that changed under it instead of mixing evidence', async () => {
-		serve({
-			read_document: () => {
-				throw {
-					code: 'stale_revision',
-					message: 'revision rev-1 is no longer doc1’s evidence',
-					document_id: 'doc1',
-					revision: 'rev-1',
-				};
-			},
-		});
-
-		const { data } = await loadData('?start=40000');
-
-		expect(data.passage).toBeNull();
-		expect(data.passageError).toEqual({
-			code: 'stale_revision',
-			message: 'revision rev-1 is no longer doc1’s evidence',
-		});
-	});
-
-	it.each([
-		['?rev=rev-1&start=abc&end=140', 'a non-numeric start'],
-		['?rev=rev-1&end=140', 'a revision without a start'],
-		['?rev=rev-1&start=10&end=1', 'a range that ends before it starts'],
-		['?start=-1', 'a negative window start'],
-		['?start=1.5', 'a fractional window start'],
-	])('refuses %s without reading', async (query) => {
-		const calls = serve();
-
-		const { data } = await loadData(query);
-
-		expect(data.request.kind).toBe('invalid');
-		expect(calls.read_document).toBeUndefined();
-		expect(calls.resolve_citation).toBeUndefined();
-	});
-
-	it('treats an empty find as a plain window', async () => {
-		const calls = serve();
-
-		const { data } = await loadData('?find=');
-
-		expect(data.request).toEqual({ kind: 'window', startByte: 0 });
-		expect(calls.find_in_document).toBeUndefined();
-		expect(calls.read_document).toHaveLength(1);
-	});
-
-	it('reads nothing while document content is arriving', async () => {
-		const calls = serve({
-			get_document: activeSummary({
-				status: { status: 'waiting_for_content' },
-			}),
-		});
-
-		const { data } = await loadData();
-
-		expect(calls.get_document_outline).toBeUndefined();
-		expect(calls.read_document).toBeUndefined();
-		expect(data.outline).toBeNull();
-	});
-
-	it('reads nothing for a trashed document', async () => {
-		const calls = serve({
-			get_document: activeSummary({
-				membership: {
-					state: 'trashed',
-					by: 'journalist-b',
-					at: '2024-02-01T08:00:00Z',
-				},
-			}),
-		});
-
-		const { data } = await loadData('?rev=rev-1&start=0&end=10');
-
-		expect(calls.resolve_citation).toBeUndefined();
-		expect(data.outline).toBeNull();
-	});
-
-	it('keeps a stale citation as a state of the document', async () => {
-		serve({
-			resolve_citation: () => {
-				throw {
-					code: 'stale_revision',
-					message: 'revision rev-1 is no longer doc1’s evidence',
-					document_id: 'doc1',
-					revision: 'rev-1',
-				};
-			},
-		});
-
-		const { data } = await loadData('?rev=rev-1&start=0&end=10');
-
-		expect(data.passage).toBeNull();
-		expect(data.passageError).toEqual({
-			code: 'stale_revision',
-			message: 'revision rev-1 is no longer doc1’s evidence',
-		});
-	});
-
-	it('fails the load when storage itself fails', async () => {
-		serve({
-			read_document: () => {
-				throw { code: 'storage_error', message: 'the store is unavailable' };
-			},
-		});
-
-		await expect(loadData()).rejects.toEqual({
-			code: 'storage_error',
-			message: 'the store is unavailable',
-		});
-	});
-});
-
-// =============================================================================
-// The page
-// =============================================================================
-
-describe('Document reader states', () => {
-	it('names the document with a second-level heading and its import metadata', async () => {
-		serve();
-
-		await openReader();
-
-		expect(
-			screen.getByRole('heading', { level: 2, name: 'field-notes.pdf' }),
-		).toBeVisible();
-		expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
-		expect(screen.getByText('journalist-a')).toBeVisible();
-	});
-
-	it('links back to the collection’s documents', async () => {
-		serve();
-
-		await openReader();
-
-		expect(
-			screen.getByRole('link', { name: 'Back to documents' }),
-		).toHaveAttribute('href', '/collections/col1/documents');
-	});
-
-	it('names a document whose name has not arrived by its id', async () => {
-		serve({
-			get_document: activeSummary({
-				name: null,
-				status: { status: 'waiting_for_content' },
-			}),
-		});
-
-		await openReader();
-
-		expect(
-			screen.getByRole('heading', { level: 2, name: 'doc1' }),
-		).toBeVisible();
-		expect(screen.getByText('Waiting for content')).toBeVisible();
-	});
-
-	it('explains waiting for content without assuming only a name is missing', async () => {
-		serve({
-			// The membership arrived; what is missing is the document's content.
-			get_document: activeSummary({
-				status: { status: 'waiting_for_content' },
-			}),
-		});
-
-		await openReader();
-
-		expect(screen.getByText('Waiting for content')).toBeVisible();
-		expect(
-			screen.getByText(/has not arrived from your peers yet/),
-		).toBeVisible();
-		expect(
-			screen.queryByText(/name and membership have not arrived/),
-		).not.toBeInTheDocument();
-	});
-
-	it.each([
-		[
-			'waiting_for_evidence' as const,
-			'The text and figures have not downloaded yet.',
-		],
-	])('distinguishes %s from the other states', async (state, message) => {
-		serve({
-			get_document: activeSummary({
-				status: { status: state },
-			}),
-		});
-
-		await openReader();
-
-		expect(screen.getByText('Waiting for content')).toBeVisible();
-		expect(screen.getByText(message)).toBeVisible();
-	});
-
-	it('says a trashed document is in the trash and does not offer to open it', async () => {
-		serve({
-			get_document: activeSummary({
-				membership: {
-					state: 'trashed',
-					by: 'journalist-b',
-					at: '2024-02-01T08:00:00Z',
-				},
-			}),
-		});
-
-		await openReader();
-
-		expect(screen.getByText('This document is in the trash')).toBeVisible();
-		expect(screen.getByText(/Trashed by journalist-b/)).toBeVisible();
-		expect(
-			screen.queryByRole('button', { name: 'Open original' }),
-		).not.toBeInTheDocument();
-	});
-
-	it('shows a blank ready document as having no extractable text', async () => {
-		serve({ get_document_outline: outline({ text_bytes: 0 }) });
-
-		await openReader();
-
-		expect(screen.getByText('No extractable text')).toBeVisible();
-		expect(
-			screen.queryByRole('textbox', { name: 'Find in document' }),
-		).toBeNull();
-		expect(screen.getByRole('button', { name: 'Open original' })).toBeEnabled();
-	});
-
-	it('opens the original while extracted content is arriving', async () => {
-		const calls = serve({
-			get_document: activeSummary({
-				status: { status: 'waiting_for_content' },
-			}),
-		});
-
-		await openReader();
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Open original' }),
+		expect(screen.getByRole('heading', { name: 'notes.pdf' })).toBeVisible();
+		const article = within(
+			screen.getByRole('article', { name: 'Document extraction' }),
 		);
-
-		await waitFor(() => expect(calls.open_document_original).toHaveLength(1));
-		expect(calls.open_document_original[0]).toEqual({
-			collectionId: 'col1',
-			documentId: 'doc1',
-		});
-	});
-
-	it('reports an original that cannot be opened', async () => {
-		serve({
-			open_document_original: () => {
-				throw {
-					code: 'waiting_for_content',
-					message: 'the original has not downloaded',
-				};
-			},
-		});
-
-		await openReader();
-		await userEvent.click(
-			screen.getByRole('button', { name: 'Open original' }),
-		);
-
-		expect(await screen.findByRole('alert')).toHaveTextContent(
-			'Failed to open original: the original has not downloaded',
-		);
-	});
-});
-
-describe('Document reader text', () => {
-	it('shows the passage the backend sliced', async () => {
-		serve();
-
-		await openReader();
-
-		expect(screen.getByText('Field notes from the estuary.')).toBeVisible();
-		expect(screen.getByText('Bytes 0–120 of 120')).toBeVisible();
-	});
-
-	it('shows the cited passage and its highlight', async () => {
-		serve();
-
-		await openReader('?rev=rev-1&start=20&end=40');
-
-		expect(screen.getByText('Cited passage')).toBeVisible();
-		expect(document.querySelector('mark')?.textContent).toBe('„kam zweimal“');
-	});
-
-	it('says a citation from older evidence is unavailable, and offers the current text', async () => {
-		const calls = serve({
-			resolve_citation: () => {
-				throw {
-					code: 'stale_revision',
-					message: 'revision rev-1 is no longer doc1’s evidence',
-					document_id: 'doc1',
-					revision: 'rev-1',
-				};
-			},
-		});
-
-		await openReader('?rev=rev-1&start=20&end=40');
-
-		expect(
-			screen.getByText(
-				'This citation is from an older version of this document',
-			),
-		).toBeVisible();
-		expect(
-			screen.getByRole('link', { name: 'Open the current text' }),
-		).toHaveAttribute('href', '/collections/col1/documents/doc1');
-		// Nothing is remapped, retried or searched for: one citation read, no more.
-		expect(calls.resolve_citation).toHaveLength(1);
-		expect(calls.read_document).toBeUndefined();
-		expect(calls.find_in_document).toBeUndefined();
-		expect(document.querySelector('mark')).toBeNull();
-	});
-
-	it('says a window changed under it and offers the current text', async () => {
-		const calls = serve({
-			read_document: () => {
-				throw {
-					code: 'stale_revision',
-					message: 'revision rev-1 is no longer doc1’s evidence',
-					document_id: 'doc1',
-					revision: 'rev-1',
-				};
-			},
-		});
-
-		await openReader('?start=40000');
-
-		expect(
-			screen.getByText('This document changed while this part was loading'),
-		).toBeVisible();
-		expect(
-			screen.getByRole('link', { name: 'Open the current text' }),
-		).toHaveAttribute('href', '/collections/col1/documents/doc1');
-		// One window read, at the outline's revision: nothing is retried or remapped.
-		expect(calls.read_document).toHaveLength(1);
-		expect(document.querySelector('mark')).toBeNull();
-	});
-
-	it('reports a passage the document no longer has, with a way back to the start', async () => {
-		serve({
-			resolve_citation: () => {
-				throw {
-					code: 'invalid_range',
-					message: 'bytes 900..920 are not a range of the 120-byte text',
-				};
-			},
-		});
-
-		await openReader('?rev=rev-1&start=900&end=920');
-
-		expect(
-			screen.getByText('This text position is not part of the document'),
-		).toBeVisible();
-		expect(
-			screen.getByRole('link', { name: 'Read from the start' }),
-		).toHaveAttribute('href', '/collections/col1/documents/doc1');
-	});
-
-	it('shows a malformed link as such instead of reading the document head', async () => {
-		serve();
-
-		await openReader('?rev=rev-1&start=abc&end=40');
-
-		expect(
-			screen.getByText('This link does not point at readable text'),
-		).toBeVisible();
-		expect(
-			screen.getByRole('link', { name: 'Read from the start' }),
-		).toHaveAttribute('href', '/collections/col1/documents/doc1');
-	});
-});
-
-describe('Document reader windows', () => {
-	it('steps forward by the end offset the backend returned', async () => {
-		serve({
-			read_document: () =>
-				windowPassage({
-					citation: citation({ start_byte: 0, end_byte: 40000 }),
-					segments: [{ text: 'twelve chars', highlight: false }],
-					total_bytes: 120_000,
-					has_more_after: true,
-				}),
-		});
-
-		await openReader();
-
-		await userEvent.click(screen.getByRole('button', { name: 'Next part' }));
-
-		expect(goto).toHaveBeenCalledTimes(1);
-		const [url, options] = vi.mocked(goto).mock.calls[0];
-		expect((url as URL).searchParams.get('start')).toBe('40000');
-		expect((url as URL).pathname).toBe('/collections/col1/documents/doc1');
-		expect(options).toEqual({ replace: true, reset: false });
-	});
-
-	it('cannot step back from the first window', async () => {
-		serve();
-
-		await openReader();
-
-		expect(
-			screen.getByRole('button', { name: 'Previous part' }),
-		).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Next part' })).toBeDisabled();
-	});
-
-	it('steps back to a window it showed, never to an offset it computed', async () => {
-		serve();
-		const { data } = await loadData();
-		const rendered = render(DocumentPage, { props: { data, params } });
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
-
-		// The page now shows the window the navigation asked for.
-		page.url = readerUrl('?start=120');
-		const next = await loadData('?start=120');
-		await rendered.rerender({ data: next.data, params });
-
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Previous part' }),
-		);
-
-		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
-		expect((url as URL).searchParams.get('start')).toBe('0');
-	});
-
-	it('forgets window starts remembered for another document', async () => {
-		serve({
-			read_document: () =>
-				windowPassage({
-					citation: citation({ start_byte: 40000, end_byte: 72000 }),
-					segments: [{ text: 'the next window', highlight: false }],
-					total_bytes: 120_000,
-					has_more_after: true,
-				}),
-		});
-		const { data } = await loadData('?start=40000');
-		const rendered = render(DocumentPage, { props: { data, params } });
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
-		expect(
-			(vi.mocked(goto).mock.calls[0][0] as URL).searchParams.get('start'),
-		).toBe('72000');
-
-		// The reader now shows another document at the same byte: nothing
-		// remembered for the first document may be applied to it.
-		const otherParams = { collectionId: 'col1', documentId: 'doc2' };
-		const url = new URL(
-			'http://localhost/collections/col1/documents/doc2?start=72000',
-		);
-		page.url = url;
-		const other = (await load({
-			params: otherParams,
-			depends: vi.fn(),
-			url,
-		} as unknown as Parameters<typeof load>[0])) as PageProps['data'];
-		await rendered.rerender({ params: otherParams, data: other });
-
-		// The start remembered for the first document is not a start of this one.
-		expect(
-			screen.getByRole('button', { name: 'Previous part' }),
-		).toBeDisabled();
-		expect(goto).toHaveBeenCalledTimes(1);
-	});
-
-	it('forgets window starts remembered for another revision', async () => {
-		serve({
-			read_document: () =>
-				windowPassage({
-					citation: citation({ start_byte: 40000, end_byte: 72000 }),
-					segments: [{ text: 'the next window', highlight: false }],
-					total_bytes: 120_000,
-					has_more_after: true,
-				}),
-		});
-		const { data } = await loadData('?start=40000');
-		const rendered = render(DocumentPage, { props: { data, params } });
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Next part' }));
-
-		// New evidence won while the reader was on that window.
-		page.url = readerUrl('?start=72000');
-		const updated = await loadData('?start=72000');
-		await rendered.rerender({
-			params,
-			data: {
-				...updated.data,
-				outline: outline({ revision: 'rev-2' }),
-				passage: windowPassage({
-					citation: citation({
-						revision: 'rev-2',
-						start_byte: 72000,
-						end_byte: 104000,
-					}),
-					segments: [{ text: 'the updated window', highlight: false }],
-					total_bytes: 120_000,
-				}),
-			},
-		});
-
-		expect(
-			screen.getByRole('button', { name: 'Previous part' }),
-		).toBeDisabled();
-	});
-
-	it('does not offer a way back into text it was never shown', async () => {
-		serve({
-			read_document: () =>
-				windowPassage({
-					citation: citation({ start_byte: 900_000, end_byte: 932_768 }),
-					has_more_before: true,
-					has_more_after: false,
-				}),
-		});
-
-		await openReader('?start=900000');
-
-		expect(
-			screen.getByRole('button', { name: 'Previous part' }),
-		).toBeDisabled();
-		expect(
-			screen.getByRole('link', { name: 'Read from the start' }),
-		).toHaveAttribute('href', '/collections/col1/documents/doc1');
-	});
-});
-
-describe('Document reader find', () => {
-	it('finds after typing settles, over the whole document', async () => {
-		const calls = serve({
-			find_in_document: () => [foundPassage(399_000, 'the last line')],
-		});
-		await openReader();
-
-		vi.useFakeTimers();
-		await fireEvent.input(
-			screen.getByRole('textbox', { name: 'Find in document' }),
-			{ target: { value: 'the last line' } },
-		);
-		await vi.advanceTimersByTimeAsync(FIND_DEBOUNCE_MS);
-
-		expect(goto).toHaveBeenCalledTimes(1);
-		const [url] = vi.mocked(goto).mock.calls[0];
-		expect((url as URL).searchParams.get('find')).toBe('the last line');
-		expect((url as URL).searchParams.has('match')).toBe(false);
-		expect(calls.find_in_document).toBeUndefined();
-	});
-
-	it('shows every match the backend returned, including one past the index', async () => {
-		serve({
-			get_document: activeSummary({ partially_indexed: true }),
-			get_document_outline: outline({ partially_indexed: true }),
-			find_in_document: () => [foundPassage(399_000, 'the last line')],
-		});
-
-		await openReader('?find=the%20last%20line');
-
+		expect(article.getByRole('heading', { name: 'Beginning' })).toBeVisible();
+		expect(article.getByRole('heading', { name: 'End' })).toBeVisible();
+		expect(article.getByText('canonical').tagName).toBe('STRONG');
 		expect(
 			screen.getByText('Search covers only part of this document'),
 		).toBeVisible();
-		expect(screen.getByText('the last line')).toBeVisible();
-		expect(screen.getByText('Match 1 of 1')).toBeVisible();
-		expect(screen.getByText('1 of 1')).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: 'Back to documents' }),
+		).toHaveAttribute('href', '/collections/col1/documents');
+		expect(screen.queryByText('Cited extraction')).not.toBeInTheDocument();
+		expect(scroll).not.toHaveBeenCalled();
+
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Open original' }),
+		);
+		expect(calls).toHaveBeenCalledWith('open_document_original', {
+			...params,
+			revision: null,
+		});
 	});
 
-	it('steps between matches by their number, keeping the find', async () => {
-		serve({
-			find_in_document: () => [
-				foundPassage(100, 'needle'),
-				foundPassage(900, 'needle'),
-			],
+	it('opens exact retained Markdown in trash and scrolls to the first URL range, not the earliest or first matching text', async () => {
+		const beginning = '# Intro 🛰️\r\n\r\n**déjà** then **déjà**\r\n\r\n';
+		const later = '> A **déjà** here, too.\r\n';
+		const first = range(beginning + '> A **d', 'éjà');
+		const second = range('# Intro 🛰️\r\n\r\n**déjà** then ', '**déjà**');
+		const calls = serve({
+			get_document: () => trashed,
+			get_document_extraction: () =>
+				extraction(beginning + later, { revision: 'retained-root' }),
+		});
+		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+		const { container } = await openReader(
+			query('retained-root', first, second),
+		);
+
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			...params,
+			revision: 'retained-root',
+			ranges: [first, second],
+		});
+		expect(screen.getByText('In trash')).toBeVisible();
+		expect(screen.getByText('Cited extraction')).toBeVisible();
+		const marks = [...container.querySelectorAll('mark')];
+		expect(marks.map((mark) => mark.textContent)).toEqual(['déjà', 'éjà']);
+		expect(marks[0].closest('p')).toHaveTextContent('déjà then déjà');
+		expect(marks[1].closest('blockquote')).toHaveTextContent(
+			'A déjà here, too.',
+		);
+		expect(scroll.mock.instances).toEqual([marks[1]]);
+
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Open original' }),
+		);
+		expect(calls).toHaveBeenCalledWith('open_document_original', {
+			...params,
+			revision: 'retained-root',
 		});
 
-		await openReader('?find=needle&match=1');
-
-		expect(screen.getByText('1 of 2')).toBeVisible();
-
-		await userEvent.click(screen.getByRole('button', { name: 'Next match' }));
-
-		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
-		expect((url as URL).searchParams.get('find')).toBe('needle');
-		expect((url as URL).searchParams.get('match')).toBe('2');
+		const current = screen.getByRole('link', { name: 'View current' });
+		expect(current).toHaveAttribute('href', `${readerPath}?rev=current-root`);
+		await userEvent.click(current);
+		expect(goto).toHaveBeenCalledWith(`${readerPath}?rev=current-root`, {
+			replace: true,
+			state: page.state,
+		});
 	});
 
-	it('says a find found nothing', async () => {
-		serve({ find_in_document: () => [] });
-
-		await openReader('?find=missing');
-
-		expect(screen.getAllByText('No matches')).toHaveLength(2);
-		expect(
-			screen.getByText('Finding searches the whole document, literally.'),
-		).toBeVisible();
+	it('re-opens the named current extraction without ranges in trash', async () => {
+		const calls = serve({ get_document: () => trashed });
+		await openReader(query('current-root'));
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			...params,
+			revision: 'current-root',
+			ranges: [],
+		});
+		expect(screen.getByText('In trash')).toBeVisible();
+		expect(screen.getByRole('article')).toBeVisible();
+		expect(screen.queryByText('Cited extraction')).not.toBeInTheDocument();
 	});
 
-	it('says when the document cannot be found in at all', async () => {
+	it.each([
+		'?start=1&end=3',
+		'?rev=old&start=1',
+		'?rev=old&end=3&start=1',
+		'?rev=old&start=1&start=3&end=4&end=7',
+		'?rev=old&start=0&end=0',
+		'?rev=one&rev=two',
+		'?rev=x&start=0&end=9007199254740992',
+		'?find=note',
+	])(
+		'reports malformed reader links without reading different evidence (%s)',
+		async (url) => {
+			const calls = serve();
+			await openReader(url);
+			expect(screen.getByText('Invalid source link')).toBeVisible();
+			expect(calls).not.toHaveBeenCalledWith(
+				'get_document_extraction',
+				expect.anything(),
+			);
+		},
+	);
+
+	it.each([
+		['artifact_not_found', 'This extraction is not retained'],
+		['invalid_range', 'This citation is not a valid range of the extraction'],
+		['waiting_for_content', 'Waiting for content'],
+		['not_extracted', 'This document has no readable extraction'],
+	])(
+		'shows %s distinctly, without falling back to current',
+		async (code, message) => {
+			const calls = serve({
+				get_document_extraction: () => {
+					throw { code, message: 'Read refused' };
+				},
+			});
+			await openReader('?rev=exact&start=1&end=2');
+			expect(screen.getByText(message)).toBeVisible();
+			expect(screen.queryByRole('article')).not.toBeInTheDocument();
+			expect(calls).not.toHaveBeenCalledWith(
+				'get_document_extraction',
+				expect.objectContaining({ revision: null }),
+			);
+		},
+	);
+
+	it('distinguishes a missing member from an extraction that has not synced', async () => {
 		serve({
-			find_in_document: () => {
-				throw {
-					code: 'not_extracted',
-					message: 'no extraction result yet',
-					document_id: 'doc1',
-				};
+			get_document: () => {
+				throw { code: 'document_not_found', message: 'Not a member' };
 			},
 		});
-
-		await openReader('?find=needle');
-
-		expect(screen.getByRole('alert')).toHaveTextContent(
-			'no extraction result yet',
-		);
-	});
-
-	it('clears the find and returns to the passage the URL still names', async () => {
-		serve();
-
-		await openReader('?rev=rev-1&start=20&end=40&find=needle');
-
-		await userEvent.click(screen.getByRole('button', { name: 'Clear find' }));
-
-		const [url] = vi.mocked(goto).mock.calls.at(-1)!;
-		const target = url as URL;
-		expect(target.searchParams.has('find')).toBe(false);
-		expect(target.searchParams.has('match')).toBe(false);
-		expect(target.searchParams.get('rev')).toBe('rev-1');
-		expect(target.searchParams.get('start')).toBe('20');
-		expect(target.searchParams.get('end')).toBe('40');
+		await openReader('?rev=exact');
+		expect(screen.getByText('This document is not available')).toBeVisible();
 	});
 });
 
-describe('Document reader details', () => {
-	it('shows the document’s figures and how the text was produced', async () => {
-		serve({
-			get_document_outline: outline({
-				figures: [{ occurrence: 0, mime: 'image/png' }],
-				diagnostics: {
-					method: 'mixed',
-					warnings: [
-						{ source: 'layout', message: 'Two columns were read as one' },
-					],
-					ocr_failures: [{ page: 3, error: 'low confidence', recovered: true }],
-				},
-			}),
-		});
+function showInViewport() {
+	const callbacks = new Map<Element, IntersectionObserverCallback>();
+	vi.stubGlobal(
+		'IntersectionObserver',
+		class {
+			constructor(private readonly callback: IntersectionObserverCallback) {}
+			observe(node: Element) {
+				callbacks.set(node, this.callback);
+			}
+			unobserve(node: Element) {
+				callbacks.delete(node);
+			}
+			disconnect() {
+				callbacks.clear();
+			}
+		},
+	);
+	return (node: Element) =>
+		callbacks.get(node)?.(
+			[{ target: node, isIntersecting: true } as IntersectionObserverEntry],
+			{} as IntersectionObserver,
+		);
+}
 
-		await openReader();
+describe('Canonical Markdown render', () => {
+	it('maps repeated words through nested lists, tables, links and code spans', async () => {
+		const list = '> - [x] same\n>   - [same](https://example.test/same)\n\n';
+		const table = '| same | same |\n| --- | --- |\n| a\\|b | **same** |\n\n';
+		const code = '` same `, ` same `\n';
+		const markdown = list + table + code;
+		const selections = [
+			range('> - [x] same\n>   - [s', 'ame'),
+			range(list + '| same | ', 'same'),
+			range(list + '| same | same |\n| --- | --- |\n| a', '\\|b'),
+			range(list + table + '` same `, ` s', 'ame'),
+		];
+		serve({ get_document_extraction: () => extraction(markdown) });
+		const { container } = await openReader(
+			query('current-root', ...selections),
+		);
+		const marks = [...container.querySelectorAll('mark')];
+		expect(marks.map((mark) => mark.textContent)).toEqual([
+			'ame',
+			'same',
+			'|b',
+			'ame',
+		]);
+		expect(marks[0].closest('a')).toHaveAttribute(
+			'href',
+			'https://example.test/same',
+		);
+		expect(marks[1].closest('th')).toBe(screen.getAllByRole('columnheader')[1]);
+		expect(marks[2].closest('td')).toHaveTextContent('a|b');
+		expect(marks[3].closest('code')).toBe(
+			container.querySelectorAll('code')[1],
+		);
+	});
 
-		expect(screen.getByText('Figures')).toBeVisible();
-		expect(screen.getByText('Figure 1 · image/png')).toBeVisible();
-		expect(screen.getByRole('button', { name: 'Show figure 1' })).toBeVisible();
-		expect(
-			screen.getByText(
-				'Some text comes from the file and some was read with OCR.',
+	it('projects lazy nested quotes, entities and an astral scalar without changing their text', async () => {
+		const prefix = '> > same\nsame\n> > same\n\n';
+		const markdown = prefix + '🪶 &amp; 🪶 &#x1F9EA; <span>safe</span>';
+		serve({ get_document_extraction: () => extraction(markdown) });
+		const { container } = await openReader(
+			query(
+				'current-root',
+				range('> > same\nsame\n> > s', 'ame'),
+				range(prefix + '🪶 &', 'amp'),
+				range(prefix + '🪶 &amp; ', '🪶'),
+				range(prefix + '🪶 &amp; 🪶 ', '&#x1F9EA;'),
 			),
-		).toBeVisible();
-		expect(screen.getByText(/Two columns were read as one/)).toBeVisible();
-		expect(screen.getByText(/Page 3:/)).toBeVisible();
+		);
+		const marks = [...container.querySelectorAll('mark')];
+		expect(marks.map((mark) => mark.textContent)).toEqual([
+			'ame',
+			'&',
+			'🪶',
+			'🧪',
+		]);
+		expect(marks[0].closest('blockquote')?.parentElement?.tagName).toBe(
+			'BLOCKQUOTE',
+		);
+		expect(screen.getByRole('article')).toHaveTextContent(
+			'🪶 & 🪶 🧪 <span>safe</span>',
+		);
+	});
+
+	it('scrolls to the source block for a destination-only citation without highlighting a repeated label', async () => {
+		const prefix = 'same as elsewhere\n\n[same](';
+		const destination = 'https://example.test/same';
+		serve({
+			get_document_extraction: () => extraction(prefix + destination + ')'),
+		});
+		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+		const { container } = await openReader(
+			query('current-root', range(prefix, destination)),
+		);
+		expect(container.querySelector('mark')).not.toBeInTheDocument();
+		expect(scroll.mock.instances).toHaveLength(1);
+		expect(
+			(scroll.mock.instances[0] as Element).nextElementSibling,
+		).toContainElement(screen.getByRole('link', { name: 'same' }));
+	});
+
+	it('escapes raw tags, disables unsafe link schemes and loads only exact retained raster figures', async () => {
+		const markdown = [
+			'<iframe src="https://remote.test"></iframe><img src="https://remote.test/raw.png">',
+			'<!-- <script>bad()</script> -->',
+			'[unsafe](javascript:bad()) [safe](https://example.test/)',
+			'![retained](image_0.jpeg) ![repeat](image_0.jpeg) ![wrong suffix](image_0.png)',
+			'![svg](image_1.svg) ![html](image_2.png) ![unknown](image_9.jpeg)',
+			'![remote](https://remote.test/image_0.jpeg) ![peer](//peer.test/image_0.jpeg) ![relative](other/image_0.jpeg) ![inline](data:image/png;base64,abc)',
+		].join('\n\n');
+		const calls = serve({
+			get_document: () => trashed,
+			get_document_extraction: () =>
+				extraction(markdown, {
+					revision: 'retained-root',
+					figures: [
+						{ occurrence: 0, mime: 'image/jpeg' },
+						{ occurrence: 1, mime: 'image/svg+xml' },
+						{ occurrence: 2, mime: 'text/html' },
+					],
+				}),
+			get_document_figure: () => new Uint8Array([0xff, 0xd8]).buffer,
+		});
+		const show = showInViewport();
+		const create = vi.fn(() => 'blob:retained-figure');
+		const revoke = vi.fn();
+		vi.stubGlobal(
+			'URL',
+			class extends URL {
+				static createObjectURL = create;
+				static revokeObjectURL = revoke;
+			},
+		);
+		const { container, unmount } = await openReader(query('retained-root'));
+		expect(
+			container.querySelector('iframe, script, [src]'),
+		).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole('link', { name: 'unsafe' }),
+		).not.toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'safe' })).toHaveAttribute(
+			'href',
+			'https://example.test/',
+		);
+		const first = screen.getByRole('img', { name: 'retained' });
+		const repeat = screen.getByRole('img', { name: 'repeat' });
+		expect(screen.getAllByRole('img')).toEqual([first, repeat]);
+		expect(calls).not.toHaveBeenCalledWith(
+			'get_document_figure',
+			expect.anything(),
+		);
+
+		show(first);
+		show(repeat);
+		await waitFor(() =>
+			expect(repeat).toHaveAttribute('src', 'blob:retained-figure'),
+		);
+		expect(first).toHaveAttribute('src', 'blob:retained-figure');
+		expect(
+			calls.mock.calls.filter(([cmd]) => cmd === 'get_document_figure'),
+		).toEqual([
+			[
+				'get_document_figure',
+				{ ...params, revision: 'retained-root', occurrence: 0 },
+			],
+		]);
+		expect(create).toHaveBeenCalledWith(
+			expect.objectContaining({ type: 'image/jpeg', size: 2 }),
+		);
+		unmount();
+		expect(revoke).toHaveBeenCalledWith('blob:retained-figure');
 	});
 });
