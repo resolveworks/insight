@@ -5,6 +5,7 @@ import type {
 	DocumentPage,
 	DocumentSummary,
 	ImportCapabilities,
+	ImportFailure,
 	ImportReport,
 	PipelineProgress,
 	SourceRange,
@@ -124,7 +125,18 @@ export async function startImport(
 	return report;
 }
 
-/** Read progress for every collection with active pipeline work. */
+/** Read the failures retained for this collection's import period. */
+export async function getImportFailures(
+	collectionId: string,
+	importId: number,
+): Promise<ImportFailure[]> {
+	return invoke<ImportFailure[]>('get_import_failures', {
+		collectionId,
+		importId,
+	});
+}
+
+/** Read active pipeline work and retained import results. */
 export async function getPipelineProgress(): Promise<PipelineProgress[]> {
 	return invoke<PipelineProgress[]>('get_pipeline_progress');
 }

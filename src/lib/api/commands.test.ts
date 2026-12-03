@@ -16,6 +16,7 @@ import {
 	getDocumentFigure,
 	getDocumentExtraction,
 	getImportCapabilities,
+	getImportFailures,
 	getPipelineProgress,
 	listDocuments,
 	openDocumentOriginal,
@@ -383,16 +384,9 @@ describe('Document commands', () => {
 
 	it('re-reads the collection and its documents after an import', async () => {
 		const report = {
-			accepted: [
-				{
-					path: '/tmp/report.pdf',
-					document_id: 'doc1',
-					duplicate: false,
-					name: 'report.pdf',
-					summary: documentSummary,
-				},
+			failed: [
+				{ path: '/tmp/bad.xyz', message: 'unsupported input', kind: 'import' },
 			],
-			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
 		};
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
@@ -420,20 +414,51 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('reads active pipeline progress without re-reading page data', async () => {
+	it('reads pipeline progress, including a retained import result, without arguments', async () => {
 		const progress = [
+			{ collection_id: 'col1', revision: 3, active: true, import: null },
 			{
-				collection_id: 'col1',
-				store: { pending: 1, active: 0, completed: 0, failed: 0 },
-				extract: { pending: 0, active: 0, completed: 0, failed: 0 },
-				index: { pending: 0, active: 0, completed: 0, failed: 0 },
+				collection_id: 'col2',
+				revision: 9,
+				active: false,
+				import: {
+					id: 2,
+					total: 3,
+					done: 3,
+					active: false,
+					searchable: true,
+					failed_to_import: 0,
+					failed_to_index: 1,
+					reading: null,
+				},
 			},
 		];
-		mockIPC((cmd) => {
-			if (cmd === 'get_pipeline_progress') return progress;
+		mockIPC((cmd, args) => {
+			if (cmd === 'get_pipeline_progress') {
+				expect(commandArgs(args)).toEqual({});
+				return progress;
+			}
 		});
 
 		expect(await getPipelineProgress()).toEqual(progress);
+		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it('reads failure details for a specific collection and import period', async () => {
+		const failures = [
+			{ path: '/tmp/report.pdf', message: 'index unavailable', kind: 'index' },
+		];
+		mockIPC((cmd, args) => {
+			if (cmd === 'get_import_failures') {
+				expect(commandArgs(args)).toEqual({
+					collectionId: 'col1',
+					importId: 7,
+				});
+				return failures;
+			}
+		});
+
+		expect(await getImportFailures('col1', 7)).toEqual(failures);
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 });

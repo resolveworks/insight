@@ -1,13 +1,5 @@
-import {
-	getImportCapabilities,
-	getPipelineProgress,
-	listDocuments,
-} from '#lib/api/document.js';
+import { getImportCapabilities, listDocuments } from '#lib/api/document.js';
 import { dataKeys } from '#lib/invalidation.js';
-import {
-	pipelineSnapshotCount,
-	seedPipelineProgress,
-} from '#lib/pipeline.svelte.js';
 import type { PageLoad } from './$types';
 
 /** How many documents one listing page requests. */
@@ -33,10 +25,8 @@ function requestedPage(raw: string | null): number {
 }
 
 /**
- * Read one bounded page of the listing, the import capabilities this build
- * actually exposes, and the collection's current pipeline progress. The page
- * is a server read, not a list accumulated in the client: a peer change
- * invalidates `app:collection:<id>` and re-reads exactly the requested page.
+ * Read one bounded page of the listing and the import capabilities this build
+ * exposes. Invalidating `app:collection:<id>` re-reads the requested page.
  */
 export const load: PageLoad = async ({ params, url, depends }) => {
 	depends(dataKeys.collection(params.collectionId));
@@ -45,11 +35,7 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 		url.searchParams.get('view') === 'all' ? 'all' : 'active';
 	const page = requestedPage(url.searchParams.get('page'));
 	const offset = (page - 1) * DOCUMENTS_PAGE_SIZE;
-	// Captured before the read: a snapshot the listener records while this read
-	// is in flight is newer than the one it returns and must not be replaced.
-	const readAt = pipelineSnapshotCount(params.collectionId);
-
-	const [listing, capabilities, progress] = await Promise.all([
+	const [listing, capabilities] = await Promise.all([
 		listDocuments(
 			params.collectionId,
 			view === 'all',
@@ -57,12 +43,7 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 			DOCUMENTS_PAGE_SIZE,
 		),
 		getImportCapabilities(),
-		getPipelineProgress(),
 	]);
-	const collectionProgress = progress.find(
-		(candidate) => candidate.collection_id === params.collectionId,
-	);
-	seedPipelineProgress(params.collectionId, collectionProgress, readAt);
 
 	return {
 		view,

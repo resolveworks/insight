@@ -1,10 +1,37 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/svelte';
+import {
+	act,
+	render,
+	screen,
+	fireEvent,
+	waitFor,
+} from '@testing-library/svelte';
+import { mockIPC } from '@tauri-apps/api/mocks';
 import { createRawSnippet } from 'svelte';
 import { page } from '$app/state';
 import Layout from './+layout.svelte';
 import { load } from './+layout';
-import type { Collection } from '#lib/types/documents.js';
+import type {
+	Collection,
+	ImportProgress,
+	PipelineProgress,
+} from '#lib/types/documents.js';
+import type { LayoutProps } from './$types';
+
+type EventListener = (event: { payload: unknown }) => void;
+const listeners = new Map<string, EventListener>();
+
+vi.mock('@tauri-apps/api/event', () => ({
+	listen: vi.fn(async (name: string, cb: EventListener) => {
+		await Promise.resolve();
+		listeners.set(name, cb);
+		return () => listeners.delete(name);
+	}),
+}));
+
+function emitProgress(payload: PipelineProgress) {
+	listeners.get('pipeline-progress')!({ payload });
+}
 
 const collection: Collection = {
 	id: 'col1',
@@ -29,6 +56,7 @@ describe('Collection workspace shell', () => {
 				data: {
 					provider: null,
 					providerError: null,
+					progress: undefined,
 					collections: [collection],
 					collection,
 				},
@@ -62,6 +90,7 @@ describe('Pending collection workspace shell', () => {
 				data: {
 					provider: null,
 					providerError: null,
+					progress: undefined,
 					collections: [pending],
 					collection: pending,
 				},
@@ -80,18 +109,238 @@ describe('Pending collection workspace shell', () => {
 });
 
 describe('Collection workspace load', () => {
-	it('registers its dependency and finds the collection without loading its documents', async () => {
+	it('subscribes before reading and ignores a late seed superseded by an event', async () => {
+		const progress = importing(collection.id);
 		const depends = vi.fn();
-		const parent = vi.fn(async () => ({ collections: [collection] }));
+		mockIPC((cmd) => {
+			if (cmd === 'get_pipeline_progress') {
+				emitProgress({
+					...progress,
+					revision: 3,
+					import: { ...progress.import, done: 421 },
+				});
+				return [importing('other'), progress];
+			}
+		});
 
-		const data = (await load({
-			params: { collectionId: 'col1' },
-			depends,
-			parent,
-		} as unknown as Parameters<typeof load>[0])) as { collection: unknown };
+		const data = await loadWorkspace(collection, depends);
+		renderWorkspace('research', data);
 
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
 		expect(data.collection).toEqual(collection);
+		expect(data.progress).toEqual(progress);
 		expect(data).not.toHaveProperty('documents');
+		const bar = await screen.findByRole('progressbar', {
+			name: 'Files finished',
+		});
+		expect(bar).toHaveAttribute('value', '421');
+		expect(bar).toHaveAttribute('max', '1000');
+	});
+});
+
+function importing(
+	collectionId: string,
+): PipelineProgress & { import: ImportProgress } {
+	return {
+		collection_id: collectionId,
+		revision: 1,
+		active: true,
+		import: {
+			id: 8,
+			total: 1000,
+			done: 0,
+			active: true,
+			searchable: false,
+			failed_to_import: 0,
+			failed_to_index: 0,
+			reading: null,
+		},
+	};
+}
+
+async function loadWorkspace(collection: Collection, depends = vi.fn()) {
+	return (await load({
+		params: { collectionId: collection.id },
+		depends,
+		parent: async () => ({ collections: [collection] }),
+	} as unknown as Parameters<typeof load>[0])) as Pick<
+		LayoutProps['data'],
+		'collection' | 'progress'
+	>;
+}
+
+function renderWorkspace(
+	section: 'research' | 'documents',
+	data: Pick<LayoutProps['data'], 'collection' | 'progress'>,
+) {
+	page.route.id = `/(app)/collections/[collectionId]/${section}`;
+	return render(Layout, {
+		props: {
+			data: {
+				provider: null,
+				providerError: null,
+				collections: [data.collection],
+				...data,
+			},
+			children: createRawSnippet(() => ({
+				render: () => '<p>Route content</p>',
+			})),
+			params: { collectionId: data.collection.id },
+		},
+	});
+}
+
+describe('Shared collection import activity', () => {
+	it('shows one native files-finished bar and advertises milestones without announcing file or page ticks', async () => {
+		const current = { ...collection, id: 'bulk' };
+		const progress = importing(current.id);
+		mockIPC((cmd) => {
+			if (cmd === 'get_pipeline_progress') return [progress];
+		});
+		renderWorkspace('documents', await loadWorkspace(current));
+		await screen.findByText('Importing files · 0 of 1,000');
+		expect(screen.getByRole('status')).toHaveTextContent('Importing files.');
+		expect(screen.queryByText(/Reading/)).not.toBeInTheDocument();
+
+		emitProgress({
+			...progress,
+			revision: 2,
+			import: {
+				...progress.import,
+				total: 1005,
+				done: 421,
+				reading: { name: 'scan.pdf', pages_read: 38 },
+				searchable: true,
+			},
+		});
+		expect(
+			await screen.findByText('Importing files · 421 of 1,005'),
+		).toBeVisible();
+		const bars = screen.getAllByRole('progressbar');
+		expect(bars).toHaveLength(1);
+		expect(bars[0]).toBeInstanceOf(HTMLProgressElement);
+		expect(bars[0]).toHaveAttribute('value', '421');
+		expect(bars[0]).toHaveAttribute('max', '1005');
+		expect(screen.getByText('Reading scan.pdf · 38 pages read')).toBeVisible();
+		expect(screen.getByRole('status')).toHaveTextContent(
+			/^You can start searching now\.$/,
+		);
+	});
+
+	it('shows clean completion briefly even if background pipeline work continues', async () => {
+		vi.useFakeTimers();
+		try {
+			const current = { ...collection, id: 'complete' };
+			const progress = importing(current.id);
+			mockIPC((cmd) => {
+				if (cmd === 'get_pipeline_progress') return [progress];
+			});
+			renderWorkspace('research', await loadWorkspace(current));
+			expect(screen.getByRole('progressbar')).toBeVisible();
+
+			await act(() =>
+				emitProgress({
+					...progress,
+					revision: 2,
+					import: {
+						...progress.import,
+						active: false,
+						searchable: true,
+						done: 1000,
+					},
+				}),
+			);
+			expect(screen.getByRole('status')).toHaveTextContent('Import complete.');
+			expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+
+			await act(() => vi.advanceTimersByTime(10_000));
+			expect(screen.queryByText('Import complete.')).not.toBeInTheDocument();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('loads distinct import and index failures on expansion, including after leaving and returning to the workspace', async () => {
+		const current = { ...collection, id: 'failures' };
+		const progress = importing(current.id);
+		const active = {
+			...progress,
+			import: { ...progress.import, done: 1, failed_to_import: 1 },
+		};
+		const terminal = {
+			...progress,
+			revision: 3,
+			active: false,
+			import: {
+				...progress.import,
+				done: 1000,
+				active: false,
+				failed_to_import: 1,
+				failed_to_index: 2,
+			},
+		};
+		let snapshot = active;
+		const failuresRead = vi.fn();
+		mockIPC((cmd, args) => {
+			if (cmd === 'get_pipeline_progress') return [snapshot];
+			if (cmd === 'get_import_failures') {
+				failuresRead(args);
+				return [
+					{ path: '/tmp/bad.pdf', kind: 'import', message: 'invalid PDF' },
+					...(snapshot.active
+						? []
+						: [
+								{
+									path: '/tmp/report.pdf',
+									kind: 'index',
+									message: 'writer unavailable',
+								},
+								{
+									path: '/tmp/other.pdf',
+									kind: 'index',
+									message: 'writer unavailable',
+								},
+							]),
+				];
+			}
+		});
+
+		const documents = renderWorkspace(
+			'documents',
+			await loadWorkspace(current),
+		);
+		const warning = await screen.findByText('1 file couldn’t be imported');
+		expect(failuresRead).not.toHaveBeenCalled();
+		await fireEvent.click(warning);
+		expect(
+			await screen.findByText('Import failed — /tmp/bad.pdf: invalid PDF'),
+		).toBeVisible();
+		expect(failuresRead).toHaveBeenLastCalledWith({
+			collectionId: 'failures',
+			importId: 8,
+		});
+
+		documents.unmount();
+		// No terminal event reached the UI while away: the layout load reconciles it.
+		snapshot = terminal;
+		renderWorkspace('research', await loadWorkspace(current));
+		const summary = await screen.findByText(
+			/2 files were imported but couldn’t be indexed for search/,
+		);
+		expect(summary).toHaveTextContent('1 file couldn’t be imported');
+		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+		expect(failuresRead).toHaveBeenCalledTimes(1);
+		await fireEvent.click(summary);
+		expect(
+			await screen.findByText(
+				'Indexing failed — /tmp/report.pdf: writer unavailable',
+			),
+		).toBeVisible();
+		expect(failuresRead).toHaveBeenCalledTimes(2);
+		// A delayed active event cannot resurrect the finished import.
+		await act(() => emitProgress({ ...active, revision: 2 }));
+		await waitFor(() =>
+			expect(screen.queryByRole('progressbar')).not.toBeInTheDocument(),
+		);
 	});
 });

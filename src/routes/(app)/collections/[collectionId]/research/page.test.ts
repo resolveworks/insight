@@ -1,10 +1,25 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { render, screen } from '@testing-library/svelte';
+import { invalidate } from '$app/navigation';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { page } from '$app/state';
 import { load as rootLoad } from '../../../../+layout';
+import { load as collectionsLoad } from '../../+layout';
+import { load as collectionLoad } from '../+layout';
+import { flushPipelineRefreshes } from '#lib/invalidation.js';
+import type { ImportProgress, PipelineProgress } from '#lib/types/documents.js';
 import { load as researchLoad } from './+page';
 import type { PageProps } from './$types';
+
+type EventListener = (event: { payload: PipelineProgress }) => void;
+const listeners = new Map<string, EventListener>();
+
+vi.mock('@tauri-apps/api/event', () => ({
+	listen: vi.fn(async (name: string, cb: EventListener) => {
+		listeners.set(name, cb);
+		return () => listeners.delete(name);
+	}),
+}));
 
 const collection = {
 	id: 'col1',
@@ -60,7 +75,7 @@ beforeEach(() => {
 
 function renderPage(data: PageProps['data']) {
 	page.data = data;
-	render(Page, {
+	return render(Page, {
 		props: { data, params: { collectionId: data.collection.id } },
 	});
 }
@@ -98,6 +113,7 @@ describe('Pending collection research workspace', () => {
 			conversations: [],
 			provider,
 			providerError: null,
+			progress: undefined,
 		});
 
 		expect(
@@ -114,6 +130,7 @@ describe('Research workspace without a chat provider', () => {
 			conversations,
 			provider,
 			providerError: null,
+			progress: undefined,
 		});
 
 		expect(screen.getByText('Local history')).toBeInTheDocument();
@@ -138,7 +155,6 @@ describe('Research workspace without a chat provider', () => {
 				return { family: null, model: null, error: null };
 			if (cmd === 'get_collections') return [collection];
 			if (cmd === 'get_documents') return [];
-			if (cmd === 'get_pipeline_progress') return [];
 			if (cmd === 'list_providers') return [];
 		});
 		const depends = vi.fn();
@@ -158,4 +174,83 @@ describe('Research workspace without a chat provider', () => {
 			screen.queryByPlaceholderText('Ask about your documents...'),
 		).not.toBeInTheDocument();
 	});
+});
+
+it('enables Research on the first searchable result without waiting for the import to finish', async () => {
+	const emptyCollection = { ...collection, id: 'early', document_count: 0 };
+	let available = emptyCollection;
+	const activity: ImportProgress = {
+		id: 1,
+		total: 500,
+		done: 0,
+		active: true,
+		searchable: false,
+		failed_to_import: 0,
+		failed_to_index: 0,
+		reading: null,
+	};
+	let progress: PipelineProgress = {
+		collection_id: available.id,
+		revision: 1,
+		active: true,
+		import: activity,
+	};
+	mockIPC((cmd) => {
+		if (cmd === 'get_collections') return [available];
+		if (cmd === 'get_pipeline_progress') return [progress];
+	});
+
+	async function loadData(): Promise<PageProps['data']> {
+		const depends = vi.fn();
+		const collections = (await collectionsLoad({
+			depends,
+		} as unknown as Parameters<typeof collectionsLoad>[0])) as Pick<
+			PageProps['data'],
+			'collections'
+		>;
+		const overview = (await collectionLoad({
+			params: { collectionId: available.id },
+			depends,
+			parent: async () => collections,
+		} as unknown as Parameters<typeof collectionLoad>[0])) as Pick<
+			PageProps['data'],
+			'collection' | 'progress'
+		>;
+		return {
+			...collections,
+			...overview,
+			conversations: [],
+			provider: {
+				current: null,
+				status: { family: 'openai', model: 'gpt-4.1', error: null },
+			},
+			providerError: null,
+		};
+	}
+
+	const { rerender } = renderPage(await loadData());
+	flushPipelineRefreshes();
+	expect(
+		await screen.findByPlaceholderText(
+			'Add documents to start asking questions',
+		),
+	).toBeDisabled();
+
+	// Simulate SvelteKit applying an invalidation by re-running the route reads.
+	vi.mocked(invalidate).mockImplementationOnce(async () => {
+		await rerender({ data: await loadData() });
+	});
+	available = { ...emptyCollection, document_count: 1 };
+	progress = {
+		...progress,
+		revision: 2,
+		import: { ...activity, done: 1, searchable: true },
+	};
+	listeners.get('pipeline-progress')!({ payload: progress });
+
+	expect(
+		await screen.findByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
+	expect(invalidate).toHaveBeenCalledWith('app:collections');
+	expect(invalidate).toHaveBeenCalledWith('app:collection:early');
 });

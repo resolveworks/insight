@@ -1,9 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { startInvalidationListeners } from '#lib/invalidation.js';
+	import { afterNavigate } from '$app/navigation';
+	import {
+		flushPipelineRefreshes,
+		startInvalidationListeners,
+	} from '#lib/invalidation.js';
 	import AppShell from '#lib/components/AppShell.svelte';
 
 	let { children } = $props();
+
+	afterNavigate(flushPipelineRefreshes);
 
 	onMount(() => {
 		void startInvalidationListeners();

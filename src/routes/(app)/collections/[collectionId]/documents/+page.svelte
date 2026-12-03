@@ -8,10 +8,8 @@
 	import DeletedDocumentRow from '#lib/components/DeletedDocumentRow.svelte';
 	import DocumentRow from '#lib/components/DocumentRow.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
-	import ImportFailures from '#lib/components/ImportFailures.svelte';
 	import List from '#lib/components/List.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import PipelineProgress from '#lib/components/PipelineProgress.svelte';
 	import {
 		restoreDocument,
 		startImport,
@@ -20,7 +18,7 @@
 	import { describeError } from '#lib/api/provider.js';
 	import { documentName } from '#lib/format.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
-	import type { DocumentSummary, FailedImport } from '#lib/types/documents.js';
+	import type { DocumentSummary } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 	import type { DocumentsView } from './+page';
 
@@ -37,10 +35,8 @@
 		},
 	});
 
-	let importFailures = $state<FailedImport[]>([]);
 	let importError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
-	let importing = $state(false);
 	let busyDocumentId = $state<string | null>(null);
 	let trashingDocument = $state<DocumentSummary | null>(null);
 
@@ -53,8 +49,9 @@
 	const documents = $derived(data.documents);
 	const canImport = $derived(collection.name !== null || total > 0);
 	const collectionHasDocuments = $derived(collection.document_count > 0);
-	const progress = $derived(pipelineProgressFor(collectionId));
-	const processing = $derived(progress !== undefined);
+	const processing = $derived(
+		pipelineProgressFor(collectionId)?.active ?? false,
+	);
 
 	const totalLabel = $derived(
 		view === 'active'
@@ -70,10 +67,9 @@
 	}
 
 	async function importDocuments() {
-		importFailures = [];
+		const target = collectionId;
 		importError = null;
 		actionError = null;
-		importing = true;
 		try {
 			const files = await open({
 				multiple: true,
@@ -86,12 +82,9 @@
 			});
 			if (!files) return;
 			const paths = Array.isArray(files) ? files : [files];
-			const { failed } = await startImport(collectionId, paths);
-			importFailures = failed;
+			await startImport(target, paths);
 		} catch (e) {
-			importError = describeError(e);
-		} finally {
-			importing = false;
+			if (target === collectionId) importError = describeError(e);
 		}
 	}
 
@@ -136,12 +129,6 @@
 		<Alert>{actionError}</Alert>
 	{/if}
 
-	<ImportFailures failures={importFailures} />
-
-	{#if progress}
-		<PipelineProgress {progress} />
-	{/if}
-
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<div
 			class="flex items-center gap-2"
@@ -164,9 +151,7 @@
 			</Button>
 		</div>
 		{#if canImport}
-			<Button variant="solid" disabled={importing} onclick={importDocuments}>
-				Import documents
-			</Button>
+			<Button variant="solid" onclick={importDocuments}>Add files</Button>
 		{/if}
 	</div>
 

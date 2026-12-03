@@ -100,20 +100,24 @@ export interface DocumentExtraction {
 	partially_indexed: boolean | null;
 }
 
-/** Per-stage progress counts. */
-export interface StageProgress {
-	pending: number;
-	active: number;
-	completed: number;
-	failed: number;
+/** Progress for one period of overlapping imports into a collection. */
+export interface ImportProgress {
+	id: number;
+	total: number;
+	done: number;
+	active: boolean;
+	searchable: boolean;
+	failed_to_import: number;
+	failed_to_index: number;
+	reading: { name: string; pages_read: number } | null;
 }
 
-/** Pipeline progress for a collection across all stages. */
+/** Current pipeline activity and the latest retained import, if any. */
 export interface PipelineProgress {
 	collection_id: string;
-	store: StageProgress;
-	extract: StageProgress;
-	index: StageProgress;
+	revision: number;
+	active: boolean;
+	import: ImportProgress | null;
 }
 
 /** The import formats supported by this build. */
@@ -122,27 +126,14 @@ export interface ImportCapabilities {
 	extensions: string[];
 }
 
-/** A file an import accepted, with the member it produced. */
-export interface AcceptedImport {
-	path: string;
-	/** The document's original hash, which is its id. */
-	document_id: string;
-	/** Whether these bytes were already a member; nothing was renamed or restored. */
-	duplicate: boolean;
-	/** The member's name, as the collection records it. */
-	name: string | null;
-	/** The member as a listing reports it. */
-	summary: DocumentSummary;
-}
-
-/** A file an import could not accept. */
-export interface FailedImport {
+/** A file that could not be imported or could not be indexed for search. */
+export interface ImportFailure {
 	path: string;
 	message: string;
+	kind: 'import' | 'index';
 }
 
-/** The outcome of an import, file by file. */
+/** Failures attributable to one import request. */
 export interface ImportReport {
-	accepted: AcceptedImport[];
-	failed: FailedImport[];
+	failed: ImportFailure[];
 }

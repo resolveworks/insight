@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
-import { dataKeys } from '#lib/invalidation.js';
+import { getPipelineProgress } from '#lib/api/document.js';
+import { dataKeys, startInvalidationListeners } from '#lib/invalidation.js';
 import type { LayoutLoad } from './$types';
 
 export const load: LayoutLoad = async ({ params, depends, parent }) => {
@@ -11,5 +12,11 @@ export const load: LayoutLoad = async ({ params, depends, parent }) => {
 	);
 	if (!collection) error(404, 'Collection not found');
 
-	return { collection };
+	// Register before reading, so an import that changes during this read is
+	// either in the snapshot or delivered through the app-wide listener.
+	await startInvalidationListeners();
+	const progress = (await getPipelineProgress()).find(
+		(snapshot) => snapshot.collection_id === params.collectionId,
+	);
+	return { collection, progress };
 };

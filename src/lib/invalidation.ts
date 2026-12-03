@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { invalidate } from '$app/navigation';
-import { pipelineIsActive } from '#lib/pipeline.js';
-import { recordPipelineProgress } from '#lib/pipeline.svelte.js';
+import { navigating } from '$app/state';
+import { mergePipelineProgress } from '#lib/pipeline.svelte.js';
 import type { PipelineProgress } from '#lib/types/documents.js';
 
 interface CollectionInvalidated {
@@ -55,26 +55,60 @@ export async function refreshProvider(): Promise<void> {
 	await invalidate(dataKeys.provider);
 }
 
-/**
- * Peer sync is the one change the local process cannot know about, and a
- * collection's pipeline going idle is when extraction has finished changing
- * its documents. Both re-read the collection list and the affected collection.
- *
- * This module is the single consumer of `pipeline-progress` and
- * `collection-invalidated`: progress snapshots update the shared display state,
- * and only an idle snapshot re-reads storage.
- */
-export async function startInvalidationListeners(): Promise<void> {
-	await listen<CollectionInvalidated>('collection-invalidated', (event) => {
-		void refreshCollection(event.payload.collection_id);
-	});
-	await listen<PipelineProgress>('pipeline-progress', (event) => {
-		recordPipelineProgress(event.payload);
-		if (!pipelineIsActive(event.payload)) {
+const pendingPipelineRefreshes = new Set<string>();
+let navigationReady = false;
+
+/** Apply pipeline milestones to the committed route, not a route it will replace. */
+export function flushPipelineRefreshes(): void {
+	navigationReady = true;
+	if (pendingPipelineRefreshes.size === 0) return;
+	void refreshCollections();
+	for (const collectionId of pendingPipelineRefreshes) {
+		void refreshDocuments(collectionId);
+	}
+	pendingPipelineRefreshes.clear();
+}
+
+/** Reconcile the layout read with the event stream; either can see a milestone first. */
+export function observePipelineProgress(
+	progress: PipelineProgress | undefined,
+): void {
+	// An omitted collection has no revision with which to supersede an event.
+	if (!progress) return;
+	const change = mergePipelineProgress(progress);
+	if (!change) return;
+
+	const previous = change.previous;
+	const activity = progress.import;
+	const newImport = activity !== null && activity.id !== previous?.import?.id;
+	const firstSearchable =
+		activity?.searchable && (newImport || !previous?.import?.searchable);
+	// Idle can be the only observed snapshot for a short job. Revision merging
+	// also ensures the matching layout read/event doesn't refresh again.
+	if (firstSearchable || !progress.active) {
+		pendingPipelineRefreshes.add(progress.collection_id);
+		if (navigationReady && navigating.type === null) flushPipelineRefreshes();
+	}
+}
+
+let listenersReady: Promise<void> | undefined;
+
+/** Share one subscription between the app shell and initial collection reads. */
+export function startInvalidationListeners(): Promise<void> {
+	return (listenersReady ??= registerListeners());
+}
+
+/** This module is the single consumer of backend invalidation signals. */
+async function registerListeners(): Promise<void> {
+	await Promise.all([
+		listen<CollectionInvalidated>('collection-invalidated', (event) => {
 			void refreshCollection(event.payload.collection_id);
-		}
-	});
-	await listen<SharingStatusChanged>('sharing-status-changed', () => {
-		void refreshSharing();
-	});
+		}),
+		listen<PipelineProgress>('pipeline-progress', (event) => {
+			observePipelineProgress(event.payload);
+		}),
+		listen<SharingStatusChanged>('sharing-status-changed', () => {
+			void refreshSharing();
+		}),
+	]);
 }
