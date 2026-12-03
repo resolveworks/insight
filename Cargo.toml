@@ -4,3 +4,7 @@ members = [
     "crates/insight-core",
 ]
 resolver = "2"
+
+[profile.test]
+# Keep source locations in test backtraces without full debugger information.
+debug = "line-tables-only"

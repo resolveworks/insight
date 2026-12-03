@@ -6,21 +6,21 @@ Tauri 2 desktop app: Rust backend (`crates/insight-core`, `src-tauri`), SvelteKi
 
 Prerequisite: libclang for `mupdf-sys`'s bindgen (`clang` on Arch, `libclang-dev clang` on Debian/Ubuntu, Xcode command line tools on macOS, LLVM + `LIBCLANG_PATH` on Windows).
 
+Run commands from the repository root:
+
 ```bash
 pnpm install
 pnpm tauri dev
 pnpm tauri build
 
-pnpm test:run                        # frontend tests
-pnpm check                           # svelte-check
-pnpm lint                            # eslint
-
-cd src-tauri && cargo test --workspace
-cd src-tauri && cargo clippy --workspace --all-targets
-cd src-tauri && cargo fmt --all --check
+pnpm check
+pnpm lint
+cargo clippy --workspace --all-targets
+cargo fmt --all --check
 ```
 
-All of these run in the pre-commit hook; the work is finished only when they pass.
+- **Worker worktrees:** Run targeted tests for the change. Do not run either full suite unless explicitly asked. For example, use `pnpm test:run <test-file>` for a frontend test or `cargo test -p insight-core --lib <test-name>` for a core unit test. A name filter on `cargo test --workspace` still builds the full workspace test targets.
+- **Before landing on `main`:** Run `pnpm test:run` and `cargo test --workspace` on the combined changes and make sure both pass. Pre-commit runs lint, type, and format checks, but does not enforce this test requirement.
 
 ## State: who owns what
 
