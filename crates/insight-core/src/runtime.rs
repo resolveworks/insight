@@ -18,7 +18,7 @@ use rig::completion::{CompletionRequest, Document, Message};
 use rig_core::{operation::Completion, DynModel};
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
+use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 use crate::config::Settings;
 use crate::providers;
 use crate::search::TermFrequency;
@@ -32,13 +32,11 @@ pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping jou
 
 Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
 
-Be concise. Answer in 2-4 sentences unless the user asks for more detail. Cite document names and passages so findings are verifiable.
+Be concise. Answer in 2-4 sentences unless the user asks for more detail.
 
-When answering questions:
-1. Search to find relevant documents
-2. Read a hit's document and revision to extract exact passages
-3. Quote the exact text you rely on, and say when a document is only partially indexed or its extraction failed
-4. Note any gaps or contradictions worth pursuing"#;
+Search for relevant documents and read further when you need more context. Say when a document is only partially indexed or its extraction failed. Note gaps or contradictions worth pursuing.
+
+Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search hit or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
 /// Prompt used to summarize a conversation into a short title.
 const TITLE_PROMPT: &str = "Summarize this conversation in a short title of at most 50 characters. Output ONLY the title, nothing else.";
@@ -179,8 +177,9 @@ fn build_agent(
     conversation_id: &str,
     model: DynModel<Completion>,
     native_images: bool,
+    history_len: usize,
 ) -> Result<rig::Agent> {
-    let tool_state = ToolState::new(state, collection_id.to_string(), native_images);
+    let tool_state = ToolState::new(state, collection_id.to_string(), native_images, history_len);
     Ok(AgentBuilder::new(model)
         .preamble(BASE_SYSTEM_PROMPT)
         .tool(tools::Search::new(tool_state.clone()))
@@ -220,6 +219,7 @@ async fn run_agent(
         conversation_id,
         model.clone(),
         native_images,
+        base,
     )?;
     let scope_document = Document {
         id: "active_collection".to_string(),
@@ -231,7 +231,7 @@ async fn run_agent(
         .prompt(message)
         .documents([scope_document, terms_document])
         .stream();
-    let mut transcript = RunTranscript::new(base);
+    let mut transcript = RunTranscript::new(&initial_history);
     let mut final_messages = None;
 
     loop {
@@ -264,7 +264,7 @@ async fn run_agent(
 
     let final_messages =
         final_messages.ok_or_else(|| anyhow!("agent stream ended without a final response"))?;
-    let items = from_messages(&final_messages, base);
+    let items = from_run_messages(&initial_history, &final_messages);
 
     // Everything this turn persisted is durable before the commit event: the
     // client re-reads the conversation list when it arrives.
@@ -315,6 +315,7 @@ fn user_item(base: usize, text: &str) -> TranscriptItem {
         is_error: false,
         streaming: false,
         evidence: Vec::new(),
+        answer_citations: Vec::new(),
     }
 }
 
@@ -382,7 +383,8 @@ fn first_user_text(history: &[Message]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{ConversationSummary, DEFAULT_TITLE};
+    use crate::chat::{from_messages, CitationRange};
+    use crate::memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
     use rig::completion::message::AssistantContent;
     use rig::completion::Usage;
     use rig::message::{
@@ -753,11 +755,10 @@ mod tests {
         assert_eq!(answer.text, "The collection has no matching passages.");
     }
 
-    /// Evidence a tool returned is part of the transcript the run streams and
-    /// part of the transcript rebuilt from memory: a citation stays openable
-    /// after the conversation is reopened.
+    /// The run cites exact words from a search result and links unmatched
+    /// wording to its bounded passage. Both links survive reopening.
     #[tokio::test(flavor = "multi_thread")]
-    async fn evidence_references_restore_from_the_stored_transcript() {
+    async fn answer_and_tool_citations_restore_from_the_stored_transcript() {
         const TEXT_PDF: &[u8] = include_bytes!("../tests/fixtures/text.pdf");
 
         let (temp, state) = test_state().await;
@@ -794,7 +795,16 @@ mod tests {
         let sink = events.clone();
         let model = handle(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("digital"),
-            text_stream_turn("The document mentions digital counting."),
+            vec![
+                MockStreamEvent::text("The document describes counting in digital form. ["),
+                MockStreamEvent::text(r#"[cite:{"passage":"p0-1","quote":"count as"#),
+                MockStreamEvent::text(r#" digital"}]"#),
+                MockStreamEvent::text(
+                    r#"] It uses this wording [[cite:{"passage":"p0-1","quote":"DIGITAL"}]]."#,
+                ),
+                MockStreamEvent::text(r#" [[cite:{"passage":"invented","quote":"digital"}]]"#),
+                MockStreamEvent::FinalResponse(mock_final(Usage::new())),
+            ],
         ]));
 
         run_agent(
@@ -835,12 +845,130 @@ mod tests {
         assert_eq!(reference.citation.collection_id, collection_id);
         assert_eq!(reference.quote.as_deref(), Some("digital"));
 
-        // The reference opens the exact passage it names.
-        let passage = research
-            .citation(namespace, &reference.citation, 64)
+        let source = research
+            .read(namespace, &document_id, None, 0, 4_000)
             .await
             .unwrap();
-        assert_eq!(passage.quote(), "digital");
+        let source_text = source.text();
+        let digital = reference.citation.start_byte;
+        assert_eq!(
+            &source_text[digital..reference.citation.end_byte],
+            "digital"
+        );
+
+        let answer = stored.last().unwrap();
+        assert_eq!(
+            answer.text,
+            "The document describes counting in digital form. [[insight-citation:0]] It uses this wording [[insight-citation:1]]. "
+        );
+        assert_eq!(answer.answer_citations.len(), 2);
+        let verified = &answer.answer_citations[0];
+        assert_eq!(verified.quote, "count as digital");
+        assert!(verified.verified);
+        assert_eq!(verified.citation.revision, source.citation.revision);
+        assert_eq!(verified.citation.document_id, document_id);
+        assert_eq!(verified.citation.collection_id, collection_id);
+        assert_eq!(
+            verified.ranges,
+            [CitationRange {
+                start_byte: source_text.find("count as digital").unwrap(),
+                end_byte: reference.citation.end_byte,
+            }]
+        );
+        let unverified = &answer.answer_citations[1];
+        assert_eq!(unverified.quote, "DIGITAL");
+        assert!(!unverified.verified);
+        assert_eq!(unverified.citation, verified.citation);
+        assert_eq!(
+            unverified.ranges,
+            [CitationRange {
+                start_byte: verified.citation.start_byte,
+                end_byte: verified.citation.end_byte,
+            }]
+        );
+
+        let mut streamed = events.iter().filter_map(|event| match event {
+            ChatEvent::ItemUpserted { item } if item.kind == TranscriptKind::AssistantText => {
+                Some(item)
+            }
+            _ => None,
+        });
+        assert!(streamed.clone().any(|item| item.streaming
+            && item.text == "The document describes counting in digital form. "));
+        assert!(streamed
+            .clone()
+            .all(|item| !item.text.contains("[[cite:") && !item.text.contains("{\"passage\"")));
+        let last = streamed.next_back().unwrap();
+        assert_eq!(last.text, answer.text);
+        assert_eq!(last.answer_citations, answer.answer_citations);
+
+        // Read a narrower span on the next turn. The same wording can be
+        // verified against the earlier search result, but not the new read.
+        let base = load_history(&state, &collection_id, id)
+            .await
+            .unwrap()
+            .len();
+        let follow_up = format!(
+            r#"Earlier [[cite:{{"passage":"p0-1","quote":"count as digital"}}]], and narrowly [[cite:{{"passage":"p{base}-1","quote":"count as digital"}}]]."#
+        );
+        let model = handle(MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "call-2",
+                    "read",
+                    serde_json::json!({
+                        "document": document_id,
+                        "revision": source.citation.revision,
+                        "offset": digital,
+                        "max_bytes": 7,
+                    }),
+                ),
+                MockStreamEvent::FinalResponse(mock_final(Usage::new())),
+            ],
+            text_stream_turn(&follow_up),
+        ]));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        run_agent(
+            &state,
+            &collection_id,
+            id,
+            &name,
+            false,
+            "Can you narrow that down?".into(),
+            model,
+            false,
+            move |event| sink.lock().unwrap().push(event),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let events = events.lock().unwrap().clone();
+        let Some(ChatEvent::RunFinished { items }) = events.last() else {
+            panic!("the follow-up should commit");
+        };
+        let follow_up = items.last().unwrap();
+        assert_eq!(
+            follow_up.text,
+            "Earlier [[insight-citation:0]], and narrowly [[insight-citation:1]]."
+        );
+        assert_eq!(follow_up.answer_citations[0], *verified);
+        let narrow = &follow_up.answer_citations[1];
+        assert_eq!(narrow.quote, verified.quote);
+        assert!(!narrow.verified);
+        assert_eq!(narrow.citation, reference.citation);
+        assert_eq!(
+            narrow.ranges,
+            [CitationRange {
+                start_byte: digital,
+                end_byte: digital + "digital".len(),
+            }]
+        );
+
+        // Reopening reconstructs citations from the stored conversation alone.
+        let memory = FileConversationMemory::new(state.config.conversations_dir.clone()).unwrap();
+        let reopened = from_messages(&memory.load(&collection_id, id).await.unwrap(), 0);
+        assert_eq!(reopened, [stored.as_slice(), items.as_slice()].concat());
     }
 
     #[tokio::test]

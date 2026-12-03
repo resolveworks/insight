@@ -6,17 +6,18 @@
 //! uses ([`crate::research`]): documents are addressed by their id and evidence
 //! by its revision, never by a blob hash, path or URL.
 //!
-//! Outputs are the app's own serializable types — [`SearchResponse`],
-//! [`crate::research::Passage`] and [`DocumentPage`] — so a citation the model
-//! quotes is a citation the reader can open, and the transcript keeps the same
-//! references.
+//! Search and text reads return bounded passages with conversation-scoped
+//! handles. The transcript uses these stored tool outputs to resolve quotes.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use rig::message::{ImageMediaType, ToolResultContent};
 use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_core::tool::args_schema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::research::{DocumentPage, Research, ResearchError, SearchResponse};
+use crate::research::{DocumentPage, Passage, Research, ResearchError, SearchHit};
 
 use crate::AppState;
 
@@ -35,16 +36,33 @@ pub struct ToolState {
     collection_id: String,
     /// Whether the run's model can view images.
     native_images: bool,
+    history_len: usize,
+    next_passage: Arc<AtomicUsize>,
 }
 
 impl ToolState {
-    /// Build collection-scoped tool state for one model run.
-    pub fn new(state: &AppState, collection_id: String, native_images: bool) -> Self {
+    /// Build collection-scoped tool state for one model run, starting after
+    /// `history_len` stored messages.
+    pub fn new(
+        state: &AppState,
+        collection_id: String,
+        native_images: bool,
+        history_len: usize,
+    ) -> Self {
         Self {
             research: state.research(),
             collection_id,
             native_images,
+            history_len,
+            next_passage: Arc::new(AtomicUsize::new(1)),
         }
+    }
+
+    fn passage_handle(&self) -> String {
+        // Runs in one conversation are serialized. Their starting message
+        // counts differ; the shared counter distinguishes passages in a run.
+        let passage = self.next_passage.fetch_add(1, Ordering::Relaxed);
+        format!("p{}-{passage}", self.history_len)
     }
 
     /// The scoped operations these tools call.
@@ -107,15 +125,34 @@ pub struct SearchArgs {
     pub query: String,
 }
 
+/// The search tool's ranked results with citable passage handles.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SearchOutput {
+    /// Total hits before the tool's limit.
+    pub total_hits: usize,
+    /// The returned hits in rank order.
+    pub hits: Vec<SearchToolHit>,
+}
+
+/// One search hit and the handle for its bounded passage.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SearchToolHit {
+    /// Handle for the hit's `passage`, scoped to the conversation.
+    pub handle: String,
+    /// The ranked hit and its evidence.
+    #[serde(flatten)]
+    pub hit: SearchHit,
+}
+
 impl Tool for Search {
     const NAME: &'static str = "search";
     type Args = SearchArgs;
-    type Output = SearchResponse;
+    type Output = SearchOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
         format!(
-            "Keyword full-text search over the collection's documents. Returns up to {SEARCH_LIMIT} ranked hits. Each hit has a citation (collection, document, revision, byte range) and a passage: the exact quote with bounded context for a body match, or the start of the document for a filename-only hit, which has no quote. Pass the document and revision (and the passage's byte range) to `read`."
+            "Keyword full-text search over the collection's documents. Returns up to {SEARCH_LIMIT} ranked hits. Each hit has a handle for its bounded passage: the matched text with context, or the start of the document for a filename-only hit. Use the handle to cite exact wording from that passage in your answer. For more text, pass the document, revision and starting byte from the passage's citation to `read`."
         )
     }
 
@@ -127,7 +164,7 @@ impl Tool for Search {
         &self,
         _context: &mut ToolContext,
         args: SearchArgs,
-    ) -> Result<SearchResponse, ToolExecutionError> {
+    ) -> Result<SearchOutput, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
         tracing::info!(query = %args.query, "Executing keyword search");
 
@@ -143,7 +180,17 @@ impl Tool for Search {
             hits = response.hits.len(),
             "Search completed"
         );
-        Ok(response)
+        Ok(SearchOutput {
+            total_hits: response.total_hits,
+            hits: response
+                .hits
+                .into_iter()
+                .map(|hit| SearchToolHit {
+                    handle: self.state.passage_handle(),
+                    hit,
+                })
+                .collect(),
+        })
     }
 }
 
@@ -180,6 +227,16 @@ pub struct ReadArgs {
     pub figure: Option<usize>,
 }
 
+/// The read tool's bounded text output.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReadPassage {
+    /// Handle for this passage, scoped to the conversation.
+    pub handle: String,
+    /// The passage and its evidence.
+    #[serde(flatten)]
+    pub passage: Passage,
+}
+
 impl Tool for Read {
     const NAME: &'static str = "read";
     type Args = ReadArgs;
@@ -187,7 +244,7 @@ impl Tool for Read {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a document's extracted text as a bounded passage with a citation, or open one of its figures. Pass the revision from a citation when you have one: its offsets are never applied to a different extraction. Every passage lists the document's figures by occurrence: the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
+        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. For a text read, pass the revision when you have it: offsets are never applied to a different extraction. Every passage lists figures by occurrence, the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -224,9 +281,12 @@ impl Tool for Read {
             .await
             .map_err(research_error)?;
 
-        Ok(ToolOutput::json(serde_json::to_value(passage).map_err(
-            |e| ToolExecutionError::from_error(std::io::Error::other(e.to_string())),
-        )?))
+        let output = ReadPassage {
+            handle: self.state.passage_handle(),
+            passage,
+        };
+        let value = serde_json::to_value(output).map_err(ToolExecutionError::from_error)?;
+        Ok(ToolOutput::json(value))
     }
 }
 
@@ -335,7 +395,7 @@ mod tests {
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
-    use crate::research::{Citation, Passage};
+    use crate::research::Citation;
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const RESOURCE_PDF: &[u8] = include_bytes!("../../tests/fixtures/resource.pdf");
@@ -398,10 +458,10 @@ mod tests {
     }
 
     fn scope(app: &crate::AppState, namespace: iroh_docs::NamespaceId, images: bool) -> ToolState {
-        ToolState::new(app, namespace.to_string(), images)
+        ToolState::new(app, namespace.to_string(), images, 0)
     }
 
-    async fn search(state: &ToolState, query: &str) -> Result<SearchResponse, ToolExecutionError> {
+    async fn search(state: &ToolState, query: &str) -> Result<SearchOutput, ToolExecutionError> {
         Search::new(state.clone())
             .call(
                 &mut ToolContext::new(),
@@ -438,7 +498,7 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
-        let hit = &response.hits[0];
+        let SearchToolHit { handle, hit } = &response.hits[0];
         assert_eq!(hit.document_id, document_id);
         let quote = hit.quote.as_ref().expect("a body match has a quote");
         assert_eq!(hit.passage.quote(), "digital");
@@ -464,8 +524,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let passage: Passage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
-        assert!(passage.text().starts_with("digital"));
+        let read: ReadPassage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        assert!(read.passage.text().starts_with("digital"));
+        assert_ne!(
+            &read.handle, handle,
+            "each returned passage has its own handle"
+        );
     }
 
     /// A filename-only hit carries no fabricated body quote.
@@ -479,7 +543,7 @@ mod tests {
 
         let response = search(&state, "quarterly_report").await.unwrap();
         assert_eq!(response.hits.len(), 1);
-        assert!(response.hits[0].quote.is_none());
+        assert!(response.hits[0].hit.quote.is_none());
     }
 
     /// A figure can be opened by occurrence: as an image for a vision-capable
@@ -506,7 +570,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let passage: Passage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        let ReadPassage { passage, .. } =
+            serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
         assert_eq!(passage.figures.len(), 1);
         assert_eq!(passage.figures[0].occurrence, 0);
         assert_eq!(passage.figures[0].mime, "image/jpeg");
@@ -556,7 +621,7 @@ mod tests {
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        let hit = search(&state, "digital").await.unwrap().hits.remove(0);
+        let hit = search(&state, "digital").await.unwrap().hits.remove(0).hit;
         let quote = hit.quote.clone().expect("a body match has a quote");
         // Publish different evidence and select it, as a peer's re-extraction
         // would.
@@ -708,7 +773,7 @@ mod tests {
     #[tokio::test]
     async fn tool_definitions_declare_required_params() {
         let (temp, app) = app().await;
-        let state = ToolState::new(&app, temp.path().display().to_string(), false);
+        let state = ToolState::new(&app, temp.path().display().to_string(), false, 0);
         assert_eq!(
             Search::new(state.clone()).parameters()["required"],
             serde_json::json!(["query"])
@@ -730,7 +795,7 @@ mod tests {
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        let hit = search(&state, "digital").await.unwrap().hits.remove(0);
+        let hit = search(&state, "digital").await.unwrap().hits.remove(0).hit;
         let Citation {
             collection_id,
             document_id: cited,
