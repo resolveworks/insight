@@ -20,7 +20,7 @@
 	import { describeError } from '#lib/api/provider.js';
 	import { documentName, formatBytes } from '#lib/format.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
-	import type { DocumentSummary, ImportReport } from '#lib/types/documents.js';
+	import type { DocumentSummary, FailedImport } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 	import type { DocumentsView } from './+page';
 
@@ -37,7 +37,7 @@
 		},
 	});
 
-	let importReport = $state<ImportReport | null>(null);
+	let importFailures = $state<FailedImport[]>([]);
 	let importError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let importing = $state(false);
@@ -70,7 +70,7 @@
 	}
 
 	async function importDocuments() {
-		importReport = null;
+		importFailures = [];
 		importError = null;
 		actionError = null;
 		importing = true;
@@ -86,7 +86,8 @@
 			});
 			if (!files) return;
 			const paths = Array.isArray(files) ? files : [files];
-			importReport = await startImport(collectionId, paths);
+			const { failed } = await startImport(collectionId, paths);
+			importFailures = failed;
 		} catch (e) {
 			importError = describeError(e);
 		} finally {
@@ -135,9 +136,7 @@
 		<Alert>{actionError}</Alert>
 	{/if}
 
-	{#if importReport}
-		<ImportFailures report={importReport} />
-	{/if}
+	<ImportFailures failures={importFailures} />
 
 	{#if progress}
 		<PipelineProgress {progress} />

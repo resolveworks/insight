@@ -541,7 +541,7 @@ describe('Collection documents page', () => {
 		});
 	});
 
-	it('reports accepted, duplicate and failed import outcomes without merging entities', async () => {
+	it('refreshes the collection without announcing successful or duplicate imports', async () => {
 		const report = {
 			accepted: [
 				{
@@ -559,15 +559,44 @@ describe('Collection documents page', () => {
 					summary: summary(),
 				},
 			],
-			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
+			failed: [],
 		};
-		vi.mocked(open).mockResolvedValue([
-			'/tmp/new.pdf',
-			'/tmp/report.pdf',
-			'/tmp/bad.xyz',
-		]);
+		vi.mocked(open).mockResolvedValue(['/tmp/new.pdf', '/tmp/report.pdf']);
 		mockIPC((cmd) => {
 			if (cmd === 'start_import') return report;
+		});
+
+		renderPage();
+		const importButton = screen.getByRole('button', {
+			name: 'Import documents',
+		});
+		await fireEvent.click(importButton);
+		await waitFor(() => expect(importButton).toBeEnabled());
+
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.queryByText('new.pdf')).not.toBeInTheDocument();
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+	});
+
+	it('shows only the failures from an import with mixed results', async () => {
+		vi.mocked(open).mockResolvedValue(['/tmp/new.pdf', '/tmp/bad.xyz']);
+		mockIPC((cmd) => {
+			if (cmd === 'start_import') {
+				return {
+					accepted: [
+						{
+							path: '/tmp/new.pdf',
+							document_id: 'doc3',
+							duplicate: false,
+							name: 'new.pdf',
+							summary: summary({ id: 'doc3', name: 'new.pdf' }),
+						},
+					],
+					failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
+				};
+			}
 		});
 
 		renderPage();
@@ -575,25 +604,10 @@ describe('Collection documents page', () => {
 			screen.getByRole('button', { name: 'Import documents' }),
 		);
 
-		expect(await screen.findByText('2 files accepted.')).toBeInTheDocument();
-		const accepted = screen
-			.getByText('2 files accepted.')
-			.closest('[role="status"]') as HTMLElement;
-		expect(within(accepted).getByText('new.pdf')).toBeInTheDocument();
-		expect(
-			within(accepted).getByText(/already in this collection/),
-		).toBeInTheDocument();
-		expect(
-			within(accepted).getByText(/its existing name is unchanged/),
-		).toBeInTheDocument();
-		expect(
-			screen.getByText('/tmp/bad.xyz: unsupported input'),
-		).toBeInTheDocument();
-		expect(
-			screen.queryByRole('link', { name: /new\.pdf/ }),
-		).not.toBeInTheDocument();
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		const warning = await screen.findByRole('status');
+		expect(warning).toHaveTextContent('Some files could not be imported.');
+		expect(warning).toHaveTextContent('/tmp/bad.xyz: unsupported input');
+		expect(screen.queryByText('new.pdf')).not.toBeInTheDocument();
 	});
 
 	it('shows why an import could not be started', async () => {
