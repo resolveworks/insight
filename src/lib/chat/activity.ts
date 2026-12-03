@@ -23,7 +23,7 @@ export interface ToolStep {
 	label: string;
 	/** Short summary of the passages the result carried, when it carried any. */
 	hint: string | null;
-	/** Passages the result cited, as the backend typed them. */
+	/** Evidence the result cited, as the backend typed them. */
 	evidence: EvidenceRef[];
 	/** Raw argument text, shown when it does not parse as a JSON object. */
 	argsText: string;

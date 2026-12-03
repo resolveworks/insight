@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { snapshot } from '$app/navigation';
+	import { tick } from 'svelte';
 	import type { PageProps } from './$types';
 	import Chat from '#lib/components/Chat.svelte';
 	import ConversationSidebar from '#lib/components/ConversationSidebar.svelte';
@@ -20,6 +22,50 @@
 	// known, independent of the chat provider. Only the main pane is gated.
 	$effect(() => {
 		void chat.initialize(collectionId, conversations);
+	});
+
+	let scrollElement = $state<HTMLElement>();
+
+	function activity() {
+		return (
+			scrollElement?.querySelectorAll<HTMLDetailsElement>(
+				'[data-activity-key] > details',
+			) ?? []
+		);
+	}
+
+	snapshot({
+		capture: () => ({
+			conversation: chat.getActiveId(),
+			scrollTop: scrollElement?.scrollTop ?? 0,
+			openSteps: Array.from(activity())
+				.filter((step) => step.open)
+				.map((step) => step.parentElement!.dataset.activityKey!),
+		}),
+		restore: ({ conversation, scrollTop, openSteps }) => {
+			void (async () => {
+				const collection = collectionId;
+				await chat.initialize(collection, conversations);
+				if (
+					conversation &&
+					conversations.some(({ id }) => id === conversation)
+				) {
+					await chat.selectConversation(conversation);
+				} else if (conversation === null) {
+					chat.newConversation();
+				}
+				await tick();
+				const element = scrollElement;
+				if (!element) return;
+				const open = new Set(openSteps);
+				for (const step of activity())
+					step.open = open.has(step.parentElement!.dataset.activityKey!);
+				// Run after Chat's initial scroll-to-end effect.
+				requestAnimationFrame(() => {
+					element.scrollTop = scrollTop;
+				});
+			})();
+		},
 	});
 
 	function handleDelete(id: string) {
@@ -54,6 +100,6 @@
 			<LoadingSpinner size="lg" ariaLabel="Loading collection" />
 		</div>
 	{:else}
-		<Chat {collection} {providerReady} />
+		<Chat {collection} {providerReady} bind:scrollElement />
 	{/if}
 </SplitPane>

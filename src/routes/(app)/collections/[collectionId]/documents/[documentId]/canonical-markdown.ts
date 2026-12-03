@@ -150,6 +150,7 @@ export function renderCanonicalMarkdown(
 		figures.map((figure) => [figure.occurrence, figure.mime]),
 	);
 
+	const anchored = new Set<number>();
 	class SafeRenderer extends Renderer {
 		override html(token: Tokens.HTML | Tokens.Tag) {
 			const text = highlight.text(token.text, locations?.get(token));
@@ -197,8 +198,10 @@ export function renderCanonicalMarkdown(
 				);
 			}
 			const alt = escape(token.text || `Figure ${number}`);
+			const id = anchored.has(occurrence) ? '' : ` id="figure-${occurrence}"`;
+			anchored.add(occurrence);
 			return highlight.atom(
-				`<img data-figure="${occurrence}" alt="${alt}" decoding="async">`,
+				`<img${id} data-figure="${occurrence}" alt="${alt}" decoding="async">`,
 				source,
 			);
 		}

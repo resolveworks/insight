@@ -1,3 +1,5 @@
+import type { SourceRange } from './documents.js';
+
 /** App-owned chat contract: what `insight` renders and what a run streams. */
 
 export type TranscriptKind =
@@ -18,10 +20,28 @@ export interface Citation {
 }
 
 /** A passage a tool returned, for opening it from the conversation. */
-export interface EvidenceRef {
+export interface PassageRef {
 	citation: Citation;
 	/** The exact quoted text, when the tool quoted one. */
 	quote?: string;
+}
+
+/** An image occurrence returned by a bounded figure read. */
+export interface FigureRef {
+	collection_id: string;
+	document_id: string;
+	revision: string;
+	occurrence: number;
+}
+
+export type EvidenceRef = PassageRef | { figure: FigureRef };
+
+/** The quotation and immutable highlights chosen from a bounded tool passage. */
+export interface AnswerCitation {
+	quote: string;
+	verified: boolean;
+	citation: Citation;
+	ranges: SourceRange[];
 }
 
 /** One renderable block of a conversation. */
@@ -39,8 +59,10 @@ export interface TranscriptItem {
 	is_error: boolean;
 	/** Assistant text receiving deltas. */
 	streaming: boolean;
-	/** Passages this block's tool returned; empty except on cited results. */
+	/** Evidence this block's tool returned; empty except on cited results. */
 	evidence: EvidenceRef[];
+	/** Indexed by app-owned citation markers in assistant text. */
+	answer_citations: AnswerCitation[];
 }
 
 export type ChatEvent =

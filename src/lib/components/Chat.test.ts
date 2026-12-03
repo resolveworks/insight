@@ -13,7 +13,7 @@ import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
 	Citation,
 	ConversationSummary,
-	EvidenceRef,
+	PassageRef,
 	TranscriptItem,
 	TranscriptKind,
 } from '#lib/types/chat.js';
@@ -54,6 +54,7 @@ function item(
 		is_error: false,
 		streaming: false,
 		evidence: [],
+		answer_citations: [],
 		...fields,
 	};
 }
@@ -62,7 +63,7 @@ function item(
 function evidenceRef(
 	citation: Partial<Citation> = {},
 	quote?: string,
-): EvidenceRef {
+): PassageRef {
 	return {
 		citation: {
 			collection_id: 'col1',
@@ -227,6 +228,34 @@ describe('Chat', () => {
 		expect(screen.getByText('Emissions fell by 4%.')).toBeInTheDocument();
 	});
 
+	it('shows unverified wording as a safe clickable quotation linked to the entire tool passage', async () => {
+		const quote = 'Cafè <img onerror="untrusted()"> & *text*';
+		const { citation } = evidenceRef();
+		await renderChat(
+			'unverified-quote',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					item('1-0', 'assistant_text', {
+						text: 'The document says [[insight-citation:0]]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
+						answer_citations: [
+							{ quote, verified: false, citation, ranges: [citation] },
+						],
+					}),
+				],
+			},
+		);
+		const link = screen.getByRole('link', { name: `“${quote}” (Unverified)` });
+		expect(link).toHaveAttribute(
+			'href',
+			'/collections/col1/documents/doc-1?rev=rev-1&start=100&end=120',
+		);
+		expect(link).toBeVisible();
+		expect(screen.getAllByRole('link')).toEqual([link]);
+		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+	});
+
 	it('merges a tool call and its result into one collapsed step', async () => {
 		await renderChat(
 			'paired',
@@ -322,8 +351,8 @@ describe('Chat', () => {
 		);
 		expect(filenameHref.pathname).toBe('/collections/col1/documents/doc-2');
 		expect(filenameHref.searchParams.get('rev')).toBe('rev-2');
-		expect(filenameHref.searchParams.get('start')).toBe('0');
-		expect(filenameHref.searchParams.get('end')).toBe('0');
+		expect(filenameHref.searchParams.has('start')).toBe(false);
+		expect(filenameHref.searchParams.has('end')).toBe(false);
 		expect(filenameOnly).toHaveTextContent('notes.txt');
 		expect(filenameOnly.textContent?.trim()).toBe('notes.txt');
 	});

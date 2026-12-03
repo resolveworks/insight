@@ -10,6 +10,9 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
+import Chat from '#lib/components/Chat.svelte';
+import * as chat from '#lib/stores/conversations.svelte.js';
+import type { TranscriptItem } from '#lib/types/chat.js';
 import type {
 	DocumentExtraction,
 	DocumentSummary,
@@ -122,6 +125,115 @@ afterEach(() => {
 });
 
 describe('Document reader', () => {
+	it('opens a linked quote from a reopened answer and highlights every stored occurrence in trash', async () => {
+		const quote = 'Café ☕';
+		const prefix = '# Début\n\nBefore ';
+		const markdown = `${prefix}${quote} and ${quote} after.\n\n## Fin`;
+		const ranges = [
+			range(prefix, quote),
+			range(`${prefix}${quote} and `, quote),
+		];
+		const transcript: TranscriptItem[] = [
+			{
+				key: '1-0',
+				kind: 'assistant_text',
+				name: '',
+				text: 'The label appears twice: [[insight-citation:0]].',
+				provisional: false,
+				streaming: false,
+				is_error: false,
+				evidence: [],
+				answer_citations: [
+					{
+						quote,
+						verified: true,
+						ranges,
+						citation: {
+							collection_id: 'col1',
+							document_id: 'doc1',
+							document_name: 'notes.pdf',
+							revision: 'retained-root',
+							start_byte: 0,
+							end_byte: new TextEncoder().encode(markdown).length,
+						},
+					},
+				],
+			},
+		];
+		const researchPath = '/collections/col1/research';
+		page.url = new URL(researchPath, 'http://localhost');
+		mockIPC((command) => {
+			if (command !== 'load_conversation')
+				throw new Error(`Unexpected command ${command}`);
+			return {
+				id: 'existing',
+				collection_id: 'col1',
+				title: 'Reopened',
+				transcript,
+			};
+		});
+		await chat.initialize('col1', [{ id: 'existing', title: 'Reopened' }]);
+		const { unmount } = render(Chat, {
+			props: {
+				collection: { id: 'col1', name: 'Research', document_count: 1 },
+				providerReady: true,
+			},
+		});
+		const link = screen.getByRole('link', { name: `“${quote}”` });
+		const href = link.getAttribute('href')!;
+		expect(link.closest('p')).toHaveTextContent(
+			`The label appears twice: “${quote}”.`,
+		);
+		await userEvent.click(link);
+		const origin = {
+			label: 'Back to conversation' as const,
+			href: researchPath,
+		};
+		expect(goto).toHaveBeenCalledWith(href, {
+			state: { sourceOrigin: origin },
+		});
+		unmount();
+		page.state = { sourceOrigin: origin };
+
+		const calls = serve({
+			get_document: () => trashed,
+			get_document_extraction: () =>
+				extraction(markdown, { revision: 'retained-root' }),
+		});
+		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+		await openReader(new URL(href, 'http://localhost').search);
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			...params,
+			revision: 'retained-root',
+			ranges,
+		});
+		const article = screen.getByRole('article');
+		const highlights = article.querySelectorAll('mark');
+		expect(Array.from(highlights, (mark) => mark.textContent)).toEqual([
+			quote,
+			quote,
+		]);
+		expect(scroll.mock.instances[0]).toBe(highlights[0]);
+		expect(within(article).getByRole('heading', { name: 'Fin' })).toBeVisible();
+		expect(screen.getByText('In trash')).toBeVisible();
+		expect(screen.getByRole('link', { name: 'View current' })).toHaveAttribute(
+			'href',
+			`${readerPath}?rev=current-root`,
+		);
+		const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+		await userEvent.click(
+			screen.getByRole('link', { name: 'Back to conversation' }),
+		);
+		expect(back).toHaveBeenCalledOnce();
+		await userEvent.click(
+			screen.getByRole('button', { name: 'Open original' }),
+		);
+		expect(calls).toHaveBeenCalledWith('open_document_original', {
+			...params,
+			revision: 'retained-root',
+		});
+	});
+
 	it('opens the current extraction at the top and keeps the normal document actions', async () => {
 		const calls = serve();
 		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
@@ -410,7 +522,10 @@ describe('Canonical Markdown render', () => {
 				static revokeObjectURL = revoke;
 			},
 		);
-		const { container, unmount } = await openReader(query('retained-root'));
+		const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+		const { container, unmount } = await openReader(
+			`${query('retained-root')}#figure-0`,
+		);
 		expect(
 			container.querySelector('iframe, script, [src]'),
 		).not.toBeInTheDocument();
@@ -424,6 +539,7 @@ describe('Canonical Markdown render', () => {
 		const first = screen.getByRole('img', { name: 'retained' });
 		const repeat = screen.getByRole('img', { name: 'repeat' });
 		expect(screen.getAllByRole('img')).toEqual([first, repeat]);
+		expect(scroll.mock.instances).toEqual([first]);
 		expect(calls).not.toHaveBeenCalledWith(
 			'get_document_figure',
 			expect.anything(),

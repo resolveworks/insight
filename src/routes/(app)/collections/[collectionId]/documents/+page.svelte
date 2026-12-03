@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
+	import { goto, snapshot } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { open } from '@tauri-apps/plugin-dialog';
 	import Alert from '#lib/components/Alert.svelte';
@@ -25,6 +25,17 @@
 	import type { DocumentsView } from './+page';
 
 	let { data }: PageProps = $props();
+
+	let scrollElement = $state<HTMLElement>();
+	snapshot({
+		capture: () => scrollElement?.scrollTop ?? 0,
+		restore: (scrollTop) => {
+			if (scrollElement) scrollElement.scrollTop = scrollTop;
+		},
+		reset: () => {
+			if (scrollElement) scrollElement.scrollTop = 0;
+		},
+	});
 
 	let importReport = $state<ImportReport | null>(null);
 	let importError = $state<string | null>(null);
@@ -115,7 +126,7 @@
 	}
 </script>
 
-<Page>
+<Page bind:scrollElement>
 	{#if importError}
 		<Alert>{importError}</Alert>
 	{/if}

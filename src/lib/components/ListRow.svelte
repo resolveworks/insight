@@ -6,6 +6,7 @@
 		active?: boolean;
 		/** Renders the row as a link. */
 		href?: string;
+		onlinkclick?: (event: MouseEvent) => void;
 		/** Renders the row as a button. */
 		onclick?: () => void;
 		actions?: Snippet;
@@ -16,6 +17,7 @@
 		variant = 'card',
 		active = false,
 		href,
+		onlinkclick,
 		onclick,
 		actions,
 		children,
@@ -45,7 +47,11 @@
 	{#if href}
 		<!-- Callers pass already-resolved paths. -->
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->
-		<a {href} class="block min-w-0 flex-1 focus-visible:focus-ring">
+		<a
+			{href}
+			onclick={onlinkclick}
+			class="block min-w-0 flex-1 focus-visible:focus-ring"
+		>
 			{@render children()}
 		</a>
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->

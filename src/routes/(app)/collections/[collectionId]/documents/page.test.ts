@@ -9,6 +9,7 @@ import {
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { open } from '@tauri-apps/plugin-dialog';
 import { goto, invalidate } from '$app/navigation';
+import { page } from '$app/state';
 import { startInvalidationListeners } from '#lib/invalidation.js';
 import {
 	seedPipelineProgress,
@@ -143,6 +144,16 @@ function loadPage(url = 'http://localhost/collections/col1/documents') {
 		depends,
 	} as unknown as Parameters<typeof load>[0]);
 }
+
+it('opens a document with its paginated collection list as the return destination', async () => {
+	const listUrl = '/collections/col1/documents?view=all&page=2';
+	page.url = new URL(listUrl, 'http://localhost');
+	renderPage({ view: 'all', page: 2, total: 26 });
+	await fireEvent.click(screen.getByRole('link', { name: /report.pdf/ }));
+	expect(goto).toHaveBeenCalledWith('/collections/col1/documents/doc1', {
+		state: { sourceOrigin: { label: 'Back to documents', href: listUrl } },
+	});
+});
 
 describe('Collection documents load', () => {
 	it('registers its dependency and reads one bounded active page', async () => {

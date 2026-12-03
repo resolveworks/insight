@@ -12,16 +12,13 @@ import {
 } from './collection';
 import {
 	createExtraction,
-	findInDocument,
 	getDocument,
 	getDocumentFigure,
-	getDocumentOutline,
+	getDocumentExtraction,
 	getImportCapabilities,
 	getPipelineProgress,
 	listDocuments,
 	openDocumentOriginal,
-	readDocument,
-	resolveCitation,
 	restoreDocument,
 	startImport,
 	trashDocument,
@@ -68,33 +65,16 @@ const documentSummary = {
 
 const documentPage = { total: 1, documents: [documentSummary] };
 
-const outline = {
+const extraction = {
 	document_id: 'doc1',
 	name: 'report.pdf',
 	revision: 'rev1',
+	current_revision: 'rev2',
 	mime: 'application/pdf',
 	figures: [{ occurrence: 0, mime: 'image/png' }],
 	diagnostics: { method: 'native' },
-	text_bytes: 10,
+	markdown: '# Report\n\nCafé and 東京.',
 	partially_indexed: false,
-};
-
-const citation = {
-	collection_id: 'col1',
-	document_id: 'doc1',
-	document_name: 'report.pdf',
-	revision: 'rev1',
-	start_byte: 0,
-	end_byte: 6,
-};
-
-const passage = {
-	citation,
-	segments: [{ text: 'Report', highlight: true }],
-	total_bytes: 10,
-	has_more_before: false,
-	has_more_after: true,
-	figures: [],
 };
 
 const capabilities = {
@@ -251,63 +231,27 @@ describe('Document commands', () => {
 		]);
 	});
 
-	it('reads a summary and a document outline', async () => {
-		mockIPC((cmd) => {
+	it('reads a summary and an immutable full extraction with multiple cited ranges', async () => {
+		const ranges = [
+			{ start_byte: 10, end_byte: 15 },
+			{ start_byte: 20, end_byte: 26 },
+		];
+		const invoked: unknown[] = [];
+		mockIPC((cmd, args) => {
 			if (cmd === 'get_document') return documentSummary;
-			if (cmd === 'get_document_outline') return outline;
+			if (cmd === 'get_document_extraction') {
+				invoked.push(args);
+				return extraction;
+			}
 		});
-
 		expect(await getDocument('col1', 'doc1')).toEqual(documentSummary);
-		expect(await getDocumentOutline('col1', 'doc1')).toEqual(outline);
+		expect(await getDocumentExtraction('col1', 'doc1', 'rev1', ranges)).toEqual(
+			extraction,
+		);
+		expect(invoked).toEqual([
+			{ collectionId: 'col1', documentId: 'doc1', revision: 'rev1', ranges },
+		]);
 		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it('reads a bounded passage against its revision', async () => {
-		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'read_document') return passage;
-		});
-
-		expect(await readDocument('col1', 'doc1', 'rev1', 10, 20)).toEqual(passage);
-		expect(invoked).toEqual([
-			{
-				cmd: 'read_document',
-				args: {
-					collectionId: 'col1',
-					documentId: 'doc1',
-					revision: 'rev1',
-					startByte: 10,
-					maxBytes: 20,
-				},
-			},
-		]);
-	});
-
-	it('resolves a citation with bounded context', async () => {
-		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'resolve_citation') return passage;
-		});
-
-		expect(await resolveCitation('col1', citation, 512)).toEqual(passage);
-		expect(invoked).toEqual([
-			{
-				cmd: 'resolve_citation',
-				args: { collectionId: 'col1', citation, contextBytes: 512 },
-			},
-		]);
-	});
-
-	it('finds literal occurrences in the complete evidence', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'find_in_document') return [passage];
-		});
-
-		expect(await findInDocument('col1', 'doc1', 'Report', 10, 128)).toEqual([
-			passage,
-		]);
 	});
 
 	it('requests a figure by revision and occurrence', async () => {
@@ -337,11 +281,11 @@ describe('Document commands', () => {
 			if (cmd === 'open_document_original') return null;
 		});
 
-		expect(await openDocumentOriginal('col1', 'doc1')).toBeUndefined();
+		expect(await openDocumentOriginal('col1', 'doc1', 'rev1')).toBeUndefined();
 		expect(invoked).toEqual([
 			{
 				cmd: 'open_document_original',
-				args: { collectionId: 'col1', documentId: 'doc1' },
+				args: { collectionId: 'col1', documentId: 'doc1', revision: 'rev1' },
 			},
 		]);
 		expect(invalidate).not.toHaveBeenCalled();

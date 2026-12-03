@@ -10,9 +10,10 @@
 		collectionId: string;
 		extraction: DocumentExtraction;
 		ranges: SourceRange[];
+		fragment: string;
 	}
 
-	let { collectionId, extraction, ranges }: Props = $props();
+	let { collectionId, extraction, ranges, fragment }: Props = $props();
 	let article: HTMLElement;
 	const html = $derived(
 		renderCanonicalMarkdown(extraction.markdown, extraction.figures, ranges),
@@ -21,12 +22,15 @@
 	$effect(() => {
 		// Depend on the rendered content, not just the article's mount. A new
 		// link can cite a different range of the very same document.
-		if (html && ranges.length) {
-			const target =
-				article.querySelector('[data-first-citation]') ??
-				article.querySelector('[data-citation-block]');
-			target?.scrollIntoView({ block: 'center' });
-		}
+		if (!html) return;
+		// A rendered highlight takes priority over a block marking hidden syntax.
+		const target = ranges.length
+			? (article.querySelector('[data-first-citation]') ??
+				article.querySelector('[data-citation-block]'))
+			: /^#figure-\d+$/.test(fragment)
+				? article.querySelector(fragment)
+				: null;
+		target?.scrollIntoView({ block: 'center' });
 	});
 
 	$effect(() => {
@@ -179,7 +183,8 @@
 		background: var(--color-yellow-200);
 		color: var(--color-neutral-900);
 	}
-	.reader-markdown :global(mark img) {
+	.reader-markdown :global(mark img),
+	.reader-markdown :global(img:target) {
 		outline: 2px solid var(--color-yellow-500);
 	}
 </style>

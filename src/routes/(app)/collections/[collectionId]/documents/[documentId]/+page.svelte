@@ -11,7 +11,10 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import { formatTimestamp } from '#lib/format.js';
-	import { sourceOrigin } from '#lib/navigation/source-origin.js';
+	import {
+		isNormalClick,
+		sourceOrigin,
+	} from '#lib/navigation/source-origin.js';
 	import CanonicalMarkdown from './CanonicalMarkdown.svelte';
 	import type { PageProps } from './$types';
 
@@ -27,8 +30,7 @@
 		request.kind === 'read' &&
 			request.revision !== null &&
 			extraction !== null &&
-			(request.ranges.length > 0 ||
-				request.revision !== extraction.current_revision),
+			request.revision !== extraction.current_revision,
 	);
 	const currentHref = $derived(
 		extraction?.current_revision == null
@@ -39,26 +41,15 @@
 	let openingOriginal = $state(false);
 	let originalError = $state<string | null>(null);
 
-	function ordinaryClick(event: MouseEvent) {
-		return (
-			!event.defaultPrevented &&
-			event.button === 0 &&
-			!event.metaKey &&
-			!event.ctrlKey &&
-			!event.shiftKey &&
-			!event.altKey
-		);
-	}
-
 	function goBack(event: MouseEvent) {
-		if (origin && ordinaryClick(event)) {
+		if (origin && isNormalClick(event)) {
 			event.preventDefault();
 			history.back();
 		}
 	}
 
 	function viewCurrent(event: MouseEvent) {
-		if (currentHref && ordinaryClick(event)) {
+		if (currentHref && isNormalClick(event)) {
 			event.preventDefault();
 			// The replacement must carry the origin that belongs to this history entry.
 			// eslint-disable-next-line svelte/no-navigation-without-resolve
@@ -80,7 +71,7 @@
 	}
 </script>
 
-{#key page.url.pathname + page.url.search}
+{#key page.url.pathname + page.url.search + page.url.hash}
 	<Page measure="prose">
 		<div>
 			<div class="mb-2 flex flex-wrap items-center gap-2">
@@ -177,6 +168,7 @@
 					{collectionId}
 					{extraction}
 					ranges={request.ranges}
+					fragment={page.url.hash}
 				/>
 			{/if}
 			<DocumentDiagnostics diagnostics={extraction.diagnostics} />

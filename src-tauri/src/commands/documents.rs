@@ -167,7 +167,7 @@ pub async fn open_document_original<R: tauri::Runtime>(
     let (name, len, mut original) = (original.name, original.len, original.reader);
 
     let path = stage_original(&app, &document_id, &name).await?;
-    match stream_original(&mut original, &path).await {
+    match stream_original(&mut original, &path, len).await {
         Ok(written) => tracing::debug!(
             document_id = %document_id,
             bytes = written,
@@ -200,11 +200,17 @@ pub async fn open_document_original<R: tauri::Runtime>(
 async fn stream_original<R: tokio::io::AsyncRead + Unpin>(
     original: &mut R,
     path: &Path,
+    expected: u64,
 ) -> std::io::Result<u64> {
     use tokio::io::AsyncWriteExt;
 
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut file = tokio::fs::File::create_new(path).await?;
     let written = tokio::io::copy(original, &mut file).await?;
+    if written != expected {
+        return Err(std::io::Error::other(format!(
+            "read {written} bytes, expected {expected}"
+        )));
+    }
     file.flush().await?;
     Ok(written)
 }
@@ -241,43 +247,77 @@ async fn stage_original<R: tauri::Runtime>(
         safe_component(document_id),
         uuid::Uuid::new_v4()
     ));
-    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::create_dir(&directory).await?;
     Ok(directory.join(staged_file_name(name, document_id)))
 }
 
 /// The file name a staged original is opened under.
 ///
-/// Only the basename is used, separators and control characters are replaced,
-/// and the result is truncated: a shared document's name never chooses a path.
-/// A name without an extension, or one that sanitizes to nothing, still yields
-/// a file rather than an error.
+/// Treat peer-supplied names as untrusted. Keep a portable, byte-bounded
+/// basename, preserving a recognized document extension without allowing a
+/// peer to request an executable launcher or a Windows device name.
 fn staged_file_name(name: &str, document_id: &str) -> String {
-    let basename = Path::new(name)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let basename = name
+        .rsplit(['/', '\\'])
+        .next()
+        .expect("rsplit always has a segment");
     let cleaned: String = basename
         .chars()
         .map(|character| {
             if character.is_control()
-                || matches!(
-                    character,
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-                )
+                || matches!(character, ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 '_'
             } else {
                 character
             }
         })
-        .take(120)
         .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
-    if cleaned.is_empty() {
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let (stem, extension) = match cleaned.rsplit_once('.') {
+        None => (cleaned, ""),
+        Some((stem, ext))
+            if supported_extensions()
+                .binary_search(&ext.to_ascii_lowercase())
+                .is_ok() =>
+        {
+            (stem, &cleaned[stem.len()..])
+        }
+        Some((stem, _)) => (stem, ".bin"),
+    };
+    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let mut name = if stem.is_empty() {
         safe_component(document_id)
     } else {
-        cleaned
-    }
+        let device = stem
+            .split('.')
+            .next()
+            .expect("split always has a segment")
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || device
+            .strip_prefix("COM")
+            .or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        let mut name = if reserved {
+            String::from("_")
+        } else {
+            String::new()
+        };
+        let budget = 120 - name.len() - extension.len();
+        name.push_str(&stem[..stem.floor_char_boundary(budget)]);
+        name
+    };
+    name.push_str(extension);
+    name
 }
 
 /// A document id as a path component.

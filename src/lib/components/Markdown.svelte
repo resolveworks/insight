@@ -1,23 +1,36 @@
 <script lang="ts">
-	import { marked } from 'marked';
+	import { renderChatMarkdown } from '#lib/chat/markdown.js';
+	import { followSource } from '#lib/navigation/source-origin.js';
+	import type { AnswerCitation } from '#lib/types/chat.js';
 
 	type Props = {
 		content: string;
+		citations?: AnswerCitation[];
 	};
 
-	let { content }: Props = $props();
+	let { content, citations = [] }: Props = $props();
+	const html = $derived(renderChatMarkdown(content, citations));
 
-	// Configure marked for safe rendering
-	marked.setOptions({
-		breaks: true, // Convert \n to <br>
-		gfm: true, // GitHub Flavored Markdown
-	});
-
-	const html = $derived(marked.parse(content, { async: false }) as string);
+	function sourceLinks(node: HTMLElement) {
+		function click(event: MouseEvent) {
+			if (!(event.target instanceof Element)) return;
+			const link = event.target.closest<HTMLAnchorElement>(
+				'a[data-answer-citation]',
+			);
+			if (link)
+				followSource(
+					event,
+					link.pathname + link.search,
+					'Back to conversation',
+				);
+		}
+		node.addEventListener('click', click);
+		return { destroy: () => node.removeEventListener('click', click) };
+	}
 </script>
 
-<div class="markdown">
-	<!-- eslint-disable-next-line svelte/no-at-html-tags -- LLM output, not user input -->
+<div class="markdown" use:sourceLinks>
+	<!-- eslint-disable-next-line svelte/no-at-html-tags -- isolated renderer escapes raw HTML, URLs and quotes -->
 	{@html html}
 </div>
 
@@ -132,6 +145,14 @@
 	.markdown :global(a) {
 		text-decoration: underline;
 		text-underline-offset: 2px;
+	}
+
+	.markdown :global([data-answer-citation]) {
+		color: var(--color-blue-800);
+		white-space: pre-wrap;
+	}
+	.markdown :global([data-answer-citation='unverified']) {
+		color: var(--color-red-700);
 	}
 
 	.markdown :global(hr) {

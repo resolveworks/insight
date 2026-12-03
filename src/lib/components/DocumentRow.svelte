@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { followSource } from '#lib/navigation/source-origin.js';
 	import Button from './Button.svelte';
 	import Icon from './Icon.svelte';
 	import ListRow from './ListRow.svelte';
@@ -32,7 +33,10 @@
 	}
 </script>
 
-<ListRow href={active ? href : undefined}>
+<ListRow
+	href={active ? href : undefined}
+	onlinkclick={(event) => followSource(event, href, 'Back to documents')}
+>
 	<div class="flex flex-wrap items-center gap-2">
 		<span class="text-sm text-neutral-800">{name}</span>
 		{#if document.partially_indexed === true}

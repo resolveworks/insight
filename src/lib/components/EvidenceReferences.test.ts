@@ -123,6 +123,27 @@ describe('EvidenceReferences', () => {
 		expect(href).toContain('end=120');
 	});
 
+	it('links a tool figure to its retained revision and occurrence', () => {
+		render(EvidenceReferences, {
+			props: {
+				evidence: [
+					{
+						figure: {
+							collection_id: 'col1',
+							document_id: 'doc-1',
+							revision: 'retained-root',
+							occurrence: 3,
+						},
+					},
+				],
+			},
+		});
+		const href = hrefOf(screen.getByRole('link', { name: 'Figure 4' }));
+		expect(href.pathname).toBe('/collections/col1/documents/doc-1');
+		expect(href.search).toBe('?rev=retained-root');
+		expect(href.hash).toBe('#figure-3');
+	});
+
 	it('renders nothing when the tool cited no passage', () => {
 		render(EvidenceReferences, { props: { evidence: [] } });
 

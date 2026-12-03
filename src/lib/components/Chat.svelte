@@ -19,9 +19,14 @@
 	type Props = {
 		collection: Collection;
 		providerReady: boolean;
+		scrollElement?: HTMLElement;
 	};
 
-	let { collection, providerReady }: Props = $props();
+	let {
+		collection,
+		providerReady,
+		scrollElement = $bindable(),
+	}: Props = $props();
 
 	const collectionId = $derived(collection.id);
 	const collectionName = $derived(collectionDisplayName(collection));
@@ -38,7 +43,6 @@
 
 	// View-local state
 	let inputValue = $state('');
-	let messagesContainer: HTMLElement | undefined;
 
 	const bottomSlack = 20;
 	let shownConversationId: string | null = null;
@@ -63,11 +67,11 @@
 		shownConversationId = conversationId;
 
 		if (transcript.length === 0 || last.text.length === 0) return;
-		if (!switched && messagesContainer && !atBottom(messagesContainer)) return;
+		if (!switched && scrollElement && !atBottom(scrollElement)) return;
 
 		tick().then(() => {
-			if (messagesContainer) {
-				messagesContainer.scrollTop = messagesContainer.scrollHeight;
+			if (scrollElement) {
+				scrollElement.scrollTop = scrollElement.scrollHeight;
 			}
 		});
 	});
@@ -90,7 +94,7 @@
 
 <div class="flex h-full flex-col bg-neutral-50">
 	<!-- Transcript -->
-	<div bind:this={messagesContainer} role="log" class="flex-1 overflow-y-auto">
+	<div bind:this={scrollElement} role="log" class="flex-1 overflow-y-auto">
 		<div class="{column} py-6">
 			{#if transcript.length === 0}
 				{#if !hasDocuments}
@@ -125,7 +129,9 @@
 									<!-- Consecutive reasoning/tool steps read as one subordinate trail. -->
 									<div class="flex flex-col gap-1">
 										{#each block.steps as step (step.key)}
-											<ActivityStepView {step} />
+											<div data-activity-key={step.key}>
+												<ActivityStepView {step} />
+											</div>
 										{/each}
 									</div>
 								{:else if block.item.kind === 'user_text'}
@@ -135,6 +141,7 @@
 										from="assistant"
 										text={block.item.text}
 										streaming={block.item.streaming}
+										citations={block.item.answer_citations}
 									/>
 								{/if}
 							{/each}

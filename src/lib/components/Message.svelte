@@ -1,13 +1,15 @@
 <script lang="ts">
+	import type { AnswerCitation } from '#lib/types/chat.js';
 	import Markdown from './Markdown.svelte';
 
 	type Props = {
 		from: 'user' | 'assistant';
 		text: string;
 		streaming?: boolean;
+		citations?: AnswerCitation[];
 	};
 
-	let { from, text, streaming = false }: Props = $props();
+	let { from, text, streaming = false, citations = [] }: Props = $props();
 
 	// A message is a container, so it takes the container radius while the
 	// user surface reuses the solid button token to mean "authored by the user".
@@ -19,7 +21,7 @@
 </script>
 
 <div class={surface}>
-	<Markdown content={text} />
+	<Markdown content={text} {citations} />
 	{#if streaming}
 		<span
 			class="ms-0.5 inline-block h-4 w-0.5 animate-pulse bg-neutral-800 align-text-bottom"

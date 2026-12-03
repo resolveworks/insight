@@ -14,7 +14,7 @@ use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::research::{Citation, Passage};
-use crate::tools::{ReadPassage, SearchOutput};
+use crate::tools::{FigureReference, ReadEvidence, ReadFigure, ReadPassage, SearchOutput};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,18 +32,26 @@ pub enum TranscriptKind {
     ToolResult,
 }
 
-/// A passage a tool returned during the conversation.
+/// Evidence a tool returned during the conversation.
 ///
-/// The reference carries the collection, document, evidence revision and byte
-/// range the passage came from, so a reader can open the exact text later
-/// without searching for a filename the model happened to print.
+/// The reference binds the exact Markdown range or figure occurrence to the
+/// immutable extraction, so it remains openable from the tool activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvidenceRef {
-    /// Where the passage is.
-    pub citation: Citation,
-    /// The exact quoted text, when the tool quoted one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
+#[serde(untagged)]
+pub enum EvidenceRef {
+    /// An exact span of source Markdown.
+    Passage {
+        /// Where the passage is.
+        citation: Citation,
+        /// The exact quoted text, when the tool quoted one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
+    },
+    /// An exact retained image occurrence.
+    Figure {
+        /// Where the image is.
+        figure: FigureReference,
+    },
 }
 
 /// A half-open UTF-8 byte range in a citation's immutable evidence text.
@@ -87,7 +95,7 @@ pub struct TranscriptItem {
     pub is_error: bool,
     /// Whether an assistant text item is currently receiving deltas.
     pub streaming: bool,
-    /// Passages this block's tool returned, for opening them from the
+    /// Evidence this block's tool returned, for opening it from the
     /// conversation.
     pub evidence: Vec<EvidenceRef>,
     /// Citations indexed by `[[insight-citation:N]]` in assistant text.
@@ -579,8 +587,8 @@ impl Passages {
     /// Register whole passages for answer citations, but keep the tool's own
     /// narrower search match as its activity link when there is one.
     fn collect(&mut self, result: &ToolResult) -> Vec<EvidenceRef> {
-        let [ToolResultContent::Json { value }] = result.content.as_slice() else {
-            // Errors and figure reads need not carry structured text evidence.
+        let [ToolResultContent::Json { value }, ..] = result.content.as_slice() else {
+            // A failed call need not carry structured evidence.
             return Vec::new();
         };
         if result.is_error {
@@ -594,22 +602,27 @@ impl Passages {
                 .map(|scoped| {
                     let hit = scoped.hit;
                     self.record(scoped.handle, &hit.passage);
-                    EvidenceRef {
+                    EvidenceRef::Passage {
                         quote: hit.quote.as_ref().map(|_| hit.passage.quote()),
                         citation: hit.quote.unwrap_or(hit.passage.citation),
                     }
                 })
                 .collect(),
-            "read" => {
-                let ReadPassage { handle, passage } = ReadPassage::deserialize(value)
-                    .expect("structured read tool result contains a text passage");
-                self.record(handle, &passage);
-                let quote = passage.quote();
-                vec![EvidenceRef {
-                    citation: passage.citation,
-                    quote: (!quote.is_empty()).then_some(quote),
-                }]
-            }
+            "read" => match ReadEvidence::deserialize(value)
+                .expect("read tool result contains structured evidence")
+            {
+                ReadEvidence::Passage(ReadPassage { handle, passage }) => {
+                    self.record(handle, &passage);
+                    let quote = passage.quote();
+                    vec![EvidenceRef::Passage {
+                        citation: passage.citation,
+                        quote: (!quote.is_empty()).then_some(quote),
+                    }]
+                }
+                ReadEvidence::Figure(ReadFigure { figure, .. }) => {
+                    vec![EvidenceRef::Figure { figure }]
+                }
+            },
             _ => Vec::new(),
         }
     }
@@ -642,7 +655,7 @@ impl Passages {
             }
         }
         let verified = !ranges.is_empty();
-        if !verified {
+        if !verified && citation.start_byte < citation.end_byte {
             ranges.push(CitationRange {
                 start_byte: citation.start_byte,
                 end_byte: citation.end_byte,
@@ -785,6 +798,35 @@ mod tests {
             })
             .unwrap(),
             json!({ "type": "run_failed", "message": "boom" })
+        );
+    }
+
+    #[test]
+    fn a_stored_figure_read_links_to_its_exact_occurrence() {
+        let messages = [Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: CallId::from_wire("figure-1"),
+                name: ToolName::new("read").unwrap(),
+                content: vec![ToolResultContent::Json {
+                    value: json!({
+                        "figure": { "collection_id": "col", "document_id": "source", "revision": "artifact", "occurrence": 2 },
+                        "description": "Figure 2 of the extraction."
+                    }),
+                }],
+                is_error: false,
+            })],
+        }];
+        let items = from_messages(&messages, 0);
+        assert_eq!(
+            items[0].evidence,
+            vec![EvidenceRef::Figure {
+                figure: FigureReference {
+                    collection_id: "col".into(),
+                    document_id: "source".into(),
+                    revision: "artifact".into(),
+                    occurrence: 2,
+                },
+            }]
         );
     }
 

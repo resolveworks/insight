@@ -28,6 +28,7 @@ function item(
 		is_error: false,
 		streaming: false,
 		evidence: [],
+		answer_citations: [],
 		...fields,
 	};
 }

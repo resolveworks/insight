@@ -238,6 +238,36 @@ pub struct ReadPassage {
     pub passage: Passage,
 }
 
+/// The exact retained figure addressed by a successful tool read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FigureReference {
+    /// Collection in which the source was read.
+    pub collection_id: String,
+    /// Hash of the original source bytes.
+    pub document_id: String,
+    /// The immutable extraction root.
+    pub revision: String,
+    /// The zero-based figure occurrence.
+    pub occurrence: usize,
+}
+
+/// The source and description of a figure read, even when no image is sent.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReadFigure {
+    /// Exact occurrence returned by the tool.
+    pub figure: FigureReference,
+    /// What the model can know about the image returned alongside this result.
+    pub description: String,
+}
+
+/// The structured source data in a successful `read` result.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReadEvidence {
+    Passage(ReadPassage),
+    Figure(ReadFigure),
+}
+
 impl Tool for Read {
     const NAME: &'static str = "read";
     type Args = ReadArgs;
@@ -315,25 +345,33 @@ impl Read {
             .await
             .map_err(research_error)?;
 
-        if self.state.native_images {
-            if let Some(media_type) = ImageMediaType::sniff(&figure.bytes) {
-                return ToolOutput::content(vec![
-                    ToolResultContent::text(format!(
-                        "Figure {occurrence} of document {document} ({}). The canonical Markdown references it as image_{occurrence}.<format>.",
-                        figure.mime
-                    )),
-                    ToolResultContent::image_raw(figure.bytes, Some(media_type), None),
-                ]);
-            }
+        let media_type = self
+            .state
+            .native_images
+            .then(|| ImageMediaType::sniff(&figure.bytes))
+            .flatten();
+        let note = if media_type.is_some() {
+            "The image accompanies this result."
+        } else {
+            "No image can be shown in this response; read the surrounding text instead."
+        };
+        let reference = ReadFigure {
+            figure: FigureReference {
+                collection_id: namespace.to_string(),
+                document_id: document.to_string(),
+                revision,
+                occurrence,
+            },
+            description: format!("Figure {occurrence} ({}). The canonical Markdown references it as image_{occurrence}.<format>. {note}", figure.mime),
+        };
+        let value = serde_json::to_value(reference).map_err(ToolExecutionError::from_error)?;
+        match media_type {
+            Some(media_type) => ToolOutput::content(vec![
+                ToolResultContent::Json { value },
+                ToolResultContent::image_raw(figure.bytes, Some(media_type), None),
+            ]),
+            None => Ok(ToolOutput::json(value)),
         }
-
-        Ok(ToolOutput::text(format!(
-            "Document {document} has a figure at occurrence {occurrence} ({}). The canonical \
-             Markdown references it as image_{occurrence}.<format>. This response cannot show \
-             images, so read the surrounding text instead: every passage lists the document's \
-             figures by occurrence.",
-            figure.mime
-        )))
     }
 }
 
@@ -587,11 +625,18 @@ mod tests {
         .await
         .unwrap();
         assert!(image_bytes(&output).is_none());
-        let note = output.as_text().unwrap_or_default().to_string();
-        assert!(
-            note.contains("occurrence 0") || note.contains("figure"),
-            "a text-only model is told a figure is available: {note}"
+        let reference: ReadFigure =
+            serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        assert_eq!(
+            reference.figure,
+            FigureReference {
+                collection_id: namespace.to_string(),
+                document_id: document_id.clone(),
+                revision: passage.citation.revision,
+                occurrence: 0,
+            }
         );
+        assert!(reference.description.contains("No image can be shown"));
 
         let image_state = scope(&app, namespace, true);
         let output = read(

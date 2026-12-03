@@ -32,7 +32,7 @@ pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping jou
 
 Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
 
-Be concise. Answer in 2-4 sentences unless the user asks for more detail.
+Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
 Search for relevant documents and read further when you need more context. Say when a document is only partially indexed or its extraction failed. Note gaps or contradictions worth pursuing.
 
@@ -840,21 +840,20 @@ mod tests {
             .find(|item| item.kind == TranscriptKind::ToolResult)
             .expect("the tool result is in the transcript");
         assert_eq!(result.evidence.len(), 1, "{:?}", result.evidence);
-        let reference = &result.evidence[0];
-        assert_eq!(reference.citation.document_id, document_id);
-        assert_eq!(reference.citation.collection_id, collection_id);
-        assert_eq!(reference.quote.as_deref(), Some("digital"));
+        let crate::chat::EvidenceRef::Passage { citation, quote } = &result.evidence[0] else {
+            panic!("a text search returns a passage");
+        };
+        assert_eq!(citation.document_id, document_id);
+        assert_eq!(citation.collection_id, collection_id);
+        assert_eq!(quote.as_deref(), Some("digital"));
 
         let source = research
             .read(namespace, &document_id, None, 0, 4_000)
             .await
             .unwrap();
         let source_text = source.text();
-        let digital = reference.citation.start_byte;
-        assert_eq!(
-            &source_text[digital..reference.citation.end_byte],
-            "digital"
-        );
+        let digital = citation.start_byte;
+        assert_eq!(&source_text[digital..citation.end_byte], "digital");
 
         let answer = stored.last().unwrap();
         assert_eq!(
@@ -872,7 +871,7 @@ mod tests {
             verified.ranges,
             [CitationRange {
                 start_byte: source_text.find("count as digital").unwrap(),
-                end_byte: reference.citation.end_byte,
+                end_byte: citation.end_byte,
             }]
         );
         let unverified = &answer.answer_citations[1];
@@ -956,7 +955,7 @@ mod tests {
         let narrow = &follow_up.answer_citations[1];
         assert_eq!(narrow.quote, verified.quote);
         assert!(!narrow.verified);
-        assert_eq!(narrow.citation, reference.citation);
+        assert_eq!(&narrow.citation, citation);
         assert_eq!(
             narrow.ranges,
             [CitationRange {
