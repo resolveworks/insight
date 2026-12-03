@@ -1,204 +1,268 @@
-//! App-owned dispatch queue for index reconciliation jobs.
-//!
-//! Every index producer — the extract worker, an explicit trash or restore, the
-//! collection watcher and the startup resume pass — enqueues through the same
-//! queue. Jobs are coalesced by `(namespace, document)`: while one job for a
-//! document waits in the channel, further enqueues are no-ops. The marker is
-//! released when the worker receives the job, so a change arriving during the
-//! run queues one follow-up. A document therefore has at most one queued and
-//! one running job.
+//! Shared dispatch for import, peer, startup and local index reconciliation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use iroh_docs::NamespaceId;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::progress::ProgressTracker;
 use super::types::{IndexJob, Stage};
-use super::workers::SharedReceiver;
+
+/// The search outcome for one published import revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ImportIndexOutcome {
+    /// A committed search record covers this active, available revision.
+    Searchable,
+    /// This revision is no longer the active, available selection.
+    Superseded,
+    /// Search reconciliation failed; the publication remains in storage.
+    Failed(String),
+}
+
+/// A publication waiting for its own revision's outcome.
+#[derive(Debug)]
+pub(super) struct ImportReply {
+    pub(super) revision: String,
+    pub(super) tx: oneshot::Sender<ImportIndexOutcome>,
+}
+
+type Key = (NamespaceId, String);
+
+#[derive(Default)]
+struct QueueState {
+    order: VecDeque<Key>,
+    pending: HashMap<Key, Vec<ImportReply>>,
+    closed: HashSet<NamespaceId>,
+    // The single consumer resolves these barriers between batches, after it
+    // has finished all running work and accounted for the purged jobs.
+    closing: HashMap<NamespaceId, Vec<oneshot::Sender<()>>>,
+    stopping: bool,
+    stopped: bool,
+}
+
+impl QueueState {
+    fn take_job(&mut self, key: Key) -> IndexJob {
+        let imports = self.pending.remove(&key).expect("queued job has no entry");
+        let (namespace_id, document_id) = key;
+        IndexJob {
+            namespace_id,
+            document_id,
+            imports,
+        }
+    }
+}
 
 /// Cloneable dispatcher shared by every index producer and the index worker.
 #[derive(Clone)]
 pub struct IndexQueue {
-    tx: mpsc::UnboundedSender<IndexJob>,
-    rx: SharedReceiver<IndexJob>,
-    queued: Arc<Mutex<HashSet<(NamespaceId, String)>>>,
+    state: Arc<Mutex<QueueState>>,
+    ready: Arc<Notify>,
     progress: ProgressTracker,
 }
 
 impl IndexQueue {
     /// Build a queue that reports to `progress`.
     pub fn new(progress: ProgressTracker) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
         Self {
-            tx,
-            rx: SharedReceiver::new_unbounded(rx),
-            queued: Arc::new(Mutex::new(HashSet::new())),
+            state: Arc::default(),
+            ready: Arc::default(),
             progress,
         }
     }
 
-    /// Queue a document for index reconciliation unless one is already
-    /// waiting. Progress enqueues exactly the jobs actually sent; a coalesced
-    /// duplicate sends nothing and changes nothing.
+    /// Queue a document for reconciliation unless one is already waiting.
     pub async fn enqueue(&self, namespace_id: NamespaceId, document_id: String) {
+        self.push(namespace_id, document_id, None).await;
+    }
+
+    /// Attach a revision-specific reply to pending work, or queue a new job.
+    /// An already running job may have observed older state, so it never
+    /// takes new replies. The receiver closes without an outcome on shutdown.
+    pub(super) async fn enqueue_import(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: String,
+        revision: String,
+    ) -> oneshot::Receiver<ImportIndexOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.push(
+            namespace_id,
+            document_id,
+            Some(ImportReply { revision, tx }),
+        )
+        .await;
+        rx
+    }
+
+    async fn push(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: String,
+        reply: Option<ImportReply>,
+    ) {
+        let mut state = self.state.lock().await;
+        if state.stopping {
+            return;
+        }
+        if state.closed.contains(&namespace_id) {
+            if let Some(reply) = reply {
+                let _ = reply.tx.send(ImportIndexOutcome::Superseded);
+            }
+            return;
+        }
         let key = (namespace_id, document_id);
-        let mut queued = self.queued.lock().await;
-        if !queued.insert(key.clone()) {
+        if let Some(imports) = state.pending.get_mut(&key) {
+            imports.extend(reply);
             return;
         }
         self.progress
             .enqueue(&namespace_id.to_string(), Stage::Index)
             .await;
-        let _ = self.tx.send(IndexJob {
-            namespace_id: key.0,
-            document_id: key.1,
-        });
+        state.order.push_back(key.clone());
+        state.pending.insert(key, reply.into_iter().collect());
+        self.ready.notify_one();
     }
 
-    /// Receive the next queued job, releasing its queued marker before the
-    /// caller starts the work.
-    pub async fn recv(&self) -> Option<IndexJob> {
-        let job = self.rx.recv().await?;
-        self.queued
-            .lock()
-            .await
-            .remove(&(job.namespace_id, job.document_id.clone()));
-        Some(job)
+    /// Close admission and wait until the worker has settled the collection's
+    /// pending and running jobs. This barrier does not wait behind unrelated
+    /// pending jobs. Call before deleting storage or index records.
+    pub async fn close_collection(&self, namespace_id: NamespaceId) {
+        let rx = {
+            let mut state = self.state.lock().await;
+            if state.stopped
+                || (!state.closed.insert(namespace_id)
+                    && !state.closing.contains_key(&namespace_id))
+            {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            state.closing.entry(namespace_id).or_default().push(tx);
+            self.ready.notify_one();
+            rx
+        };
+        rx.await
+            .expect("index worker dropped collection close barrier");
     }
 
-    /// Take the next queued job without waiting, for batching work already
-    /// queued. Returns `None` when nothing is waiting or a receive is in
-    /// progress.
-    pub async fn try_recv(&self) -> Option<IndexJob> {
-        let job = self.rx.try_recv().await?;
-        self.queued
-            .lock()
-            .await
-            .remove(&(job.namespace_id, job.document_id.clone()));
-        Some(job)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-
-    const QUIET: Duration = Duration::from_millis(200);
-
-    fn tracker() -> (
-        ProgressTracker,
-        mpsc::UnboundedReceiver<crate::pipeline::AppEvent>,
-    ) {
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        (
-            ProgressTracker::new(events_tx, CancellationToken::new()),
-            events_rx,
-        )
-    }
-
-    async fn recv_within(queue: &IndexQueue, budget: Duration) -> Option<IndexJob> {
-        tokio::time::timeout(budget, queue.recv())
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// A second enqueue while the first job still waits is a no-op: it sends
-    /// no job and adds no pending progress.
-    #[tokio::test]
-    async fn suppresses_duplicate_while_a_job_is_queued() {
-        let (progress, _events) = tracker();
-        let queue = IndexQueue::new(progress.clone());
-        let namespace = NamespaceId::default();
-
-        queue.enqueue(namespace, "doc".to_string()).await;
-        queue.enqueue(namespace, "doc".to_string()).await;
-
-        let job = recv_within(&queue, Duration::from_secs(1))
-            .await
-            .expect("queued job was not sent");
-        assert_eq!(job.document_id, "doc");
-        assert_eq!(job.namespace_id, namespace);
+    /// Allow a rejoined collection to enqueue again. Lifecycle callers must
+    /// serialize this with close and the removal of the prior collection.
+    pub async fn open_collection(&self, namespace_id: NamespaceId) {
+        let mut state = self.state.lock().await;
         assert!(
-            recv_within(&queue, QUIET).await.is_none(),
-            "duplicate enqueue sent a second job"
+            !state.closing.contains_key(&namespace_id),
+            "cannot open a collection while its index queue is closing"
         );
-
-        let progress = progress
-            .get(&namespace.to_string())
-            .await
-            .expect("collection progress");
-        assert_eq!(progress.index.pending, 1);
-        assert_eq!(progress.index.total(), 1);
+        state.closed.remove(&namespace_id);
     }
 
-    /// Original hashes repeat across collections; the queued marker is per
-    /// `(namespace, document)`.
-    #[tokio::test]
-    async fn keeps_namespaces_independent_for_the_same_document_id() {
-        let (progress, _events) = tracker();
-        let queue = IndexQueue::new(progress.clone());
-        let first = NamespaceId::from([1u8; 32]);
-        let second = NamespaceId::from([2u8; 32]);
-
-        queue.enqueue(first, "doc".to_string()).await;
-        queue.enqueue(second, "doc".to_string()).await;
-        queue.enqueue(first, "doc".to_string()).await;
-
-        let mut namespaces = Vec::new();
-        for _ in 0..2 {
-            namespaces.push(
-                recv_within(&queue, Duration::from_secs(1))
-                    .await
-                    .expect("job was not sent")
-                    .namespace_id,
-            );
-        }
-        namespaces.sort_by_key(|namespace| *namespace.as_bytes());
-        assert_eq!(namespaces, [first, second]);
-        assert!(recv_within(&queue, QUIET).await.is_none());
-
-        for namespace in [first, second] {
-            let progress = progress
-                .get(&namespace.to_string())
-                .await
-                .expect("collection progress");
-            assert_eq!(progress.index.pending, 1);
+    /// Take a batch of distinct keys together, before observing any of their
+    /// storage state. The sole consumer settles the entire batch before taking
+    /// another, so a follow-up cannot observe or write alongside its predecessor.
+    pub(super) async fn recv_batch(
+        &self,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<IndexJob>> {
+        loop {
+            {
+                let mut state = self.state.lock().await;
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                self.purge_closed(&mut state).await;
+                if !state.order.is_empty() && !cancel.is_cancelled() {
+                    let mut jobs = Vec::with_capacity(limit.min(state.order.len()));
+                    for _ in 0..limit {
+                        let Some(key) = state.order.pop_front() else {
+                            break;
+                        };
+                        jobs.push(state.take_job(key));
+                    }
+                    return Some(jobs);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = self.ready.notified() => {}
+            }
         }
     }
 
-    /// Receiving a job releases its marker, so a change during the run queues
-    /// one follow-up rather than being dropped.
-    #[tokio::test]
-    async fn queues_a_follow_up_after_the_job_starts() {
-        let (progress, _events) = tracker();
-        let queue = IndexQueue::new(progress.clone());
-        let namespace = NamespaceId::default();
+    async fn purge_closed(&self, state: &mut QueueState) {
+        if state.closing.is_empty() {
+            return;
+        }
+        // Scan only the queued keys, not storage or the index. Retain the
+        // order of unrelated work and do not run it before the close barrier.
+        let mut purged = Vec::new();
+        state.order.retain(|key| {
+            if state.closing.contains_key(&key.0) {
+                purged.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for key in purged {
+            let job = state.take_job(key);
+            self.discard_pending(&job).await;
+            for reply in job.imports {
+                let _ = reply.tx.send(ImportIndexOutcome::Superseded);
+            }
+        }
+        Self::release_closures(state);
+    }
 
-        queue.enqueue(namespace, "doc".to_string()).await;
-        recv_within(&queue, Duration::from_secs(1))
-            .await
-            .expect("queued job was not sent");
+    async fn discard_pending(&self, job: &IndexJob) {
+        let collection = job.namespace_id.to_string();
+        self.progress.start(&collection, Stage::Index).await;
+        self.progress.finish_ok(&collection, Stage::Index).await;
+    }
 
-        queue.enqueue(namespace, "doc".to_string()).await;
-        queue.enqueue(namespace, "doc".to_string()).await;
-        let follow_up = recv_within(&queue, Duration::from_secs(1))
-            .await
-            .expect("change during the run did not queue a follow-up");
-        assert_eq!(follow_up.document_id, "doc");
-        assert!(recv_within(&queue, QUIET).await.is_none());
+    fn release_closures(state: &mut QueueState) {
+        for tx in state.closing.drain().flat_map(|(_, waiters)| waiters) {
+            let _ = tx.send(());
+        }
+    }
 
-        let progress = progress
-            .get(&namespace.to_string())
-            .await
-            .expect("collection progress");
-        assert_eq!(progress.index.pending, 2);
-        assert_eq!(progress.index.total(), 2);
+    /// Deliver settled work. Closing the collection takes precedence over a
+    /// running job reporting its revision as searchable.
+    pub(super) async fn reply(&self, job: IndexJob, outcome: impl Fn(&str) -> ImportIndexOutcome) {
+        if job.imports.is_empty() {
+            return;
+        }
+        let state = self.state.lock().await;
+        if state.stopping {
+            return;
+        }
+        for reply in job.imports {
+            let result = if state.closed.contains(&job.namespace_id) {
+                ImportIndexOutcome::Superseded
+            } else {
+                outcome(&reply.revision)
+            };
+            let _ = reply.tx.send(result);
+        }
+    }
+
+    /// Reject new work while the worker waits for any submitted transaction.
+    pub(super) async fn stop_admission(&self) {
+        self.state.lock().await.stopping = true;
+    }
+
+    /// Drop all remaining replies and settle progress, after writer work
+    /// started by the reconciliation worker has acknowledged completion.
+    pub(super) async fn shutdown(&self) {
+        let mut state = self.state.lock().await;
+        state.stopping = true;
+        while let Some(key) = state.order.pop_front() {
+            let job = state.take_job(key);
+            self.discard_pending(&job).await;
+        }
+        state.stopped = true;
+        Self::release_closures(&mut state);
     }
 }

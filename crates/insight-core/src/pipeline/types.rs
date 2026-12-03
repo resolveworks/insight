@@ -3,6 +3,8 @@
 use iroh_docs::NamespaceId;
 use serde::{Deserialize, Serialize};
 
+use super::index_queue::ImportReply;
+
 /// Live operation stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,10 +28,11 @@ impl std::fmt::Display for Stage {
 }
 
 /// Reconcile a source's index record with collection selection and availability.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct IndexJob {
     /// Collection namespace.
     pub namespace_id: NamespaceId,
     /// Original content hash.
     pub document_id: String,
+    pub(super) imports: Vec<ImportReply>,
 }

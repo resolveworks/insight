@@ -167,11 +167,8 @@ impl IndexedDocument {
     }
 }
 
-/// Maximum documents per indexing batch. Whole-document content is larger
-/// than typical milli records, so batches stay small.
-const BATCH_DOCUMENT_SIZE: usize = 20;
-
-/// Index multiple documents in batches.
+/// Index a batch of whole documents in one transaction. Batch size is the
+/// caller's responsibility, so one result describes exactly one commit.
 pub fn index_documents_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
@@ -181,29 +178,6 @@ pub fn index_documents_batch(
         return Ok(());
     }
 
-    let total = documents.len();
-    let num_batches = total.div_ceil(BATCH_DOCUMENT_SIZE);
-    for (batch_idx, batch) in documents.chunks(BATCH_DOCUMENT_SIZE).enumerate() {
-        index_document_batch(index, indexer_config, batch)?;
-        tracing::debug!(
-            "Indexed batch {}/{} ({} documents)",
-            batch_idx + 1,
-            num_batches,
-            batch.len()
-        );
-    }
-
-    tracing::debug!("Indexed {} documents total", total);
-
-    Ok(())
-}
-
-/// Index a batch of whole documents.
-fn index_document_batch(
-    index: &Index,
-    indexer_config: &IndexerConfig,
-    documents: &[DocumentToIndex],
-) -> Result<()> {
     let partially_indexed = {
         let rtxn = index.read_txn()?;
         documents
@@ -213,30 +187,27 @@ fn index_document_batch(
     };
 
     let json_docs: Vec<Map<String, Value>> = documents
-        .iter()
+        .into_iter()
         .zip(partially_indexed)
         .map(|(document, partially_indexed)| {
             let mut m = Map::new();
-            m.insert("id".to_string(), Value::String(document.id.clone()));
+            m.insert("id".to_string(), Value::String(document.id));
             m.insert(
                 "document_id".to_string(),
-                Value::String(document.document_id.clone()),
+                Value::String(document.document_id),
             );
             m.insert(
                 "document_name".to_string(),
-                Value::String(document.document_name.clone()),
+                Value::String(document.document_name),
             );
-            m.insert(
-                "content".to_string(),
-                Value::String(document.content.clone()),
-            );
+            m.insert("content".to_string(), Value::String(document.content));
             m.insert(
                 "result_revision".to_string(),
-                Value::String(document.result_revision.clone()),
+                Value::String(document.result_revision),
             );
             m.insert(
                 "collection_id".to_string(),
-                Value::String(document.collection_id.clone()),
+                Value::String(document.collection_id),
             );
             m.insert(
                 "partially_indexed".to_string(),

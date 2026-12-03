@@ -27,7 +27,7 @@ pub type TermsCache = Arc<Mutex<HashMap<String, String>>>;
 pub enum IndexRequest {
     /// Stop after every request queued before this one.
     Shutdown { response_tx: oneshot::Sender<()> },
-    /// Index a batch of whole documents (creates or updates records).
+    /// Index a batch of whole documents in one transaction.
     Index {
         documents: Vec<DocumentToIndex>,
         response_tx: oneshot::Sender<anyhow::Result<()>>,
@@ -117,9 +117,9 @@ impl IndexWorkerHandle {
         self.terms_cache.clone()
     }
 
-    /// Index a batch of whole documents.
+    /// Index a batch of whole documents in one transaction.
     ///
-    /// Returns when indexing is complete.
+    /// Returns after the commit or failure of that transaction.
     pub async fn index_documents(&self, documents: Vec<DocumentToIndex>) -> anyhow::Result<()> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
@@ -412,11 +412,11 @@ mod tests {
     use crate::search;
     use tempfile::tempdir;
 
-    fn test_index() -> (Arc<Index>, IndexerConfig) {
+    fn test_index() -> (tempfile::TempDir, Arc<Index>, IndexerConfig) {
         let dir = tempdir().unwrap();
         let index = search::open_index(dir.path()).unwrap();
         let config = IndexerConfig::default();
-        (Arc::new(index), config)
+        (dir, Arc::new(index), config)
     }
 
     fn document(collection_id: &str, document_id: &str, content: &str) -> DocumentToIndex {
@@ -431,8 +431,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_index_request_never_leaves_an_earlier_chunk_committed() {
+        let (_dir, index, config) = test_index();
+        let handle = spawn_index_worker(index.clone(), config);
+        let mut documents: Vec<_> = (0..20)
+            .map(|id| document("col", &id.to_string(), "valid content"))
+            .collect();
+        documents.push(document("col", "invalid id!", "bad primary key"));
+
+        assert!(handle.index_documents(documents).await.is_err());
+        assert!(search::indexed_document_ids(&index, "col")
+            .unwrap()
+            .is_empty());
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_index_worker_delete_is_scoped_to_collection() {
-        let (index, config) = test_index();
+        let (_dir, index, config) = test_index();
         let handle = spawn_index_worker(index.clone(), config);
 
         let documents = vec![
