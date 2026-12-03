@@ -51,6 +51,7 @@ impl Boundary {
         let app = mock_builder()
             .invoke_handler(tauri::generate_handler![
                 commands::collections::get_collections,
+                commands::collections::get_collection_search_readiness,
                 commands::collections::create_collection,
                 commands::collections::delete_collection,
                 commands::documents::get_documents,
@@ -467,6 +468,36 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
         json!({ "collectionId": collection, "documentId": "0".repeat(64), "revision": null }),
     );
     assert_eq!(missing["code"], "document_not_found");
+}
+
+#[test]
+fn collection_search_readiness_tracks_import_and_trash() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Research readiness");
+    let search_ready = || {
+        boundary
+            .call(
+                "get_collection_search_readiness",
+                json!({ "collectionId": collection }),
+            )
+            .unwrap()
+    };
+    assert_eq!(search_ready(), false);
+    let path = boundary.write_file("note.txt", b"One searchable document.\n");
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    assert_eq!(search_ready(), true);
+
+    let document = boundary.only_document(&collection);
+    boundary
+        .call(
+            "trash_document",
+            json!({ "collectionId": collection, "documentId": document["id"] }),
+        )
+        .unwrap();
+    assert_eq!(search_ready(), false);
 }
 
 #[test]

@@ -57,6 +57,18 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
     Ok(result)
 }
 
+/// Whether search has a current, locally available result in this collection.
+#[tauri::command]
+pub async fn get_collection_search_readiness(
+    collection_id: CollectionId,
+    state: State<'_, AppState>,
+) -> CommandResult<bool> {
+    Ok(state
+        .research()
+        .is_search_ready(collection_id.namespace())
+        .await?)
+}
+
 /// Create a new collection.
 #[tauri::command]
 pub async fn create_collection(

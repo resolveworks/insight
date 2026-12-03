@@ -6,9 +6,10 @@
 		collectionId: string;
 		activity: ImportProgress | null;
 		completeUntil: number | null;
+		searchReady: boolean;
 	}
 
-	let { collectionId, activity, completeUntil }: Props = $props();
+	let { collectionId, activity, completeUntil, searchReady }: Props = $props();
 	let now = $state(Date.now());
 
 	const complete = $derived(completeUntil !== null && now < completeUntil);
@@ -16,10 +17,12 @@
 		activity !== null &&
 			activity.failed_to_import + activity.failed_to_index > 0,
 	);
-	const searchable = $derived(activity?.searchable);
+	const canStartSearching = $derived(
+		searchReady && activity?.active && activity.searchable,
+	);
 	const milestone = $derived(
 		activity?.active
-			? searchable
+			? canStartSearching
 				? 'You can start searching now.'
 				: 'Importing files.'
 			: hasFailures
@@ -58,7 +61,7 @@
 	<!-- Keep the live region mounted, with milestone text but no ticking counts. -->
 	<p
 		role="status"
-		class:sr-only={!complete && !(activity?.active && searchable)}
+		class:sr-only={!complete && !canStartSearching}
 		class:font-medium={complete}
 	>
 		{milestone}

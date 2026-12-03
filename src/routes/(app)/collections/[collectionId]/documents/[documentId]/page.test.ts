@@ -177,6 +177,7 @@ describe('Document reader', () => {
 			props: {
 				collection: { id: 'col1', name: 'Research', document_count: 1 },
 				providerReady: true,
+				searchReady: true,
 			},
 		});
 		const link = screen.getByRole('link', { name: `“${quote}”` });

@@ -33,6 +33,7 @@ const collection = {
 const props = {
 	collection,
 	providerReady: true,
+	searchReady: true,
 };
 
 type RenderOptions = {
@@ -134,20 +135,31 @@ async function renderChat(
 }
 
 describe('Chat', () => {
-	it('names the collection and its documents in the empty state', async () => {
+	it('invites questions when the collection is ready for search', async () => {
 		await renderChat('empty-state');
 
 		expect(
 			screen.getByText('Ask questions about Climate Research'),
 		).toBeInTheDocument();
 		expect(
-			screen.getByText('2 documents ready to search and read'),
-		).toBeInTheDocument();
+			screen.getByPlaceholderText('Ask about your documents...'),
+		).toBeEnabled();
+	});
+
+	it('does not invite questions just because the collection has documents', async () => {
+		await renderChat('not-indexed', { searchReady: false });
+
+		expect(screen.getByText('No searchable documents yet')).toBeInTheDocument();
+		expect(
+			screen.getByPlaceholderText('No documents available for search'),
+		).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
 	});
 
 	it('directs an empty collection to Documents instead of inviting questions', async () => {
 		await renderChat('no-docs', {
 			collection: { ...collection, document_count: 0 },
+			searchReady: false,
 		});
 
 		expect(
@@ -167,7 +179,7 @@ describe('Chat', () => {
 	it('keeps a stored transcript and disables the composer in an empty collection', async () => {
 		await renderChat(
 			'no-docs-with-history',
-			{ collection: { ...collection, document_count: 0 } },
+			{ collection: { ...collection, document_count: 0 }, searchReady: false },
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [userItem('Earlier question')],

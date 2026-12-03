@@ -13,6 +13,7 @@ pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -760,6 +761,54 @@ pub fn partially_indexed_documents<'a>(
 /// contains the separator and a record's collection is unambiguous.
 fn collection_prefix(collection_id: &str) -> String {
     format!("{collection_id}_")
+}
+
+/// A bounded page of document IDs and the exact revisions committed to milli.
+/// The range seek starts at the collection prefix (or resumes after a source
+/// ID) and stops when the prefix ends. Only the revision field is decoded.
+pub(crate) fn indexed_revision_page(
+    index: &Index,
+    collection_id: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let rtxn = index.read_txn()?;
+    let prefix = collection_prefix(collection_id);
+    let cursor = after.map(|id| document_external_id(collection_id, id));
+    let start = cursor
+        .as_deref()
+        .map_or(Bound::Included(prefix.as_str()), Bound::Excluded);
+    let mut keys = Vec::new();
+    for entry in index
+        .external_documents_ids
+        .range(&rtxn, &(start, Bound::Unbounded))?
+        .take(limit)
+    {
+        let (key, internal_id) = entry?;
+        let Some(document_id) = key.strip_prefix(&prefix) else {
+            break;
+        };
+        keys.push((document_id, internal_id));
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let field = index
+        .fields_ids_map(&rtxn)?
+        .id("result_revision")
+        .context("missing indexed result_revision field")?;
+    let documents = index.iter_documents(&rtxn, keys.iter().map(|&(_, id)| id))?;
+    keys.iter()
+        .zip(documents)
+        .map(|(&(document_id, _), document)| {
+            let (_, stored) = document?;
+            let revision = stored
+                .get(field)
+                .context("missing indexed result revision")?;
+            Ok((document_id.to_owned(), serde_json::from_slice(revision)?))
+        })
+        .collect()
 }
 
 /// External IDs of every index record in exactly `collection_id`.

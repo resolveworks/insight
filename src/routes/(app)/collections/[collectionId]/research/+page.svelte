@@ -100,6 +100,11 @@
 			<LoadingSpinner size="lg" ariaLabel="Loading collection" />
 		</div>
 	{:else}
-		<Chat {collection} {providerReady} bind:scrollElement />
+		<Chat
+			{collection}
+			{providerReady}
+			searchReady={data.searchReady}
+			bind:scrollElement
+		/>
 	{/if}
 </SplitPane>

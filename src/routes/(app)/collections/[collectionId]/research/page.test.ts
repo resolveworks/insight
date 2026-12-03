@@ -110,6 +110,7 @@ describe('Pending collection research workspace', () => {
 		renderPage({
 			collections: [pending],
 			collection: pending,
+			searchReady: false,
 			conversations: [],
 			provider,
 			providerError: null,
@@ -127,6 +128,7 @@ describe('Research workspace without a chat provider', () => {
 		renderPage({
 			collections: [collection],
 			collection,
+			searchReady: true,
 			conversations,
 			provider,
 			providerError: null,
@@ -164,6 +166,7 @@ describe('Research workspace without a chat provider', () => {
 		renderPage({
 			...data,
 			collection,
+			searchReady: true,
 			conversations: [],
 		});
 
@@ -176,9 +179,9 @@ describe('Research workspace without a chat provider', () => {
 	});
 });
 
-it('enables Research on the first searchable result without waiting for the import to finish', async () => {
-	const emptyCollection = { ...collection, id: 'early', document_count: 0 };
-	let available = emptyCollection;
+it('keeps Research disabled after publication and enables it on the first search-ready refresh', async () => {
+	const published = { ...collection, id: 'early', document_count: 1 };
+	let searchReady = false;
 	const activity: ImportProgress = {
 		id: 1,
 		total: 500,
@@ -190,13 +193,14 @@ it('enables Research on the first searchable result without waiting for the impo
 		reading: null,
 	};
 	let progress: PipelineProgress = {
-		collection_id: available.id,
+		collection_id: published.id,
 		revision: 1,
 		active: true,
 		import: activity,
 	};
 	mockIPC((cmd) => {
-		if (cmd === 'get_collections') return [available];
+		if (cmd === 'get_collections') return [published];
+		if (cmd === 'get_collection_search_readiness') return searchReady;
 		if (cmd === 'get_pipeline_progress') return [progress];
 	});
 
@@ -209,12 +213,12 @@ it('enables Research on the first searchable result without waiting for the impo
 			'collections'
 		>;
 		const overview = (await collectionLoad({
-			params: { collectionId: available.id },
+			params: { collectionId: published.id },
 			depends,
 			parent: async () => collections,
 		} as unknown as Parameters<typeof collectionLoad>[0])) as Pick<
 			PageProps['data'],
-			'collection' | 'progress'
+			'collection' | 'progress' | 'searchReady'
 		>;
 		return {
 			...collections,
@@ -231,20 +235,30 @@ it('enables Research on the first searchable result without waiting for the impo
 	const { rerender } = renderPage(await loadData());
 	flushPipelineRefreshes();
 	expect(
-		await screen.findByPlaceholderText(
-			'Add documents to start asking questions',
-		),
+		await screen.findByPlaceholderText('No documents available for search'),
 	).toBeDisabled();
-
-	// Simulate SvelteKit applying an invalidation by re-running the route reads.
-	vi.mocked(invalidate).mockImplementationOnce(async () => {
-		await rerender({ data: await loadData() });
-	});
-	available = { ...emptyCollection, document_count: 1 };
 	progress = {
 		...progress,
 		revision: 2,
-		import: { ...activity, done: 1, searchable: true },
+		active: false,
+		import: { ...activity, done: 1, active: false, failed_to_index: 1 },
+	};
+	await rerender({ data: await loadData() });
+	expect(
+		screen.getByPlaceholderText('No documents available for search'),
+	).toBeDisabled();
+
+	// Simulate SvelteKit applying the collection invalidation by re-running the route reads.
+	vi.mocked(invalidate).mockImplementation(async (key) => {
+		if (key === 'app:collection:early')
+			await rerender({ data: await loadData() });
+	});
+	searchReady = true;
+	progress = {
+		...progress,
+		revision: 3,
+		active: true,
+		import: { ...activity, id: 2, done: 1, searchable: true },
 	};
 	listeners.get('pipeline-progress')!({ payload: progress });
 
@@ -253,4 +267,12 @@ it('enables Research on the first searchable result without waiting for the impo
 	).toBeEnabled();
 	expect(invalidate).toHaveBeenCalledWith('app:collections');
 	expect(invalidate).toHaveBeenCalledWith('app:collection:early');
+
+	// A subsequent import starts with no milestone yet, but does not erase the existing result.
+	progress = { ...progress, revision: 4, import: { ...activity, id: 3 } };
+	await rerender({ data: await loadData() });
+	expect(
+		screen.getByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
+	vi.mocked(invalidate).mockReset();
 });

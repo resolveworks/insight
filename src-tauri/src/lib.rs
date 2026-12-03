@@ -176,6 +176,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::collections::get_collections,
+            commands::collections::get_collection_search_readiness,
             commands::collections::create_collection,
             commands::collections::delete_collection,
             commands::collections::share_collection,

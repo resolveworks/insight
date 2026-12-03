@@ -57,6 +57,7 @@ describe('Collection workspace shell', () => {
 					provider: null,
 					providerError: null,
 					progress: undefined,
+					searchReady: true,
 					collections: [collection],
 					collection,
 				},
@@ -91,6 +92,7 @@ describe('Pending collection workspace shell', () => {
 					provider: null,
 					providerError: null,
 					progress: undefined,
+					searchReady: false,
 					collections: [pending],
 					collection: pending,
 				},
@@ -109,10 +111,14 @@ describe('Pending collection workspace shell', () => {
 });
 
 describe('Collection workspace load', () => {
-	it('subscribes before reading and ignores a late seed superseded by an event', async () => {
+	it('reads scoped search readiness and ignores a late progress seed superseded by an event', async () => {
 		const progress = importing(collection.id);
 		const depends = vi.fn();
-		mockIPC((cmd) => {
+		mockIPC((cmd, args) => {
+			if (cmd === 'get_collection_search_readiness') {
+				expect(args).toEqual({ collectionId: collection.id });
+				return true;
+			}
 			if (cmd === 'get_pipeline_progress') {
 				emitProgress({
 					...progress,
@@ -129,6 +135,7 @@ describe('Collection workspace load', () => {
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
 		expect(data.collection).toEqual(collection);
 		expect(data.progress).toEqual(progress);
+		expect(data.searchReady).toBe(true);
 		expect(data).not.toHaveProperty('documents');
 		const bar = await screen.findByRole('progressbar', {
 			name: 'Files finished',
@@ -158,30 +165,36 @@ function importing(
 	};
 }
 
+type WorkspaceData = Pick<
+	LayoutProps['data'],
+	'collection' | 'progress' | 'searchReady'
+>;
+
 async function loadWorkspace(collection: Collection, depends = vi.fn()) {
 	return (await load({
 		params: { collectionId: collection.id },
 		depends,
 		parent: async () => ({ collections: [collection] }),
-	} as unknown as Parameters<typeof load>[0])) as Pick<
-		LayoutProps['data'],
-		'collection' | 'progress'
-	>;
+	} as unknown as Parameters<typeof load>[0])) as WorkspaceData;
+}
+
+function workspaceData(data: WorkspaceData): LayoutProps['data'] {
+	return {
+		provider: null,
+		providerError: null,
+		collections: [data.collection],
+		...data,
+	};
 }
 
 function renderWorkspace(
 	section: 'research' | 'documents',
-	data: Pick<LayoutProps['data'], 'collection' | 'progress'>,
+	data: WorkspaceData,
 ) {
 	page.route.id = `/(app)/collections/[collectionId]/${section}`;
 	return render(Layout, {
 		props: {
-			data: {
-				provider: null,
-				providerError: null,
-				collections: [data.collection],
-				...data,
-			},
+			data: workspaceData(data),
 			children: createRawSnippet(() => ({
 				render: () => '<p>Route content</p>',
 			})),
@@ -191,13 +204,18 @@ function renderWorkspace(
 }
 
 describe('Shared collection import activity', () => {
-	it('shows one native files-finished bar and advertises milestones without announcing file or page ticks', async () => {
+	it('announces first search only with both the milestone and current readiness, without announcing file or page ticks', async () => {
 		const current = { ...collection, id: 'bulk' };
 		const progress = importing(current.id);
+		let searchReady = false;
 		mockIPC((cmd) => {
+			if (cmd === 'get_collection_search_readiness') return searchReady;
 			if (cmd === 'get_pipeline_progress') return [progress];
 		});
-		renderWorkspace('documents', await loadWorkspace(current));
+		const { rerender } = renderWorkspace(
+			'documents',
+			await loadWorkspace(current),
+		);
 		await screen.findByText('Importing files · 0 of 1,000');
 		expect(screen.getByRole('status')).toHaveTextContent('Importing files.');
 		expect(screen.queryByText(/Reading/)).not.toBeInTheDocument();
@@ -222,9 +240,26 @@ describe('Shared collection import activity', () => {
 		expect(bars[0]).toHaveAttribute('value', '421');
 		expect(bars[0]).toHaveAttribute('max', '1005');
 		expect(screen.getByText('Reading scan.pdf · 38 pages read')).toBeVisible();
-		expect(screen.getByRole('status')).toHaveTextContent(
-			/^You can start searching now\.$/,
-		);
+		// The event arrived but the collection refresh hasn't supplied readiness yet.
+		expect(screen.getByRole('status')).toHaveTextContent(/^Importing files\.$/);
+		expect(
+			screen.queryByText('You can start searching now.'),
+		).not.toBeInTheDocument();
+
+		searchReady = true;
+		await rerender({ data: workspaceData(await loadWorkspace(current)) });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(/^You can start searching now\.$/);
+		expect(status).not.toHaveClass('sr-only');
+
+		// Trashing the only result changes the read, not the sticky progress bit.
+		searchReady = false;
+		await rerender({
+			data: workspaceData(
+				await loadWorkspace({ ...current, document_count: 0 }),
+			),
+		});
+		expect(status).not.toHaveTextContent('You can start searching now.');
 	});
 
 	it('shows clean completion briefly even if background pipeline work continues', async () => {
@@ -233,10 +268,14 @@ describe('Shared collection import activity', () => {
 			const current = { ...collection, id: 'complete' };
 			const progress = importing(current.id);
 			mockIPC((cmd) => {
+				if (cmd === 'get_collection_search_readiness') return true;
 				if (cmd === 'get_pipeline_progress') return [progress];
 			});
 			renderWorkspace('research', await loadWorkspace(current));
 			expect(screen.getByRole('progressbar')).toBeVisible();
+			expect(screen.getByRole('status')).toHaveTextContent(
+				/^Importing files\.$/,
+			);
 
 			await act(() =>
 				emitProgress({
@@ -282,6 +321,7 @@ describe('Shared collection import activity', () => {
 		let snapshot = active;
 		const failuresRead = vi.fn();
 		mockIPC((cmd, args) => {
+			if (cmd === 'get_collection_search_readiness') return false;
 			if (cmd === 'get_pipeline_progress') return [snapshot];
 			if (cmd === 'get_import_failures') {
 				failuresRead(args);

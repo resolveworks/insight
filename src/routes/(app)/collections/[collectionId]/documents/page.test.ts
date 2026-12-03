@@ -10,6 +10,10 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { open } from '@tauri-apps/plugin-dialog';
 import { goto, invalidate } from '$app/navigation';
 import { page } from '$app/state';
+import {
+	flushPipelineRefreshes,
+	observePipelineProgress,
+} from '#lib/invalidation.js';
 import Page from './+page.svelte';
 import { load } from './+page';
 import type { PageProps } from './$types';
@@ -17,6 +21,7 @@ import type {
 	Collection,
 	DocumentSummary,
 	ImportCapabilities,
+	PipelineProgress,
 } from '#lib/types/documents.js';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -76,6 +81,7 @@ function pageData(
 		provider: { current: null, status: providerStatus },
 		providerError: null,
 		progress: undefined,
+		searchReady: true,
 		view: 'active',
 		page: 1,
 		pageSize: 25,
@@ -105,6 +111,67 @@ function loadPage(url = 'http://localhost/collections/col1/documents') {
 		depends,
 	} as unknown as Parameters<typeof load>[0]);
 }
+
+it('shows an openable document when first-result invalidation refreshes the listing', async () => {
+	const current = { ...collection, id: 'early-docs', document_count: 0 };
+	let documents: DocumentSummary[] = [];
+	mockIPC((cmd) => {
+		if (cmd === 'get_documents') return { total: documents.length, documents };
+		if (cmd === 'get_import_capabilities') return capabilities;
+	});
+	const dependencies = new Set<string>();
+	async function loadData() {
+		const listing = (await load({
+			params: { collectionId: current.id },
+			url: new URL(`http://localhost/collections/${current.id}/documents`),
+			depends: (key: string) => dependencies.add(key),
+		} as unknown as Parameters<typeof load>[0])) as Pick<
+			PageProps['data'],
+			'view' | 'page' | 'pageSize' | 'total' | 'documents' | 'capabilities'
+		>;
+		return pageData({
+			collections: [current],
+			collection: current,
+			...listing,
+		});
+	}
+
+	const data = await loadData();
+	const { rerender } = render(Page, {
+		props: { data, params: { collectionId: current.id } },
+	});
+	expect(
+		screen.queryByRole('link', { name: /report.pdf/ }),
+	).not.toBeInTheDocument();
+	flushPipelineRefreshes();
+	vi.mocked(invalidate).mockImplementation(async (key) => {
+		if (typeof key === 'string' && dependencies.has(key)) {
+			await rerender({ data: await loadData() });
+		}
+	});
+
+	documents = [summary()];
+	const firstResult: PipelineProgress = {
+		collection_id: current.id,
+		revision: 1,
+		active: true,
+		import: {
+			id: 1,
+			total: 500,
+			done: 1,
+			active: true,
+			searchable: true,
+			failed_to_import: 0,
+			failed_to_index: 0,
+			reading: null,
+		},
+	};
+	observePipelineProgress(firstResult);
+	expect(
+		await screen.findByRole('link', { name: /report.pdf/ }),
+	).toHaveAttribute('href', '/collections/early-docs/documents/doc1');
+	vi.mocked(invalidate).mockReset();
+});
 
 it('opens a document with its paginated collection list as the return destination', async () => {
 	const listUrl = '/collections/col1/documents?view=all&page=2';

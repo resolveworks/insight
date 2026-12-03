@@ -9,29 +9,27 @@
 	import ActivityStepView from './ActivityStep.svelte';
 	import Message from './Message.svelte';
 	import * as chat from '#lib/stores/conversations.svelte.js';
-	import {
-		collectionDisplayName,
-		documentCountLabel,
-	} from '#lib/api/collection.js';
+	import { collectionDisplayName } from '#lib/api/collection.js';
 	import { transcriptBlocks, transcriptTurns } from '#lib/chat/activity.js';
 	import type { Collection } from '#lib/types/documents.js';
 
 	type Props = {
 		collection: Collection;
 		providerReady: boolean;
+		searchReady: boolean;
 		scrollElement?: HTMLElement;
 	};
 
 	let {
 		collection,
 		providerReady,
+		searchReady,
 		scrollElement = $bindable(),
 	}: Props = $props();
 
 	const collectionId = $derived(collection.id);
 	const collectionName = $derived(collectionDisplayName(collection));
-	const documentCount = $derived(collection.document_count);
-	const hasDocuments = $derived(documentCount > 0);
+	const hasDocuments = $derived(collection.document_count > 0);
 	const column = 'mx-auto w-full max-w-2xl px-6';
 
 	// Reactive reads from the conversations store
@@ -88,7 +86,7 @@
 
 	function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		sendMessage();
+		if (searchReady && !isGenerating && inputValue.trim()) void sendMessage();
 	}
 </script>
 
@@ -97,7 +95,9 @@
 	<div bind:this={scrollElement} role="log" class="flex-1 overflow-y-auto">
 		<div class="{column} py-6">
 			{#if transcript.length === 0}
-				{#if !hasDocuments}
+				{#if searchReady}
+					<EmptyState title={`Ask questions about ${collectionName}`} />
+				{:else if !hasDocuments}
 					<EmptyState
 						title={`No documents in ${collectionName}`}
 						description="Research answers need sources. Add documents to this collection before asking questions."
@@ -113,8 +113,8 @@
 					</EmptyState>
 				{:else}
 					<EmptyState
-						title={`Ask questions about ${collectionName}`}
-						description={`${documentCountLabel(documentCount)} ready to search and read`}
+						title="No searchable documents yet"
+						description="Research answers need sources. At least one document must be indexed and available to search."
 					/>
 				{/if}
 			{:else}
@@ -174,10 +174,12 @@
 					<Input
 						type="text"
 						bind:value={inputValue}
-						placeholder={hasDocuments
+						placeholder={searchReady
 							? 'Ask about your documents...'
-							: 'Add documents to start asking questions'}
-						disabled={isGenerating || !hasDocuments}
+							: hasDocuments
+								? 'No documents available for search'
+								: 'Add documents to start asking questions'}
+						disabled={isGenerating || !searchReady}
 					/>
 				</div>
 				{#if isGenerating}
@@ -186,7 +188,7 @@
 					<Button
 						type="submit"
 						variant="solid"
-						disabled={!hasDocuments || !inputValue.trim()}
+						disabled={!searchReady || !inputValue.trim()}
 					>
 						Send
 					</Button>
