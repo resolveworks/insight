@@ -1,9 +1,20 @@
 //! Local publication and automatic indexing through the application boundary.
 
-use insight_core::{AppState, Config};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-async fn app() -> (tempfile::TempDir, AppState) {
+use insight_core::pipeline::ImportFailureKind;
+use insight_core::{search, AppEvent, AppState, Config, PipelineProgress};
+use iroh_docs::NamespaceId;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+async fn app() -> (
+    tempfile::TempDir,
+    AppState,
+    mpsc::UnboundedReceiver<AppEvent>,
+) {
     let temp = tempfile::tempdir().unwrap();
     let config = Config {
         data_dir: temp.path().to_path_buf(),
@@ -13,21 +24,51 @@ async fn app() -> (tempfile::TempDir, AppState) {
         settings_file: temp.path().join("settings.json"),
     };
     config.ensure_dirs().unwrap();
-    let (state, _) = AppState::new(config).await.unwrap();
-    (temp, state)
+    let (state, events) = AppState::new(config).await.unwrap();
+    (temp, state, events)
+}
+
+async fn collection(state: &AppState, name: &str) -> NamespaceId {
+    state
+        .storage
+        .read()
+        .await
+        .create_collection(name)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn wait_for_pending_import(
+    events: &mut mpsc::UnboundedReceiver<AppEvent>,
+    collection: &str,
+    total: usize,
+    after_revision: u64,
+) -> PipelineProgress {
+    timeout(WAIT, async {
+        loop {
+            let event = events.recv().await.expect("app event stream closed");
+            if let AppEvent::Progress(progress) = event {
+                if progress.collection_id == collection
+                    && progress.revision > after_revision
+                    && progress.active
+                    && progress.import.as_ref().is_some_and(|import| {
+                        import.active && import.total == total && import.done == 0
+                    })
+                {
+                    return progress;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected a pending import of {total} paths in {collection}"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit() {
-    let (temp, state) = app().await;
-    let ns = state
-        .storage
-        .read()
-        .await
-        .create_collection("Local")
-        .await
-        .unwrap()
-        .0;
+    let (temp, state, _events) = app().await;
+    let ns = collection(&state, "Local").await;
     let good = temp.path().join("note.txt");
     let broken = temp.path().join("broken.pdf");
     let missing = temp.path().join("missing.txt");
@@ -35,11 +76,37 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
     std::fs::write(&broken, b"not a PDF").unwrap();
     let report = state
         .pipeline
-        .import_files(ns, vec![broken, good.clone(), missing])
+        .import_files(ns, vec![broken.clone(), good.clone(), missing.clone()])
         .await;
     assert_eq!(report.failed.len(), 2);
+    for path in [broken, missing] {
+        assert!(report.failed.iter().any(|failure| {
+            failure.path == path && matches!(failure.kind, ImportFailureKind::Import)
+        }));
+    }
     assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.imported[0].path, good);
+    assert!(!report.imported[0].duplicate);
     let id = &report.imported[0].document_id;
+    let hits = state
+        .research()
+        .search(ns, "evidence", 10)
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(
+        hits.len(),
+        1,
+        "the import returns with the document searchable"
+    );
+    assert_eq!(&hits[0].document_id, id);
+
+    let progress = state.pipeline.get_progress(&ns.to_string()).await.unwrap();
+    assert!(!progress.active);
+    let import = progress.import.unwrap();
+    assert!(!import.active && import.searchable);
+    assert_eq!((import.done, import.total), (3, 3));
+    assert_eq!((import.failed_to_import, import.failed_to_index), (2, 0));
     let roots = state
         .storage
         .read()
@@ -49,6 +116,7 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
         .unwrap();
     assert_eq!(roots.len(), 1);
     let first = roots[0].1.clone();
+    assert_eq!(hits[0].revision, first);
     let heads = state.storage.read().await.document_heads(ns).await.unwrap();
     assert_eq!(heads.len(), 1, "parser failure never published membership");
     assert_eq!(heads[0].revision(), Some(first.as_str()));
@@ -62,35 +130,6 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
             .unwrap()
             .unwrap(),
         b"published evidence"
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let identity = state
-            .index_worker
-            .indexed_identity(&ns.to_string(), id)
-            .await
-            .unwrap();
-        if identity.as_ref().is_some_and(|(root, _)| root == &first) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "completed import was never indexed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let duplicate = state.pipeline.import_files(ns, vec![good]).await;
-    assert!(duplicate.imported[0].duplicate);
-    assert_eq!(
-        state
-            .storage
-            .read()
-            .await
-            .extraction_roots(ns)
-            .await
-            .unwrap()
-            .len(),
-        1
     );
     state.pipeline.create_extraction(ns, id).await.unwrap();
     assert_eq!(
@@ -116,23 +155,13 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
             .revision(),
         Some(first.as_str())
     );
-    let progress = state.pipeline.get_progress(&ns.to_string()).await.unwrap();
-    assert_eq!(progress.extract.failed, 1);
-    assert_eq!(progress.extract.completed, 2);
     state.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_resumed() {
-    let (temp, state) = app().await;
-    let ns = state
-        .storage
-        .read()
-        .await
-        .create_collection("Empty")
-        .await
-        .unwrap()
-        .0;
+    let (temp, state, _events) = app().await;
+    let ns = collection(&state, "Empty").await;
     let blank = temp.path().join("blank.pdf");
     std::fs::write(&blank, include_bytes!("fixtures/blank.pdf")).unwrap();
     let report = state.pipeline.import_files(ns, vec![blank]).await;
@@ -189,5 +218,242 @@ async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_re
             .len(),
         1
     );
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Overlapping imports").await;
+    let collection = ns.to_string();
+    let left = temp.path().join("left.txt");
+    let right = temp.path().join("right.txt");
+    let missing = temp.path().join("missing.txt");
+    for path in [&left, &right] {
+        std::fs::write(path, b"identical source bytes").unwrap();
+    }
+
+    // Hold storage so both requests register before either can finish a path.
+    let storage_gate = state.storage.write().await;
+    let left_request = tokio::spawn({
+        let pipeline = state.pipeline.clone();
+        let paths = vec![left.clone(), missing.clone()];
+        async move { pipeline.import_files(ns, paths).await }
+    });
+    let started = wait_for_pending_import(&mut events, &collection, 2, 0).await;
+    let right_request = tokio::spawn({
+        let pipeline = state.pipeline.clone();
+        let right = right.clone();
+        async move { pipeline.import_files(ns, vec![right]).await }
+    });
+    let overlapping = wait_for_pending_import(&mut events, &collection, 3, started.revision).await;
+    let import_id = started.import.unwrap().id;
+    assert_eq!(overlapping.import.unwrap().id, import_id);
+    drop(storage_gate);
+
+    let (left_report, right_report) =
+        timeout(WAIT, async { tokio::join!(left_request, right_request) })
+            .await
+            .expect("both requests should settle");
+    let left_report = left_report.unwrap();
+    let right_report = right_report.unwrap();
+    assert_eq!(left_report.failed.len(), 1);
+    assert_eq!(left_report.failed[0].path, missing);
+    assert!(matches!(
+        left_report.failed[0].kind,
+        ImportFailureKind::Import
+    ));
+    assert!(right_report.failed.is_empty(), "{:?}", right_report.failed);
+    assert_eq!(left_report.imported.len(), 1);
+    assert_eq!(right_report.imported.len(), 1);
+    let left_result = &left_report.imported[0];
+    let right_result = &right_report.imported[0];
+    assert_eq!(left_result.path, left);
+    assert_eq!(right_result.path, right);
+    assert_eq!(left_result.document_id, right_result.document_id);
+    assert_ne!(left_result.duplicate, right_result.duplicate);
+    // The publication winner is not required to be the first submission.
+    let winner = if left_result.duplicate {
+        right_result
+    } else {
+        left_result
+    };
+    let id = &winner.document_id;
+    let (head, roots) = {
+        let storage = state.storage.read().await;
+        let heads = storage.document_heads(ns).await.unwrap();
+        assert_eq!(heads.len(), 1);
+        (
+            heads.into_iter().next().unwrap(),
+            storage.extraction_roots(ns).await.unwrap(),
+        )
+    };
+    assert_eq!(&head.id, id);
+    assert!(head.is_active());
+    assert_eq!(
+        head.record.as_ref().unwrap().name.as_str(),
+        winner.path.file_name().unwrap().to_str().unwrap(),
+    );
+    assert_eq!(
+        roots.len(),
+        1,
+        "the duplicate cannot publish another extraction"
+    );
+    assert_eq!(&roots[0].0, id);
+    assert_eq!(head.revision(), Some(roots[0].1.as_str()));
+
+    let terminal = state.pipeline.get_progress(&collection).await.unwrap();
+    assert!(terminal.revision > overlapping.revision);
+    assert!(!terminal.active);
+    let import = terminal.import.unwrap();
+    assert_eq!((import.id, import.done, import.total), (import_id, 3, 3));
+    assert!(!import.active && import.searchable);
+    assert_eq!((import.failed_to_import, import.failed_to_index), (1, 0));
+    let retained = state
+        .pipeline
+        .get_import_failures(&collection, import_id)
+        .await;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].path, missing);
+    assert!(matches!(retained[0].kind, ImportFailureKind::Import));
+    assert!(!retained[0].message.is_empty());
+    assert_eq!(retained[0].message, left_report.failed[0].message);
+
+    state.pipeline.trash_document(ns, id).await.unwrap();
+    let trashed = state
+        .storage
+        .read()
+        .await
+        .document_head(ns, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!trashed.is_active());
+    let renamed = temp.path().join("renamed.txt");
+    std::fs::write(&renamed, b"identical source bytes").unwrap();
+    let duplicate = state.pipeline.import_files(ns, vec![renamed]).await;
+    assert!(duplicate.failed.is_empty(), "{:?}", duplicate.failed);
+    assert_eq!(duplicate.imported.len(), 1);
+    assert!(duplicate.imported[0].duplicate);
+    assert_eq!(&duplicate.imported[0].document_id, id);
+    {
+        let storage = state.storage.read().await;
+        assert_eq!(storage.document_head(ns, id).await.unwrap(), Some(trashed));
+        assert_eq!(storage.extraction_roots(ns).await.unwrap(), roots);
+    }
+    let next = state.pipeline.get_progress(&collection).await.unwrap();
+    assert!(next.revision > terminal.revision);
+    let next = next.import.unwrap();
+    assert_ne!(next.id, import_id);
+    assert!(
+        !next.active && !next.searchable,
+        "a duplicate is not a new search result"
+    );
+    assert_eq!((next.done, next.total), (1, 1));
+    assert!(state
+        .pipeline
+        .get_import_failures(&collection, import_id)
+        .await
+        .is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_failure_is_reported_without_discarding_the_published_document() {
+    let (temp, state, _events) = app().await;
+    let ns = collection(&state, "Unavailable search writer").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"still readable without search").unwrap();
+    state.index_worker.shutdown().await.unwrap();
+
+    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path.clone()]))
+        .await
+        .expect("an index failure must settle the request");
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].path, path);
+    assert!(matches!(report.failed[0].kind, ImportFailureKind::Index));
+    {
+        let storage = state.storage.read().await;
+        let heads = storage.document_heads(ns).await.unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].is_active());
+        let evidence = storage.evidence(ns, &heads[0]).await.unwrap().unwrap();
+        assert!(evidence.text.contains("still readable without search"));
+    }
+
+    let collection = ns.to_string();
+    let progress = state.pipeline.get_progress(&collection).await.unwrap();
+    assert!(!progress.active);
+    let import = progress.import.unwrap();
+    assert!(!import.active && !import.searchable);
+    assert_eq!((import.done, import.total), (1, 1));
+    assert_eq!((import.failed_to_import, import.failed_to_index), (0, 1));
+    let failures = state
+        .pipeline
+        .get_import_failures(&collection, import.id)
+        .await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].path, path);
+    assert!(matches!(failures[0].kind, ImportFailureKind::Index));
+    assert!(!failures[0].message.is_empty());
+    assert_eq!(failures[0].message, report.failed[0].message);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_records() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Delete during import").await;
+    let collection = ns.to_string();
+    let existing = temp.path().join("existing.txt");
+    let pending = temp.path().join("pending.txt");
+    std::fs::write(&existing, b"existing evidence").unwrap();
+    std::fs::write(&pending, b"different evidence").unwrap();
+    let report = state.pipeline.import_files(ns, vec![existing]).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 1);
+    let indexed = search::indexed_document_ids(&state.search, &collection).unwrap();
+    assert_eq!(indexed.len(), 1);
+    assert!(indexed.contains(&report.imported[0].document_id));
+
+    let previous = state.pipeline.get_progress(&collection).await.unwrap();
+    let storage_gate = state.storage.write().await;
+    let request = tokio::spawn({
+        let pipeline = state.pipeline.clone();
+        let pending = pending.clone();
+        async move { pipeline.import_files(ns, vec![pending]).await }
+    });
+    wait_for_pending_import(&mut events, &collection, 1, previous.revision).await;
+    let deletion = tokio::spawn({
+        let state = state.clone();
+        async move { state.delete_collection(ns).await }
+    });
+    // Deletion can only remove the collection after the gate is released.
+    // The request must settle by cancellation, not by reading missing storage.
+    let report = timeout(WAIT, request)
+        .await
+        .expect("deletion must cancel the pending import")
+        .unwrap();
+    assert!(report.imported.is_empty());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].path, pending);
+    assert!(matches!(report.failed[0].kind, ImportFailureKind::Import));
+    drop(storage_gate);
+    timeout(WAIT, deletion)
+        .await
+        .expect("deletion must finish after cancellation")
+        .unwrap()
+        .unwrap();
+
+    assert!(!state
+        .storage
+        .read()
+        .await
+        .collection_exists(ns)
+        .await
+        .unwrap());
+    assert!(search::indexed_document_ids(&state.search, &collection)
+        .unwrap()
+        .is_empty());
     state.shutdown().await.unwrap();
 }
