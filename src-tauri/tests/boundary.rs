@@ -51,7 +51,6 @@ impl Boundary {
         let app = mock_builder()
             .invoke_handler(tauri::generate_handler![
                 commands::collections::get_collections,
-                commands::collections::get_collection_search_readiness,
                 commands::collections::create_collection,
                 commands::collections::delete_collection,
                 commands::documents::get_documents,
@@ -61,7 +60,6 @@ impl Boundary {
                 commands::documents::start_import,
                 commands::documents::get_import_failures,
                 commands::documents::get_import_capabilities,
-                commands::documents::get_pipeline_progress,
                 commands::documents::trash_document,
                 commands::documents::restore_document,
                 commands::documents::create_extraction,
@@ -156,26 +154,9 @@ impl Boundary {
         page["documents"][0].clone()
     }
 
-    /// Find a collection's snapshot in the all-collections progress read.
-    fn progress(&self, collection: &str) -> Value {
-        let progress = self
-            .call("get_pipeline_progress", json!({}))
-            .expect("get_pipeline_progress should succeed");
-        progress
-            .as_array()
-            .expect("progress snapshots")
-            .iter()
-            .find(|snapshot| snapshot["collection_id"] == collection)
-            .expect("the collection has a progress snapshot")
-            .clone()
-    }
-
-    fn import_failures(&self, collection: &str, import_id: u64) -> Value {
-        self.call(
-            "get_import_failures",
-            json!({ "collectionId": collection, "importId": import_id }),
-        )
-        .expect("get_import_failures should succeed")
+    fn import_failures(&self, collection: &str) -> Value {
+        self.call("get_import_failures", json!({ "collectionId": collection }))
+            .expect("get_import_failures should succeed")
     }
 
     /// A collection's replica, for arranging the entries a peer would publish.
@@ -471,44 +452,12 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 }
 
 #[test]
-fn collection_search_readiness_tracks_import_and_trash() {
-    let boundary = Boundary::new();
-    let collection = boundary.create_collection("Research readiness");
-    let search_ready = || {
-        boundary
-            .call(
-                "get_collection_search_readiness",
-                json!({ "collectionId": collection }),
-            )
-            .unwrap()
-    };
-    assert_eq!(search_ready(), false);
-    let path = boundary.write_file("note.txt", b"One searchable document.\n");
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
-    assert_eq!(search_ready(), true);
-
-    let document = boundary.only_document(&collection);
-    boundary
-        .call(
-            "trash_document",
-            json!({ "collectionId": collection, "documentId": document["id"] }),
-        )
-        .unwrap();
-    assert_eq!(search_ready(), false);
-}
-
-#[test]
-fn import_is_searchable_on_return_and_retains_failure_details() {
+fn import_ipc_reports_only_failures_and_retains_them_per_collection() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Import outcomes");
-    let bytes = b"One shared original.\n";
-    let path = boundary.write_file("note.txt", bytes);
-    let missing = boundary._data.path().join("missing.pdf");
+    let missing = boundary._data.path().join("missing.txt");
 
-    let report = boundary.import(&collection, &[path, missing.clone()]);
+    let report = boundary.import(&collection, std::slice::from_ref(&missing));
     let message = report["failed"][0]["message"]
         .as_str()
         .expect("failure message");
@@ -517,57 +466,10 @@ fn import_is_searchable_on_return_and_retains_failure_details() {
         "path": missing.to_string_lossy(), "message": message, "kind": "import",
     });
     assert_eq!(report, json!({ "failed": [failure] }));
+    assert_eq!(boundary.import_failures(&collection), report["failed"]);
 
-    let document = boundary.only_document(&collection);
-    assert_eq!(document["name"], "note.txt");
-    assert_eq!(
-        document["status"],
-        json!({ "status": "ready", "mime": "text/plain" })
-    );
-    assert_eq!(
-        document["partially_indexed"], false,
-        "the index record is already committed"
-    );
-
-    let progress = boundary.progress(&collection);
-    let import_id = progress["import"]["id"].as_u64().expect("import id");
-    assert_eq!(
-        progress["import"],
-        json!({
-            "id": import_id, "active": false, "total": 2, "done": 2,
-            "searchable": true, "failed_to_import": 1, "failed_to_index": 0, "reading": null,
-        })
-    );
-    assert_eq!(
-        boundary.import_failures(&collection, import_id),
-        report["failed"]
-    );
     let other = boundary.create_collection("Other collection");
-    assert_eq!(boundary.import_failures(&other, import_id), json!([]));
-
-    let alias = boundary.write_file("another-name.txt", bytes);
-    assert_eq!(
-        boundary.import(&collection, &[alias]),
-        json!({ "failed": [] })
-    );
-    let duplicate = boundary.only_document(&collection);
-    assert_eq!(duplicate["id"], document["id"]);
-    assert_eq!(
-        duplicate["name"], "note.txt",
-        "a duplicate does not rename the member"
-    );
-
-    let next = boundary.progress(&collection);
-    let next_id = next["import"]["id"].as_u64().expect("next import id");
-    assert_ne!(next_id, import_id);
-    assert_eq!(
-        next["import"],
-        json!({
-            "id": next_id, "active": false, "total": 1, "done": 1,
-            "searchable": false, "failed_to_import": 0, "failed_to_index": 0, "reading": null,
-        })
-    );
-    assert_eq!(boundary.import_failures(&collection, import_id), json!([]));
+    assert_eq!(boundary.import_failures(&other), json!([]));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::storage::{DocumentHead, ResultState, Storage};
 
 use super::index_queue::{ImportIndexOutcome, IndexQueue};
 use super::progress::ProgressTracker;
-use super::types::{IndexJob, Stage};
+use super::types::IndexJob;
 
 // Whole-document content is larger than typical milli records; keep the
 // documents in one transaction bounded as well as the queue's active work.
@@ -58,8 +58,6 @@ async fn reconcile_batch(
     let mut upserts = Vec::new();
     let mut evictions: HashMap<String, Vec<IndexJob>> = HashMap::new();
     for job in jobs {
-        let collection = job.namespace_id.to_string();
-        progress.start(&collection, Stage::Index).await;
         if cancel.is_cancelled() {
             finish(queue, progress, job, None, |_| {
                 ImportIndexOutcome::Superseded
@@ -68,7 +66,10 @@ async fn reconcile_batch(
             continue;
         }
         match reconcile_document(storage, index_worker, &job).await {
-            Ok(Prepared::Evict) => evictions.entry(collection).or_default().push(job),
+            Ok(Prepared::Evict) => evictions
+                .entry(job.namespace_id.to_string())
+                .or_default()
+                .push(job),
             Ok(Prepared::Selected { revision, document }) => match document {
                 Ok(Some(document)) => {
                     documents.push(document);
@@ -188,10 +189,8 @@ async fn finish(
     let collection = job.namespace_id.to_string();
     if let Some(error) = error {
         tracing::error!(document = %job.document_id, %error, "Index reconciliation failed");
-        progress.finish_err(&collection, Stage::Index).await;
-    } else {
-        progress.finish_ok(&collection, Stage::Index).await;
     }
+    progress.finish_background(&collection).await;
     queue.reply(job, outcome).await;
 }
 

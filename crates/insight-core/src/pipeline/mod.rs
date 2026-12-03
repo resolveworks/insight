@@ -15,7 +15,7 @@ mod workers;
 pub use imports::{FailedFile, ImportFailureKind, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
 pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
-pub use types::{IndexJob, Stage};
+pub use types::IndexJob;
 
 use std::sync::Arc;
 
@@ -243,15 +243,9 @@ impl Pipeline {
         self.progress.get_all_active().await
     }
 
-    /// Failure details for the latest import period in the collection.
-    pub async fn get_import_failures(
-        &self,
-        collection_id: &str,
-        import_id: u64,
-    ) -> Vec<FailedFile> {
-        self.progress
-            .import_failures(collection_id, import_id)
-            .await
+    /// Retained failures for the collection's current or latest import period.
+    pub async fn get_import_failures(&self, collection_id: &str) -> Vec<FailedFile> {
+        self.progress.import_failures(collection_id).await
     }
 
     /// Stop admitting local operations and cancel those waiting to publish.

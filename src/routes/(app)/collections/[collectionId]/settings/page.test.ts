@@ -45,7 +45,6 @@ function renderPage(sharing = sharingStatus, activeCollection = collection) {
 				provider: { current: null, status: providerStatus },
 				providerError: null,
 				progress: undefined,
-				searchReady: true,
 				sharing,
 			},
 		},

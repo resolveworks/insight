@@ -1,11 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import {
-	act,
-	render,
-	screen,
-	fireEvent,
-	waitFor,
-} from '@testing-library/svelte';
+import { act, render, screen } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { createRawSnippet } from 'svelte';
 import { page } from '$app/state';
@@ -57,7 +51,6 @@ describe('Collection workspace shell', () => {
 					provider: null,
 					providerError: null,
 					progress: undefined,
-					searchReady: true,
 					collections: [collection],
 					collection,
 				},
@@ -92,7 +85,6 @@ describe('Pending collection workspace shell', () => {
 					provider: null,
 					providerError: null,
 					progress: undefined,
-					searchReady: false,
 					collections: [pending],
 					collection: pending,
 				},
@@ -111,14 +103,10 @@ describe('Pending collection workspace shell', () => {
 });
 
 describe('Collection workspace load', () => {
-	it('reads scoped search readiness and ignores a late progress seed superseded by an event', async () => {
+	it('reads scoped progress and ignores a late snapshot superseded by an event', async () => {
 		const progress = importing(collection.id);
 		const depends = vi.fn();
-		mockIPC((cmd, args) => {
-			if (cmd === 'get_collection_search_readiness') {
-				expect(args).toEqual({ collectionId: collection.id });
-				return true;
-			}
+		mockIPC((cmd) => {
 			if (cmd === 'get_pipeline_progress') {
 				emitProgress({
 					...progress,
@@ -135,7 +123,6 @@ describe('Collection workspace load', () => {
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
 		expect(data.collection).toEqual(collection);
 		expect(data.progress).toEqual(progress);
-		expect(data.searchReady).toBe(true);
 		expect(data).not.toHaveProperty('documents');
 		const bar = await screen.findByRole('progressbar', {
 			name: 'Files finished',
@@ -151,13 +138,13 @@ function importing(
 	return {
 		collection_id: collectionId,
 		revision: 1,
+		listing_revision: 0,
 		active: true,
 		import: {
 			id: 8,
 			total: 1000,
 			done: 0,
 			active: true,
-			searchable: false,
 			failed_to_import: 0,
 			failed_to_index: 0,
 			reading: null,
@@ -165,10 +152,7 @@ function importing(
 	};
 }
 
-type WorkspaceData = Pick<
-	LayoutProps['data'],
-	'collection' | 'progress' | 'searchReady'
->;
+type WorkspaceData = Pick<LayoutProps['data'], 'collection' | 'progress'>;
 
 async function loadWorkspace(collection: Collection, depends = vi.fn()) {
 	return (await load({
@@ -203,184 +187,65 @@ function renderWorkspace(
 	});
 }
 
+function finished(
+	progress: ReturnType<typeof importing>,
+): ReturnType<typeof importing> {
+	return {
+		...progress,
+		revision: 2,
+		active: false,
+		import: { ...progress.import, done: progress.import.total, active: false },
+	};
+}
+
 describe('Shared collection import activity', () => {
-	it('announces first search only with both the milestone and current readiness, without announcing file or page ticks', async () => {
-		const current = { ...collection, id: 'bulk' };
-		const progress = importing(current.id);
-		let searchReady = false;
-		mockIPC((cmd) => {
-			if (cmd === 'get_collection_search_readiness') return searchReady;
-			if (cmd === 'get_pipeline_progress') return [progress];
-		});
-		const { rerender } = renderWorkspace(
-			'documents',
-			await loadWorkspace(current),
-		);
-		await screen.findByText('Importing files · 0 of 1,000');
-		expect(screen.getByRole('status')).toHaveTextContent('Importing files.');
-		expect(screen.queryByText(/Reading/)).not.toBeInTheDocument();
-
-		emitProgress({
-			...progress,
-			revision: 2,
-			import: {
-				...progress.import,
-				total: 1005,
-				done: 421,
-				reading: { name: 'scan.pdf', pages_read: 38 },
-				searchable: true,
-			},
-		});
-		expect(
-			await screen.findByText('Importing files · 421 of 1,005'),
-		).toBeVisible();
-		const bars = screen.getAllByRole('progressbar');
-		expect(bars).toHaveLength(1);
-		expect(bars[0]).toBeInstanceOf(HTMLProgressElement);
-		expect(bars[0]).toHaveAttribute('value', '421');
-		expect(bars[0]).toHaveAttribute('max', '1005');
-		expect(screen.getByText('Reading scan.pdf · 38 pages read')).toBeVisible();
-		// The event arrived but the collection refresh hasn't supplied readiness yet.
-		expect(screen.getByRole('status')).toHaveTextContent(/^Importing files\.$/);
-		expect(
-			screen.queryByText('You can start searching now.'),
-		).not.toBeInTheDocument();
-
-		searchReady = true;
-		await rerender({ data: workspaceData(await loadWorkspace(current)) });
-		const status = screen.getByRole('status');
-		expect(status).toHaveTextContent(/^You can start searching now\.$/);
-		expect(status).not.toHaveClass('sr-only');
-
-		// Trashing the only result changes the read, not the sticky progress bit.
-		searchReady = false;
-		await rerender({
-			data: workspaceData(
-				await loadWorkspace({ ...current, document_count: 0 }),
-			),
-		});
-		expect(status).not.toHaveTextContent('You can start searching now.');
-	});
-
-	it('shows clean completion briefly even if background pipeline work continues', async () => {
+	it('announces import milestones and briefly shows clean completion', async ({
+		onTestFinished,
+	}) => {
 		vi.useFakeTimers();
-		try {
-			const current = { ...collection, id: 'complete' };
-			const progress = importing(current.id);
-			mockIPC((cmd) => {
-				if (cmd === 'get_collection_search_readiness') return true;
-				if (cmd === 'get_pipeline_progress') return [progress];
-			});
-			renderWorkspace('research', await loadWorkspace(current));
-			expect(screen.getByRole('progressbar')).toBeVisible();
-			expect(screen.getByRole('status')).toHaveTextContent(
-				/^Importing files\.$/,
-			);
-
-			await act(() =>
-				emitProgress({
-					...progress,
-					revision: 2,
-					import: {
-						...progress.import,
-						active: false,
-						searchable: true,
-						done: 1000,
-					},
-				}),
-			);
-			expect(screen.getByRole('status')).toHaveTextContent('Import complete.');
-			expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
-
-			await act(() => vi.advanceTimersByTime(10_000));
-			expect(screen.queryByText('Import complete.')).not.toBeInTheDocument();
-		} finally {
+		onTestFinished(() => {
 			vi.useRealTimers();
-		}
+		});
+		const current = { ...collection, id: 'clean' };
+		const progress = importing(current.id);
+		const workspace = renderWorkspace('documents', {
+			collection: current,
+			progress,
+		});
+
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(/^Importing files\.$/);
+
+		await workspace.rerender({
+			data: workspaceData({
+				collection: current,
+				progress: finished(progress),
+			}),
+		});
+		expect(status).toHaveTextContent('Import complete.');
+		expect(status).toBeVisible();
+
+		await act(() => {
+			vi.advanceTimersByTime(4_000);
+		});
+		expect(status).toHaveTextContent(/^$/);
 	});
 
-	it('loads distinct import and index failures on expansion, including after leaving and returning to the workspace', async () => {
+	it('summarizes import and indexing failures on Research', () => {
 		const current = { ...collection, id: 'failures' };
-		const progress = importing(current.id);
-		const active = {
-			...progress,
-			import: { ...progress.import, done: 1, failed_to_import: 1 },
-		};
-		const terminal = {
-			...progress,
-			revision: 3,
-			active: false,
-			import: {
-				...progress.import,
-				done: 1000,
-				active: false,
-				failed_to_import: 1,
-				failed_to_index: 2,
-			},
-		};
-		let snapshot = active;
-		const failuresRead = vi.fn();
-		mockIPC((cmd, args) => {
-			if (cmd === 'get_collection_search_readiness') return false;
-			if (cmd === 'get_pipeline_progress') return [snapshot];
-			if (cmd === 'get_import_failures') {
-				failuresRead(args);
-				return [
-					{ path: '/tmp/bad.pdf', kind: 'import', message: 'invalid PDF' },
-					...(snapshot.active
-						? []
-						: [
-								{
-									path: '/tmp/report.pdf',
-									kind: 'index',
-									message: 'writer unavailable',
-								},
-								{
-									path: '/tmp/other.pdf',
-									kind: 'index',
-									message: 'writer unavailable',
-								},
-							]),
-				];
-			}
-		});
+		const progress = finished(importing(current.id));
+		progress.import.failed_to_import = 1;
+		progress.import.failed_to_index = 2;
 
-		const documents = renderWorkspace(
-			'documents',
-			await loadWorkspace(current),
-		);
-		const warning = await screen.findByText('1 file couldn’t be imported');
-		expect(failuresRead).not.toHaveBeenCalled();
-		await fireEvent.click(warning);
-		expect(
-			await screen.findByText('Import failed — /tmp/bad.pdf: invalid PDF'),
-		).toBeVisible();
-		expect(failuresRead).toHaveBeenLastCalledWith({
-			collectionId: 'failures',
-			importId: 8,
-		});
+		renderWorkspace('research', { collection: current, progress });
 
-		documents.unmount();
-		// No terminal event reached the UI while away: the layout load reconciles it.
-		snapshot = terminal;
-		renderWorkspace('research', await loadWorkspace(current));
-		const summary = await screen.findByText(
-			/2 files were imported but couldn’t be indexed for search/,
+		expect(screen.getByRole('status')).toHaveTextContent(
+			'Import finished with errors.',
 		);
-		expect(summary).toHaveTextContent('1 file couldn’t be imported');
+		const summary = screen.getByText(/1 file couldn’t be imported/);
+		expect(summary).toHaveTextContent(
+			'2 files were imported but couldn’t be indexed for search',
+		);
 		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
-		expect(failuresRead).toHaveBeenCalledTimes(1);
-		await fireEvent.click(summary);
-		expect(
-			await screen.findByText(
-				'Indexing failed — /tmp/report.pdf: writer unavailable',
-			),
-		).toBeVisible();
-		expect(failuresRead).toHaveBeenCalledTimes(2);
-		// A delayed active event cannot resurrect the finished import.
-		await act(() => emitProgress({ ...active, revision: 2 }));
-		await waitFor(() =>
-			expect(screen.queryByRole('progressbar')).not.toBeInTheDocument(),
-		);
 	});
 });

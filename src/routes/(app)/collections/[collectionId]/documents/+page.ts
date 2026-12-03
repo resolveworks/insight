@@ -1,4 +1,8 @@
-import { getImportCapabilities, listDocuments } from '#lib/api/document.js';
+import {
+	getImportCapabilities,
+	getImportFailures,
+	listDocuments,
+} from '#lib/api/document.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { PageLoad } from './$types';
 
@@ -24,18 +28,16 @@ function requestedPage(raw: string | null): number {
 	return parsed;
 }
 
-/**
- * Read one bounded page of the listing and the import capabilities this build
- * exposes. Invalidating `app:collection:<id>` re-reads the requested page.
- */
+/** Read one bounded listing page and the collection's latest import failures. */
 export const load: PageLoad = async ({ params, url, depends }) => {
 	depends(dataKeys.collection(params.collectionId));
+	depends(dataKeys.listing(params.collectionId));
 
 	const view: DocumentsView =
 		url.searchParams.get('view') === 'all' ? 'all' : 'active';
 	const page = requestedPage(url.searchParams.get('page'));
 	const offset = (page - 1) * DOCUMENTS_PAGE_SIZE;
-	const [listing, capabilities] = await Promise.all([
+	const [listing, capabilities, failures] = await Promise.all([
 		listDocuments(
 			params.collectionId,
 			view === 'all',
@@ -43,6 +45,7 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 			DOCUMENTS_PAGE_SIZE,
 		),
 		getImportCapabilities(),
+		getImportFailures(params.collectionId),
 	]);
 
 	return {
@@ -52,5 +55,6 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 		total: listing.total,
 		documents: listing.documents,
 		capabilities,
+		failures,
 	};
 };

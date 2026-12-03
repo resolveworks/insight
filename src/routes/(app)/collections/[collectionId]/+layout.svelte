@@ -41,12 +41,7 @@
 
 <div class="flex h-full flex-col">
 	<CollectionHeader collection={data.collection} {active} />
-	<ImportActivity
-		{collectionId}
-		{activity}
-		{completeUntil}
-		searchReady={data.searchReady}
-	/>
+	<ImportActivity {activity} {completeUntil} />
 	<div class="min-h-0 flex-1">
 		{@render children()}
 	</div>

@@ -106,7 +106,6 @@ export interface ImportProgress {
 	total: number;
 	done: number;
 	active: boolean;
-	searchable: boolean;
 	failed_to_import: number;
 	failed_to_index: number;
 	reading: { name: string; pages_read: number } | null;
@@ -116,6 +115,7 @@ export interface ImportProgress {
 export interface PipelineProgress {
 	collection_id: string;
 	revision: number;
+	listing_revision: number;
 	active: boolean;
 	import: ImportProgress | null;
 }

@@ -121,6 +121,25 @@
 </script>
 
 <Page bind:scrollElement>
+	{#if data.failures.length > 0}
+		<section
+			class="rounded-lg border border-neutral-300 bg-neutral-100 p-4 text-sm text-neutral-800"
+		>
+			<h2 id="import-failures" class="font-medium">Import failures</h2>
+			<ul
+				aria-labelledby="import-failures"
+				class="mt-2 list-disc space-y-1 ps-4 break-words"
+			>
+				{#each data.failures as failure, index (index)}
+					<li>
+						{failure.kind === 'import' ? 'Import failed' : 'Indexing failed'} —
+						{failure.path}: {failure.message}
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
+
 	{#if importError}
 		<Alert>{importError}</Alert>
 	{/if}

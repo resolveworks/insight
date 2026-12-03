@@ -17,7 +17,7 @@ use crate::storage::Storage;
 use super::admission::LocalOperation;
 use super::index_queue::ImportIndexOutcome;
 use super::progress::ImportRequest;
-use super::{Pipeline, Stage};
+use super::Pipeline;
 
 // Xberg parallelizes inside a document, and milli also needs CPU. Limit both
 // the number of parsers and the original bytes they can load. A larger original
@@ -218,7 +218,6 @@ impl Pipeline {
             .buffer_unordered(LOOK_AHEAD);
         tokio::pin!(files);
         while let Some((path, result)) = files.next().await {
-            let mut searchable = false;
             let failure = match result {
                 Ok((document_id, index)) => {
                     report.imported.push(ImportedFile {
@@ -227,16 +226,15 @@ impl Pipeline {
                         duplicate: index.is_none(),
                     });
                     match index {
-                        Some(ImportIndexOutcome::Searchable) => {
-                            searchable = true;
-                            None
-                        }
                         Some(ImportIndexOutcome::Failed(message)) => Some(FailedFile {
                             path,
                             message,
                             kind: ImportFailureKind::Index,
                         }),
-                        None | Some(ImportIndexOutcome::Superseded) => None,
+                        None
+                        | Some(ImportIndexOutcome::Searchable | ImportIndexOutcome::Superseded) => {
+                            None
+                        }
                     }
                 }
                 Err(error) => Some(FailedFile {
@@ -248,7 +246,7 @@ impl Pipeline {
             if let Some(failure) = &failure {
                 report.failed.push(failure.clone());
             }
-            request.settle(searchable, failure).await;
+            request.settle(failure).await;
         }
         report
     }
@@ -311,6 +309,7 @@ impl Pipeline {
             return Ok((document_id, None));
         };
         drop(publication.document);
+        request.published().await;
         let reply = self
             .index_queue
             .enqueue_import(namespace_id, document_id.clone(), revision)
@@ -362,22 +361,11 @@ impl Pipeline {
         let document_id = document_id.to_owned();
         tokio::spawn(async move {
             let collection = namespace_id.to_string();
-            pipeline.progress.enqueue(&collection, Stage::Extract).await;
-            pipeline.progress.start(&collection, Stage::Extract).await;
+            pipeline.progress.add_background(&collection).await;
             let result = pipeline
                 .create_extraction_inner(namespace_id, &document_id, operation.cancel())
                 .await;
-            if result.is_ok() {
-                pipeline
-                    .progress
-                    .finish_ok(&collection, Stage::Extract)
-                    .await;
-            } else {
-                pipeline
-                    .progress
-                    .finish_err(&collection, Stage::Extract)
-                    .await;
-            }
+            pipeline.progress.finish_background(&collection).await;
             result
         })
         .await?

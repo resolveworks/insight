@@ -11,7 +11,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::types::Stage;
 use super::{AppEvent, FailedFile, ImportFailureKind};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -23,6 +22,9 @@ pub struct PipelineProgress {
     pub collection_id: String,
     /// The order of this snapshot relative to other progress snapshots.
     pub revision: u64,
+    /// Latest local import publication or change to retained failures, ordered across collections.
+    /// Zero until the listing changes.
+    pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
     pub active: bool,
     /// The current or latest completed period of import activity.
@@ -47,8 +49,6 @@ pub struct ImportProgress {
     pub done: usize,
     /// Whether any import requests still have outstanding paths.
     pub active: bool,
-    /// Whether at least one new search result was made available.
-    pub searchable: bool,
     /// Number of files that could not be imported.
     pub failed_to_import: usize,
     /// Number of imported files that could not be indexed.
@@ -66,12 +66,6 @@ pub struct ReadingProgress {
     pub pages_read: usize,
 }
 
-#[derive(Default)]
-struct StageProgress {
-    pending: usize,
-    running: usize,
-}
-
 struct Reader {
     name: String,
     pages_read: Arc<AtomicUsize>,
@@ -84,23 +78,15 @@ struct Reader {
 struct CollectionProgress {
     snapshot: PipelineProgress,
     last_emitted_revision: u64,
-    stages: [StageProgress; 2],
+    background: usize,
     outstanding: HashMap<u64, usize>,
     failures: Vec<FailedFile>,
     readers: Vec<Reader>,
 }
 
 impl CollectionProgress {
-    fn stage_mut(&mut self, stage: Stage) -> &mut StageProgress {
-        &mut self.stages[match stage {
-            Stage::Extract => 0,
-            Stage::Index => 1,
-        }]
-    }
-
     fn refresh_active(&mut self) -> bool {
-        let active = !self.outstanding.is_empty()
-            || self.stages.iter().any(|s| s.pending > 0 || s.running > 0);
+        let active = !self.outstanding.is_empty() || self.background > 0;
         let changed = self.snapshot.active != active;
         self.snapshot.active = active;
         changed
@@ -151,7 +137,7 @@ struct State {
     // One entry per collection with deferred changes or live page counters.
     pending: HashSet<String>,
     next_request: u64,
-    // Collection removal or a new import period must not reset revisions.
+    // Collection removal or a new import period must not reset the sequences.
     revision: u64,
     events: mpsc::UnboundedSender<AppEvent>,
 }
@@ -179,6 +165,12 @@ impl State {
             .unwrap_or_else(|| panic!("pipeline invariant violated: untracked collection {id}"))
     }
 
+    fn advance_listing(&mut self, id: &str) {
+        // The next snapshot records this listing change.
+        let revision = self.revision + 1;
+        self.collection_mut(id).snapshot.listing_revision = revision;
+    }
+
     fn flush(&mut self) -> bool {
         self.pending.retain(|id| {
             let collection = self.collections.get_mut(id).expect("scheduled collection");
@@ -196,10 +188,7 @@ impl State {
     }
 }
 
-/// Tracks file outcomes and pipeline activity across collections.
-///
-/// Stage jobs transition from `enqueue` to `start` to `finish_ok` or
-/// `finish_err`. Stage counts never determine whether an import is complete.
+/// Tracks import outcomes and outstanding background work across collections.
 #[derive(Clone)]
 pub struct ProgressTracker {
     state: Arc<Mutex<State>>,
@@ -244,13 +233,13 @@ impl ProgressTracker {
         let id = state.next_request;
         let collection = state.collection_or_insert(collection_id);
         let new_period = collection.outstanding.is_empty();
+        let cleared_failures = new_period && !collection.failures.is_empty();
         if new_period {
             collection.snapshot.import = Some(ImportProgress {
                 id,
                 total: 0,
                 done: 0,
                 active: true,
-                searchable: false,
                 failed_to_import: 0,
                 failed_to_index: 0,
                 reading: None,
@@ -265,6 +254,9 @@ impl ProgressTracker {
             .total += total;
         collection.outstanding.insert(id, total);
         collection.refresh_active();
+        if cleared_failures {
+            state.advance_listing(collection_id);
+        }
         self.changed(&mut state, collection_id, new_period);
         ImportRequest {
             tracker: self.clone(),
@@ -273,47 +265,25 @@ impl ProgressTracker {
         }
     }
 
-    /// Record that a stage job was queued.
-    pub async fn enqueue(&self, collection_id: &str, stage: Stage) {
+    /// Record one new outstanding background job, including queued work.
+    pub async fn add_background(&self, collection_id: &str) {
         let mut state = self.state.lock().await;
         let collection = state.collection_or_insert(collection_id);
-        collection.stage_mut(stage).pending += 1;
+        collection.background += 1;
         if collection.refresh_active() {
             self.changed(&mut state, collection_id, true);
         }
     }
 
-    /// Record that a queued stage job started.
-    pub async fn start(&self, collection_id: &str, stage: Stage) {
-        let mut state = self.state.lock().await;
-        let counts = state.collection_mut(collection_id).stage_mut(stage);
-        assert!(
-            counts.pending > 0,
-            "pipeline invariant violated: {stage} job started with no pending job for collection {collection_id}"
-        );
-        counts.pending -= 1;
-        counts.running += 1;
-    }
-
-    /// Record that a started stage job succeeded.
-    pub async fn finish_ok(&self, collection_id: &str, stage: Stage) {
-        self.finish(collection_id, stage).await;
-    }
-
-    /// Record that a started stage job failed.
-    pub async fn finish_err(&self, collection_id: &str, stage: Stage) {
-        self.finish(collection_id, stage).await;
-    }
-
-    async fn finish(&self, collection_id: &str, stage: Stage) {
+    /// Settle one outstanding background job, regardless of its outcome.
+    pub async fn finish_background(&self, collection_id: &str) {
         let mut state = self.state.lock().await;
         let collection = state.collection_mut(collection_id);
-        let counts = collection.stage_mut(stage);
         assert!(
-            counts.running > 0,
-            "pipeline invariant violated: {stage} job finished with no active job for collection {collection_id}"
+            collection.background > 0,
+            "pipeline invariant violated: finished background work with none outstanding for collection {collection_id}"
         );
-        counts.running -= 1;
+        collection.background -= 1;
         if collection.refresh_active() {
             self.changed(&mut state, collection_id, true);
         }
@@ -366,24 +336,18 @@ impl ProgressTracker {
             .collect()
     }
 
-    /// Get failure details for the current or most recent import period, or none if stale.
-    pub async fn import_failures(&self, collection_id: &str, import_id: u64) -> Vec<FailedFile> {
+    /// Get retained failures for the collection's current or latest import period.
+    pub async fn import_failures(&self, collection_id: &str) -> Vec<FailedFile> {
         self.state
             .lock()
             .await
             .collections
             .get(collection_id)
-            .filter(|p| {
-                p.snapshot
-                    .import
-                    .as_ref()
-                    .is_some_and(|p| p.id == import_id)
-            })
             .map(|p| p.failures.clone())
             .unwrap_or_default()
     }
 
-    /// Forget a collection's progress after all import and stage work has drained.
+    /// Forget a collection's progress after all import and background work has drained.
     pub async fn forget_collection(&self, collection_id: &str) {
         let mut state = self.state.lock().await;
         assert!(
@@ -401,8 +365,7 @@ impl ProgressTracker {
             let _ = state.events.send(AppEvent::Progress(PipelineProgress {
                 collection_id: collection_id.to_owned(),
                 revision: state.revision,
-                active: false,
-                import: None,
+                ..PipelineProgress::default()
             }));
         }
     }
@@ -417,12 +380,22 @@ pub struct ImportRequest {
 }
 
 impl ImportRequest {
-    /// Settle one path. Call exactly once per path, after its final outcome.
-    pub async fn settle(&self, searchable: bool, failure: Option<FailedFile>) {
+    /// Record a new publication in the document listing, before waiting for search.
+    pub(super) async fn published(&self) {
+        let mut state = self.tracker.state.lock().await;
         assert!(
-            !searchable || failure.is_none(),
-            "a failed path cannot be a new search result"
+            state
+                .collection_mut(&self.collection_id)
+                .outstanding
+                .contains_key(&self.id),
+            "publication for a finished import request"
         );
+        state.advance_listing(&self.collection_id);
+        self.tracker.changed(&mut state, &self.collection_id, false);
+    }
+
+    /// Settle one path. Call exactly once per path, after its final outcome.
+    pub async fn settle(&self, failure: Option<FailedFile>) {
         let mut state = self.tracker.state.lock().await;
         let collection = state.collection_mut(&self.collection_id);
         let remaining = collection
@@ -439,8 +412,7 @@ impl ImportRequest {
             .as_mut()
             .expect("import progress");
         import.done += 1;
-        let first_result = searchable && !import.searchable;
-        import.searchable |= searchable;
+        let failed = failure.is_some();
         if let Some(failure) = failure {
             match failure.kind {
                 ImportFailureKind::Import => import.failed_to_import += 1,
@@ -455,8 +427,11 @@ impl ImportRequest {
             import.reading = None;
         }
         collection.refresh_active();
+        if failed {
+            state.advance_listing(&self.collection_id);
+        }
         self.tracker
-            .changed(&mut state, &self.collection_id, first_result || terminal);
+            .changed(&mut state, &self.collection_id, terminal);
     }
 
     /// Register a candidate for the reading detail. Drop the guard when extraction ends.
@@ -551,58 +526,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overlapping_requests_merge_counts_and_retain_latest_failures() {
+    async fn overlapping_requests_share_one_period() {
         let (progress, _) = tracker();
         let first = progress.begin_import(COLLECTION, 1).await;
-        let first_snapshot = progress.get(COLLECTION).await.unwrap();
-        let id = first_snapshot.import.unwrap().id;
-        let second = progress.begin_import(COLLECTION, 3).await;
-        first.settle(true, None).await;
-        let import = progress.get(COLLECTION).await.unwrap().import.unwrap();
-        assert_eq!((import.id, import.done, import.total), (id, 1, 4));
-        assert!(import.active && import.searchable);
+        let id = progress.get(COLLECTION).await.unwrap().import.unwrap().id;
+        let second = progress.begin_import(COLLECTION, 1).await;
+        first.settle(None).await;
+        let current = progress.get(COLLECTION).await.unwrap();
+        assert_eq!(
+            current.listing_revision, 0,
+            "duplicates do not change the listing"
+        );
+        let import = current.import.unwrap();
+        assert_eq!((import.id, import.done, import.total), (id, 1, 2));
+        assert!(import.active);
 
-        second.settle(false, None).await; // An existing member isn't a failure.
-        for (path, kind) in [
-            ("parse.pdf", ImportFailureKind::Import),
-            ("index.pdf", ImportFailureKind::Index),
-        ] {
-            second
-                .settle(
-                    false,
-                    Some(FailedFile {
-                        path: path.into(),
-                        message: format!("failed {path}"),
-                        kind,
-                    }),
-                )
-                .await;
-        }
+        second.settle(None).await;
         let retained = progress.get(COLLECTION).await.unwrap();
-        assert!(retained.revision > first_snapshot.revision);
         assert!(!retained.is_active());
         assert_eq!(progress.get_all_active().await, vec![retained.clone()]);
         let import = retained.import.unwrap();
-        assert_eq!((import.id, import.done, import.total), (id, 4, 4));
-        assert!(!import.active && import.searchable);
-        assert_eq!((import.failed_to_import, import.failed_to_index), (1, 1));
-        let failures = progress.import_failures(COLLECTION, id).await;
-        assert_eq!(failures.len(), 2);
-        assert_eq!(failures[0].path.to_str(), Some("parse.pdf"));
-        assert_eq!(failures[0].message, "failed parse.pdf");
-        assert!(matches!(failures[0].kind, ImportFailureKind::Import));
-        assert_eq!(failures[1].path.to_str(), Some("index.pdf"));
-        assert!(matches!(failures[1].kind, ImportFailureKind::Index));
+        assert_eq!((import.id, import.done, import.total), (id, 2, 2));
+        assert!(!import.active);
+    }
 
-        let next = progress.begin_import(COLLECTION, 2).await;
-        let import = progress.get(COLLECTION).await.unwrap().import.unwrap();
-        assert_ne!(import.id, id);
-        assert_eq!((import.done, import.total), (0, 2));
-        assert!(import.active && !import.searchable);
-        assert_eq!((import.failed_to_import, import.failed_to_index), (0, 0));
-        assert!(progress.import_failures(COLLECTION, id).await.is_empty());
-        next.settle(false, None).await;
-        next.settle(false, None).await;
+    #[tokio::test]
+    async fn adding_and_clearing_retained_failures_advances_the_listing_revision() {
+        let (progress, _) = tracker();
+        let request = progress.begin_import(COLLECTION, 2).await;
+        let mut current = progress.get(COLLECTION).await.unwrap();
+        for (i, kind) in [ImportFailureKind::Import, ImportFailureKind::Index]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("failed-{i}.pdf");
+            request
+                .settle(Some(FailedFile {
+                    path: path.clone().into(),
+                    message: format!("failed {path}"),
+                    kind,
+                }))
+                .await;
+            let next = progress.get(COLLECTION).await.unwrap();
+            assert!(next.listing_revision > current.listing_revision);
+            let failures = progress.import_failures(COLLECTION).await;
+            assert_eq!(failures.len(), i + 1);
+            assert_eq!(failures[i].path.to_str(), Some(path.as_str()));
+            assert_eq!(failures[i].message, format!("failed {path}"));
+            assert_eq!(failures[i].kind, kind);
+            current = next;
+        }
+        let import = current.import.unwrap();
+        assert_eq!((import.failed_to_import, import.failed_to_index), (1, 1));
+
+        let _request = progress.begin_import(COLLECTION, 1).await;
+        let next = progress.get(COLLECTION).await.unwrap();
+        assert!(next.listing_revision > current.listing_revision);
+        assert!(progress.import_failures(COLLECTION).await.is_empty());
     }
 
     #[tokio::test]
@@ -611,92 +591,76 @@ mod tests {
         let (progress, _) = tracker();
         let first = progress.begin_import(COLLECTION, 1).await;
         let _second = progress.begin_import(COLLECTION, 1).await;
-        first.settle(false, None).await;
-        first.settle(false, None).await;
+        first.settle(None).await;
+        first.settle(None).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fast_index_only_work_still_announces_idle() {
+    async fn background_work_announces_active_and_idle() {
         let (progress, mut events) = tracker();
-        progress.enqueue(COLLECTION, Stage::Index).await;
-        progress.enqueue(COLLECTION, Stage::Index).await;
-        progress.start(COLLECTION, Stage::Index).await;
-        progress.finish_err(COLLECTION, Stage::Index).await;
-        let start = snapshot(events.try_recv().expect("index became active"));
+        progress.add_background(COLLECTION).await;
+        let start = snapshot(events.try_recv().expect("background became active"));
         assert!(start.is_active());
         assert!(start.import.is_none());
-        assert!(events.try_recv().is_err(), "one job is still pending");
-        progress.start(COLLECTION, Stage::Index).await;
-        progress.finish_ok(COLLECTION, Stage::Index).await;
-        let idle = snapshot(events.try_recv().expect("index became idle"));
+        progress.add_background(COLLECTION).await;
+        progress.finish_background(COLLECTION).await;
+        assert!(events.try_recv().is_err(), "one job is still outstanding");
+
+        progress.finish_background(COLLECTION).await;
+        let idle = snapshot(events.try_recv().expect("background became idle"));
         assert!(!idle.is_active());
-        assert!(idle.import.is_none());
         assert!(idle.revision > start.revision);
+        assert_eq!(idle.listing_revision, 0);
         assert!(progress.get_all_active().await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn import_milestones_do_not_wait_for_background_indexing() {
+    async fn import_period_signals_do_not_wait_for_background_work() {
         let (progress, mut events) = tracker();
-        progress.enqueue(COLLECTION, Stage::Index).await;
-        let index = snapshot(events.try_recv().unwrap());
-        let request = progress.begin_import(COLLECTION, 3).await;
-        let started = snapshot(events.try_recv().unwrap());
-        assert!(started.revision > index.revision);
-        assert_eq!(started.import.as_ref().unwrap().done, 0);
+        progress.add_background(COLLECTION).await;
+        let background = snapshot(events.try_recv().unwrap());
+        let request = progress.begin_import(COLLECTION, 1).await;
+        let started = snapshot(events.try_recv().expect("import started immediately"));
+        assert!(started.revision > background.revision);
+        assert!(started.import.unwrap().active);
+        request.published().await;
+        request.settle(None).await;
 
-        request.settle(false, None).await;
-        assert!(events.try_recv().is_err());
-        request.settle(true, None).await;
-        let first_result = snapshot(events.try_recv().expect("first availability is immediate"));
-        assert!(first_result.revision > started.revision);
-        let import = first_result.import.unwrap();
-        assert!(import.searchable && import.active);
-        assert_eq!(import.done, 2);
-
-        request.settle(false, None).await;
-        let terminal = snapshot(events.try_recv().expect("terminal import is immediate"));
-        assert!(terminal.revision > first_result.revision);
-        assert!(terminal.is_active(), "background job is still pending");
-        let import = terminal.import.unwrap();
-        assert!(import.searchable && !import.active);
-        assert_eq!(import.done, 3);
-
-        progress.start(COLLECTION, Stage::Index).await;
-        progress.finish_ok(COLLECTION, Stage::Index).await;
+        let terminal = snapshot(events.try_recv().expect("import finished immediately"));
+        assert!(terminal.revision > started.revision);
+        assert!(terminal.listing_revision > started.listing_revision);
+        assert!(terminal.is_active(), "background job is still outstanding");
+        assert!(!terminal.import.as_ref().unwrap().active);
+        progress.finish_background(COLLECTION).await;
         let idle = snapshot(events.try_recv().expect("background job finished"));
-        assert!(idle.revision > terminal.revision);
         assert!(!idle.is_active());
-        assert_eq!(idle.import, Some(import));
-        assert!(
-            time::timeout(PROGRESS_FLUSH_INTERVAL * 2, events.recv())
-                .await
-                .is_err(),
-            "coalescer must not emit a buffered snapshot after the milestones"
-        );
+        assert_eq!(idle.listing_revision, terminal.listing_revision);
+        assert!(time::timeout(PROGRESS_FLUSH_INTERVAL * 2, events.recv())
+            .await
+            .is_err());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn routine_path_outcomes_coalesce_without_delaying_reads() {
+    async fn publications_coalesce_without_delaying_reads_or_settling_paths() {
         let (progress, mut events) = tracker();
-        let request = progress.begin_import(COLLECTION, 1_000).await;
+        let request = progress.begin_import(COLLECTION, 2).await;
         let started = snapshot(events.try_recv().unwrap());
-        let _overlapping = progress.begin_import(COLLECTION, 5).await;
-        for _ in 0..999 {
-            request.settle(false, None).await;
-        }
-        assert!(events.try_recv().is_err());
+        request.published().await;
+        let first = progress.get(COLLECTION).await.unwrap();
+        request.published().await;
         let current = progress.get(COLLECTION).await.unwrap();
-        assert!(current.revision > started.revision);
-        let import = current.import.as_ref().unwrap();
-        assert_eq!((import.done, import.total), (999, 1_005));
-        // A milestone from another collection can overtake these deferred
-        // changes, but events still arrive in revision order.
-        progress.enqueue("other", Stage::Index).await;
+        assert!(first.listing_revision > started.listing_revision);
+        assert!(current.listing_revision > first.listing_revision);
+        assert_eq!(current.import.as_ref().unwrap().done, 0);
+        assert!(events.try_recv().is_err());
+
+        // A milestone can overtake deferred updates, but events remain ordered.
+        progress.add_background("other").await;
         let other = snapshot(events.try_recv().unwrap());
         let emitted = next_progress(&mut events).await;
         assert!(emitted.revision > other.revision);
         assert_eq!(emitted.collection_id, COLLECTION);
+        assert_eq!(emitted.listing_revision, current.listing_revision);
         assert_eq!(emitted.import, current.import);
         assert!(time::timeout(PROGRESS_FLUSH_INTERVAL * 2, events.recv())
             .await
@@ -764,43 +728,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forgetting_a_collection_does_not_reuse_revisions_or_import_ids() {
+    async fn rejoining_does_not_reuse_revisions_or_import_ids() {
         let (progress, _) = tracker();
         let request = progress.begin_import(COLLECTION, 1).await;
-        request.settle(false, None).await;
+        request.published().await;
+        request.settle(None).await;
         let before = progress.get(COLLECTION).await.unwrap();
         progress.forget_collection(COLLECTION).await;
         assert!(progress.get(COLLECTION).await.is_none());
         assert!(progress.get_all_active().await.is_empty());
-        let _request = progress.begin_import(COLLECTION, 1).await;
+
+        let other = progress.begin_import("other", 1).await;
+        other.published().await;
+        let other = progress.get("other").await.unwrap();
+        assert!(other.listing_revision > before.listing_revision);
+
+        let request = progress.begin_import(COLLECTION, 1).await;
+        assert_eq!(progress.get(COLLECTION).await.unwrap().listing_revision, 0);
+        request.published().await;
         let rejoined = progress.get(COLLECTION).await.unwrap();
         assert!(rejoined.revision > before.revision);
+        assert!(rejoined.listing_revision > other.listing_revision);
         assert_ne!(rejoined.import.unwrap().id, before.import.unwrap().id);
-    }
-
-    #[tokio::test]
-    async fn snapshot_serializes_only_app_progress_fields() {
-        let (progress, _) = tracker();
-        let request = progress.begin_import(COLLECTION, 1).await;
-        request.settle(true, None).await;
-        let current = progress.get(COLLECTION).await.unwrap();
-        assert_eq!(
-            serde_json::to_value(&current).unwrap(),
-            serde_json::json!({
-                "collection_id": COLLECTION,
-                "revision": current.revision,
-                "active": false,
-                "import": {
-                    "id": current.import.unwrap().id,
-                    "total": 1,
-                    "done": 1,
-                    "active": false,
-                    "searchable": true,
-                    "failed_to_import": 0,
-                    "failed_to_index": 0,
-                    "reading": null,
-                },
-            })
-        );
     }
 }

@@ -8,7 +8,7 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::progress::ProgressTracker;
-use super::types::{IndexJob, Stage};
+use super::types::IndexJob;
 
 /// The search outcome for one published import revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +32,8 @@ type Key = (NamespaceId, String);
 
 #[derive(Default)]
 struct QueueState {
-    // Each pending key is in exactly one lane, based on whether it has replies.
-    import_ready: VecDeque<Key>,
-    background_ready: VecDeque<Key>,
-    prefer_background: bool,
+    // Each pending key has one FIFO slot, regardless of attached replies.
+    ready: VecDeque<Key>,
     pending: HashMap<Key, Vec<ImportReply>>,
     closed: HashSet<NamespaceId>,
     // The single consumer resolves these barriers between batches, after it
@@ -47,26 +45,12 @@ struct QueueState {
 
 impl QueueState {
     fn take_batch(&mut self, limit: usize) -> Option<Vec<IndexJob>> {
-        let background = match (
-            self.import_ready.is_empty(),
-            self.background_ready.is_empty(),
-        ) {
-            (true, true) => return None,
-            (true, false) => true,
-            (false, true) => false,
-            (false, false) => self.prefer_background,
-        };
-        // Give the other class the next turn, even if it wasn't ready yet.
-        // Don't fill a short import batch with unrelated reconciliation work.
-        self.prefer_background = !background;
-        let ready = if background {
-            &mut self.background_ready
-        } else {
-            &mut self.import_ready
-        };
-        let count = limit.min(ready.len());
+        if self.ready.is_empty() {
+            return None;
+        }
+        let count = limit.min(self.ready.len());
         Some(
-            ready
+            self.ready
                 .drain(..count)
                 .map(|key| Self::take_job(&mut self.pending, key))
                 .collect(),
@@ -143,30 +127,14 @@ impl IndexQueue {
             return;
         }
         let key = (namespace_id, document_id);
-        let has_reply = reply.is_some();
         if let Some(imports) = state.pending.get_mut(&key) {
-            let promote = has_reply && imports.is_empty();
             imports.extend(reply);
-            if promote {
-                let ready = &mut state.background_ready;
-                let pos = ready
-                    .iter()
-                    .position(|queued| queued == &key)
-                    .expect("pending background job is not ready");
-                ready.remove(pos);
-                state.import_ready.push_back(key);
-            }
             return;
         }
         self.progress
-            .enqueue(&namespace_id.to_string(), Stage::Index)
+            .add_background(&namespace_id.to_string())
             .await;
-        let ready = if has_reply {
-            &mut state.import_ready
-        } else {
-            &mut state.background_ready
-        };
-        ready.push_back(key.clone());
+        state.ready.push_back(key.clone());
         state.pending.insert(key, reply.into_iter().collect());
         self.ready.notify_one();
     }
@@ -240,16 +208,14 @@ impl IndexQueue {
         // Scan only the queued keys, not storage or the index. Retain the
         // order of unrelated work and do not run it before the close barrier.
         let mut purged = Vec::new();
-        for ready in [&mut state.import_ready, &mut state.background_ready] {
-            ready.retain(|key| {
-                if state.closing.contains_key(&key.0) {
-                    purged.push(key.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        state.ready.retain(|key| {
+            if state.closing.contains_key(&key.0) {
+                purged.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
         for key in purged {
             let job = QueueState::take_job(&mut state.pending, key);
             self.discard_pending(&job).await;
@@ -262,8 +228,7 @@ impl IndexQueue {
 
     async fn discard_pending(&self, job: &IndexJob) {
         let collection = job.namespace_id.to_string();
-        self.progress.start(&collection, Stage::Index).await;
-        self.progress.finish_ok(&collection, Stage::Index).await;
+        self.progress.finish_background(&collection).await;
     }
 
     fn release_closures(state: &mut QueueState) {
@@ -302,11 +267,7 @@ impl IndexQueue {
     pub(super) async fn shutdown(&self) {
         let mut state = self.state.lock().await;
         state.stopping = true;
-        while let Some(key) = state
-            .import_ready
-            .pop_front()
-            .or_else(|| state.background_ready.pop_front())
-        {
+        while let Some(key) = state.ready.pop_front() {
             let job = QueueState::take_job(&mut state.pending, key);
             self.discard_pending(&job).await;
         }
@@ -324,61 +285,41 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn late_imports_interleave_with_a_queued_background_backlog() {
+    async fn import_replies_do_not_change_fifo_order() {
         let cancel = CancellationToken::new();
         let (events, _) = mpsc::unbounded_channel();
         let progress = ProgressTracker::new(events, cancel.child_token());
         let queue = IndexQueue::new(progress.clone());
         let namespace = NamespaceId::from([1; 32]);
         let collection = namespace.to_string();
-        for id in 0..10_000 {
-            queue.enqueue(namespace, format!("background-{id}")).await;
-        }
 
-        let settle_batch = || async {
-            let jobs = timeout(Duration::from_secs(1), queue.recv_batch(2, &cancel))
-                .await
-                .expect("a batch is ready")
-                .unwrap();
-            let mut ids = Vec::new();
-            for job in jobs {
-                progress.start(&collection, Stage::Index).await;
-                progress.finish_ok(&collection, Stage::Index).await;
-                ids.push(job.document_id.clone());
-                queue.reply(job, |_| ImportIndexOutcome::Searchable).await;
-            }
-            ids
-        };
-        assert_eq!(settle_batch().await, ["background-0", "background-1"]);
+        queue.enqueue(namespace, "first".into()).await;
+        let mut second = queue
+            .enqueue_import(namespace, "second".into(), "current".into())
+            .await;
+        queue.enqueue(namespace, "third".into()).await;
+        let mut first = queue
+            .enqueue_import(namespace, "first".into(), "old".into())
+            .await;
 
-        // The first import attaches a reply to a reconciliation at the very
-        // end of the backlog. The rest arrive as new jobs in the same session.
-        let mut replies = Vec::new();
-        for id in [
-            "background-9999",
-            "import-1",
-            "import-2",
-            "import-3",
-            "import-4",
-        ] {
-            replies.push(
-                queue
-                    .enqueue_import(namespace, id.into(), "revision".into())
-                    .await,
-            );
+        let jobs = timeout(Duration::from_secs(1), queue.recv_batch(3, &cancel))
+            .await
+            .expect("a batch is ready")
+            .unwrap();
+        let ids: Vec<_> = jobs.iter().map(|job| job.document_id.as_str()).collect();
+        assert_eq!(ids, ["first", "second", "third"]);
+        for job in jobs {
+            progress.finish_background(&collection).await;
+            queue
+                .reply(job, |revision| match revision {
+                    "current" => ImportIndexOutcome::Searchable,
+                    _ => ImportIndexOutcome::Superseded,
+                })
+                .await;
         }
-        assert_eq!(settle_batch().await, ["background-9999", "import-1"]);
-        assert_eq!(settle_batch().await, ["background-2", "background-3"]);
-        assert_eq!(settle_batch().await, ["import-2", "import-3"]);
-        assert_eq!(settle_batch().await, ["background-4", "background-5"]);
-        assert_eq!(settle_batch().await, ["import-4"]);
-        for mut reply in replies {
-            assert_eq!(reply.try_recv().unwrap(), ImportIndexOutcome::Searchable);
-        }
-        assert!(progress.get(&collection).await.unwrap().is_active());
-
+        assert_eq!(first.try_recv().unwrap(), ImportIndexOutcome::Superseded);
+        assert_eq!(second.try_recv().unwrap(), ImportIndexOutcome::Searchable);
         queue.shutdown().await;
-        assert!(!progress.get(&collection).await.unwrap().is_active());
         cancel.cancel();
         progress.shutdown().await.unwrap();
     }

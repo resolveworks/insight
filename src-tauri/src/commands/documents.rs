@@ -428,19 +428,15 @@ pub async fn start_import(
     })
 }
 
-/// Read failure details for a collection's current or retained import period.
-///
-/// Progress snapshots include counts, not paths or messages. An import ID
-/// that no longer matches the collection's snapshot returns an empty list.
+/// Read retained failure details for the collection's current or latest import period.
 #[tauri::command]
 pub async fn get_import_failures(
     collection_id: CollectionId,
-    import_id: u64,
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<FailedImport>> {
     Ok(state
         .pipeline
-        .get_import_failures(&collection_id.namespace().to_string(), import_id)
+        .get_import_failures(&collection_id.namespace().to_string())
         .await
         .into_iter()
         .map(FailedImport::from)

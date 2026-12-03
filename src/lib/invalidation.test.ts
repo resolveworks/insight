@@ -28,13 +28,13 @@ function activeImport(
 	return {
 		collection_id: collectionId,
 		revision: 1,
+		listing_revision: 0,
 		active: true,
 		import: {
 			id: 1,
 			total: 500,
 			done: 0,
 			active: true,
-			searchable: false,
 			failed_to_import: 0,
 			failed_to_index: 0,
 			reading: null,
@@ -55,83 +55,26 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});
 
-	it('refreshes at first availability, once per import even when the new period’s first event is already searchable', () => {
+	it('refreshes Documents when the listing changes, not for progress ticks or duplicate reads', () => {
 		const progress = activeImport('col2');
-		emit('pipeline-progress', progress);
-		emit('pipeline-progress', {
+		observePipelineProgress(progress);
+		observePipelineProgress({
 			...progress,
 			revision: 2,
-			import: {
-				...progress.import,
-				reading: { name: 'scan.pdf', pages_read: 38 },
-			},
+			import: { ...progress.import, done: 1 },
 		});
 		expect(invalidate).not.toHaveBeenCalled();
 
-		const searchable = {
-			...progress,
-			revision: 3,
-			import: { ...progress.import, done: 1, searchable: true },
-		};
-		emit('pipeline-progress', searchable);
-		emit('pipeline-progress', {
-			...searchable,
-			revision: 4,
-			import: { ...searchable.import, done: 300, total: 505 },
-		});
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col2');
-		expect(invalidate).toHaveBeenCalledTimes(2);
-
-		// The end of one period and the start of the next need not both arrive.
-		emit('pipeline-progress', {
-			...searchable,
-			revision: 20,
-			import: { ...searchable.import, id: 2 },
-		});
-		expect(invalidate).toHaveBeenCalledTimes(4);
-	});
-
-	it('catches a missed availability event from a layout read while the import is still running', () => {
-		const progress = activeImport('col5');
-		emit('pipeline-progress', progress);
-		const searchable = {
-			...progress,
-			revision: 2,
-			import: { ...progress.import, searchable: true, done: 1 },
-		};
-		observePipelineProgress(searchable);
-		emit('pipeline-progress', { ...searchable, revision: 3 });
-
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col5');
-		expect(invalidate).toHaveBeenCalledTimes(2);
-	});
-
-	it('refreshes from a layout read even if the only snapshot seen is a retained terminal import', () => {
-		const progress = activeImport('col3');
-		const retained = {
-			...progress,
-			revision: 2,
-			active: false,
-			import: {
-				...progress.import,
-				active: false,
-				done: 500,
-				searchable: true,
-			},
-		};
-		observePipelineProgress(retained);
-		emit('pipeline-progress', retained);
-		observePipelineProgress(retained);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col3');
-		expect(invalidate).toHaveBeenCalledTimes(2);
+		const published = { ...progress, revision: 3, listing_revision: 3 };
+		emit('pipeline-progress', published);
+		observePipelineProgress(published);
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith('app:listing:col2');
 	});
 
 	it('waits for navigation to commit before refreshing and ignores stale idle events', () => {
 		const progress = {
 			collection_id: 'col4',
+			listing_revision: 0,
 			revision: 2,
 			active: true,
 			import: null,
@@ -143,8 +86,9 @@ describe('Backend invalidation signals', () => {
 		navigating.type = 'link';
 		emit('pipeline-progress', { ...progress, revision: 3, active: false });
 		expect(invalidate).not.toHaveBeenCalled();
-		navigating.type = null;
+		// Kit calls afterNavigate before it clears navigating.type.
 		flushPipelineRefreshes();
+		navigating.type = null;
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col4');
 		expect(invalidate).toHaveBeenCalledTimes(2);

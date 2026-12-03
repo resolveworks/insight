@@ -336,30 +336,6 @@ impl Storage {
         Ok(selected && self.artifact_complete(revision).await?)
     }
 
-    /// The heads of several documents, in one replica open.
-    ///
-    /// A sync burst touches many documents at once; reading their records
-    /// together keeps the burst from costing one replica open per document,
-    /// and each document's entry is still checked against its row before the
-    /// row is served.
-    pub async fn document_heads_for(
-        &self,
-        namespace_id: NamespaceId,
-        document_ids: &[String],
-    ) -> Result<Vec<DocumentHead>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(Vec::new());
-        };
-        let mut heads = Vec::with_capacity(document_ids.len());
-        for document_id in document_ids {
-            if let Some(head) = self.head_locked(namespace_id, &doc, document_id).await? {
-                heads.push(head);
-            }
-        }
-        doc.close().await?;
-        Ok(heads)
-    }
-
     /// One document's head on an already-open replica.
     ///
     /// The document's current entries are read every time, so a reader can

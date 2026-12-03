@@ -125,15 +125,11 @@ export async function startImport(
 	return report;
 }
 
-/** Read the failures retained for this collection's import period. */
+/** Read the failures retained for this collection's latest import. */
 export async function getImportFailures(
 	collectionId: string,
-	importId: number,
 ): Promise<ImportFailure[]> {
-	return invoke<ImportFailure[]>('get_import_failures', {
-		collectionId,
-		importId,
-	});
+	return invoke<ImportFailure[]>('get_import_failures', { collectionId });
 }
 
 /** Read active pipeline work and retained import results. */

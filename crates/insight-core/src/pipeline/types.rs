@@ -1,28 +1,8 @@
-//! Pipeline operation stages and index jobs.
+//! Pipeline index jobs.
 
 use iroh_docs::NamespaceId;
-use serde::{Deserialize, Serialize};
 
 use super::index_queue::ImportReply;
-
-/// Live operation stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Stage {
-    /// Local extraction and publication.
-    Extract,
-    /// Reconciling the selected extraction in search.
-    Index,
-}
-
-impl std::fmt::Display for Stage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Stage::Extract => "extract",
-            Stage::Index => "index",
-        })
-    }
-}
 
 /// Reconcile a source's index record with collection selection and availability.
 #[derive(Debug)]

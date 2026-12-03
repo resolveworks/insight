@@ -8,13 +8,6 @@ export async function listCollections(): Promise<Collection[]> {
 	return invoke<Collection[]>('get_collections');
 }
 
-/** Whether this collection has a current result available for Research. */
-export async function getCollectionSearchReadiness(
-	collectionId: string,
-): Promise<boolean> {
-	return invoke<boolean>('get_collection_search_readiness', { collectionId });
-}
-
 /** Create a collection and re-read the collection list. */
 export async function createCollection(name: string): Promise<Collection> {
 	const collection = await invoke<Collection>('create_collection', { name });

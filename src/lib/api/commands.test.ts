@@ -416,17 +416,23 @@ describe('Document commands', () => {
 
 	it('reads pipeline progress, including a retained import result, without arguments', async () => {
 		const progress = [
-			{ collection_id: 'col1', revision: 3, active: true, import: null },
+			{
+				collection_id: 'col1',
+				revision: 3,
+				listing_revision: 0,
+				active: true,
+				import: null,
+			},
 			{
 				collection_id: 'col2',
 				revision: 9,
+				listing_revision: 0,
 				active: false,
 				import: {
 					id: 2,
 					total: 3,
 					done: 3,
 					active: false,
-					searchable: true,
 					failed_to_import: 0,
 					failed_to_index: 1,
 					reading: null,
@@ -444,21 +450,18 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('reads failure details for a specific collection and import period', async () => {
+	it('reads the latest failure details by collection', async () => {
 		const failures = [
 			{ path: '/tmp/report.pdf', message: 'index unavailable', kind: 'index' },
 		];
 		mockIPC((cmd, args) => {
 			if (cmd === 'get_import_failures') {
-				expect(commandArgs(args)).toEqual({
-					collectionId: 'col1',
-					importId: 7,
-				});
+				expect(commandArgs(args)).toEqual({ collectionId: 'col1' });
 				return failures;
 			}
 		});
 
-		expect(await getImportFailures('col1', 7)).toEqual(failures);
+		expect(await getImportFailures('col1')).toEqual(failures);
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 });

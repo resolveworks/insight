@@ -1,5 +1,4 @@
 import { error } from '@sveltejs/kit';
-import { getCollectionSearchReadiness } from '#lib/api/collection.js';
 import { getPipelineProgress } from '#lib/api/document.js';
 import { dataKeys, startInvalidationListeners } from '#lib/invalidation.js';
 import type { LayoutLoad } from './$types';
@@ -16,12 +15,9 @@ export const load: LayoutLoad = async ({ params, depends, parent }) => {
 	// Register before reading, so an import that changes during this read is
 	// either in the snapshot or delivered through the app-wide listener.
 	await startInvalidationListeners();
-	const [searchReady, snapshots] = await Promise.all([
-		getCollectionSearchReadiness(params.collectionId),
-		getPipelineProgress(),
-	]);
+	const snapshots = await getPipelineProgress();
 	const progress = snapshots.find(
 		(snapshot) => snapshot.collection_id === params.collectionId,
 	);
-	return { collection, progress, searchReady };
+	return { collection, progress };
 };

@@ -33,7 +33,6 @@ const collection = {
 const props = {
 	collection,
 	providerReady: true,
-	searchReady: true,
 };
 
 type RenderOptions = {
@@ -135,62 +134,20 @@ async function renderChat(
 }
 
 describe('Chat', () => {
-	it('invites questions when the collection is ready for search', async () => {
-		await renderChat('empty-state');
+	it('invites questions even when the collection is empty', async () => {
+		await renderChat('empty-state', {
+			collection: { ...collection, document_count: 0 },
+		});
 
 		expect(
 			screen.getByText('Ask questions about Climate Research'),
 		).toBeInTheDocument();
-		expect(
-			screen.getByPlaceholderText('Ask about your documents...'),
-		).toBeEnabled();
-	});
-
-	it('does not invite questions just because the collection has documents', async () => {
-		await renderChat('not-indexed', { searchReady: false });
-
-		expect(screen.getByText('No searchable documents yet')).toBeInTheDocument();
-		expect(
-			screen.getByPlaceholderText('No documents available for search'),
-		).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
-	});
-
-	it('directs an empty collection to Documents instead of inviting questions', async () => {
-		await renderChat('no-docs', {
-			collection: { ...collection, document_count: 0 },
-			searchReady: false,
+		const prompt = screen.getByPlaceholderText('Ask about your documents...');
+		expect(prompt).toBeEnabled();
+		await fireEvent.input(prompt, {
+			target: { value: 'What can I research?' },
 		});
-
-		expect(
-			screen.getByText('No documents in Climate Research'),
-		).toBeInTheDocument();
-		expect(
-			screen.queryByText('Ask questions about Climate Research'),
-		).not.toBeInTheDocument();
-		const link = screen.getByRole('link', { name: 'Go to Documents' });
-		expect(link).toHaveAttribute('href', '/collections/col1/documents');
-		expect(
-			screen.getByPlaceholderText('Add documents to start asking questions'),
-		).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
-	});
-
-	it('keeps a stored transcript and disables the composer in an empty collection', async () => {
-		await renderChat(
-			'no-docs-with-history',
-			{ collection: { ...collection, document_count: 0 }, searchReady: false },
-			{
-				conversations: [{ id: 'c1', title: 'Existing chat' }],
-				transcript: [userItem('Earlier question')],
-			},
-		);
-
-		expect(await screen.findByText('Earlier question')).toBeInTheDocument();
-		expect(
-			screen.queryByText('No documents in Climate Research'),
-		).not.toBeInTheDocument();
-		expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
 	});
 
 	it('shows a stored transcript with a link to Settings and no input', async () => {

@@ -1,25 +1,10 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { render, screen } from '@testing-library/svelte';
-import { invalidate } from '$app/navigation';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { page } from '$app/state';
 import { load as rootLoad } from '../../../../+layout';
-import { load as collectionsLoad } from '../../+layout';
-import { load as collectionLoad } from '../+layout';
-import { flushPipelineRefreshes } from '#lib/invalidation.js';
-import type { ImportProgress, PipelineProgress } from '#lib/types/documents.js';
 import { load as researchLoad } from './+page';
 import type { PageProps } from './$types';
-
-type EventListener = (event: { payload: PipelineProgress }) => void;
-const listeners = new Map<string, EventListener>();
-
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async (name: string, cb: EventListener) => {
-		listeners.set(name, cb);
-		return () => listeners.delete(name);
-	}),
-}));
 
 const collection = {
 	id: 'col1',
@@ -110,7 +95,6 @@ describe('Pending collection research workspace', () => {
 		renderPage({
 			collections: [pending],
 			collection: pending,
-			searchReady: false,
 			conversations: [],
 			provider,
 			providerError: null,
@@ -118,7 +102,7 @@ describe('Pending collection research workspace', () => {
 		});
 
 		expect(
-			screen.getByText('No documents in Shared collection pending1'),
+			screen.getByText('Ask questions about Shared collection pending1'),
 		).toBeInTheDocument();
 	});
 });
@@ -128,7 +112,6 @@ describe('Research workspace without a chat provider', () => {
 		renderPage({
 			collections: [collection],
 			collection,
-			searchReady: true,
 			conversations,
 			provider,
 			providerError: null,
@@ -166,7 +149,6 @@ describe('Research workspace without a chat provider', () => {
 		renderPage({
 			...data,
 			collection,
-			searchReady: true,
 			conversations: [],
 		});
 
@@ -177,102 +159,4 @@ describe('Research workspace without a chat provider', () => {
 			screen.queryByPlaceholderText('Ask about your documents...'),
 		).not.toBeInTheDocument();
 	});
-});
-
-it('keeps Research disabled after publication and enables it on the first search-ready refresh', async () => {
-	const published = { ...collection, id: 'early', document_count: 1 };
-	let searchReady = false;
-	const activity: ImportProgress = {
-		id: 1,
-		total: 500,
-		done: 0,
-		active: true,
-		searchable: false,
-		failed_to_import: 0,
-		failed_to_index: 0,
-		reading: null,
-	};
-	let progress: PipelineProgress = {
-		collection_id: published.id,
-		revision: 1,
-		active: true,
-		import: activity,
-	};
-	mockIPC((cmd) => {
-		if (cmd === 'get_collections') return [published];
-		if (cmd === 'get_collection_search_readiness') return searchReady;
-		if (cmd === 'get_pipeline_progress') return [progress];
-	});
-
-	async function loadData(): Promise<PageProps['data']> {
-		const depends = vi.fn();
-		const collections = (await collectionsLoad({
-			depends,
-		} as unknown as Parameters<typeof collectionsLoad>[0])) as Pick<
-			PageProps['data'],
-			'collections'
-		>;
-		const overview = (await collectionLoad({
-			params: { collectionId: published.id },
-			depends,
-			parent: async () => collections,
-		} as unknown as Parameters<typeof collectionLoad>[0])) as Pick<
-			PageProps['data'],
-			'collection' | 'progress' | 'searchReady'
-		>;
-		return {
-			...collections,
-			...overview,
-			conversations: [],
-			provider: {
-				current: null,
-				status: { family: 'openai', model: 'gpt-4.1', error: null },
-			},
-			providerError: null,
-		};
-	}
-
-	const { rerender } = renderPage(await loadData());
-	flushPipelineRefreshes();
-	expect(
-		await screen.findByPlaceholderText('No documents available for search'),
-	).toBeDisabled();
-	progress = {
-		...progress,
-		revision: 2,
-		active: false,
-		import: { ...activity, done: 1, active: false, failed_to_index: 1 },
-	};
-	await rerender({ data: await loadData() });
-	expect(
-		screen.getByPlaceholderText('No documents available for search'),
-	).toBeDisabled();
-
-	// Simulate SvelteKit applying the collection invalidation by re-running the route reads.
-	vi.mocked(invalidate).mockImplementation(async (key) => {
-		if (key === 'app:collection:early')
-			await rerender({ data: await loadData() });
-	});
-	searchReady = true;
-	progress = {
-		...progress,
-		revision: 3,
-		active: true,
-		import: { ...activity, id: 2, done: 1, searchable: true },
-	};
-	listeners.get('pipeline-progress')!({ payload: progress });
-
-	expect(
-		await screen.findByPlaceholderText('Ask about your documents...'),
-	).toBeEnabled();
-	expect(invalidate).toHaveBeenCalledWith('app:collections');
-	expect(invalidate).toHaveBeenCalledWith('app:collection:early');
-
-	// A subsequent import starts with no milestone yet, but does not erase the existing result.
-	progress = { ...progress, revision: 4, import: { ...activity, id: 3 } };
-	await rerender({ data: await loadData() });
-	expect(
-		screen.getByPlaceholderText('Ask about your documents...'),
-	).toBeEnabled();
-	vi.mocked(invalidate).mockReset();
 });

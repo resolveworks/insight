@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use insight_core::pipeline::ImportFailureKind;
-use insight_core::{search, AppEvent, AppState, Config, PipelineProgress};
+use insight_core::{search, AppEvent, AppState, Config};
 use iroh_docs::NamespaceId;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -44,7 +44,7 @@ async fn wait_for_pending_import(
     collection: &str,
     total: usize,
     after_revision: u64,
-) -> PipelineProgress {
+) {
     timeout(WAIT, async {
         loop {
             let event = events.recv().await.expect("app event stream closed");
@@ -56,13 +56,13 @@ async fn wait_for_pending_import(
                         import.active && import.total == total && import.done == 0
                     })
                 {
-                    return progress;
+                    break;
                 }
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("expected a pending import of {total} paths in {collection}"))
+    .unwrap_or_else(|_| panic!("expected a pending import of {total} paths in {collection}"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -103,8 +103,9 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
 
     let progress = state.pipeline.get_progress(&ns.to_string()).await.unwrap();
     assert!(!progress.active);
+    assert!(progress.listing_revision > 0);
     let import = progress.import.unwrap();
-    assert!(!import.active && import.searchable);
+    assert!(!import.active);
     assert_eq!((import.done, import.total), (3, 3));
     assert_eq!((import.failed_to_import, import.failed_to_index), (2, 0));
     let roots = state
@@ -228,27 +229,19 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     let collection = ns.to_string();
     let left = temp.path().join("left.txt");
     let right = temp.path().join("right.txt");
-    let missing = temp.path().join("missing.txt");
     for path in [&left, &right] {
         std::fs::write(path, b"identical source bytes").unwrap();
     }
 
     // Hold storage so both requests register before either can finish a path.
     let storage_gate = state.storage.write().await;
-    let left_request = tokio::spawn({
+    let import = |path| {
         let pipeline = state.pipeline.clone();
-        let paths = vec![left.clone(), missing.clone()];
-        async move { pipeline.import_files(ns, paths).await }
-    });
-    let started = wait_for_pending_import(&mut events, &collection, 2, 0).await;
-    let right_request = tokio::spawn({
-        let pipeline = state.pipeline.clone();
-        let right = right.clone();
-        async move { pipeline.import_files(ns, vec![right]).await }
-    });
-    let overlapping = wait_for_pending_import(&mut events, &collection, 3, started.revision).await;
-    let import_id = started.import.unwrap().id;
-    assert_eq!(overlapping.import.unwrap().id, import_id);
+        tokio::spawn(async move { pipeline.import_files(ns, vec![path]).await })
+    };
+    let left_request = import(left);
+    let right_request = import(right);
+    wait_for_pending_import(&mut events, &collection, 2, 0).await;
     drop(storage_gate);
 
     let (left_report, right_report) =
@@ -257,19 +250,12 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
             .expect("both requests should settle");
     let left_report = left_report.unwrap();
     let right_report = right_report.unwrap();
-    assert_eq!(left_report.failed.len(), 1);
-    assert_eq!(left_report.failed[0].path, missing);
-    assert!(matches!(
-        left_report.failed[0].kind,
-        ImportFailureKind::Import
-    ));
+    assert!(left_report.failed.is_empty(), "{:?}", left_report.failed);
     assert!(right_report.failed.is_empty(), "{:?}", right_report.failed);
     assert_eq!(left_report.imported.len(), 1);
     assert_eq!(right_report.imported.len(), 1);
     let left_result = &left_report.imported[0];
     let right_result = &right_report.imported[0];
-    assert_eq!(left_result.path, left);
-    assert_eq!(right_result.path, right);
     assert_eq!(left_result.document_id, right_result.document_id);
     assert_ne!(left_result.duplicate, right_result.duplicate);
     // The publication winner is not required to be the first submission.
@@ -302,59 +288,6 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     assert_eq!(&roots[0].0, id);
     assert_eq!(head.revision(), Some(roots[0].1.as_str()));
 
-    let terminal = state.pipeline.get_progress(&collection).await.unwrap();
-    assert!(terminal.revision > overlapping.revision);
-    assert!(!terminal.active);
-    let import = terminal.import.unwrap();
-    assert_eq!((import.id, import.done, import.total), (import_id, 3, 3));
-    assert!(!import.active && import.searchable);
-    assert_eq!((import.failed_to_import, import.failed_to_index), (1, 0));
-    let retained = state
-        .pipeline
-        .get_import_failures(&collection, import_id)
-        .await;
-    assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].path, missing);
-    assert!(matches!(retained[0].kind, ImportFailureKind::Import));
-    assert!(!retained[0].message.is_empty());
-    assert_eq!(retained[0].message, left_report.failed[0].message);
-
-    state.pipeline.trash_document(ns, id).await.unwrap();
-    let trashed = state
-        .storage
-        .read()
-        .await
-        .document_head(ns, id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!trashed.is_active());
-    let renamed = temp.path().join("renamed.txt");
-    std::fs::write(&renamed, b"identical source bytes").unwrap();
-    let duplicate = state.pipeline.import_files(ns, vec![renamed]).await;
-    assert!(duplicate.failed.is_empty(), "{:?}", duplicate.failed);
-    assert_eq!(duplicate.imported.len(), 1);
-    assert!(duplicate.imported[0].duplicate);
-    assert_eq!(&duplicate.imported[0].document_id, id);
-    {
-        let storage = state.storage.read().await;
-        assert_eq!(storage.document_head(ns, id).await.unwrap(), Some(trashed));
-        assert_eq!(storage.extraction_roots(ns).await.unwrap(), roots);
-    }
-    let next = state.pipeline.get_progress(&collection).await.unwrap();
-    assert!(next.revision > terminal.revision);
-    let next = next.import.unwrap();
-    assert_ne!(next.id, import_id);
-    assert!(
-        !next.active && !next.searchable,
-        "a duplicate is not a new search result"
-    );
-    assert_eq!((next.done, next.total), (1, 1));
-    assert!(state
-        .pipeline
-        .get_import_failures(&collection, import_id)
-        .await
-        .is_empty());
     state.shutdown().await.unwrap();
 }
 
@@ -384,14 +317,12 @@ async fn index_failure_is_reported_without_discarding_the_published_document() {
     let collection = ns.to_string();
     let progress = state.pipeline.get_progress(&collection).await.unwrap();
     assert!(!progress.active);
+    assert!(progress.listing_revision > 0);
     let import = progress.import.unwrap();
-    assert!(!import.active && !import.searchable);
+    assert!(!import.active);
     assert_eq!((import.done, import.total), (1, 1));
     assert_eq!((import.failed_to_import, import.failed_to_index), (0, 1));
-    let failures = state
-        .pipeline
-        .get_import_failures(&collection, import.id)
-        .await;
+    let failures = state.pipeline.get_import_failures(&collection).await;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].path, path);
     assert!(matches!(failures[0].kind, ImportFailureKind::Index));

@@ -19,6 +19,8 @@ export const dataKeys = {
 	provider: 'app:provider',
 	collection: (collectionId: string): `app:collection:${string}` =>
 		`app:collection:${collectionId}`,
+	listing: (collectionId: string): `app:listing:${string}` =>
+		`app:listing:${collectionId}`,
 	conversations: (collectionId: string): `app:conversations:${string}` =>
 		`app:conversations:${collectionId}`,
 } as const;
@@ -57,16 +59,23 @@ export async function refreshProvider(): Promise<void> {
 
 const pendingPipelineRefreshes = new Set<string>();
 let navigationReady = false;
+let refreshing = false;
 
-/** Apply pipeline milestones to the committed route, not a route it will replace. */
-export function flushPipelineRefreshes(): void {
+/** Refresh only the committed page. Coalesce arrivals while a slow listing read runs. */
+export async function flushPipelineRefreshes(): Promise<void> {
 	navigationReady = true;
-	if (pendingPipelineRefreshes.size === 0) return;
-	void refreshCollections();
-	for (const collectionId of pendingPipelineRefreshes) {
-		void refreshDocuments(collectionId);
+	if (refreshing) return;
+	refreshing = true;
+	try {
+		while (pendingPipelineRefreshes.size > 0) {
+			const keys = [...pendingPipelineRefreshes];
+			pendingPipelineRefreshes.clear();
+			await Promise.all(keys.map((key) => invalidate(key)));
+			if (navigating.type !== null) break;
+		}
+	} finally {
+		refreshing = false;
 	}
-	pendingPipelineRefreshes.clear();
 }
 
 /** Reconcile the layout read with the event stream; either can see a milestone first. */
@@ -78,17 +87,22 @@ export function observePipelineProgress(
 	const change = mergePipelineProgress(progress);
 	if (!change) return;
 
-	const previous = change.previous;
-	const activity = progress.import;
-	const newImport = activity !== null && activity.id !== previous?.import?.id;
-	const firstSearchable =
-		activity?.searchable && (newImport || !previous?.import?.searchable);
-	// Idle can be the only observed snapshot for a short job. Revision merging
-	// also ensures the matching layout read/event doesn't refresh again.
-	if (firstSearchable || !progress.active) {
-		pendingPipelineRefreshes.add(progress.collection_id);
-		if (navigationReady && navigating.type === null) flushPipelineRefreshes();
+	const id = progress.collection_id;
+	if (!progress.active) {
+		pendingPipelineRefreshes.add(dataKeys.collections);
+		pendingPipelineRefreshes.add(dataKeys.collection(id));
+	} else if (
+		progress.listing_revision !== (change.previous?.listing_revision ?? 0)
+	) {
+		// Publication and failure changes affect Documents, not the whole workspace.
+		pendingPipelineRefreshes.add(dataKeys.listing(id));
 	}
+	if (
+		navigationReady &&
+		navigating.type === null &&
+		pendingPipelineRefreshes.size > 0
+	)
+		void flushPipelineRefreshes();
 }
 
 let listenersReady: Promise<void> | undefined;

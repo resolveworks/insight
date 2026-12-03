@@ -16,20 +16,16 @@
 	type Props = {
 		collection: Collection;
 		providerReady: boolean;
-		searchReady: boolean;
 		scrollElement?: HTMLElement;
 	};
 
 	let {
 		collection,
 		providerReady,
-		searchReady,
 		scrollElement = $bindable(),
 	}: Props = $props();
 
-	const collectionId = $derived(collection.id);
 	const collectionName = $derived(collectionDisplayName(collection));
-	const hasDocuments = $derived(collection.document_count > 0);
 	const column = 'mx-auto w-full max-w-2xl px-6';
 
 	// Reactive reads from the conversations store
@@ -86,7 +82,7 @@
 
 	function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (searchReady && !isGenerating && inputValue.trim()) void sendMessage();
+		if (!isGenerating && inputValue.trim()) void sendMessage();
 	}
 </script>
 
@@ -95,28 +91,7 @@
 	<div bind:this={scrollElement} role="log" class="flex-1 overflow-y-auto">
 		<div class="{column} py-6">
 			{#if transcript.length === 0}
-				{#if searchReady}
-					<EmptyState title={`Ask questions about ${collectionName}`} />
-				{:else if !hasDocuments}
-					<EmptyState
-						title={`No documents in ${collectionName}`}
-						description="Research answers need sources. Add documents to this collection before asking questions."
-					>
-						{#snippet action()}
-							<ButtonLink
-								href={resolve(`collections/${collectionId}/documents`)}
-								variant="ghost"
-							>
-								Go to Documents
-							</ButtonLink>
-						{/snippet}
-					</EmptyState>
-				{:else}
-					<EmptyState
-						title="No searchable documents yet"
-						description="Research answers need sources. At least one document must be indexed and available to search."
-					/>
-				{/if}
+				<EmptyState title={`Ask questions about ${collectionName}`} />
 			{:else}
 				<div class="flex flex-col gap-8">
 					<!-- One renderer over the transcript: blocks stay in place when a run
@@ -174,22 +149,14 @@
 					<Input
 						type="text"
 						bind:value={inputValue}
-						placeholder={searchReady
-							? 'Ask about your documents...'
-							: hasDocuments
-								? 'No documents available for search'
-								: 'Add documents to start asking questions'}
-						disabled={isGenerating || !searchReady}
+						placeholder="Ask about your documents..."
+						disabled={isGenerating}
 					/>
 				</div>
 				{#if isGenerating}
 					<Button variant="outline" onclick={cancelGeneration}>Cancel</Button>
 				{:else}
-					<Button
-						type="submit"
-						variant="solid"
-						disabled={!searchReady || !inputValue.trim()}
-					>
+					<Button type="submit" variant="solid" disabled={!inputValue.trim()}>
 						Send
 					</Button>
 				{/if}
