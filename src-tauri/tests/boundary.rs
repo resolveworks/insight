@@ -60,10 +60,7 @@ impl Boundary {
                 commands::collections::delete_collection,
                 commands::documents::get_documents,
                 commands::documents::get_document,
-                commands::documents::get_document_outline,
-                commands::documents::read_document,
-                commands::documents::resolve_citation,
-                commands::documents::find_in_document,
+                commands::documents::get_document_extraction,
                 commands::documents::get_document_figure,
                 commands::documents::start_import,
                 commands::documents::get_import_capabilities,
@@ -256,6 +253,12 @@ impl Boundary {
                 .await
                 .expect("closing the replica should succeed");
         });
+    }
+
+    fn extraction(&self, collection: &str, document_id: &str) -> Value {
+        self.call("get_document_extraction", json!({
+            "collectionId": collection, "documentId": document_id, "revision": null, "ranges": [],
+        })).expect("the current extraction should be readable")
     }
 
     fn publish_evidence(
@@ -474,7 +477,7 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     // document state, not a failed operation.
     let original = boundary.call_err(
         "open_document_original",
-        json!({ "collectionId": collection, "documentId": arriving_id }),
+        json!({ "collectionId": collection, "documentId": arriving_id, "revision": null }),
     );
     assert_eq!(original["code"], "waiting_for_content");
     assert_eq!(original["document_id"], arriving_id.as_str());
@@ -482,7 +485,7 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     // An unknown document is not a waiting one.
     let missing = boundary.call_err(
         "open_document_original",
-        json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
+        json!({ "collectionId": collection, "documentId": "0".repeat(64), "revision": null }),
     );
     assert_eq!(missing["code"], "document_not_found");
 }
@@ -532,242 +535,80 @@ fn import_reports_accepted_and_duplicate_members() {
 }
 
 #[test]
-fn reads_citations_and_finds_share_one_revision() {
+fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Reader");
-    let text = "Préface: the Café agrees.\nAnother CAFÉ said so.\n";
-    let path = boundary.write_file("cafe.txt", text.as_bytes());
-
+    let path = boundary.write_file(
+        "cafe.txt",
+        "Préface: the Café agrees.\nAnother CAFÉ said so.\n".as_bytes(),
+    );
     let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let summary = boundary.wait_for_status(&collection, &document_id, "ready");
-    assert_eq!(summary["membership"]["state"], "active");
-    assert_eq!(summary["status"]["mime"], "text/plain");
-
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    assert_eq!(outline["document_id"], document_id.as_str());
-    assert_eq!(outline["name"], "cafe.txt");
-    assert_eq!(outline["mime"], "text/plain");
-    assert!(outline["text_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(outline["figures"], json!([]));
-    let revision = outline["revision"].as_str().unwrap().to_string();
-
-    let whole = boundary
-        .call(
-            "read_document",
-            json!({
-                "collectionId": collection,
-                "documentId": document_id,
-                "revision": revision,
-                "startByte": 0,
-                "maxBytes": 4096,
-            }),
-        )
-        .expect("read_document should succeed");
-    let extracted: String = whole["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
+    let document_id = report["accepted"][0]["document_id"].as_str().unwrap();
+    let current = boundary.extraction(&collection, document_id);
+    assert_eq!(current["document_id"], document_id);
+    assert_eq!(current["name"], "cafe.txt");
+    assert_eq!(current["mime"], "text/plain");
+    assert_eq!(current["figures"], json!([]));
+    assert!(current.get("parser").is_none());
+    let revision = current["revision"].as_str().unwrap();
+    assert_eq!(current["current_revision"], revision);
+    let markdown = current["markdown"].as_str().unwrap();
     assert_eq!(
-        extracted, "Préface: the Café agrees. Another CAFÉ said so.\n",
-        "reads return the canonical Markdown, not a second plain-text representation"
-    );
-    assert_eq!(whole["total_bytes"], outline["text_bytes"]);
-    assert_eq!(whole["has_more_before"], false);
-    assert_eq!(whole["has_more_after"], false);
-
-    let head = boundary
-        .call(
-            "read_document",
-            json!({
-                "collectionId": collection,
-                "documentId": document_id,
-                "revision": revision,
-                "startByte": 0,
-                "maxBytes": 4,
-            }),
-        )
-        .expect("read_document should succeed");
-    assert_eq!(head["citation"]["revision"], revision.as_str());
-    assert_eq!(head["citation"]["start_byte"], 0);
-    assert_eq!(head["has_more_before"], false);
-    assert_eq!(head["has_more_after"], true);
-    let shown: String = head["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        shown, "Pré",
-        "a read returns whole UTF-8 bytes, never half a character"
+        markdown,
+        "Préface: the Café agrees. Another CAFÉ said so.\n"
     );
 
-    let matches = boundary
-        .call(
-            "find_in_document",
-            json!({
-                "collectionId": collection,
-                "documentId": document_id,
-                "query": "café",
-                "limit": 10,
-                "contextBytes": 8,
-            }),
-        )
-        .expect("find_in_document should succeed");
-    let matches = matches.as_array().unwrap();
-    assert_eq!(matches.len(), 2, "both spellings match case-insensitively");
+    let ranges: Vec<_> = ["Café", "CAFÉ"]
+        .map(|quote| {
+            let start = markdown.find(quote).unwrap();
+            json!({ "start_byte": start, "end_byte": start + quote.len() })
+        })
+        .into();
+    let new_revision =
+        boundary.publish_evidence(&collection, document_id, "Short replacement.", vec![]);
+    let cited = boundary.call("get_document_extraction", json!({
+        "collectionId": collection, "documentId": document_id, "revision": revision, "ranges": ranges,
+    })).expect("both ranges belong to the old extraction");
+    assert_eq!(cited["revision"], revision);
+    assert_eq!(cited["current_revision"], new_revision);
+    assert_eq!(cited["markdown"], markdown);
 
-    let passage = &matches[1];
-    let quoted: String = passage["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|segment| segment["highlight"] == true)
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
-    assert_eq!(quoted, "CAFÉ");
-    assert_eq!(passage["citation"]["revision"], revision.as_str());
-    assert!(passage["has_more_before"].as_bool().unwrap());
-
-    // A passage's citation covers the returned window; the cited bytes are the
-    // highlighted segment, so a caller that wants exactly them builds the
-    // citation from the segment lengths it already has.
-    let segments = passage["segments"].as_array().unwrap();
-    let leading: usize = segments
-        .iter()
-        .take_while(|segment| segment["highlight"] != true)
-        .map(|segment| segment["text"].as_str().unwrap().len())
-        .sum();
-    let cited: usize = segments
-        .iter()
-        .filter(|segment| segment["highlight"] == true)
-        .map(|segment| segment["text"].as_str().unwrap().len())
-        .sum();
-    let window_start = passage["citation"]["start_byte"].as_u64().unwrap() as usize;
-    let mut citation = passage["citation"].clone();
-    citation["start_byte"] = json!(window_start + leading);
-    citation["end_byte"] = json!(window_start + leading + cited);
-
-    let resolved = boundary
-        .call(
-            "resolve_citation",
-            json!({ "collectionId": collection, "citation": citation, "contextBytes": 8 }),
-        )
-        .expect("resolve_citation should succeed");
-    // The resolved passage's citation is the returned window, which contains
-    // the cited bytes; the highlight marks the citation itself.
-    assert!(
-        resolved["citation"]["start_byte"].as_u64().unwrap()
-            <= citation["start_byte"].as_u64().unwrap()
-    );
-    assert!(
-        resolved["citation"]["end_byte"].as_u64().unwrap()
-            >= citation["end_byte"].as_u64().unwrap()
-    );
-    assert_eq!(resolved["citation"]["revision"], revision.as_str());
-    let resolved_quote: String = resolved["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|segment| segment["highlight"] == true)
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
-    assert_eq!(resolved_quote, "CAFÉ");
-
-    // Another collection cannot resolve this citation by the same id.
-    let other = boundary.create_collection("Other");
-    let wrong_scope = boundary.call_err(
-        "resolve_citation",
-        json!({ "collectionId": other, "citation": citation, "contextBytes": 8 }),
-    );
-    assert_eq!(wrong_scope["code"], "document_not_found");
-
-    // The context bound is applied even when the caller asks for everything.
-    let bounded = boundary
-        .call(
-            "resolve_citation",
-            json!({ "collectionId": collection, "citation": citation, "contextBytes": 10_000_000 }),
-        )
-        .expect("resolve_citation should succeed");
-    let bounded_text: String = bounded["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|segment| segment["text"].as_str().unwrap())
-        .collect();
-    assert!(
-        bounded_text.len() <= 5 + 2 * 2048,
-        "context is bounded: {} bytes",
-        bounded_text.len()
-    );
-    assert!(bounded_text.contains("CAFÉ"));
+    let wrong = boundary.call_err("get_document_extraction", json!({
+        "collectionId": collection, "documentId": document_id, "revision": new_revision, "ranges": ranges,
+    }));
+    assert_eq!(wrong["code"], "invalid_range");
 }
 
 #[test]
 fn unavailable_and_out_of_range_reads_are_structured_errors() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unavailable");
-    let path = boundary.write_file("unavailable.txt", "A short note.\n".as_bytes());
+    let path = boundary.write_file("unavailable.txt", "éclair\n".as_bytes());
     let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &document_id, "ready");
+    let document_id = report["accepted"][0]["document_id"].as_str().unwrap();
+    let current = boundary.extraction(&collection, document_id);
+    let revision = current["revision"].as_str().unwrap();
 
-    let unavailable = boundary.call_err(
-        "read_document",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": "not-the-current-revision",
-            "startByte": 0,
-            "maxBytes": 10,
-        }),
-    );
-    assert_eq!(unavailable["code"], "stale_revision");
-    assert_eq!(unavailable["document_id"], document_id.as_str());
-    assert_eq!(unavailable["revision"], "not-the-current-revision");
+    let unavailable = boundary.call_err("get_document_extraction", json!({
+        "collectionId": collection, "documentId": document_id, "revision": "not-retained", "ranges": [],
+    }));
+    assert_eq!(unavailable["code"], "artifact_not_found");
+    assert_eq!(unavailable["document_id"], document_id);
+    assert_eq!(unavailable["revision"], "not-retained");
 
     let out_of_range = boundary.call_err(
-        "read_document",
+        "get_document_extraction",
         json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "startByte": 10_000,
-            "maxBytes": 10,
+            "collectionId": collection, "documentId": document_id, "revision": revision,
+            "ranges": [{ "start_byte": 1, "end_byte": 2 }],
         }),
     );
     assert_eq!(out_of_range["code"], "invalid_range");
 
-    let missing = boundary.call_err(
-        "get_document",
-        json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
-    );
+    let missing = boundary.call_err("get_document_extraction", json!({
+        "collectionId": collection, "documentId": "0".repeat(64), "revision": null, "ranges": [],
+    }));
     assert_eq!(missing["code"], "document_not_found");
-
-    let missing_read = boundary.call_err(
-        "read_document",
-        json!({
-            "collectionId": collection,
-            "documentId": "0".repeat(64),
-            "startByte": 0,
-            "maxBytes": 10,
-        }),
-    );
-    assert_eq!(missing_read["code"], "document_not_found");
 }
 
 #[test]
@@ -811,13 +652,8 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         .to_string();
     boundary.wait_for_status(&collection, &document_id, "ready");
 
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    let revision = outline["revision"].as_str().unwrap().to_string();
+    let extraction = boundary.extraction(&collection, &document_id);
+    let revision = extraction["revision"].as_str().unwrap().to_string();
 
     boundary
         .call(
@@ -848,16 +684,17 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     assert!(with_trashed["documents"][0]["membership"]["at"].is_string());
 
     let trashed_read = boundary.call_err(
-        "read_document",
+        "get_document_extraction",
         json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": revision,
-            "startByte": 0,
-            "maxBytes": 10,
+            "collectionId": collection, "documentId": document_id, "revision": null, "ranges": [],
         }),
     );
     assert_eq!(trashed_read["code"], "document_not_found");
+    let named = boundary.call("get_document_extraction", json!({
+        "collectionId": collection, "documentId": document_id, "revision": revision, "ranges": [],
+    })).expect("a named extraction is readable in trash even without ranges");
+    assert_eq!(named["markdown"], "Kept for later.\n");
+    assert_eq!(named["current_revision"], revision.as_str());
 
     boundary
         .call(
@@ -866,12 +703,7 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("restore_document should succeed");
 
-    let restored = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
+    let restored = boundary.extraction(&collection, &document_id);
     assert_eq!(
         restored["revision"],
         revision.as_str(),
@@ -916,17 +748,12 @@ fn figures_are_bounded_binary_responses() {
         .to_string();
     boundary.wait_for_status(&collection, &document_id, "ready");
 
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    let figures = outline["figures"].as_array().unwrap();
+    let extraction = boundary.extraction(&collection, &document_id);
+    let figures = extraction["figures"].as_array().unwrap();
     assert_eq!(figures.len(), 1);
     assert_eq!(figures[0]["occurrence"], 0);
     assert_eq!(figures[0]["mime"], "image/jpeg");
-    let revision = outline["revision"].as_str().unwrap().to_string();
+    let revision = extraction["revision"].as_str().unwrap().to_string();
 
     let body = boundary
         .invoke(
@@ -957,7 +784,7 @@ fn figures_are_bounded_binary_responses() {
             "occurrence": 0,
         }),
     );
-    assert_eq!(unavailable_figure["code"], "stale_revision");
+    assert_eq!(unavailable_figure["code"], "artifact_not_found");
 }
 
 #[test]
@@ -984,14 +811,9 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
             mime: "image/png".to_string(),
         }],
     );
-    let outline = boundary
-        .call(
-            "get_document_outline",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("get_document_outline should succeed");
-    assert_eq!(outline["figures"][0]["occurrence"], 0);
-    let revision = outline["revision"].as_str().unwrap().to_string();
+    let extraction = boundary.extraction(&collection, &document_id);
+    assert_eq!(extraction["figures"][0]["occurrence"], 0);
+    let revision = extraction["revision"].as_str().unwrap().to_string();
 
     let too_large = boundary.call_err(
         "get_document_figure",
@@ -1021,7 +843,7 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
     );
     assert_eq!(out_of_range["code"], "invalid_range");
 
-    // A trashed document exposes no figure at all.
+    // Trash does not change the named figure or its size bound.
     boundary
         .call(
             "trash_document",
@@ -1037,5 +859,5 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
             "occurrence": 0,
         }),
     );
-    assert_eq!(trashed["code"], "document_not_found");
+    assert_eq!(trashed["code"], "figure_too_large");
 }

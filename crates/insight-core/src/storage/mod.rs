@@ -161,6 +161,20 @@ impl Artifact {
         self.hash(CONTENT_NAME)
     }
 
+    /// Figure references in occurrence order.
+    fn figures(&self) -> Result<Vec<FigureRef>> {
+        self.metadata
+            .figures
+            .iter()
+            .map(|figure| {
+                Ok(FigureRef {
+                    blob: self.hash(&figure.name)?.to_hex(),
+                    mime: figure.mime.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Check the collection is internally consistent and belongs to its source.
     fn validate(&self) -> Result<()> {
         let mut names = HashSet::new();
@@ -870,6 +884,41 @@ impl Storage {
         Ok(Some(record))
     }
 
+    /// Look up an exact retained root, independently of selection or local
+    /// content availability. An unrelated blob in the local store is not a
+    /// catalog entry in this collection.
+    pub(crate) async fn cataloged_root(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        revision: &str,
+    ) -> Result<Option<Hash>> {
+        let Some(doc) = self.open_collection(namespace_id).await? else {
+            return Ok(None);
+        };
+        let entry = self.extraction_entry(&doc, document_id, revision).await;
+        doc.close().await?;
+        entry
+    }
+
+    async fn extraction_entry(
+        &self,
+        doc: &iroh_docs::api::Doc,
+        document_id: &str,
+        revision: &str,
+    ) -> Result<Option<Hash>> {
+        let key = extraction_key(document_id, revision);
+        let Some(entry) = doc
+            .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let root = parse_blob_hash(revision)?;
+        anyhow::ensure!(revision == root.to_hex(), "invalid extraction key {key}");
+        validate_extraction_entry(&entry, document_id, root).map(Some)
+    }
+
     /// A document's evidence, when its selected extraction is complete locally.
     pub async fn evidence(
         &self,
@@ -879,34 +928,71 @@ impl Storage {
         let ResultState::Ready { revision, .. } = &head.result else {
             return Ok(None);
         };
-        let root = parse_blob_hash(revision)?;
-        let Some(artifact) = self.read_artifact(root).await? else {
+        Ok(self
+            .artifact_evidence(namespace_id, &head.id, parse_blob_hash(revision)?)
+            .await?
+            .map(|(_, evidence)| evidence))
+    }
+
+    /// Read the media type and evidence of an already authorized root.
+    pub(crate) async fn artifact_evidence(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        root: Hash,
+    ) -> Result<Option<(String, Evidence)>> {
+        let Some(artifact) = self
+            .source_artifact(namespace_id, document_id, root)
+            .await?
+        else {
             return Ok(None);
         };
-        anyhow::ensure!(
-            artifact.metadata.source == head.id,
-            "extraction {root} belongs to {}, not to {} in collection {namespace_id}",
-            artifact.metadata.source,
-            head.id
-        );
         let content_hash = artifact.content()?;
         let Some(bytes) = self.blob_by_hash(content_hash).await? else {
             return Ok(None);
         };
         let text = String::from_utf8(bytes)
             .with_context(|| format!("extraction {root} content is not UTF-8"))?;
-        let mut figures = Vec::with_capacity(artifact.metadata.figures.len());
-        for figure in &artifact.metadata.figures {
-            figures.push(FigureRef {
-                blob: artifact.hash(&figure.name)?.to_hex(),
-                mime: figure.mime.clone(),
-            });
-        }
-        Ok(Some(Evidence {
-            text,
-            figures,
-            diagnostics: artifact.metadata.diagnostics.clone(),
-        }))
+        let figures = artifact.figures()?;
+        Ok(Some((
+            artifact.metadata.mime,
+            Evidence {
+                text,
+                figures,
+                diagnostics: artifact.metadata.diagnostics,
+            },
+        )))
+    }
+
+    /// Read figure references of an already authorized root, without loading
+    /// either the Markdown or the image bytes.
+    pub(crate) async fn artifact_figures(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        root: Hash,
+    ) -> Result<Option<Vec<FigureRef>>> {
+        self.source_artifact(namespace_id, document_id, root)
+            .await?
+            .map(|artifact| artifact.figures())
+            .transpose()
+    }
+
+    async fn source_artifact(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        root: Hash,
+    ) -> Result<Option<Artifact>> {
+        let Some(artifact) = self.read_artifact(root).await? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            artifact.metadata.source == document_id,
+            "extraction {root} belongs to {}, not to {document_id} in collection {namespace_id}",
+            artifact.metadata.source,
+        );
+        Ok(Some(artifact))
     }
 
     /// A figure's bytes and media type from one extraction root of an active
@@ -1027,7 +1113,7 @@ impl Storage {
     /// Read independently of extraction: an accepted original can be opened
     /// whether its extraction is pending, selected, or not started. The whole
     /// file is returned, so a caller serving a large original to a client uses
-    /// [`Self::original_reader`] instead.
+    /// [`crate::research::Research::original`] instead.
     pub async fn original(
         &self,
         namespace_id: NamespaceId,
@@ -1042,43 +1128,25 @@ impl Storage {
         self.blob(document_id).await
     }
 
-    /// A streaming reader over a document's original, when it is an active
-    /// member and its bytes are complete locally.
-    ///
-    /// The reader reads through the blob store: serving an original never
-    /// materializes the file in memory.
-    pub async fn original_reader(
+    /// A streaming reader and size of an authorized source, when local.
+    /// A named root was already checked against the exact catalog key. If
+    /// complete, validate its source too, but do not require the extraction to
+    /// finish downloading to open the independently addressable original.
+    pub(crate) async fn source_reader(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
-    ) -> Result<Option<BlobReader>> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        if !head.is_active() {
-            return Ok(None);
+        root: Option<Hash>,
+    ) -> Result<Option<(u64, BlobReader)>> {
+        if let Some(root) = root {
+            self.source_artifact(namespace_id, document_id, root)
+                .await?;
         }
         let hash = parse_blob_hash(document_id)?;
-        if self.blob_size(hash).await?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(self.blob_reader(hash)))
-    }
-
-    /// The size of a document's stored original, when its content is complete
-    /// locally.
-    pub async fn original_len(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<u64>> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        if !head.is_active() {
-            return Ok(None);
-        }
-        self.blob_len(document_id).await
+        Ok(self
+            .blob_size(hash)
+            .await?
+            .map(|len| (len, self.blob_reader(hash))))
     }
 
     // =========================================================================
@@ -1336,24 +1404,14 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
-        let entry = doc
-            .get_one(
-                Query::single_latest_per_key()
-                    .key_exact(extraction_key(document_id, &root.to_hex()).as_bytes()),
-            )
+        self.extraction_entry(&doc, document_id, &root.to_hex())
             .await?
             .with_context(|| format!("extraction {root} is not cataloged for {document_id}"))?;
-        validate_extraction_entry(&entry, document_id, root)?;
 
         let artifact = self
-            .read_artifact(root)
+            .source_artifact(namespace_id, document_id, root)
             .await?
             .with_context(|| format!("extraction {root} is not complete locally"))?;
-        anyhow::ensure!(
-            artifact.metadata.source == document_id,
-            "extraction {root} belongs to {}, not to {document_id}",
-            artifact.metadata.source
-        );
         let selection = SelectionRecord {
             root: root.to_hex(),
             mime: artifact.metadata.mime,
