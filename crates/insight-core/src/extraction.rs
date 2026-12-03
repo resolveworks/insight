@@ -24,10 +24,16 @@
 //!   coverage*, not what is stored or read: a document's whole evidence text
 //!   stays readable and findable, and is reported as partially indexed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use xberg::engine::seams::{ProgressEvent, ProgressSink};
+use xberg::engine::Engine;
 use xberg::{
     ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionMethod, ImageExtractionConfig,
-    OcrStrategy, OutputFormat,
+    OcrStrategy, OutputFormat, XbergError,
 };
 
 /// The file extensions this build's extractor actually handles.
@@ -154,6 +160,40 @@ pub enum ExtractionError {
 /// One input must yield exactly one document, and a document with no text is a
 /// successful extraction of a blank source, not a failure.
 pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, ExtractionError> {
+    extract_cancellable(source, basename, &CancellationToken::new(), None).await
+}
+
+/// Extract with the shared profile, forwarding cancellation and optionally
+/// reporting completed OCR reads to a counter owned by this input.
+///
+/// Cancellation signals Xberg and awaits its result before returning an error.
+/// Xberg's native workers can outlive that result; neither they nor the sink
+/// hold any Insight storage handles.
+pub(crate) async fn extract_cancellable(
+    source: Vec<u8>,
+    basename: &str,
+    cancel: &CancellationToken,
+    pages_read: Option<Arc<AtomicUsize>>,
+) -> Result<Extraction, ExtractionError> {
+    let failure = |source| ExtractionError::Failed {
+        basename: basename.to_owned(),
+        source,
+    };
+    if cancel.is_cancelled() {
+        return Err(failure(XbergError::Cancelled));
+    }
+
+    let builder = Engine::builder();
+    let engine = match pages_read {
+        Some(counter) => builder.with_progress_sink(Arc::new(OcrProgress(counter))),
+        None => builder,
+    }
+    .build();
+    let xberg_cancel = xberg::cancellation::CancellationToken::new();
+    let config = ExtractionConfig {
+        cancel_token: Some(xberg_cancel.clone()),
+        ..profile()
+    };
     let input = ExtractInput {
         kind: ExtractInputKind::Bytes,
         bytes: Some(source),
@@ -161,13 +201,17 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
         ..Default::default()
     };
 
-    let envelope =
-        xberg::extract(input, &profile())
-            .await
-            .map_err(|source| ExtractionError::Failed {
-                basename: basename.to_owned(),
-                source,
-            })?;
+    let job = engine.extract(input, &config);
+    tokio::pin!(job);
+    let envelope = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            xberg_cancel.cancel();
+            let _ = job.await;
+            return Err(failure(XbergError::Cancelled));
+        }
+        result = &mut job => result.map_err(failure)?,
+    };
 
     // With this profile, pinned Xberg returns ExtractionResult::single for
     // Bytes and propagates failures through Err, not the batch error list.
@@ -178,6 +222,23 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
         "Xberg extract(Bytes) must return one document"
     );
     Ok(project(documents.remove(0)))
+}
+
+struct OcrProgress(Arc<AtomicUsize>);
+
+impl ProgressSink for OcrProgress {
+    fn emit(&self, _event: ProgressEvent) {}
+
+    fn emit_ocr_page(
+        &self,
+        _page: usize,
+        _total: usize,
+        completed: usize,
+        _backend: &str,
+        _input_index: Option<usize>,
+    ) {
+        self.0.fetch_max(completed, Ordering::Relaxed);
+    }
 }
 
 /// Parser identity and the extraction configuration this build uses.
@@ -292,6 +353,37 @@ fn method(extraction_method: ExtractionMethod) -> Method {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellable_extraction_rejects_an_already_cancelled_input() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = extract_cancellable(b"a note".to_vec(), "note.txt", &cancel, None).await;
+        assert!(matches!(
+            result,
+            Err(ExtractionError::Failed {
+                source: XbergError::Cancelled,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellable_extraction_does_not_invent_ocr_progress_for_native_text() {
+        let input = b"A native text document.".to_vec();
+        let pages_read = Arc::new(AtomicUsize::new(0));
+        let output = extract_cancellable(
+            input.clone(),
+            "note.txt",
+            &CancellationToken::new(),
+            Some(Arc::clone(&pages_read)),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.contains("A native text document."));
+        assert_eq!(output, extract(input, "note.txt").await.unwrap());
+        assert_eq!(pages_read.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn supported_extensions_report_this_build() {
