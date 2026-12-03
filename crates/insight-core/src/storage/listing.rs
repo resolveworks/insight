@@ -314,6 +314,28 @@ impl Storage {
         Ok(head)
     }
 
+    /// Whether a revision is still selected, active and complete after index reconciliation.
+    ///
+    /// Serialize only this check with local publication, selection, trash and
+    /// collection deletion, not the index transaction. Peer sync bypasses the
+    /// lock, and Iroh cannot query these two exact keys in one bounded snapshot.
+    pub(crate) async fn is_active_revision_complete(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        revision: &str,
+    ) -> Result<bool> {
+        let _mutation = self.mutations.lock().await;
+        let selected = self
+            .document_head(namespace_id, document_id)
+            .await?
+            .is_some_and(|head| {
+                head.is_active()
+                    && matches!(head.result, ResultState::Ready { revision: root, .. } if root == revision)
+            });
+        Ok(selected && self.artifact_complete(revision).await?)
+    }
+
     /// The heads of several documents, in one replica open.
     ///
     /// A sync burst touches many documents at once; reading their records

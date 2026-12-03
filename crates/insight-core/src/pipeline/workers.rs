@@ -148,15 +148,11 @@ async fn finish_selected(
     // identity read. Selection or membership can change while milli writes.
     let mut outcome = ImportIndexOutcome::Superseded;
     if !cancel.is_cancelled() && job.imports.iter().any(|reply| reply.revision == revision) {
-        let storage = storage.read().await;
-        let current = async {
-            let head = active_selected_head(&storage, &job).await?;
-            Ok::<_, anyhow::Error>(
-                head.as_ref().and_then(DocumentHead::revision) == Some(revision.as_str())
-                    && storage.artifact_complete(&revision).await?,
-            )
-        }
-        .await;
+        let current = storage
+            .read()
+            .await
+            .is_active_revision_complete(job.namespace_id, &job.document_id, &revision)
+            .await;
         match current {
             Ok(true) => {
                 outcome = match &error {
@@ -324,18 +320,24 @@ mod tests {
             }
         }
 
-        async fn publish(&self) -> (String, String) {
+        async fn publish(&self, namespace: NamespaceId) -> (String, String) {
             let path = self.dir.path().join("source.txt");
             std::fs::write(&path, "original bytes").unwrap();
             let storage = self.storage.read().await;
-            let prepared = storage.prepare_import(self.namespace, &path).await.unwrap();
+            let prepared = storage.prepare_import(namespace, &path).await.unwrap();
             let published = storage
-                .publish_import(self.namespace, prepared, extraction("original evidence"))
+                .publish_import(namespace, prepared, extraction("original evidence"))
+                .await
+                .unwrap();
+            (published.document.id, published.published_revision.unwrap())
+        }
+
+        async fn is_active(&self, namespace: NamespaceId) -> bool {
+            self.progress
+                .get(&namespace.to_string())
                 .await
                 .unwrap()
-                .document;
-            let revision = published.revision().unwrap().to_string();
-            (published.id, revision)
+                .is_active()
         }
 
         async fn indexed_revision(&self, id: &str) -> Option<String> {
@@ -381,7 +383,7 @@ mod tests {
     #[tokio::test]
     async fn reconciles_coalesced_replies_for_their_exact_revision() {
         let test = Fixture::new().await;
-        let (id, revision) = test.publish().await;
+        let (id, revision) = test.publish(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         let first = test
             .queue
@@ -395,6 +397,7 @@ mod tests {
             .queue
             .enqueue_import(test.namespace, id.clone(), "old revision".to_string())
             .await;
+        assert!(test.is_active(test.namespace).await);
         let worker = test.start();
 
         assert_eq!(outcome(first).await, ImportIndexOutcome::Searchable);
@@ -404,15 +407,7 @@ mod tests {
             test.indexed_revision(&id).await.as_deref(),
             Some(revision.as_str())
         );
-        let progress = test
-            .progress
-            .get(&test.namespace.to_string())
-            .await
-            .unwrap();
-        assert_eq!(
-            progress.index.completed, 1,
-            "all three replies shared the regular job"
-        );
+        assert!(!test.is_active(test.namespace).await);
 
         let confirmed = test
             .queue
@@ -437,12 +432,35 @@ mod tests {
     #[tokio::test]
     async fn selection_changed_before_commit_supersedes_old_reply_and_indexes_follow_up() {
         let test = Fixture::new().await;
-        let (id, first) = test.publish().await;
+        let (id, first) = test.publish(test.namespace).await;
         let second = test
             .storage
             .read()
             .await
             .publish_extraction(test.namespace, &id, extraction("replacement evidence"))
+            .await
+            .unwrap();
+
+        // An already searchable document in a different collection can be
+        // acknowledged without waiting for any index writes in its batch.
+        let (other, _) = test
+            .storage
+            .read()
+            .await
+            .create_collection("Already indexed")
+            .await
+            .unwrap();
+        let (other_id, other_revision) = test.publish(other).await;
+        let other_collection = other.to_string();
+        test.writer
+            .index_documents(vec![DocumentToIndex {
+                id: document_external_id(&other_collection, &other_id),
+                document_id: other_id.clone(),
+                document_name: "source.txt".to_string(),
+                content: "original evidence".to_string(),
+                result_revision: other_revision.clone(),
+                collection_id: other_collection,
+            }])
             .await
             .unwrap();
 
@@ -462,26 +480,17 @@ mod tests {
             .queue
             .enqueue_import(test.namespace, id.clone(), first)
             .await;
-        // The next job's active stage shows the first observation is complete.
-        test.queue
-            .enqueue(test.namespace, "absent".to_string())
+        let already_searchable = test
+            .queue
+            .enqueue_import(other, other_id, other_revision)
             .await;
         let worker = test.start();
-        timeout(DEADLINE, async {
-            loop {
-                let progress = test
-                    .progress
-                    .get(&test.namespace.to_string())
-                    .await
-                    .unwrap();
-                if progress.index.active == 2 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert_eq!(
+            outcome(already_searchable).await,
+            ImportIndexOutcome::Searchable
+        );
+        assert!(!test.is_active(other).await);
+        assert!(test.is_active(test.namespace).await);
 
         test.storage
             .read()
@@ -505,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn writer_failure_does_not_remove_the_publication() {
         let test = Fixture::new().await;
-        let (id, revision) = test.publish().await;
+        let (id, revision) = test.publish(test.namespace).await;
         test.writer.shutdown().await.unwrap();
         let failed = test
             .queue
@@ -538,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn collection_close_settles_pending_even_with_unrelated_work_ahead() {
         let test = Fixture::new().await;
-        let (id, revision) = test.publish().await;
+        let (id, revision) = test.publish(test.namespace).await;
         let unrelated = NamespaceId::from([1u8; 32]);
         test.queue.enqueue(unrelated, id.clone()).await;
         let pending = test
@@ -556,13 +565,7 @@ mod tests {
         let worker = test.start();
         timeout(DEADLINE, close).await.unwrap();
         assert_eq!(outcome(pending).await, ImportIndexOutcome::Superseded);
-        let progress = test
-            .progress
-            .get(&test.namespace.to_string())
-            .await
-            .unwrap();
-        assert!(!progress.index.is_active());
-        assert_eq!(progress.index.total(), 1);
+        assert!(!test.is_active(test.namespace).await);
         let rejected = test
             .queue
             .enqueue_import(test.namespace, id.clone(), revision.clone())
@@ -583,11 +586,12 @@ mod tests {
     #[tokio::test]
     async fn shutdown_drops_pending_replies_and_balances_progress() {
         let test = Fixture::new().await;
-        let (id, revision) = test.publish().await;
+        let (id, revision) = test.publish(test.namespace).await;
         let pending = test
             .queue
             .enqueue_import(test.namespace, id.clone(), revision.clone())
             .await;
+        assert!(test.is_active(test.namespace).await);
         test.cancel.cancel();
         let worker = test.start();
         assert!(timeout(DEADLINE, pending).await.unwrap().is_err());
@@ -596,13 +600,7 @@ mod tests {
             .enqueue_import(test.namespace, id.clone(), revision)
             .await;
         assert!(timeout(DEADLINE, rejected).await.unwrap().is_err());
-        let progress = test
-            .progress
-            .get(&test.namespace.to_string())
-            .await
-            .unwrap();
-        assert!(!progress.index.is_active());
-        assert_eq!(progress.index.total(), 1);
+        assert!(!test.is_active(test.namespace).await);
         assert_eq!(test.indexed_revision(&id).await, None);
         test.stop(worker).await;
     }

@@ -5888,6 +5888,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-docs",
  "iroh-gossip",
+ "memmap2",
  "milli",
  "rig",
  "rig-core",

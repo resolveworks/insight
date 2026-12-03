@@ -12,6 +12,7 @@ mod index_worker;
 pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +21,6 @@ use bumpalo::Bump;
 use fst::Streamer;
 
 use http_client::policy::IpPolicy;
-use milli::documents::mmap_from_objects;
 use milli::heed::EnvOpenOptions;
 use milli::progress::{EmbedderStats, Progress};
 use milli::score_details::ScoringStrategy;
@@ -296,7 +296,23 @@ fn index_documents(
     indexer_config: &IndexerConfig,
     json_docs: Vec<Map<String, Value>>,
 ) -> Result<()> {
-    let mmap = mmap_from_objects(json_docs);
+    // Stage as milli does, but return temp-space failures to the caller
+    // instead of panicking on the writer thread.
+    let file = tempfile::tempfile().context("create index staging file")?;
+    let mut writer = BufWriter::new(file);
+    for document in json_docs {
+        serde_json::to_writer(&mut writer, &document).context("write index staging file")?;
+        writer
+            .write_all(b"\n")
+            .context("write index staging file")?;
+    }
+    let file = writer
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .context("flush index staging file")?;
+    // SAFETY: this anonymous file has no other handles, and we never mutate
+    // it after writing the payload. The read-only mapping keeps it alive.
+    let mmap = unsafe { memmap2::Mmap::map(&file) }.context("map index staging file")?;
 
     let rtxn = index.read_txn()?;
     let db_fields_ids_map = index.fields_ids_map(&rtxn)?;

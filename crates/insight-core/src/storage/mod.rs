@@ -115,6 +115,9 @@ pub struct ImportOutcome {
     /// Whether these bytes were already a member (under any name, trashed or
     /// not) and the import therefore changed nothing.
     pub duplicate: bool,
+    /// The extraction root this import published, even if a peer changed the
+    /// selection before `document` was read back. `None` for a duplicate.
+    pub published_revision: Option<String>,
 }
 
 /// A stored original whose extraction has not been published yet.
@@ -1253,7 +1256,9 @@ impl Storage {
             .context("Collection not found")?;
 
         let duplicate = Self::has_membership_entry(&doc, &document_id).await?;
-        if !duplicate {
+        let published_revision = if duplicate {
+            None
+        } else {
             let (root_hold, len, mime) = stored
                 .with_context(|| format!("previously observed member {document_id} is absent"))?;
             let root = root_hold.hash();
@@ -1273,7 +1278,8 @@ impl Storage {
             };
             self.write_selection_record(&doc, &document_id, &selection)
                 .await?;
-        }
+            Some(selection.root)
+        };
 
         let document = self
             .head_locked(namespace_id, &doc, &document_id)
@@ -1290,6 +1296,7 @@ impl Storage {
         Ok(ImportOutcome {
             document,
             duplicate,
+            published_revision,
         })
     }
 
@@ -2067,17 +2074,17 @@ mod tests {
             .await
             .unwrap();
         let document_id = first.document_id.clone();
-        let root = match test
+        let published = test
             .storage
             .publish_import(test.namespace, first, extraction("text", "text/plain"))
             .await
-            .unwrap()
-            .document
-            .result
-        {
-            ResultState::Ready { revision, .. } => revision,
-            other => panic!("expected Ready, got {other:?}"),
-        };
+            .unwrap();
+        assert!(!published.duplicate);
+        let root = published.published_revision.expect("first publication");
+        assert!(matches!(
+            published.document.result,
+            ResultState::Ready { revision, .. } if revision == root
+        ));
         test.storage
             .trash_document(test.namespace, &document_id)
             .await
@@ -2106,6 +2113,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(outcome.duplicate);
+            assert!(outcome.published_revision.is_none());
             let record = outcome
                 .document
                 .record
