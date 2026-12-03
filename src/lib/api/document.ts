@@ -1,14 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
-	Citation,
-	DocumentOutline,
+	DocumentExtraction,
 	DocumentPage,
 	DocumentSummary,
 	ImportCapabilities,
 	ImportReport,
-	Passage,
 	PipelineProgress,
+	SourceRange,
 } from '#lib/types/documents.js';
 
 /** List one bounded page of a collection's documents. */
@@ -37,70 +36,22 @@ export async function getDocument(
 	});
 }
 
-/** Read a document's reader projection: revision, figures and diagnostics. */
-export async function getDocumentOutline(
-	collectionId: string,
-	documentId: string,
-): Promise<DocumentOutline> {
-	return invoke<DocumentOutline>('get_document_outline', {
-		collectionId,
-		documentId,
-	});
-}
-
-/**
- * Read a bounded window of a document's current evidence.
- *
- * `revision` is checked when the caller has one: a citation from older
- * evidence is rejected instead of being applied to another text.
- */
-export async function readDocument(
+/** Read the complete canonical Markdown from the current or named extraction. */
+export async function getDocumentExtraction(
 	collectionId: string,
 	documentId: string,
 	revision: string | null,
-	startByte: number,
-	maxBytes: number,
-): Promise<Passage> {
-	return invoke<Passage>('read_document', {
+	ranges: SourceRange[],
+): Promise<DocumentExtraction> {
+	return invoke<DocumentExtraction>('get_document_extraction', {
 		collectionId,
 		documentId,
 		revision,
-		startByte,
-		maxBytes,
+		ranges,
 	});
 }
 
-/** Open a citation: the cited bytes with bounded context around them. */
-export async function resolveCitation(
-	collectionId: string,
-	citation: Citation,
-	contextBytes: number,
-): Promise<Passage> {
-	return invoke<Passage>('resolve_citation', {
-		collectionId,
-		citation,
-		contextBytes,
-	});
-}
-
-/** Find every literal occurrence of `query` in a document's complete evidence. */
-export async function findInDocument(
-	collectionId: string,
-	documentId: string,
-	query: string,
-	limit: number,
-	contextBytes: number,
-): Promise<Passage[]> {
-	return invoke<Passage[]>('find_in_document', {
-		collectionId,
-		documentId,
-		query,
-		limit,
-		contextBytes,
-	});
-}
-
-/** Load a figure's raw bytes for the document's current revision. */
+/** Load a retained figure's raw bytes from the named extraction. */
 export async function getDocumentFigure(
 	collectionId: string,
 	documentId: string,
@@ -119,8 +70,13 @@ export async function getDocumentFigure(
 export async function openDocumentOriginal(
 	collectionId: string,
 	documentId: string,
+	revision: string | null,
 ): Promise<void> {
-	await invoke('open_document_original', { collectionId, documentId });
+	await invoke('open_document_original', {
+		collectionId,
+		documentId,
+		revision,
+	});
 }
 
 /** Create another extraction of a document's stored original, then re-read. */

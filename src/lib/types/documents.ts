@@ -1,14 +1,4 @@
-/**
- * App-owned document contracts, mirroring the Tauri boundary.
- *
- * Every shape here is a summary or a display projection: a listing never
- * carries evidence text or image bytes, and a passage carries the exact
- * revision and UTF-8 byte range its text was sliced from. Offsets are bytes,
- * never string indices.
- */
-import type { Citation } from './chat.js';
-
-export type { Citation };
+/** App-owned document contracts, mirroring the Tauri boundary. */
 
 /** A collection as returned by the command layer. */
 export interface Collection {
@@ -84,47 +74,28 @@ export interface DocumentPage {
 	documents: DocumentSummary[];
 }
 
-/** A run of displayed text, marked when it is the cited part of a passage. */
-export interface TextSegment {
-	text: string;
-	highlight: boolean;
+/** A half-open range of UTF-8 bytes in the stored canonical Markdown. */
+export interface SourceRange {
+	start_byte: number;
+	end_byte: number;
 }
 
 /** A figure of one extraction, addressed by occurrence. */
 export interface FigureHandle {
-	/** The figure's occurrence index within the document's evidence. */
 	occurrence: number;
 	mime: string;
 }
 
-/** A bounded passage of one document, with everything needed to show it. */
-export interface Passage {
-	/** Where exactly this passage came from. */
-	citation: Citation;
-	/** The passage's text, split at the cited range. */
-	segments: TextSegment[];
-	/** Total evidence text length in bytes. */
-	total_bytes: number;
-	has_more_before: boolean;
-	has_more_after: boolean;
-	/** Every figure in the document's extraction, in occurrence order. */
-	figures: FigureHandle[];
-}
-
-/** A document's reader projection: everything except its text. */
-export interface DocumentOutline {
+/** Complete reader data from a single retained extraction root. */
+export interface DocumentExtraction {
 	document_id: string;
 	name: string;
-	/** The extraction root citations must name. */
 	revision: string;
-	/** The MIME type the extractor detected for the original. */
+	current_revision: string | null;
 	mime: string;
-	/** Figures in document order, one per occurrence. */
+	markdown: string;
 	figures: FigureHandle[];
-	/** How the text was produced and what could not be read. */
 	diagnostics: Diagnostics;
-	/** Total evidence text length in bytes. */
-	text_bytes: number;
 	/** Whether search coverage is partial for this document. */
 	partially_indexed: boolean | null;
 }
