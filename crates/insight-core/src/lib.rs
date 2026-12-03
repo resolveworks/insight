@@ -566,8 +566,8 @@ impl AppState {
 
     /// Delete a collection, its conversations and its search index entries.
     ///
-    /// Cancels in-flight generations first, then finishes the watcher before
-    /// removing storage state, so a later import attaches a fresh one.
+    /// Cancels in-flight conversations and drains the collection's pipeline
+    /// before removing the namespace. A rejoin cannot race that removal.
     pub async fn delete_collection(
         &self,
         namespace_id: iroh_docs::NamespaceId,
@@ -593,16 +593,22 @@ impl AppState {
             storage.delete_collection(namespace_id).await?;
         }
 
-        // The index records are removed before this returns, so a collection
-        // imported again under the same id cannot have its fresh records
-        // deleted by this collection's removal.
-        let deleted_count = self
-            .index_worker
-            .delete_collection(collection_id.clone())
-            .await?;
-        tracing::info!(deleted_count, collection = %collection_id, "Removed search records");
-
-        self.memory.delete_collection(&collection_id).await?;
+        // The namespace is gone. Always remove its private conversations, even
+        // if the disposable index is unavailable. Reconciliation removes any
+        // leftover records if this same namespace is joined again.
+        let (index, memory) = tokio::join!(
+            self.index_worker.delete_collection(collection_id.clone()),
+            self.memory.delete_collection(&collection_id),
+        );
+        match index {
+            Ok(deleted_count) => {
+                tracing::info!(deleted_count, collection = %collection_id, "Removed search records");
+            }
+            Err(error) => {
+                tracing::error!(%error, collection = %collection_id, "Failed to remove disposable search records");
+            }
+        }
+        memory?;
 
         Ok(())
     }
@@ -678,6 +684,38 @@ mod tests {
 
         release.send(()).unwrap();
         shutdown.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_collection_clears_conversations_even_if_search_is_unavailable() {
+        let (_dir, state) = test_state().await;
+        let (namespace, _) = state
+            .storage
+            .read()
+            .await
+            .create_collection("Remove private history")
+            .await
+            .unwrap();
+        let collection = namespace.to_string();
+        state.memory.create(&collection, "chat").await.unwrap();
+        state.index_worker.shutdown().await.unwrap();
+
+        state.delete_collection(namespace).await.unwrap();
+
+        assert!(state
+            .memory
+            .list_summaries(&collection)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!state
+            .storage
+            .read()
+            .await
+            .collection_exists(namespace)
+            .await
+            .unwrap());
+        state.shutdown().await.unwrap();
     }
 
     #[tokio::test]
