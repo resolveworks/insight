@@ -64,7 +64,7 @@ pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
 };
 
-use crate::extraction::{Extraction, MAX_ORIGINAL_BYTES};
+use crate::extraction::Extraction;
 
 use listing::Projections;
 
@@ -488,18 +488,6 @@ impl Storage {
             BlobStatus::Complete { size } => Ok(Some(size)),
             BlobStatus::Partial { .. } | BlobStatus::NotFound => Ok(None),
         }
-    }
-
-    /// A blob's complete size in bytes, or `None` when its content is not
-    /// local yet.
-    ///
-    /// This is the cheap form of [`Self::blob`]: it asks the blob store for the
-    /// blob's status and reads no bytes, so a caller that only needs to know
-    /// whether (and how large) a blob is never materializes it. A partially
-    /// downloaded blob reports `None`, exactly as it is not readable.
-    pub async fn blob_len(&self, hash_hex: &str) -> Result<Option<u64>> {
-        let hash = parse_blob_hash(hash_hex)?;
-        self.blob_size(hash).await
     }
 
     /// A blob's bytes, when its content is complete locally.
@@ -1168,14 +1156,6 @@ impl Storage {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .with_context(|| format!("Path {} has no file name", path.display()))?;
-        let len = tokio::fs::metadata(path)
-            .await
-            .with_context(|| format!("Failed to read {}'s size", path.display()))?
-            .len();
-        anyhow::ensure!(
-            len <= MAX_ORIGINAL_BYTES,
-            "{name} is {len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
-        );
 
         let temp = self
             .blobs
@@ -1186,14 +1166,6 @@ impl Storage {
             })
             .temp_tag()
             .await?;
-        let stored_len = self
-            .blob_size(temp.hash())
-            .await?
-            .context("an imported original must be complete")?;
-        anyhow::ensure!(
-            stored_len <= MAX_ORIGINAL_BYTES,
-            "{name} stored {stored_len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
-        );
         let document_id = temp.hash().to_hex();
 
         let doc = self
@@ -1307,14 +1279,9 @@ impl Storage {
         extraction: Extraction,
     ) -> Result<String> {
         let source = parse_blob_hash(document_id)?;
-        let source_len = self
-            .blob_size(source)
+        self.blob_size(source)
             .await?
             .with_context(|| format!("original {document_id} is not complete locally"))?;
-        anyhow::ensure!(
-            source_len <= MAX_ORIGINAL_BYTES,
-            "original {document_id} is {source_len} bytes, larger than the {MAX_ORIGINAL_BYTES}-byte limit"
-        );
 
         let metadata = ArtifactMetadata {
             source: document_id.to_string(),
@@ -1886,35 +1853,6 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-    }
-
-    /// The size bound is checked against the actual file before any of it is
-    /// stored.
-    #[tokio::test]
-    async fn an_original_over_the_size_bound_is_rejected_before_storage() {
-        let test = test_storage().await;
-        let path = test._temp.path().join("huge.bin");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_ORIGINAL_BYTES + 1).unwrap();
-        drop(file);
-
-        let error = test
-            .storage
-            .prepare_import(test.namespace, &path)
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("larger than"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            test.storage
-                .collection_counts(test.namespace)
-                .await
-                .unwrap()
-                .documents,
-            0
-        );
     }
 
     /// An extraction that finishes after the document was trashed stores its

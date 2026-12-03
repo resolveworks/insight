@@ -1,10 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import {
-	documentName,
-	formatBytes,
-	formatTimestamp,
-	shortenId,
-} from './format';
+import { documentName, formatTimestamp, shortenId } from './format';
 
 describe('shortenId', () => {
 	it('leaves an id shorter than the limit unchanged', () => {
@@ -27,24 +22,6 @@ describe('documentName', () => {
 
 	it('names a known document whose membership has not arrived', () => {
 		expect(documentName('abcdefghijkl', null)).toBe('Document abcdefgh…');
-	});
-});
-
-describe('formatBytes', () => {
-	it('shows the input bound in the largest readable binary unit', () => {
-		expect(formatBytes(512 * 1024 * 1024)).toBe('512 MB');
-	});
-
-	it('keeps one decimal for small fractional units', () => {
-		expect(formatBytes(1536)).toBe('1.5 KB');
-	});
-
-	it('formats bytes without a fraction', () => {
-		expect(formatBytes(0)).toBe('0 B');
-	});
-
-	it('rejects an impossible byte count', () => {
-		expect(() => formatBytes(-1)).toThrow('Cannot format -1 bytes');
 	});
 });
 

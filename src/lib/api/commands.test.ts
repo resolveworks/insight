@@ -79,7 +79,6 @@ const extraction = {
 
 const capabilities = {
 	extensions: ['pdf', 'png'],
-	max_original_bytes: 512 * 1024 * 1024,
 };
 
 function commandArgs(args: unknown): Record<string, unknown> {

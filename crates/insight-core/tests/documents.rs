@@ -11,7 +11,6 @@
 
 mod xberg_support;
 
-use insight_core::extraction::MAX_ORIGINAL_BYTES;
 use insight_core::research::ResearchError;
 use insight_core::storage::{Membership, ResultState};
 use insight_core::MembershipView;
@@ -372,48 +371,23 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
     app.stop().await;
 }
 
-/// A file over the build's limit is a per-file outcome; the rest of the batch
-/// is still imported.
+/// An unavailable file is reported without rejecting the rest of the batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn limits_report_each_file_and_do_not_discard_the_batch() {
+async fn a_missing_file_does_not_discard_the_batch() {
     let app = App::new().await;
-    let namespace = app.collection("Limits").await;
-
-    let huge = app.data_dir().join("huge.bin");
-    let file = std::fs::File::create(&huge).unwrap();
-    file.set_len(MAX_ORIGINAL_BYTES + 1).unwrap();
-    drop(file);
+    let namespace = app.collection("Batch import").await;
     let missing = app.data_dir().join("missing.pdf");
     let good = app.path("good.txt", NOTE_TXT);
 
-    let report = app.import(namespace, vec![huge, missing, good]).await;
+    let report = app.import(namespace, vec![missing.clone(), good]).await;
     assert_eq!(report.imported.len(), 1, "the good file is still imported");
-    assert_eq!(report.failed.len(), 2);
-    let huge_failure = report
-        .failed
-        .iter()
-        .find(|failure| failure.path.file_name().unwrap() == "huge.bin")
-        .expect("the oversized file has its own outcome");
-    assert!(
-        huge_failure.message.contains("larger than the"),
-        "{}",
-        huge_failure.message
-    );
-    let missing_failure = report
-        .failed
-        .iter()
-        .find(|failure| failure.path.file_name().unwrap() == "missing.pdf")
-        .expect("the missing file has its own outcome");
-    assert!(
-        missing_failure.message.contains("missing.pdf"),
-        "{}",
-        missing_failure.message
-    );
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].path, missing);
 
     let document_id = report.imported[0].document_id.clone();
     app.wait_for_ready(namespace, &document_id).await;
     let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 1, "neither rejected file became a member");
+    assert_eq!(all.total, 1, "the missing file never became a member");
     assert_eq!(all.documents[0].name.as_deref(), Some("good.txt"));
     app.stop().await;
 }

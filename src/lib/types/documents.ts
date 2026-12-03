@@ -116,12 +116,10 @@ export interface PipelineProgress {
 	index: StageProgress;
 }
 
-/** What this build can actually import. */
+/** The import formats supported by this build. */
 export interface ImportCapabilities {
 	/** File extensions, without the dot, that this build's extractor handles. */
 	extensions: string[];
-	/** Largest original, in bytes, this build accepts. */
-	max_original_bytes: number;
 }
 
 /** A file an import accepted, with the member it produced. */

@@ -26,7 +26,7 @@ export interface PassageRef {
 	quote?: string;
 }
 
-/** An image occurrence returned by a bounded figure read. */
+/** An image occurrence returned by a figure read. */
 export interface FigureRef {
 	collection_id: string;
 	document_id: string;

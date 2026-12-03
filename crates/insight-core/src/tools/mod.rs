@@ -97,8 +97,7 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
         | ResearchError::StaleRevision { .. }
-        | ResearchError::ArtifactNotFound { .. }
-        | ResearchError::FigureTooLarge { .. } => ToolExecutionError::other(error.to_string()),
+        | ResearchError::ArtifactNotFound { .. } => ToolExecutionError::other(error.to_string()),
         ResearchError::Storage(error) => {
             ToolExecutionError::from_error(std::io::Error::other(error.to_string()))
         }

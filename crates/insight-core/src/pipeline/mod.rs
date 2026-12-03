@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::extraction::{extract, MAX_ORIGINAL_BYTES};
+use crate::extraction::extract;
 use crate::search::IndexWorkerHandle;
 use crate::storage::Storage;
 use watcher::CollectionWatcher;
@@ -236,21 +236,13 @@ impl Pipeline {
         document_id: &str,
         name: &str,
     ) -> anyhow::Result<crate::Extraction> {
-        let bytes = {
-            let storage = self.storage.read().await;
-            let len = storage
-                .blob_len(document_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))?;
-            anyhow::ensure!(
-                len <= MAX_ORIGINAL_BYTES,
-                "original is {len} bytes, exceeding the {MAX_ORIGINAL_BYTES}-byte limit"
-            );
-            storage
-                .blob(document_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))?
-        };
+        let bytes = self
+            .storage
+            .read()
+            .await
+            .blob(document_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))?;
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => anyhow::bail!("extraction cancelled at shutdown"),

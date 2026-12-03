@@ -106,7 +106,7 @@ export async function restoreDocument(
 	await refreshCollection(collectionId);
 }
 
-/** What this build can actually import. */
+/** Read the formats supported by the linked extractor. */
 export async function getImportCapabilities(): Promise<ImportCapabilities> {
 	return invoke<ImportCapabilities>('get_import_capabilities');
 }

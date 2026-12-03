@@ -18,7 +18,6 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
-use insight_lib::core::extraction::ExtractedFigure;
 use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
 use insight_lib::core::{AppEvent, AppState, Config, Storage};
 
@@ -261,13 +260,7 @@ impl Boundary {
         })).expect("the current extraction should be readable")
     }
 
-    fn publish_evidence(
-        &self,
-        collection: &str,
-        document_id: &str,
-        text: &str,
-        figures: Vec<ExtractedFigure>,
-    ) -> String {
+    fn publish_evidence(&self, collection: &str, document_id: &str, text: &str) -> String {
         let namespace = NamespaceId::from_str(collection).unwrap();
         tauri::async_runtime::block_on(async {
             let state = self._app.state::<AppState>();
@@ -279,7 +272,7 @@ impl Boundary {
                     insight_lib::core::Extraction {
                         mime: "text/plain".into(),
                         text: text.into(),
-                        figures,
+                        figures: vec![],
                         diagnostics: Default::default(),
                     },
                 )
@@ -305,7 +298,7 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn import_capabilities_report_normalized_extensions_and_size_limit() {
+fn import_capabilities_report_normalized_extensions() {
     let boundary = Boundary::new();
     let capabilities = boundary
         .call("get_import_capabilities", json!({}))
@@ -330,11 +323,7 @@ fn import_capabilities_report_normalized_extensions_and_size_limit() {
             .all(|extension| !extension.contains('.') && !extension.is_empty()),
         "extensions carry no dot: {extensions:?}"
     );
-    assert_eq!(
-        capabilities["max_original_bytes"].as_u64(),
-        Some(512 * 1024 * 1024),
-        "the import bound is the one storage enforces"
-    );
+    assert_eq!(capabilities, json!({ "extensions": extensions }));
 }
 
 #[test]
@@ -564,8 +553,7 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
             json!({ "start_byte": start, "end_byte": start + quote.len() })
         })
         .into();
-    let new_revision =
-        boundary.publish_evidence(&collection, document_id, "Short replacement.", vec![]);
+    let new_revision = boundary.publish_evidence(&collection, document_id, "Short replacement.");
     let cited = boundary.call("get_document_extraction", json!({
         "collectionId": collection, "documentId": document_id, "revision": revision, "ranges": ranges,
     })).expect("both ranges belong to the old extraction");
@@ -738,7 +726,7 @@ fn listing_pages_are_bounded() {
 }
 
 #[test]
-fn figures_are_bounded_binary_responses() {
+fn figures_are_binary_responses() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Figures");
     let report = boundary.import(&collection, &[fixture_path("resource.pdf")]);
@@ -785,53 +773,7 @@ fn figures_are_bounded_binary_responses() {
         }),
     );
     assert_eq!(unavailable_figure["code"], "artifact_not_found");
-}
 
-#[test]
-fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
-    let boundary = Boundary::new();
-    let collection = boundary.create_collection("Figure bounds");
-    let path = boundary.write_file("note.txt", "Local bytes for a figure bound.\n".as_bytes());
-    let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &document_id, "ready");
-
-    // An image larger than the read bound, complete in the collection: the
-    // response is decided from the blob store's size, so no bytes of it are
-    // read into a response.
-    boundary.publish_evidence(
-        &collection,
-        &document_id,
-        "a document with one over-sized figure",
-        vec![ExtractedFigure {
-            bytes: vec![0; 64 * 1024 * 1024 + 1],
-            mime: "image/png".to_string(),
-        }],
-    );
-    let extraction = boundary.extraction(&collection, &document_id);
-    assert_eq!(extraction["figures"][0]["occurrence"], 0);
-    let revision = extraction["revision"].as_str().unwrap().to_string();
-
-    let too_large = boundary.call_err(
-        "get_document_figure",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": revision,
-            "occurrence": 0,
-        }),
-    );
-    assert_eq!(too_large["code"], "figure_too_large");
-    let message = too_large["message"].as_str().unwrap();
-    assert!(
-        message.contains("67108865") && message.contains("67108864"),
-        "the error reports the stored size and the bound: {message}"
-    );
-
-    // An occurrence the evidence does not have is out of range.
     let out_of_range = boundary.call_err(
         "get_document_figure",
         json!({
@@ -842,22 +784,4 @@ fn a_figure_is_refused_by_size_before_its_bytes_are_read() {
         }),
     );
     assert_eq!(out_of_range["code"], "invalid_range");
-
-    // Trash does not change the named figure or its size bound.
-    boundary
-        .call(
-            "trash_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .expect("trash_document should succeed");
-    let trashed = boundary.call_err(
-        "get_document_figure",
-        json!({
-            "collectionId": collection,
-            "documentId": document_id,
-            "revision": revision,
-            "occurrence": 0,
-        }),
-    );
-    assert_eq!(trashed["code"], "figure_too_large");
 }

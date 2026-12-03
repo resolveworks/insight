@@ -18,20 +18,3 @@ export function shortenId(id: string, length = 8): string {
 export function documentName(id: string, name: string | null): string {
 	return name ?? `Document ${shortenId(id)}`;
 }
-
-/** A byte count in binary units, with the largest unit that keeps it readable. */
-export function formatBytes(bytes: number): string {
-	if (!Number.isFinite(bytes) || bytes < 0) {
-		throw new Error(`Cannot format ${bytes} bytes`);
-	}
-	const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-	let value = bytes;
-	let unit = 0;
-	while (value >= 1024 && unit < units.length - 1) {
-		value /= 1024;
-		unit += 1;
-	}
-	const rounded =
-		unit === 0 || value >= 10 ? `${Math.round(value)}` : value.toFixed(1);
-	return `${rounded} ${units[unit]}`;
-}

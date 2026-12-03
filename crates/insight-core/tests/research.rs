@@ -12,10 +12,8 @@
 
 mod xberg_support;
 
-use insight_core::extraction::ExtractedFigure;
 use insight_core::research::{
-    Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_FIGURE_BYTES,
-    MAX_PASSAGE_BYTES,
+    Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
 use insight_core::MembershipView;
 use iroh_docs::NamespaceId;
@@ -901,56 +899,6 @@ async fn waiting_states_describe_missing_content() {
         .figure(namespace, &unknown_membership, "any-revision", 0)
         .await
         .is_err());
-
-    app.stop().await;
-}
-
-// =============================================================================
-// Figures
-// =============================================================================
-
-/// A figure larger than the bound is refused from its stored size, before any
-/// of its bytes are read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversized_figure_is_refused_from_its_stored_size() {
-    let app = App::new().await;
-    let namespace = app.collection("Oversize").await;
-
-    let document_id = app
-        .known_document(
-            namespace,
-            "oversize.txt",
-            b"an original whose figure is over the bound",
-            insight_core::extraction::Extraction {
-                mime: "text/plain".into(),
-                text: "text with one over-sized figure".into(),
-                figures: vec![ExtractedFigure {
-                    bytes: vec![0u8; MAX_FIGURE_BYTES as usize + 1],
-                    mime: "image/png".into(),
-                }],
-                diagnostics: Default::default(),
-            },
-        )
-        .await;
-    let revision = app.extraction(namespace, &document_id).await.revision;
-
-    let error = app
-        .research()
-        .figure(namespace, &document_id, &revision, 0)
-        .await
-        .unwrap_err();
-    match error {
-        ResearchError::FigureTooLarge {
-            document_id: cited,
-            len,
-            limit,
-        } => {
-            assert_eq!(cited, document_id);
-            assert_eq!(len, MAX_FIGURE_BYTES + 1);
-            assert_eq!(limit, MAX_FIGURE_BYTES);
-        }
-        other => panic!("an over-sized figure is refused, not served: {other}"),
-    }
 
     app.stop().await;
 }

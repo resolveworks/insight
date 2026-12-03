@@ -323,19 +323,6 @@ pub enum ResearchError {
         message: String,
     },
 
-    /// A figure is larger than one response may carry.
-    #[error(
-        "figure {document_id}'s image is {len} bytes, larger than the {limit}-byte figure limit"
-    )]
-    FigureTooLarge {
-        /// The document whose figure was asked for.
-        document_id: String,
-        /// The figure's complete size in bytes.
-        len: u64,
-        /// The largest figure this operation serves.
-        limit: u64,
-    },
-
     /// A storage read failed.
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
@@ -349,8 +336,7 @@ impl ResearchError {
             | Self::NotExtracted { document_id, .. }
             | Self::WaitingForContent { document_id }
             | Self::StaleRevision { document_id, .. }
-            | Self::ArtifactNotFound { document_id, .. }
-            | Self::FigureTooLarge { document_id, .. } => Some(document_id),
+            | Self::ArtifactNotFound { document_id, .. } => Some(document_id),
             Self::InvalidRange { .. } | Self::Storage(_) => None,
         }
     }
@@ -370,15 +356,6 @@ pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
 
 /// Largest number of ranked hits one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
-
-/// Largest figure one operation materializes.
-///
-/// The bound is applied to the figure blob's complete size, before its bytes
-/// are read: an over-large image is refused with
-/// [`ResearchError::FigureTooLarge`] instead of being loaded and then
-/// rejected, so neither the chat tool nor the desktop boundary can be made to
-/// allocate an arbitrary image.
-pub const MAX_FIGURE_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Research {
     /// Build the operations over a search index and storage.
@@ -768,9 +745,6 @@ impl Research {
     // =====================================================================
 
     /// A figure's bytes, checked against the document's current revision.
-    ///
-    /// The image is bounded by [`MAX_FIGURE_BYTES`] from the blob store's own
-    /// size before its bytes are read.
     pub async fn figure(
         &self,
         collection: NamespaceId,
@@ -802,26 +776,14 @@ impl Research {
             });
         };
 
-        match storage.blob_len(&figure.blob).await? {
-            // The evidence names this image, so the figure exists at this
-            // occurrence; its bytes are simply not here yet.
-            None => Err(waiting(document_id)),
-            Some(len) if len > MAX_FIGURE_BYTES => Err(ResearchError::FigureTooLarge {
-                document_id: document_id.to_string(),
-                len,
-                limit: MAX_FIGURE_BYTES,
-            }),
-            Some(_) => {
-                let bytes = storage
-                    .blob(&figure.blob)
-                    .await?
-                    .ok_or_else(|| waiting(document_id))?;
-                Ok(FigurePayload {
-                    mime: figure.mime.clone(),
-                    bytes,
-                })
-            }
-        }
+        let bytes = storage
+            .blob(&figure.blob)
+            .await?
+            .ok_or_else(|| waiting(document_id))?;
+        Ok(FigurePayload {
+            mime: figure.mime.clone(),
+            bytes,
+        })
     }
 
     async fn document_head(

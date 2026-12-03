@@ -53,7 +53,6 @@ const providerStatus = { family: null, model: null, error: null };
 
 const capabilities: ImportCapabilities = {
 	extensions: ['pdf', 'docx', 'png', 'jpg'],
-	max_original_bytes: 512 * 1024 * 1024,
 };
 
 function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
@@ -520,11 +519,10 @@ describe('Collection documents page', () => {
 		);
 	});
 
-	it('uses the capabilities’ actual extensions and shows the input size bound', async () => {
+	it('uses the extractor’s supported extensions in the file picker', async () => {
 		vi.mocked(open).mockResolvedValue(null);
 
 		renderPage();
-		expect(screen.getByText('Up to 512 MB per file')).toBeInTheDocument();
 
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Import documents' }),

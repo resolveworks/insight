@@ -18,7 +18,7 @@
 		trashDocument,
 	} from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
-	import { documentName, formatBytes } from '#lib/format.js';
+	import { documentName } from '#lib/format.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import type { DocumentSummary, FailedImport } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
@@ -164,14 +164,9 @@
 			</Button>
 		</div>
 		{#if canImport}
-			<div class="flex items-center gap-3">
-				<span class="text-xs text-neutral-500">
-					Up to {formatBytes(data.capabilities.max_original_bytes)} per file
-				</span>
-				<Button variant="solid" disabled={importing} onclick={importDocuments}>
-					Import documents
-				</Button>
-			</div>
+			<Button variant="solid" disabled={importing} onclick={importDocuments}>
+				Import documents
+			</Button>
 		{/if}
 	</div>
 

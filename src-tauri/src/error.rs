@@ -59,12 +59,6 @@ pub enum CommandError {
         message: String,
     },
 
-    /// A figure is larger than this boundary serves in one response.
-    FigureTooLarge {
-        /// Human-readable explanation.
-        message: String,
-    },
-
     /// The collection is not stored locally.
     CollectionNotFound {
         /// Human-readable explanation.
@@ -149,13 +143,6 @@ impl CommandError {
         }
     }
 
-    /// A figure exceeds the response bound.
-    pub fn figure_too_large(len: u64, limit: u64) -> Self {
-        Self::FigureTooLarge {
-            message: format!("figure is {len} bytes, larger than the {limit}-byte response bound"),
-        }
-    }
-
     /// The collection is not stored locally.
     pub fn collection_not_found() -> Self {
         Self::CollectionNotFound {
@@ -207,7 +194,6 @@ impl std::fmt::Display for CommandError {
             | Self::WaitingForContent { message, .. }
             | Self::ArtifactNotFound { message, .. }
             | Self::InvalidRange { message }
-            | Self::FigureTooLarge { message }
             | Self::CollectionNotFound { message }
             | Self::ConversationNotFound { message }
             | Self::ProviderNotConfigured { message }
@@ -238,7 +224,6 @@ impl From<ResearchError> for CommandError {
                 revision,
             } => Self::artifact_not_found(document_id, revision),
             ResearchError::InvalidRange { message } => Self::invalid_range(message),
-            ResearchError::FigureTooLarge { len, limit, .. } => Self::figure_too_large(len, limit),
             ResearchError::Storage(error) => Self::storage(error.to_string()),
         }
     }

@@ -17,10 +17,6 @@
 //!   embedded English OCR model. Scanned documents in other languages are not
 //!   OCR'd, and a source Xberg cannot handle is reported as a `Failed` result
 //!   for that file rather than as an empty document.
-//! - [`MAX_ORIGINAL_BYTES`] bounds one original. The bound is checked from the
-//!   stored length before any bytes are materialized for the extractor, and an
-//!   over-large original is a visible per-file outcome, never a truncated
-//!   success.
 //! - Xberg's own output can be incomplete in ways this build reports instead of
 //!   repairing: a warning about what could not be read is carried as a
 //!   diagnostic alongside the text that was read.
@@ -33,13 +29,6 @@ use xberg::{
     ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionMethod, ImageExtractionConfig,
     OcrStrategy, OutputFormat,
 };
-
-/// Largest original, in bytes, this build stores and hands to the extractor.
-///
-/// The bound is checked before any bytes are materialized: an import reports a
-/// per-file outcome for a larger file, and an extraction of an already-stored
-/// larger original records a visible `Failed` result instead of running.
-pub const MAX_ORIGINAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The file extensions this build's extractor actually handles.
 ///

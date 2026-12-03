@@ -13,7 +13,7 @@ use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use super::CollectionId;
-use crate::core::extraction::{supported_extensions, MAX_ORIGINAL_BYTES};
+use crate::core::extraction::supported_extensions;
 use crate::core::{
     AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
 };
@@ -112,9 +112,7 @@ pub async fn get_document_extraction(
 ///
 /// The response is raw bytes: the media type comes from the figure handle in
 /// the extraction, so the frontend builds the `Blob` without a base64 round
-/// trip through JSON. The payload bound is applied to the figure's stored size
-/// before any bytes are read; this command never materializes an over-sized
-/// image.
+/// trip through JSON.
 #[tauri::command]
 pub async fn get_document_figure(
     collection_id: CollectionId,
@@ -469,26 +467,18 @@ pub async fn start_import(
     })
 }
 
-/// What this build can actually import.
+/// The import formats supported by this build.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportCapabilities {
     /// File extensions, without the dot, that this build's extractor handles.
     pub extensions: Vec<String>,
-    /// Largest original, in bytes, this build accepts and hands to the
-    /// extractor.
-    pub max_original_bytes: u64,
 }
 
-/// The extractor's actual import surface, not a website's format list.
-///
-/// Both halves are the linked build's: the extensions are the ones Xberg's
-/// registered extractors claim, and the size bound is the one storage and the
-/// extractor enforce.
+/// Return the file extensions claimed by the linked Xberg extractors.
 #[tauri::command]
 pub fn get_import_capabilities() -> ImportCapabilities {
     ImportCapabilities {
         extensions: supported_extensions(),
-        max_original_bytes: MAX_ORIGINAL_BYTES,
     }
 }
 
