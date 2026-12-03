@@ -11,7 +11,7 @@ import {
 import type { PageLoad } from './$types';
 
 /** How many documents one listing page requests. */
-export const DOCUMENTS_PAGE_SIZE = 25;
+const DOCUMENTS_PAGE_SIZE = 25;
 
 /** Which membership view a listing shows. */
 export type DocumentsView = 'active' | 'all';
