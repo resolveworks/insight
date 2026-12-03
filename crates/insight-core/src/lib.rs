@@ -26,10 +26,11 @@ pub mod tools;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, MutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use milli::update::IndexerConfig;
@@ -245,6 +246,38 @@ struct ShutdownState {
     completed: bool,
 }
 
+/// Serializes changes to collection lifetimes, not document operations.
+#[derive(Default)]
+struct CollectionAdmin {
+    serial: tokio::sync::Mutex<()>,
+    stopping: AtomicBool,
+}
+
+impl CollectionAdmin {
+    async fn enter(&self) -> anyhow::Result<MutexGuard<'_, ()>> {
+        self.ensure_open()?;
+        let guard = self.serial.lock().await;
+        self.ensure_open()?;
+        Ok(guard)
+    }
+
+    fn ensure_open(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.stopping.load(Ordering::Acquire),
+            "the app is shutting down and accepts no collection administration"
+        );
+        Ok(())
+    }
+
+    fn stop_admission(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    async fn drain(&self) {
+        drop(self.serial.lock().await);
+    }
+}
+
 /// Application state shared across Tauri commands.
 #[derive(Clone)]
 pub struct AppState {
@@ -264,6 +297,7 @@ pub struct AppState {
     pub pipeline: Arc<Pipeline>,
     /// The conversation runs this state admits, cancels and joins.
     chat_runs: ChatRuns,
+    collection_admin: Arc<CollectionAdmin>,
     /// Serializes shutdown so every concurrent caller returns only after the
     /// one performing it has finished.
     shutdown: Arc<tokio::sync::Mutex<ShutdownState>>,
@@ -305,6 +339,7 @@ impl AppState {
                 memory,
                 pipeline: Arc::new(pipeline),
                 chat_runs: ChatRuns::default(),
+                collection_admin: Arc::new(CollectionAdmin::default()),
                 shutdown: Arc::new(tokio::sync::Mutex::new(ShutdownState { completed: false })),
             },
             events_rx,
@@ -345,9 +380,9 @@ impl AppState {
     /// This is the app's shutdown contract, and the counterpart of
     /// [`AppState::new`]. It
     ///
-    /// 1. stops admitting chat runs, cancels the ones still streaming and waits
-    ///    for their tasks to finish, so no run can persist a transcript or read
-    ///    storage after teardown starts,
+    /// 1. stops admitting collection administration and chat runs, cancels
+    ///    active chat runs, then waits for both to finish before tearing down
+    ///    the pipeline and stores,
     /// 2. stops the pipeline — collection watchers close their replicas, content
     ///    recovery stops, and the extract, index and relay tasks are joined, so
     ///    no extraction or index write can publish after storage closes,
@@ -371,10 +406,15 @@ impl AppState {
 
         tracing::info!("Shutting the app down");
 
+        self.collection_admin.stop_admission();
+        // An admitted deletion can be waiting for a chat run to finish too.
         let runs = self.chat_runs.stop_admission();
         for run in runs {
             run.wait().await;
         }
+        // Admission remains closed after this barrier; no admin lock needs to
+        // be held while the pipeline is cancelled and drained.
+        self.collection_admin.drain().await;
 
         self.pipeline.shutdown_and_join().await?;
         self.index_worker.shutdown().await?;
@@ -396,7 +436,10 @@ impl AppState {
     /// Fails when the persisted settings cannot be read or parsed; invalid
     /// settings are never silently treated as an unconfigured provider.
     pub async fn restore_configs_from_settings(&self) -> anyhow::Result<()> {
-        self.watch_existing_collections().await;
+        {
+            let _admin = self.collection_admin.enter().await?;
+            self.watch_existing_collections().await;
+        }
 
         let settings = Settings::load(&self.config.settings_file)
             .map_err(|e| anyhow::anyhow!(e))
@@ -476,8 +519,8 @@ impl AppState {
         &self,
         namespace_id: iroh_docs::NamespaceId,
     ) -> anyhow::Result<()> {
-        self.pipeline.watch(namespace_id).await?;
-        Ok(())
+        let _admin = self.collection_admin.enter().await?;
+        self.pipeline.watch(namespace_id).await
     }
 
     /// Import a collection from a share ticket.
@@ -494,6 +537,7 @@ impl AppState {
     ) -> anyhow::Result<iroh_docs::NamespaceId> {
         let ticket: iroh_docs::DocTicket = ticket_str.parse().context("Invalid share ticket")?;
         let namespace_id = ticket.capability.id();
+        let _admin = self.collection_admin.enter().await?;
 
         {
             let storage = self.storage.read().await;
@@ -527,6 +571,7 @@ impl AppState {
         &self,
         namespace_id: iroh_docs::NamespaceId,
     ) -> anyhow::Result<()> {
+        let _admin = self.collection_admin.enter().await?;
         let collection_id = namespace_id.to_string();
         tracing::info!("Deleting collection {}", collection_id);
 
@@ -606,6 +651,47 @@ mod tests {
             .share_collection(collection)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_collection_admin_before_the_stores_close() {
+        let (_dir, state) = test_state().await;
+        let (namespace, _) = state
+            .storage
+            .read()
+            .await
+            .create_collection("Still open during shutdown")
+            .await
+            .unwrap();
+        let (cancelled, cancelling) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        state
+            .start_chat_run("hold-shutdown", |cancel| async move {
+                cancel.cancelled().await;
+                cancelled.send(()).unwrap();
+                released.await.unwrap();
+            })
+            .unwrap();
+
+        let shutting_down = state.clone();
+        let shutdown = tokio::spawn(async move { shutting_down.shutdown().await });
+        cancelling.await.unwrap();
+        let error =
+            tokio::time::timeout(Duration::from_secs(5), state.delete_collection(namespace))
+                .await
+                .expect("new admin calls must not wait for shutdown")
+                .unwrap_err();
+        assert!(error.to_string().contains("shutting down"), "{error}");
+        assert!(state
+            .storage
+            .read()
+            .await
+            .collection_exists(namespace)
+            .await
+            .unwrap());
+
+        release.send(()).unwrap();
+        shutdown.await.unwrap().unwrap();
     }
 
     #[tokio::test]
