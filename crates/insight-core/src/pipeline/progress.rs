@@ -84,7 +84,7 @@ struct Reader {
 struct CollectionProgress {
     snapshot: PipelineProgress,
     last_emitted_revision: u64,
-    stages: [StageProgress; 3],
+    stages: [StageProgress; 2],
     outstanding: HashMap<u64, usize>,
     failures: Vec<FailedFile>,
     readers: Vec<Reader>,
@@ -93,9 +93,8 @@ struct CollectionProgress {
 impl CollectionProgress {
     fn stage_mut(&mut self, stage: Stage) -> &mut StageProgress {
         &mut self.stages[match stage {
-            Stage::Store => 0,
-            Stage::Extract => 1,
-            Stage::Index => 2,
+            Stage::Extract => 0,
+            Stage::Index => 1,
         }]
     }
 
@@ -394,8 +393,18 @@ impl ProgressTracker {
                 .is_some_and(|p| p.snapshot.active),
             "cannot forget progress for active collection {collection_id}"
         );
-        state.collections.remove(collection_id);
         state.pending.remove(collection_id);
+        if state.collections.remove(collection_id).is_some() {
+            // Supersede snapshots the layout may still hold if this namespace
+            // is removed and later rejoined in the same app session.
+            state.revision += 1;
+            let _ = state.events.send(AppEvent::Progress(PipelineProgress {
+                collection_id: collection_id.to_owned(),
+                revision: state.revision,
+                active: false,
+                import: None,
+            }));
+        }
     }
 }
 

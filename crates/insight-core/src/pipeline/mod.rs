@@ -4,17 +4,19 @@
 //! peer changes acquire finished publications and reconcile the selected root.
 
 mod acquisition;
+mod admission;
+mod imports;
 mod index_queue;
 mod progress;
 mod types;
 mod watcher;
 mod workers;
 
+pub use imports::{FailedFile, ImportFailureKind, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
-pub use progress::{PipelineProgress, ProgressTracker, StageProgress};
+pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
 pub use types::{IndexJob, Stage};
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -24,9 +26,10 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::extraction::extract;
 use crate::search::IndexWorkerHandle;
 use crate::storage::Storage;
+use admission::LocalOperations;
+use imports::ImportAdmission;
 use watcher::CollectionWatcher;
 
 /// Events the pipeline surfaces to the application layer.
@@ -46,35 +49,6 @@ pub enum AppEvent {
     },
 }
 
-/// One completed import.
-#[derive(Debug, Clone)]
-pub struct ImportedFile {
-    /// Imported path.
-    pub path: PathBuf,
-    /// Original content hash.
-    pub document_id: String,
-    /// Whether the source was already a collection member.
-    pub duplicate: bool,
-}
-
-/// One local import failure; no unfinished document is published.
-#[derive(Debug, Clone)]
-pub struct FailedFile {
-    /// Failed path.
-    pub path: PathBuf,
-    /// Failure explanation.
-    pub message: String,
-}
-
-/// Per-file completed import outcomes.
-#[derive(Debug, Clone, Default)]
-pub struct ImportReport {
-    /// Completed imports and existing members.
-    pub imported: Vec<ImportedFile>,
-    /// Local failures.
-    pub failed: Vec<FailedFile>,
-}
-
 /// Owns local operations, collection acquisition tasks, and indexing.
 pub struct Pipeline {
     storage: Arc<RwLock<Storage>>,
@@ -82,9 +56,9 @@ pub struct Pipeline {
     watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
     progress: ProgressTracker,
     events: mpsc::UnboundedSender<AppEvent>,
-    // Xberg already parallelizes internally. Shutdown also waits on this lock
-    // before allowing storage to close.
-    local_operation: Mutex<()>,
+    operations: LocalOperations,
+    imports: ImportAdmission,
+    local_cancel: CancellationToken,
     cancel: CancellationToken,
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
     shutdown: Mutex<bool>,
@@ -98,6 +72,8 @@ impl Pipeline {
     ) -> (Self, mpsc::UnboundedReceiver<AppEvent>) {
         let (events, events_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
+        let local_cancel = cancel.child_token();
+        let operations = LocalOperations::new(local_cancel.clone());
         let progress = ProgressTracker::new(events.clone(), cancel.child_token());
         let index_queue = IndexQueue::new(progress.clone());
         let relay = spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
@@ -115,7 +91,9 @@ impl Pipeline {
                 watchers: RwLock::new(std::collections::HashMap::new()),
                 progress,
                 events,
-                local_operation: Mutex::new(()),
+                operations,
+                imports: ImportAdmission::default(),
+                local_cancel,
                 cancel,
                 tasks: std::sync::Mutex::new(vec![relay, index]),
                 shutdown: Mutex::new(false),
@@ -127,9 +105,14 @@ impl Pipeline {
     /// Subscribe before sync starts, then acquire the existing catalog.
     pub async fn watch(&self, namespace_id: NamespaceId) -> anyhow::Result<()> {
         let mut watchers = self.watchers.write().await;
+        anyhow::ensure!(
+            !self.local_cancel.is_cancelled(),
+            "the pipeline is shutting down"
+        );
         if watchers.contains_key(&namespace_id) {
             return Ok(());
         }
+        self.index_queue.open_collection(namespace_id).await;
         let watcher = CollectionWatcher::spawn(
             namespace_id,
             self.storage.clone(),
@@ -138,159 +121,34 @@ impl Pipeline {
             self.cancel.child_token(),
         )
         .await?;
+        if let Err(error) = self.operations.open_collection(namespace_id) {
+            watcher.shutdown().await?;
+            return Err(error);
+        }
         watchers.insert(namespace_id, watcher);
         Ok(())
     }
 
-    /// Cancel and join acquisition before collection deletion.
+    /// Close collection admission and settle publications, acquisition and
+    /// index writes before the caller removes storage or index records.
     pub async fn unwatch(&self, namespace_id: &NamespaceId) -> anyhow::Result<()> {
-        let _local = self.local_operation.lock().await;
-        if let Some(watcher) = self.watchers.write().await.remove(namespace_id) {
-            watcher.shutdown().await?;
-        }
-        Ok(())
-    }
-
-    /// Store, extract and publish each source, reporting parser failures locally.
-    pub async fn import_files(
-        &self,
-        namespace_id: NamespaceId,
-        paths: Vec<PathBuf>,
-    ) -> ImportReport {
-        let _local = self.local_operation.lock().await;
-        let mut report = ImportReport::default();
-        for path in paths {
-            match self.import_file(namespace_id, &path).await {
-                Ok((document_id, duplicate)) => report.imported.push(ImportedFile {
-                    path,
-                    document_id,
-                    duplicate,
-                }),
-                Err(error) => report.failed.push(FailedFile {
-                    path,
-                    message: error.to_string(),
-                }),
-            }
-        }
-        report
-    }
-
-    async fn import_file(
-        &self,
-        namespace_id: NamespaceId,
-        path: &std::path::Path,
-    ) -> anyhow::Result<(String, bool)> {
-        anyhow::ensure!(!self.cancel.is_cancelled(), "the pipeline is shutting down");
-        let collection = namespace_id.to_string();
-        self.progress.enqueue(&collection, Stage::Store).await;
-        self.progress.start(&collection, Stage::Store).await;
-        let prepared = self
-            .storage
-            .read()
-            .await
-            .prepare_import(namespace_id, path)
+        let closed = self.operations.close_collection(*namespace_id);
+        let watcher = self.watchers.write().await.remove(namespace_id);
+        let (stopped, (), ()) = tokio::join!(
+            async {
+                if let Some(watcher) = watcher {
+                    watcher.shutdown().await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+            self.index_queue.close_collection(*namespace_id),
+            closed.wait(),
+        );
+        stopped?;
+        self.progress
+            .forget_collection(&namespace_id.to_string())
             .await;
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.progress.finish_err(&collection, Stage::Store).await;
-                return Err(error);
-            }
-        };
-        let document_id = prepared.document_id.clone();
-        if prepared.duplicate {
-            self.progress.finish_ok(&collection, Stage::Store).await;
-            return Ok((document_id, true));
-        }
-        self.progress.enqueue(&collection, Stage::Extract).await;
-        self.progress.finish_ok(&collection, Stage::Store).await;
-        self.progress.start(&collection, Stage::Extract).await;
-        let result = async {
-            let extraction = self.extract_original(&document_id, &prepared.name).await?;
-            let outcome = self
-                .storage
-                .read()
-                .await
-                .publish_import(namespace_id, prepared, extraction)
-                .await?;
-            self.index_queue
-                .enqueue(namespace_id, document_id.clone())
-                .await;
-            Ok::<_, anyhow::Error>(outcome.duplicate)
-        }
-        .await;
-        match result {
-            Ok(duplicate) => {
-                self.progress.finish_ok(&collection, Stage::Extract).await;
-                Ok((document_id, duplicate))
-            }
-            Err(error) => {
-                self.progress.finish_err(&collection, Stage::Extract).await;
-                Err(error)
-            }
-        }
-    }
-
-    async fn extract_original(
-        &self,
-        document_id: &str,
-        name: &str,
-    ) -> anyhow::Result<crate::Extraction> {
-        let bytes = self
-            .storage
-            .read()
-            .await
-            .blob(document_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))?;
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => anyhow::bail!("extraction cancelled at shutdown"),
-            result = extract(bytes, name) => Ok(result?),
-        }
-    }
-
-    /// Explicitly create another extraction without changing the shared default.
-    pub async fn create_extraction(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> anyhow::Result<()> {
-        let _local = self.local_operation.lock().await;
-        anyhow::ensure!(!self.cancel.is_cancelled(), "the pipeline is shutting down");
-        let name = {
-            let storage = self.storage.read().await;
-            let head = storage
-                .document_head(namespace_id, document_id)
-                .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("document {document_id} is not in this collection")
-                })?;
-            anyhow::ensure!(
-                head.is_active(),
-                "document {document_id} is not an active member"
-            );
-            head.record.expect("active membership has a record").name
-        };
-        let collection = namespace_id.to_string();
-        self.progress.enqueue(&collection, Stage::Extract).await;
-        self.progress.start(&collection, Stage::Extract).await;
-        let result = async {
-            let extraction = self.extract_original(document_id, &name).await?;
-            self.storage
-                .read()
-                .await
-                .publish_extraction(namespace_id, document_id, extraction)
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if result.is_ok() {
-            self.progress.finish_ok(&collection, Stage::Extract).await;
-        } else {
-            self.progress.finish_err(&collection, Stage::Extract).await;
-        }
-        result
+        Ok(())
     }
 
     /// Change the shared default and reconcile this source's disposable index.
@@ -300,6 +158,7 @@ impl Pipeline {
         document_id: &str,
         extraction: &str,
     ) -> anyhow::Result<()> {
+        let _operation = self.operations.enter(namespace_id)?;
         self.storage
             .read()
             .await
@@ -318,6 +177,7 @@ impl Pipeline {
         namespace_id: NamespaceId,
         index: &milli::Index,
     ) -> anyhow::Result<()> {
+        let _operation = self.operations.enter(namespace_id)?;
         let heads = self
             .storage
             .read()
@@ -343,6 +203,7 @@ impl Pipeline {
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> anyhow::Result<()> {
+        let _operation = self.operations.enter(namespace_id)?;
         self.storage
             .read()
             .await
@@ -360,6 +221,7 @@ impl Pipeline {
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> anyhow::Result<()> {
+        let _operation = self.operations.enter(namespace_id)?;
         self.storage
             .read()
             .await
@@ -376,9 +238,25 @@ impl Pipeline {
         self.progress.get(collection_id).await
     }
 
-    /// Progress for collections with active work.
+    /// Progress for collections with active work or retained import results.
     pub async fn get_all_progress(&self) -> Vec<PipelineProgress> {
         self.progress.get_all_active().await
+    }
+
+    /// Failure details for the latest import period in the collection.
+    pub async fn get_import_failures(
+        &self,
+        collection_id: &str,
+        import_id: u64,
+    ) -> Vec<FailedFile> {
+        self.progress
+            .import_failures(collection_id, import_id)
+            .await
+    }
+
+    /// Stop admitting local operations and cancel those waiting to publish.
+    pub(crate) fn stop_local_operations(&self) {
+        self.local_cancel.cancel();
     }
 
     /// Cancel operations and join everything that can access storage.
@@ -388,7 +266,7 @@ impl Pipeline {
             return Ok(());
         }
         self.cancel.cancel();
-        let _local = self.local_operation.lock().await;
+        self.operations.drain().await;
         let watchers = std::mem::take(&mut *self.watchers.write().await);
         for (_, watcher) in watchers {
             watcher.shutdown().await?;

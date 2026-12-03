@@ -9,8 +9,6 @@ use super::index_queue::ImportReply;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
-    /// Copying an original into authoritative storage.
-    Store,
     /// Local extraction and publication.
     Extract,
     /// Reconciling the selected extraction in search.
@@ -20,7 +18,6 @@ pub enum Stage {
 impl std::fmt::Display for Stage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Stage::Store => "store",
             Stage::Extract => "extract",
             Stage::Index => "index",
         })

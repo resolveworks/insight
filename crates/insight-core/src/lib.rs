@@ -60,7 +60,7 @@ pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, Transcri
 pub use config::{Config, Settings, SettingsError};
 pub use extraction::{Diagnostics, Extraction, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
-pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
+pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
     Citation, DocumentExtraction, DocumentPage, DocumentStatus, DocumentSummary, ExtractionRange,
@@ -407,6 +407,7 @@ impl AppState {
         tracing::info!("Shutting the app down");
 
         self.collection_admin.stop_admission();
+        self.pipeline.stop_local_operations();
         // An admitted deletion can be waiting for a chat run to finish too.
         let runs = self.chat_runs.stop_admission();
         for run in runs {
@@ -595,26 +596,11 @@ impl AppState {
         // The index records are removed before this returns, so a collection
         // imported again under the same id cannot have its fresh records
         // deleted by this collection's removal.
-        match self
+        let deleted_count = self
             .index_worker
             .delete_collection(collection_id.clone())
-            .await
-        {
-            Ok(deleted_count) => {
-                tracing::info!(
-                    "Removed {} documents from search index for collection {}",
-                    deleted_count,
-                    collection_id
-                );
-            }
-            Err(e) => {
-                tracing::error!(
-                    "Failed to remove documents from search index for collection {}: {}",
-                    collection_id,
-                    e
-                );
-            }
-        }
+            .await?;
+        tracing::info!(deleted_count, collection = %collection_id, "Removed search records");
 
         self.memory.delete_collection(&collection_id).await?;
 
