@@ -4,9 +4,8 @@
 //! a stable, app-owned code instead of parsing text. The research failures keep
 //! the distinctions the reader and the chat citations depend on: a document
 //! that is not there, one whose content has not downloaded, one whose
-//! extraction failed, and a citation taken from evidence that is no longer
-//! current are four different states, never one generic "not found" and never
-//! empty content.
+//! extraction failed, and a root that is not retained in the collection are
+//! distinct states, never one generic "not found" and never empty content.
 
 use insight_core::ResearchError;
 use serde::Serialize;
@@ -44,9 +43,8 @@ pub enum CommandError {
         message: String,
     },
 
-    /// The citation names evidence that is no longer the document's current
-    /// revision. Its offsets are never applied to another text.
-    StaleRevision {
+    /// The collection does not retain the named extraction for this document.
+    ArtifactNotFound {
         /// The document that was cited.
         document_id: String,
         /// The revision the caller passed.
@@ -132,12 +130,12 @@ impl CommandError {
         }
     }
 
-    /// The citation is from older evidence.
-    pub fn stale_revision(document_id: impl Into<String>, revision: impl Into<String>) -> Self {
+    /// The exact extraction is not retained for this document.
+    pub fn artifact_not_found(document_id: impl Into<String>, revision: impl Into<String>) -> Self {
         let (document_id, revision) = (document_id.into(), revision.into());
-        Self::StaleRevision {
+        Self::ArtifactNotFound {
             message: format!(
-                "revision {revision} is no longer {document_id}'s evidence; re-read the document"
+                "revision {revision} of document {document_id} is not retained in this collection"
             ),
             document_id,
             revision,
@@ -207,7 +205,7 @@ impl std::fmt::Display for CommandError {
             Self::DocumentNotFound { message, .. }
             | Self::NotExtracted { message, .. }
             | Self::WaitingForContent { message, .. }
-            | Self::StaleRevision { message, .. }
+            | Self::ArtifactNotFound { message, .. }
             | Self::InvalidRange { message }
             | Self::FigureTooLarge { message }
             | Self::CollectionNotFound { message }
@@ -234,10 +232,11 @@ impl From<ResearchError> for CommandError {
                 document_id.clone(),
                 format!("document {document_id}'s content has not downloaded yet"),
             ),
-            ResearchError::StaleRevision {
+            ResearchError::StaleRevision { .. } => Self::internal(error.to_string()),
+            ResearchError::ArtifactNotFound {
                 document_id,
                 revision,
-            } => Self::stale_revision(document_id, revision),
+            } => Self::artifact_not_found(document_id, revision),
             ResearchError::InvalidRange { message } => Self::invalid_range(message),
             ResearchError::FigureTooLarge { len, limit, .. } => Self::figure_too_large(len, limit),
             ResearchError::Storage(error) => Self::storage(error.to_string()),

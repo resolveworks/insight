@@ -176,27 +176,20 @@ async fn same_original_in_two_collections_is_independent() {
     app.stop().await;
 }
 
-/// A plain text import remains readable and citable.
+/// A plain text import remains readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_text_is_readable_and_citable() {
+async fn plain_text_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Notes").await;
     let document_id = app.import_ready(namespace, "note.txt", NOTE_TXT).await;
 
-    let outline = app.outline(namespace, &document_id).await;
-    assert_eq!(outline.name, "note.txt");
+    let extraction = app.extraction(namespace, &document_id).await;
+    assert_eq!(extraction.name, "note.txt");
     assert_eq!(
         app.full_text(namespace, &document_id).await,
         "first line of the note second line of the note\n"
     );
 
-    let found = app
-        .research()
-        .find(namespace, &document_id, "second line", 5, 40)
-        .await
-        .unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].quote(), "second line");
     app.stop().await;
 }
 
@@ -231,8 +224,8 @@ async fn a_blank_document_is_readable() {
     let namespace = app.collection("Outcomes").await;
     let blank = app.import_ready(namespace, "blank.pdf", BLANK_PDF).await;
 
-    let outline = app.outline(namespace, &blank).await;
-    assert_eq!(outline.text_bytes, 0, "no text was invented");
+    let extraction = app.extraction(namespace, &blank).await;
+    assert_eq!(extraction.markdown, "", "no text was invented");
     let passage = app
         .research()
         .read(namespace, &blank, None, 0, 1_000)
@@ -253,12 +246,12 @@ async fn canonical_image_reference_resolves_to_a_figure() {
 
     let markdown = app.full_text(namespace, &unicode).await;
     assert!(markdown.contains("![](image_0.jpeg)"));
-    let outline = app.outline(namespace, &unicode).await;
-    assert_eq!(outline.figures[0].occurrence, 0);
-    assert_eq!(outline.figures[0].mime, "image/jpeg");
+    let extraction = app.extraction(namespace, &unicode).await;
+    assert_eq!(extraction.figures[0].occurrence, 0);
+    assert_eq!(extraction.figures[0].mime, "image/jpeg");
     let figure = app
         .research()
-        .figure(namespace, &unicode, &outline.revision, 0)
+        .figure(namespace, &unicode, &extraction.revision, 0)
         .await
         .unwrap();
     assert!(!figure.bytes.is_empty());

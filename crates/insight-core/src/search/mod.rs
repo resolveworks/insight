@@ -683,6 +683,36 @@ pub fn is_partially_indexed(
     Ok(partially_indexed_documents(index, collection_id, [document_id])?.remove(document_id))
 }
 
+/// Search coverage of the exact extraction, or `None` when the index does
+/// not cover this root. Read both fields from the same index snapshot.
+pub(crate) fn extraction_index_coverage(
+    index: &Index,
+    collection_id: &str,
+    document_id: &str,
+    revision: &str,
+) -> Result<Option<bool>> {
+    let rtxn = index.read_txn()?;
+    let external_id = document_external_id(collection_id, document_id);
+    let Some(id) = index.external_documents_ids().get(&rtxn, &external_id)? else {
+        return Ok(None);
+    };
+    let fields = index.fields_ids_map(&rtxn)?;
+    let documents = index.documents(&rtxn, [id])?;
+    let (_, obkv) = documents.first().context("missing indexed document")?;
+    let field = |name| {
+        let id = fields
+            .id(name)
+            .with_context(|| format!("missing index field {name}"))?;
+        obkv.get(id)
+            .with_context(|| format!("missing indexed value for {name}"))
+    };
+    let indexed: String = serde_json::from_slice(field("result_revision")?)?;
+    if indexed != revision {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(field("partially_indexed")?)?))
+}
+
 /// Whether each of `document_ids` has partial search coverage, in one
 /// transaction.
 ///

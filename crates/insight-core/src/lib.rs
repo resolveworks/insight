@@ -62,8 +62,9 @@ pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress, StageProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
-    Citation, DocumentOutline, DocumentPage, DocumentStatus, DocumentSummary, FigureHandle,
-    MembershipView, Passage, Research, ResearchError, SearchHit, SearchResponse, TextSegment,
+    Citation, DocumentExtraction, DocumentPage, DocumentStatus, DocumentSummary, ExtractionRange,
+    FigureHandle, MembershipView, Passage, Research, ResearchError, SearchHit, SearchResponse,
+    TextSegment,
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};

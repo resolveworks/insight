@@ -79,6 +79,7 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
         | ResearchError::StaleRevision { .. }
+        | ResearchError::ArtifactNotFound { .. }
         | ResearchError::FigureTooLarge { .. } => ToolExecutionError::other(error.to_string()),
         ResearchError::Storage(error) => {
             ToolExecutionError::from_error(std::io::Error::other(error.to_string()))
@@ -243,13 +244,10 @@ impl Read {
         let research = self.state.research();
         let revision = match revision {
             Some(revision) => revision.to_string(),
-            None => {
-                research
-                    .outline(namespace, document)
-                    .await
-                    .map_err(research_error)?
-                    .revision
-            }
+            None => research
+                .current_revision(namespace, document)
+                .await
+                .map_err(research_error)?,
         };
 
         let figure = research

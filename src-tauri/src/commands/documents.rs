@@ -1,16 +1,8 @@
-//! Document listing, reading, citation, figure, original and import commands.
+//! Document listing, canonical extraction, figure, original and import commands.
 //!
-//! Every read is the scoped [`crate::core::Research`] operation the chat tools use: the
-//! collection, the document's current membership and the extraction root are
-//! checked in Rust, text is sliced in Rust, and the boundary returns app-owned
-//! summaries, passages, citations and transports. Offsets are UTF-8 byte
-//! offsets into one extraction's text; no client uses them as character or
-//! UTF-16 indices.
-//!
-//! Byte-sized inputs are bounded here: a listing page, a find result set, the
-//! context around a citation and a single passage all have a maximum, so a
-//! malformed caller cannot ask the backend to materialise a collection in one
-//! response.
+//! The desktop reader opens an active document's selected extraction or the
+//! exact retained root a citation names. Rust checks the collection, source,
+//! root and UTF-8 byte ranges before returning canonical Markdown.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,20 +14,13 @@ use tauri_plugin_opener::OpenerExt;
 
 use super::CollectionId;
 use crate::core::extraction::{supported_extensions, MAX_ORIGINAL_BYTES};
-use crate::core::research::MAX_PASSAGE_BYTES;
 use crate::core::{
-    AppState, Citation, DocumentOutline, DocumentPage, DocumentSummary, Passage, PipelineProgress,
+    AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
 };
-use crate::error::{CommandError, CommandResult, ResultExt};
+use crate::error::{CommandError, CommandResult};
 
 /// Largest page a single `get_documents` call returns.
 pub const MAX_DOCUMENT_PAGE: usize = 200;
-
-/// Largest number of matches a single find-in-document returns.
-pub const MAX_FIND_MATCHES: usize = 100;
-
-/// Largest context a citation or a find match shows on each side.
-pub const MAX_CONTEXT_BYTES: usize = 2 * 1024;
 
 /// How long a staged copy of an original is kept for the OS viewer.
 const STAGED_ORIGINAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -96,101 +81,27 @@ pub async fn get_document(
         .ok_or_else(|| CommandError::document_not_found(document_id))
 }
 
-/// A document's reader projection: revision, figures and diagnostics, without
-/// its text.
+/// Complete canonical Markdown and figure handles for the desktop reader.
+/// A null revision opens the current extraction, active only and without
+/// ranges. A named revision can be noncurrent or trashed; all supplied ranges
+/// must refer to nonempty UTF-8 slices of that exact extraction.
 #[tauri::command]
-pub async fn get_document_outline(
-    collection_id: CollectionId,
-    document_id: String,
-    state: State<'_, AppState>,
-) -> CommandResult<DocumentOutline> {
-    let outline = state
-        .research()
-        .outline(collection_id.namespace(), &document_id)
-        .await?;
-    Ok(outline)
-}
-
-// =============================================================================
-// Reading
-// =============================================================================
-
-/// Read a bounded window of a document's evidence.
-///
-/// `revision` names the extraction root to read; omitted, the document's
-/// current extraction is read. A root the document does not retain is
-/// `stale_revision`, never silently applied to another text. A document with
-/// no readable extraction is `not_extracted`; a member whose evidence has not
-/// downloaded is `waiting_for_content`.
-#[tauri::command]
-pub async fn read_document(
+pub async fn get_document_extraction(
     collection_id: CollectionId,
     document_id: String,
     revision: Option<String>,
-    start_byte: usize,
-    max_bytes: usize,
+    ranges: Vec<ExtractionRange>,
     state: State<'_, AppState>,
-) -> CommandResult<Passage> {
-    let passage = state
+) -> CommandResult<DocumentExtraction> {
+    Ok(state
         .research()
-        .read(
+        .extraction(
             collection_id.namespace(),
             &document_id,
             revision.as_deref(),
-            start_byte,
-            max_bytes.clamp(1, MAX_PASSAGE_BYTES),
+            &ranges,
         )
-        .await?;
-    Ok(passage)
-}
-
-/// Open a citation: the cited bytes with bounded context around them.
-///
-/// The citation is served from the extraction root it names, so an older
-/// extraction still opens the bytes it cited. A root the document does not
-/// retain, another collection or a trashed document is explicitly unavailable.
-#[tauri::command]
-pub async fn resolve_citation(
-    collection_id: CollectionId,
-    citation: Citation,
-    context_bytes: usize,
-    state: State<'_, AppState>,
-) -> CommandResult<Passage> {
-    let passage = state
-        .research()
-        .citation(
-            collection_id.namespace(),
-            &citation,
-            context_bytes.min(MAX_CONTEXT_BYTES),
-        )
-        .await?;
-    Ok(passage)
-}
-
-/// Every literal occurrence of `query` in a document's complete evidence.
-///
-/// The find runs over the whole stored text, not the search index, so text
-/// beyond the index's coverage is found too.
-#[tauri::command]
-pub async fn find_in_document(
-    collection_id: CollectionId,
-    document_id: String,
-    query: String,
-    limit: usize,
-    context_bytes: usize,
-    state: State<'_, AppState>,
-) -> CommandResult<Vec<Passage>> {
-    let passages = state
-        .research()
-        .find(
-            collection_id.namespace(),
-            &document_id,
-            &query,
-            limit.min(MAX_FIND_MATCHES),
-            context_bytes.min(MAX_CONTEXT_BYTES),
-        )
-        .await?;
-    Ok(passages)
+        .await?)
 }
 
 // =============================================================================
@@ -200,9 +111,8 @@ pub async fn find_in_document(
 /// A figure's bytes, read from the extraction root the caller names.
 ///
 /// The response is raw bytes: the media type comes from the figure handle in
-/// the document's outline, so the frontend builds the `Blob` without a base64
-/// round trip through JSON. The scoped read is the same one the chat tools use,
-/// so its `MAX_FIGURE_BYTES` bound is applied to the figure's stored size
+/// the extraction, so the frontend builds the `Blob` without a base64 round
+/// trip through JSON. The payload bound is applied to the figure's stored size
 /// before any bytes are read; this command never materializes an over-sized
 /// image.
 #[tauri::command]
@@ -215,7 +125,7 @@ pub async fn get_document_figure(
 ) -> CommandResult<Response> {
     let figure = state
         .research()
-        .figure(
+        .extraction_figure(
             collection_id.namespace(),
             &document_id,
             &revision,
@@ -238,63 +148,23 @@ pub async fn get_document_figure(
 
 /// Open a document's stored original in the OS default handler.
 ///
-/// An accepted original is openable whatever its extraction state: membership
-/// and the stored bytes are the only requirements. The bytes
-/// are streamed from the collection's validated blob entry into a staging copy
-/// named after the imported basename, so a large original is never buffered and
-/// a name without an extension is opened as it is.
+/// A null revision requires active membership. Naming an exact retained root
+/// also allows opening an original in trash, without waiting for the entire
+/// extraction to download. The bytes are streamed into a safely named staging
+/// copy, not buffered in memory.
 #[tauri::command]
 pub async fn open_document_original<R: tauri::Runtime>(
     collection_id: CollectionId,
     document_id: String,
+    revision: Option<String>,
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    let namespace_id = collection_id.namespace();
-
-    let (name, len, mut original) = {
-        let storage = state.storage.read().await;
-        let head = storage
-            .document_head(namespace_id, &document_id)
-            .await
-            .storage_err()?
-            .ok_or_else(|| CommandError::document_not_found(&document_id))?;
-        let record = head.record.ok_or_else(|| {
-            CommandError::waiting_for_content(
-                &document_id,
-                format!("document {document_id}'s membership has not downloaded yet"),
-            )
-        })?;
-        if !record.is_active() {
-            return Err(CommandError::document_not_found(&document_id));
-        }
-
-        // The collection's `blob/` entry is what makes the bytes this
-        // document's; the core read validates that the entry points at the
-        // document's own hash, so a broken record is refused here instead of
-        // staged. The reader then streams the blob store, never a copy.
-        let len = storage
-            .original_len(namespace_id, &document_id)
-            .await
-            .storage_err()?
-            .ok_or_else(|| {
-                CommandError::waiting_for_content(
-                    &document_id,
-                    format!("document {document_id} has no published original entry"),
-                )
-            })?;
-        let original = storage
-            .original_reader(namespace_id, &document_id)
-            .await
-            .storage_err()?
-            .ok_or_else(|| {
-                CommandError::waiting_for_content(
-                    &document_id,
-                    format!("document {document_id}'s original has not downloaded yet"),
-                )
-            })?;
-        (record.name, len, original)
-    };
+    let original = state
+        .research()
+        .original(collection_id.namespace(), &document_id, revision.as_deref())
+        .await?;
+    let (name, len, mut original) = (original.name, original.len, original.reader);
 
     let path = stage_original(&app, &document_id, &name).await?;
     match stream_original(&mut original, &path).await {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use insight_core::extraction::Extraction;
-use insight_core::research::{DocumentOutline, DocumentPage, Research, SearchResponse};
+use insight_core::research::{DocumentExtraction, DocumentPage, Research, SearchResponse};
 use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership, ResultState};
 use insight_core::{AppState, Config, ImportReport};
 use iroh_blobs::Hash;
@@ -194,9 +194,13 @@ impl App {
     }
 
     /// A document's reader projection.
-    pub async fn outline(&self, namespace: NamespaceId, document_id: &str) -> DocumentOutline {
+    pub async fn extraction(
+        &self,
+        namespace: NamespaceId,
+        document_id: &str,
+    ) -> DocumentExtraction {
         self.research()
-            .outline(namespace, document_id)
+            .extraction(namespace, document_id, None, &[])
             .await
             .unwrap()
     }
