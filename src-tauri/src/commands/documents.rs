@@ -14,6 +14,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
+use crate::core::pipeline::{FailedFile, ImportFailureKind};
 use crate::core::{
     AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
 };
@@ -365,51 +366,39 @@ fn prune_staged(root: &Path) {
 // Import
 // =============================================================================
 
-/// A file this import accepted, with the member it produced.
-///
-/// Acceptance means the file was extracted and its membership published; the
-/// summary says what is known about the document at that moment, so a caller
-/// can show a waiting or already-present member without re-reading the listing.
-#[derive(Debug, Clone, Serialize)]
-pub struct AcceptedImport {
-    /// The imported path.
-    pub path: String,
-    /// The document's original hash, which is its id.
-    pub document_id: String,
-    /// Whether these bytes were already a member; nothing was renamed or
-    /// restored.
-    pub duplicate: bool,
-    /// The member's name, as the collection records it.
-    pub name: Option<String>,
-    /// The member as a listing reports it.
-    pub summary: DocumentSummary,
-}
-
-/// A file this import could not accept.
+/// A file that could not be imported or indexed for search.
 #[derive(Debug, Clone, Serialize)]
 pub struct FailedImport {
     /// The path that failed.
     pub path: String,
     /// Why it failed.
     pub message: String,
+    /// Whether the failure prevented import or only search indexing.
+    pub kind: ImportFailureKind,
 }
 
-/// The outcome of an import, file by file.
-///
-/// One bad file never discards the rest of the batch.
+impl From<FailedFile> for FailedImport {
+    fn from(failure: FailedFile) -> Self {
+        Self {
+            path: failure.path.to_string_lossy().into_owned(),
+            message: failure.message,
+            kind: failure.kind,
+        }
+    }
+}
+
+/// Failures attributable to one import request.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportReport {
-    /// Files this import accepted.
-    pub accepted: Vec<AcceptedImport>,
-    /// Files this import could not accept.
+    /// Files this request could not import or index for search.
     pub failed: Vec<FailedImport>,
 }
 
-/// Import files into a collection.
+/// Import files into a collection and wait for each path's outcome.
 ///
-/// Each original is streamed into blobs, extracted and only then published
-/// with its membership, so an accepted file is readable. An unsupported or
-/// corrupt file is reported as a failed import and leaves no member behind.
+/// A failed import leaves no new member; a failed index write leaves the
+/// published document readable but not searchable. Re-read the listing for
+/// successful imports.
 #[tauri::command]
 pub async fn start_import(
     paths: Vec<String>,
@@ -429,42 +418,33 @@ pub async fn start_import(
         tracing::error!(
             path = %failure.path.display(),
             error = %failure.message,
+            kind = ?failure.kind,
             "Import failed"
         );
     }
 
-    let research = state.research();
-    let mut accepted = Vec::with_capacity(report.imported.len());
-    for imported in report.imported {
-        let summary = research
-            .document(namespace_id, &imported.document_id)
-            .await?
-            .ok_or_else(|| {
-                CommandError::internal(format!(
-                    "imported document {} is not recorded in collection {namespace_id}",
-                    imported.document_id
-                ))
-            })?;
-        accepted.push(AcceptedImport {
-            path: imported.path.display().to_string(),
-            document_id: imported.document_id,
-            duplicate: imported.duplicate,
-            name: summary.name.clone(),
-            summary,
-        });
-    }
-
     Ok(ImportReport {
-        accepted,
-        failed: report
-            .failed
-            .into_iter()
-            .map(|failure| FailedImport {
-                path: failure.path.display().to_string(),
-                message: failure.message,
-            })
-            .collect(),
+        failed: report.failed.into_iter().map(FailedImport::from).collect(),
     })
+}
+
+/// Read failure details for a collection's current or retained import period.
+///
+/// Progress snapshots include counts, not paths or messages. An import ID
+/// that no longer matches the collection's snapshot returns an empty list.
+#[tauri::command]
+pub async fn get_import_failures(
+    collection_id: CollectionId,
+    import_id: u64,
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<FailedImport>> {
+    Ok(state
+        .pipeline
+        .get_import_failures(&collection_id.namespace().to_string(), import_id)
+        .await
+        .into_iter()
+        .map(FailedImport::from)
+        .collect())
 }
 
 /// The import formats supported by this build.
@@ -486,10 +466,7 @@ pub fn get_import_capabilities() -> ImportCapabilities {
 // Pipeline actions
 // =============================================================================
 
-/// Progress for every collection with work in flight.
-///
-/// Store, extract and index are the three live stages; each reports pending,
-/// active, completed and failed counts.
+/// Progress for every collection with active work or a retained import result.
 #[tauri::command]
 pub async fn get_pipeline_progress(
     state: State<'_, AppState>,

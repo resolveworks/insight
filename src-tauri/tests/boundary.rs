@@ -8,7 +8,6 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
 
 use iroh_docs::NamespaceId;
 use serde_json::{json, Value};
@@ -20,9 +19,6 @@ use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 use insight_lib::commands;
 use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
 use insight_lib::core::{AppEvent, AppState, Config, Storage};
-
-/// How long a test waits for the pipeline to extract and index a file.
-const PIPELINE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// An app over a temporary data directory, with its invoke handler installed.
 struct Boundary {
@@ -62,6 +58,7 @@ impl Boundary {
                 commands::documents::get_document_extraction,
                 commands::documents::get_document_figure,
                 commands::documents::start_import,
+                commands::documents::get_import_failures,
                 commands::documents::get_import_capabilities,
                 commands::documents::get_pipeline_progress,
                 commands::documents::trash_document,
@@ -134,8 +131,7 @@ impl Boundary {
         path
     }
 
-    /// Import files and return the report; an accepted file already has its
-    /// extraction published, while a parser failure is reported separately.
+    /// Import files and return the request's failures after all paths settle.
     fn import(&self, collection: &str, paths: &[PathBuf]) -> Value {
         self.call(
             "start_import",
@@ -147,25 +143,38 @@ impl Boundary {
         .expect("start_import should succeed")
     }
 
-    /// Wait until the document's summary reports `status.status == wanted`.
-    fn wait_for_status(&self, collection: &str, document_id: &str, wanted: &str) -> Value {
-        let deadline = Instant::now() + PIPELINE_TIMEOUT;
-        loop {
-            let summary = self
-                .call(
-                    "get_document",
-                    json!({ "collectionId": collection, "documentId": document_id }),
-                )
-                .expect("get_document should succeed");
-            if summary["status"]["status"] == wanted {
-                return summary;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "document {document_id} never reached {wanted}: {summary}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    /// Read the only active document in a collection, through the listing.
+    fn only_document(&self, collection: &str) -> Value {
+        let page = self
+            .call(
+                "get_documents",
+                json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
+            )
+            .expect("get_documents should succeed");
+        assert_eq!(page["total"], 1, "expected one member: {page}");
+        page["documents"][0].clone()
+    }
+
+    /// Find a collection's snapshot in the all-collections progress read.
+    fn progress(&self, collection: &str) -> Value {
+        let progress = self
+            .call("get_pipeline_progress", json!({}))
+            .expect("get_pipeline_progress should succeed");
+        progress
+            .as_array()
+            .expect("progress snapshots")
+            .iter()
+            .find(|snapshot| snapshot["collection_id"] == collection)
+            .expect("the collection has a progress snapshot")
+            .clone()
+    }
+
+    fn import_failures(&self, collection: &str, import_id: u64) -> Value {
+        self.call(
+            "get_import_failures",
+            json!({ "collectionId": collection, "importId": import_id }),
+        )
+        .expect("get_import_failures should succeed")
     }
 
     /// A collection's replica, for arranging the entries a peer would publish.
@@ -350,26 +359,12 @@ fn collections_report_lightweight_counts() {
     assert_eq!(collections[0]["document_count"], 0);
     assert!(collections[0]["created_at"].is_string());
 
-    // A file that cannot be parsed is refused at import and leaves no member.
-    let broken = boundary.write_file("broken.pdf", b"this is not a document");
-    let refused = boundary.import(&collection, &[broken]);
-    assert!(
-        refused["accepted"].as_array().unwrap().is_empty(),
-        "an unreadable file does not become a member: {refused}"
-    );
-    let failed = refused["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1);
-    assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
-    assert!(!failed[0]["message"].as_str().unwrap().is_empty());
-
     // A successful blank extraction is a member.
     let blank = boundary.import(&collection, &[fixture_path("blank.pdf")]);
-    assert!(blank["failed"].as_array().unwrap().is_empty());
-    let blank_id = blank["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &blank_id, "ready");
+    assert_eq!(blank, json!({ "failed": [] }));
+    let document = boundary.only_document(&collection);
+    assert_eq!(document["status"]["status"], "ready");
+    let blank_id = document["id"].as_str().unwrap();
 
     let counts = |boundary: &Boundary| {
         boundary
@@ -380,7 +375,7 @@ fn collections_report_lightweight_counts() {
     let after_import = counts(&boundary);
     assert_eq!(
         after_import["document_count"], 1,
-        "only the file with a published extraction is a member"
+        "a blank document with a published extraction is a member"
     );
 
     // Trash hides a document from the summary, restore brings it back; neither
@@ -402,20 +397,17 @@ fn collections_report_lightweight_counts() {
         .expect("restore_document should succeed");
     assert_eq!(counts(&boundary), after_import);
 
-    let progress = boundary
-        .call("get_pipeline_progress", json!({}))
-        .expect("get_pipeline_progress should succeed");
-    assert!(progress.is_array());
-
-    // Another extraction is explicit and leaves the document ready; it is the
-    // only command that invokes the parser for an existing source.
+    // Another extraction is explicit and leaves the document ready.
     boundary
         .call(
             "create_extraction",
             json!({ "collectionId": collection, "documentId": blank_id }),
         )
         .expect("create_extraction should accept a ready document");
-    boundary.wait_for_status(&collection, &blank_id, "ready");
+    assert_eq!(
+        boundary.only_document(&collection)["status"]["status"],
+        "ready"
+    );
 }
 
 #[test]
@@ -423,12 +415,10 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Arriving");
     let path = boundary.write_file("note.txt", "Local bytes.\n".as_bytes());
-    let report = boundary.import(&collection, &[path]);
-    let local_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &local_id, "ready");
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
 
     // A peer published the key; its record content has not downloaded.
     let arriving_id = "a".repeat(64);
@@ -480,47 +470,73 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 }
 
 #[test]
-fn import_reports_accepted_and_duplicate_members() {
+fn import_is_searchable_on_return_and_retains_failure_details() {
     let boundary = Boundary::new();
-    let collection = boundary.create_collection("Duplicates");
-    let path = boundary.write_file("note.txt", "One shared original.\n".as_bytes());
+    let collection = boundary.create_collection("Import outcomes");
+    let bytes = b"One shared original.\n";
+    let path = boundary.write_file("note.txt", bytes);
+    let missing = boundary._data.path().join("missing.pdf");
 
-    let first = boundary.import(&collection, std::slice::from_ref(&path));
-    let first = &first["accepted"][0];
-    assert_eq!(first["duplicate"], false);
-    assert_eq!(first["name"], "note.txt");
-    assert_eq!(first["summary"]["name"], "note.txt");
+    let report = boundary.import(&collection, &[path, missing.clone()]);
+    let message = report["failed"][0]["message"]
+        .as_str()
+        .expect("failure message");
+    assert!(!message.is_empty());
+    let failure = json!({
+        "path": missing.to_string_lossy(), "message": message, "kind": "import",
+    });
+    assert_eq!(report, json!({ "failed": [failure] }));
+
+    let document = boundary.only_document(&collection);
+    assert_eq!(document["name"], "note.txt");
     assert_eq!(
-        first["summary"]["status"],
-        json!({ "status": "ready", "mime": "text/plain" }),
-        "an accepted import has already published its extraction"
+        document["status"],
+        json!({ "status": "ready", "mime": "text/plain" })
     );
-    assert!(first["path"].as_str().unwrap().ends_with("note.txt"));
-    let document_id = first["document_id"].as_str().unwrap().to_string();
-
-    let second = boundary.import(
-        &collection,
-        &[path, boundary._data.path().join("missing.pdf")],
+    assert_eq!(
+        document["partially_indexed"], false,
+        "the index record is already committed"
     );
-    let accepted = second["accepted"].as_array().unwrap();
-    assert_eq!(accepted.len(), 1, "the missing file is reported separately");
-    assert_eq!(accepted[0]["document_id"], document_id.as_str());
-    assert_eq!(accepted[0]["duplicate"], true);
-    assert_eq!(accepted[0]["name"], "note.txt");
 
-    let failed = second["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1);
-    assert!(failed[0]["path"].as_str().unwrap().ends_with("missing.pdf"));
-    assert!(!failed[0]["message"].as_str().unwrap().is_empty());
+    let progress = boundary.progress(&collection);
+    let import_id = progress["import"]["id"].as_u64().expect("import id");
+    assert_eq!(
+        progress["import"],
+        json!({
+            "id": import_id, "active": false, "total": 2, "done": 2,
+            "searchable": true, "failed_to_import": 1, "failed_to_index": 0, "reading": null,
+        })
+    );
+    assert_eq!(
+        boundary.import_failures(&collection, import_id),
+        report["failed"]
+    );
+    let other = boundary.create_collection("Other collection");
+    assert_eq!(boundary.import_failures(&other, import_id), json!([]));
 
-    let page = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
-    assert_eq!(page["total"], 1, "identical bytes are one member");
-    assert_eq!(page["documents"][0]["id"], document_id.as_str());
+    let alias = boundary.write_file("another-name.txt", bytes);
+    assert_eq!(
+        boundary.import(&collection, &[alias]),
+        json!({ "failed": [] })
+    );
+    let duplicate = boundary.only_document(&collection);
+    assert_eq!(duplicate["id"], document["id"]);
+    assert_eq!(
+        duplicate["name"], "note.txt",
+        "a duplicate does not rename the member"
+    );
+
+    let next = boundary.progress(&collection);
+    let next_id = next["import"]["id"].as_u64().expect("next import id");
+    assert_ne!(next_id, import_id);
+    assert_eq!(
+        next["import"],
+        json!({
+            "id": next_id, "active": false, "total": 1, "done": 1,
+            "searchable": false, "failed_to_import": 0, "failed_to_index": 0, "reading": null,
+        })
+    );
+    assert_eq!(boundary.import_failures(&collection, import_id), json!([]));
 }
 
 #[test]
@@ -531,8 +547,12 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
         "cafe.txt",
         "Préface: the Café agrees.\nAnother CAFÉ said so.\n".as_bytes(),
     );
-    let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"].as_str().unwrap();
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    let document = boundary.only_document(&collection);
+    let document_id = document["id"].as_str().unwrap();
     let current = boundary.extraction(&collection, document_id);
     assert_eq!(current["document_id"], document_id);
     assert_eq!(current["name"], "cafe.txt");
@@ -572,8 +592,12 @@ fn unavailable_and_out_of_range_reads_are_structured_errors() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unavailable");
     let path = boundary.write_file("unavailable.txt", "éclair\n".as_bytes());
-    let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"].as_str().unwrap();
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    let document = boundary.only_document(&collection);
+    let document_id = document["id"].as_str().unwrap();
     let current = boundary.extraction(&collection, document_id);
     let revision = current["revision"].as_str().unwrap();
 
@@ -606,12 +630,9 @@ fn an_unreadable_file_is_refused_at_import_without_a_member() {
     let path = boundary.write_file("broken.pdf", b"this is not a document");
 
     let report = boundary.import(&collection, &[path]);
-    assert!(
-        report["accepted"].as_array().unwrap().is_empty(),
-        "a parser failure publishes no member: {report}"
-    );
     let failed = report["failed"].as_array().unwrap();
     assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["kind"], "import");
     assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
     assert!(
         !failed[0]["message"].as_str().unwrap().is_empty(),
@@ -633,14 +654,13 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Trash");
     let path = boundary.write_file("trash.txt", "Kept for later.\n".as_bytes());
-    let report = boundary.import(&collection, &[path]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &document_id, "ready");
-
-    let extraction = boundary.extraction(&collection, &document_id);
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    let document = boundary.only_document(&collection);
+    let document_id = document["id"].as_str().unwrap();
+    let extraction = boundary.extraction(&collection, document_id);
     let revision = extraction["revision"].as_str().unwrap().to_string();
 
     boundary
@@ -691,7 +711,7 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("restore_document should succeed");
 
-    let restored = boundary.extraction(&collection, &document_id);
+    let restored = boundary.extraction(&collection, document_id);
     assert_eq!(
         restored["revision"],
         revision.as_str(),
@@ -729,14 +749,13 @@ fn listing_pages_are_bounded() {
 fn figures_are_binary_responses() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Figures");
-    let report = boundary.import(&collection, &[fixture_path("resource.pdf")]);
-    let document_id = report["accepted"][0]["document_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    boundary.wait_for_status(&collection, &document_id, "ready");
-
-    let extraction = boundary.extraction(&collection, &document_id);
+    assert_eq!(
+        boundary.import(&collection, &[fixture_path("resource.pdf")]),
+        json!({ "failed": [] })
+    );
+    let document = boundary.only_document(&collection);
+    let document_id = document["id"].as_str().unwrap();
+    let extraction = boundary.extraction(&collection, document_id);
     let figures = extraction["figures"].as_array().unwrap();
     assert_eq!(figures.len(), 1);
     assert_eq!(figures[0]["occurrence"], 0);

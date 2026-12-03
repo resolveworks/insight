@@ -187,6 +187,7 @@ pub fn run() {
             commands::documents::get_document_figure,
             commands::documents::open_document_original,
             commands::documents::start_import,
+            commands::documents::get_import_failures,
             commands::documents::get_import_capabilities,
             commands::documents::get_pipeline_progress,
             commands::documents::create_extraction,
