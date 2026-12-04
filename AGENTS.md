@@ -54,6 +54,8 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 
 ## Testing
 
+Trust upstream to test its documented behavior. Test Insight’s behavior at the dependency boundary; don’t add tests solely to verify that a dependency does what it documents.
+
 Assert what a caller observes — return values, files written, what renders — through public interfaces. Never private helpers, internal state or call order: a refactor that changes no behaviour changes no test. Mock at the boundary (rig's test-utils model, temp directories for iroh/milli, `mockIPC` for Tauri commands), never our own code. No test-only APIs in production code, no smoke tests.
 
 Frontend: Vitest + @testing-library/svelte + jsdom, tests co-located as `*.test.ts`, SvelteKit mocks in `src/tests/mocks/`. Rust: `#[tokio::test]` with its own temporary data directory per test.
