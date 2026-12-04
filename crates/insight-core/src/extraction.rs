@@ -13,10 +13,9 @@
 //! # What this build accepts
 //!
 //! - The supported import surface is what the pinned Xberg feature set can
-//!   extract: PDF, Office and Excel documents, plain text and images, with the
-//!   embedded English OCR model. Scanned documents in other languages are not
-//!   OCR'd, and a source Xberg cannot handle is reported as a `Failed` result
-//!   for that file rather than as an empty document.
+//!   extract: PDF, Office and Excel documents, plain text and images, with
+//!   local OCR from device preferences. An unsupported input fails rather than
+//!   publishing an empty document.
 //! - Xberg's own output can be incomplete in ways this build reports instead of
 //!   repairing: a warning about what could not be read is carried as a
 //!   diagnostic alongside the text that was read.
@@ -35,6 +34,8 @@ use xberg::{
     ExtractInput, ExtractInputKind, ExtractionConfig, ExtractionMethod, ImageExtractionConfig,
     OcrStrategy, OutputFormat, XbergError,
 };
+
+use crate::ocr::OcrPreferences;
 
 /// The file extensions this build's extractor actually handles.
 ///
@@ -117,9 +118,33 @@ pub struct Diagnostics {
     pub ocr_failures: Vec<OcrFailure>,
 }
 
+/// Parser identity and the OCR choices requested for one extraction, not a
+/// claim about which engine produced the text after fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParserProvenance {
+    /// Parser implementation.
+    pub identity: String,
+    /// Parser version linked into this build.
+    pub version: String,
+    /// OCR preferences captured when the job started.
+    pub ocr: OcrPreferences,
+}
+
+impl Default for ParserProvenance {
+    fn default() -> Self {
+        Self {
+            identity: "xberg".to_owned(),
+            version: "1.5.5".to_owned(),
+            ocr: OcrPreferences::default(),
+        }
+    }
+}
+
 /// What one document's stored bytes yield, before the figures are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extraction {
+    /// The parser and settings used for this run.
+    pub parser: ParserProvenance,
     /// The MIME type the extractor detected for the bytes.
     pub mime: String,
     /// The canonical extracted Markdown, unchanged from the extractor.
@@ -153,14 +178,21 @@ pub enum ExtractionError {
 /// `basename` only names the file: the extractor detects the format from the
 /// bytes and the name, and never reads a path or a URL.
 ///
-/// The profile requests canonical Markdown, automatic local OCR with the
-/// embedded English model, and image references plus their bytes, without
-/// base64 copies or full-page rasters. Extraction is uncached and strict.
+/// The default profile requests canonical Markdown, automatic local OCR, and
+/// image references plus their bytes, without base64 copies or full-page
+/// rasters. Extraction is uncached and strict.
 ///
 /// One input must yield exactly one document, and a document with no text is a
 /// successful extraction of a blank source, not a failure.
 pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, ExtractionError> {
-    extract_cancellable(source, basename, &CancellationToken::new(), None).await
+    extract_cancellable(
+        source,
+        basename,
+        &OcrPreferences::default(),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
 }
 
 /// Extract with the shared profile, forwarding cancellation and optionally
@@ -172,6 +204,7 @@ pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, Extr
 pub(crate) async fn extract_cancellable(
     source: Vec<u8>,
     basename: &str,
+    ocr: &OcrPreferences,
     cancel: &CancellationToken,
     pages_read: Option<Arc<AtomicUsize>>,
 ) -> Result<Extraction, ExtractionError> {
@@ -192,7 +225,7 @@ pub(crate) async fn extract_cancellable(
     let xberg_cancel = xberg::cancellation::CancellationToken::new();
     let config = ExtractionConfig {
         cancel_token: Some(xberg_cancel.clone()),
-        ..profile()
+        ..profile(ocr)
     };
     let input = ExtractInput {
         kind: ExtractInputKind::Bytes,
@@ -221,7 +254,11 @@ pub(crate) async fn extract_cancellable(
         1,
         "Xberg extract(Bytes) must return one document"
     );
-    Ok(project(documents.remove(0)))
+    let parser = ParserProvenance {
+        ocr: ocr.clone(),
+        ..ParserProvenance::default()
+    };
+    Ok(project(documents.remove(0), parser))
 }
 
 struct OcrProgress(Arc<AtomicUsize>);
@@ -241,25 +278,15 @@ impl ProgressSink for OcrProgress {
     }
 }
 
-/// Parser identity, compiled OCR capabilities and extraction configuration.
-pub fn provenance() -> serde_json::Value {
-    serde_json::json!({
-        "identity": "xberg",
-        "version": "1.5.5",
-        "ocr_backends": ["tesseract", "paddleocr"],
-        "configuration": profile(),
-    })
-}
-
-/// The extraction profile this build ships.
-fn profile() -> ExtractionConfig {
+/// The common extraction profile with the job's OCR choices.
+fn profile(ocr: &OcrPreferences) -> ExtractionConfig {
     ExtractionConfig {
         use_cache: false,
         strict_parse: true,
         output_format: OutputFormat::Markdown,
         // An `ocr` block opts scanned pages into OCR and keeps its thresholds;
         // `Auto` sends only pages whose native text fails the quality gate.
-        ocr: Some(xberg::OcrConfig::default()),
+        ocr: Some(ocr.config()),
         ocr_strategy: OcrStrategy::Auto,
         images: Some(ImageExtractionConfig {
             inject_placeholders: true,
@@ -272,7 +299,7 @@ fn profile() -> ExtractionConfig {
 }
 
 /// Project one extracted document onto the app-owned evidence.
-fn project(document: xberg::ExtractedDocument) -> Extraction {
+fn project(document: xberg::ExtractedDocument, parser: ParserProvenance) -> Extraction {
     let mime = document.mime_type.to_string();
     let figures = figures(&document);
     let diagnostics = Diagnostics {
@@ -300,6 +327,7 @@ fn project(document: xberg::ExtractedDocument) -> Extraction {
             .collect(),
     };
     Extraction {
+        parser,
         mime,
         text: document.content,
         figures,
@@ -359,7 +387,14 @@ mod tests {
     async fn cancellable_extraction_rejects_an_already_cancelled_input() {
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result = extract_cancellable(b"a note".to_vec(), "note.txt", &cancel, None).await;
+        let result = extract_cancellable(
+            b"a note".to_vec(),
+            "note.txt",
+            &OcrPreferences::default(),
+            &cancel,
+            None,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(ExtractionError::Failed {
@@ -376,6 +411,7 @@ mod tests {
         let output = extract_cancellable(
             input.clone(),
             "note.txt",
+            &OcrPreferences::default(),
             &CancellationToken::new(),
             Some(Arc::clone(&pages_read)),
         )

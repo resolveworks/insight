@@ -63,6 +63,10 @@ impl Boundary {
                 commands::documents::trash_document,
                 commands::documents::restore_document,
                 commands::documents::create_extraction,
+                commands::documents::get_extraction_history,
+                commands::documents::select_extraction,
+                commands::ocr::get_ocr_settings,
+                commands::ocr::set_ocr_preferences,
                 commands::documents::open_document_original,
             ])
             .build(mock_context(noop_assets()))
@@ -261,6 +265,7 @@ impl Boundary {
                     namespace,
                     document_id,
                     insight_lib::core::Extraction {
+                        parser: Default::default(),
                         mime: "text/plain".into(),
                         text: text.into(),
                         figures: vec![],
@@ -286,6 +291,116 @@ fn fixture_path(name: &str) -> PathBuf {
         .join("tests")
         .join("fixtures")
         .join(name)
+}
+
+#[test]
+fn saved_ocr_preferences_apply_to_subsequent_runs_without_selecting_them() {
+    let boundary = Boundary::new();
+    let defaults = boundary.call("get_ocr_settings", json!({})).unwrap();
+    assert_eq!(
+        defaults["preferences"],
+        json!({
+            "engine": "automatic", "languages": [], "tessdata": null, "paddle_model": null
+        })
+    );
+    assert!(defaults["tesseract_languages"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("deu")));
+    assert!(defaults["paddle_languages"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("jpn")));
+
+    let import_preferences = json!({
+        "engine": "tesseract", "languages": ["deu", "eng"], "tessdata": "best", "paddle_model": null,
+    });
+    boundary
+        .call(
+            "set_ocr_preferences",
+            json!({"preferences": import_preferences}),
+        )
+        .unwrap();
+    let collection = boundary.create_collection("OCR preferences");
+    let note = boundary.write_file("note.txt", b"Local research evidence");
+    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    let member = boundary.only_document(&collection);
+    let document = member["id"].as_str().unwrap();
+    let args = json!({"collectionId": collection, "documentId": document});
+    let first = boundary.extraction(&collection, document)["revision"].clone();
+
+    let rerun_preferences = json!({
+        "engine": "paddleocr", "languages": ["jpn"], "tessdata": null, "paddle_model": "v5_mobile",
+    });
+    boundary
+        .call(
+            "set_ocr_preferences",
+            json!({"preferences": rerun_preferences}),
+        )
+        .unwrap();
+    let saved = boundary.call("get_ocr_settings", json!({})).unwrap();
+    assert_eq!(saved["preferences"], rerun_preferences);
+    boundary.call("create_extraction", args.clone()).unwrap();
+
+    let history = boundary
+        .call("get_extraction_history", args.clone())
+        .unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history[0]["ocr"], rerun_preferences);
+    assert_eq!(history[0]["available"], true);
+    assert_eq!(history[0]["current"], false);
+    assert!(history[0]["created_at"]
+        .as_str()
+        .unwrap()
+        .ends_with("+00:00"));
+    assert_eq!(history[1]["revision"], first);
+    assert_eq!(history[1]["ocr"], import_preferences);
+    assert_eq!(history[1]["current"], true);
+    assert_eq!(
+        boundary.extraction(&collection, document)["revision"],
+        first
+    );
+
+    let next = &history[0]["revision"];
+    boundary
+        .call(
+            "select_extraction",
+            json!({
+                "collectionId": collection, "documentId": document, "revision": next,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        boundary.extraction(&collection, document)["revision"],
+        *next
+    );
+    let original = boundary
+        .call(
+            "get_document_extraction",
+            json!({
+                "collectionId": collection, "documentId": document, "revision": first, "ranges": []
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        original["revision"], first,
+        "previous saved version stays readable"
+    );
+}
+
+#[test]
+fn unsupported_ocr_preferences_do_not_replace_saved_settings() {
+    let boundary = Boundary::new();
+    let invalid = json!({"preferences": {
+        "engine": "paddleocr", "languages": ["not-a-language"],
+        "tessdata": null, "paddle_model": "v6_medium",
+    }});
+    assert_eq!(
+        boundary.call_err("set_ocr_preferences", invalid)["code"],
+        "external_error"
+    );
+    let settings = boundary.call("get_ocr_settings", json!({})).unwrap();
+    assert_eq!(settings["preferences"]["engine"], "automatic");
 }
 
 #[test]

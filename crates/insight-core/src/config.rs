@@ -1,8 +1,9 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::providers::ProviderSettings;
+use crate::{ocr::OcrPreferences, providers::ProviderSettings};
 
 /// Application configuration (paths, computed at runtime)
 #[derive(Debug, Clone)]
@@ -52,6 +53,9 @@ pub struct Settings {
     /// [`crate::providers::build_model`].
     #[serde(default)]
     pub provider: Option<ProviderSettings>,
+    /// Device-local preferences for new extraction jobs.
+    #[serde(default)]
+    pub ocr: OcrPreferences,
 }
 
 /// Errors from loading persisted settings.
@@ -75,6 +79,15 @@ pub enum SettingsError {
         /// Underlying JSON error.
         #[source]
         source: serde_json::Error,
+    },
+    /// The settings file could not be written.
+    #[error("failed to save settings file {}: {source}", path.display())]
+    Write {
+        /// Settings file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
     },
 }
 
@@ -108,6 +121,40 @@ impl Settings {
         let contents = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(path, contents)
+    }
+}
+
+/// Serialize reads and read-modify-write updates of the shared settings file.
+pub struct SettingsFile {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl SettingsFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Read the currently persisted preferences.
+    pub fn load(&self) -> Result<Settings, SettingsError> {
+        let _guard = self.lock.lock().expect("settings lock poisoned");
+        Settings::load(&self.path)
+    }
+
+    /// Apply one update to the latest file, preserving unrelated preferences.
+    pub fn update(&self, change: impl FnOnce(&mut Settings)) -> Result<(), SettingsError> {
+        let _guard = self.lock.lock().expect("settings lock poisoned");
+        let mut settings = Settings::load(&self.path)?;
+        change(&mut settings);
+        settings
+            .save(&self.path)
+            .map_err(|source| SettingsError::Write {
+                path: self.path.clone(),
+                source,
+            })
     }
 }
 

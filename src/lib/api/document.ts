@@ -4,6 +4,7 @@ import type {
 	DocumentExtraction,
 	DocumentPage,
 	DocumentSummary,
+	ExtractionHistoryEntry,
 	ImportCapabilities,
 	ImportFailure,
 	ImportReport,
@@ -52,6 +53,17 @@ export async function getDocumentExtraction(
 	});
 }
 
+/** Read a document's extraction history in backend order, newest first. */
+export async function getExtractionHistory(
+	collectionId: string,
+	documentId: string,
+): Promise<ExtractionHistoryEntry[]> {
+	return invoke<ExtractionHistoryEntry[]>('get_extraction_history', {
+		collectionId,
+		documentId,
+	});
+}
+
 /** Load a retained figure's raw bytes from the named extraction. */
 export async function getDocumentFigure(
 	collectionId: string,
@@ -80,12 +92,22 @@ export async function openDocumentOriginal(
 	});
 }
 
-/** Create another extraction of a document's stored original, then re-read. */
+/** Save a noncurrent extraction using current OCR settings, then re-read. */
 export async function createExtraction(
 	collectionId: string,
 	documentId: string,
 ): Promise<void> {
 	await invoke('create_extraction', { collectionId, documentId });
+	await refreshCollection(collectionId);
+}
+
+/** Select an extraction for search and research, queue reindexing, then re-read. */
+export async function selectExtraction(
+	collectionId: string,
+	documentId: string,
+	revision: string,
+): Promise<void> {
+	await invoke('select_extraction', { collectionId, documentId, revision });
 	await refreshCollection(collectionId);
 }
 

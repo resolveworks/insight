@@ -19,6 +19,7 @@ use rig_core::{operation::Completion, DynModel};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
+#[cfg(test)]
 use crate::config::Settings;
 use crate::providers;
 use crate::search::TermFrequency;
@@ -158,8 +159,7 @@ pub async fn send_message(
 /// Read provider settings and construct the configured model and its
 /// native-image capability.
 fn build_configured_model(state: &AppState) -> Result<providers::BuiltModel> {
-    let settings =
-        Settings::load(&state.config.settings_file).context("failed to load settings")?;
+    let settings = state.settings.load().context("failed to load settings")?;
     let provider = settings
         .provider
         .ok_or_else(|| anyhow!("no chat provider configured"))?;
@@ -1253,6 +1253,7 @@ mod tests {
                 api_key: None,
                 base_url: None,
             }),
+            ..Settings::default()
         };
         settings.save(&state.config.settings_file).unwrap();
 

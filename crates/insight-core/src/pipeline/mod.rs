@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::SettingsFile;
 use crate::search::IndexWorkerHandle;
 use crate::storage::Storage;
 use admission::LocalOperations;
@@ -52,6 +53,7 @@ pub enum AppEvent {
 /// Owns local operations, collection acquisition tasks, and indexing.
 pub struct Pipeline {
     storage: Arc<RwLock<Storage>>,
+    settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
     watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
     progress: ProgressTracker,
@@ -69,6 +71,7 @@ impl Pipeline {
     pub fn new(
         storage: Arc<RwLock<Storage>>,
         index_worker: IndexWorkerHandle,
+        settings: Arc<SettingsFile>,
     ) -> (Self, mpsc::UnboundedReceiver<AppEvent>) {
         let (events, events_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -87,6 +90,7 @@ impl Pipeline {
         (
             Self {
                 storage,
+                settings,
                 index_queue,
                 watchers: RwLock::new(std::collections::HashMap::new()),
                 progress,

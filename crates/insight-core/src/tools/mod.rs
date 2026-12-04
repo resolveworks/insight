@@ -675,6 +675,7 @@ mod tests {
                 namespace,
                 &document_id,
                 crate::Extraction {
+                    parser: Default::default(),
                     mime: "application/pdf".into(),
                     text: "completely different evidence".into(),
                     figures: Vec::new(),

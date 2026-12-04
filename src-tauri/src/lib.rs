@@ -184,6 +184,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::documents::get_documents,
             commands::documents::get_document,
             commands::documents::get_document_extraction,
+            commands::documents::get_extraction_history,
             commands::documents::get_document_figure,
             commands::documents::open_document_original,
             commands::documents::start_import,
@@ -191,6 +192,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::documents::get_import_capabilities,
             commands::documents::get_pipeline_progress,
             commands::documents::create_extraction,
+            commands::documents::select_extraction,
             commands::documents::trash_document,
             commands::documents::restore_document,
             // Conversation commands
@@ -208,6 +210,8 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::providers::configure_provider,
             commands::providers::disable_provider,
             commands::providers::get_current_provider,
+            commands::ocr::get_ocr_settings,
+            commands::ocr::set_ocr_preferences,
         ])
         .build(context)
         .expect("error while building tauri application")

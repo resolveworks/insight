@@ -1067,6 +1067,7 @@ mod tests {
         text: &str,
     ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
         research_with_extraction(Extraction {
+            parser: Default::default(),
             mime: "text/plain".into(),
             text: text.to_string(),
             figures: Vec::new(),
@@ -1144,6 +1145,7 @@ mod tests {
                     namespace,
                     prepared,
                     Extraction {
+                        parser: Default::default(),
                         mime: "text/plain".into(),
                         text: text.to_string(),
                         figures: Vec::new(),

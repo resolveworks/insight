@@ -56,9 +56,9 @@ use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 pub use listing::DocumentHeadPage;
 pub use records::{
     doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
-    ArtifactMetadata, CollectionMetadata, DocumentHead, DocumentRecord, Evidence, FigureMeta,
-    FigureRef, Membership, ResultState, SelectionRecord, COLLECTION_KEY, DOC_PREFIX,
-    EXTRACTION_PREFIX, SELECTION_PREFIX,
+    ArtifactMetadata, CollectionMetadata, DocumentHead, DocumentRecord, Evidence,
+    ExtractionVersion, FigureMeta, FigureRef, Membership, ResultState, SelectionRecord,
+    COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX, SELECTION_PREFIX,
 };
 pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
@@ -1344,7 +1344,7 @@ impl Storage {
         let metadata = ArtifactMetadata {
             source: document_id.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
-            parser: crate::extraction::provenance(),
+            parser: extraction.parser,
             mime: extraction.mime,
             diagnostics: extraction.diagnostics,
             figures: extraction
@@ -1425,6 +1425,67 @@ impl Storage {
 
         tracing::info!(document_id = %document_id, root = %root, "Selected extraction");
         Ok(())
+    }
+
+    /// One document's saved extractions, newest complete result first. This
+    /// reads the artifact metadata but not the Markdown or figure bytes.
+    pub async fn extraction_history(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+    ) -> Result<Vec<ExtractionVersion>> {
+        use futures::StreamExt;
+
+        let document_id_hash = parse_blob_hash(document_id)?;
+        anyhow::ensure!(
+            document_id_hash.to_hex() == document_id,
+            "invalid document id"
+        );
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let head = self
+            .head_locked(namespace_id, &doc, document_id)
+            .await?
+            .context("Document not found")?;
+        let prefix = format!("{EXTRACTION_PREFIX}{document_id}/");
+        let stream = doc
+            .get_many(Query::single_latest_per_key().key_prefix(prefix.as_bytes()))
+            .await?;
+        tokio::pin!(stream);
+        let mut history = Vec::new();
+        while let Some(entry) = stream.next().await {
+            let entry = entry?;
+            let key = std::str::from_utf8(entry.key()).context("extraction key is not UTF-8")?;
+            let (_, revision) = extraction_key_parts(key).context("invalid extraction key")?;
+            let root = validate_extraction_entry(&entry, document_id, parse_blob_hash(revision)?)?;
+            anyhow::ensure!(revision == root.to_hex(), "invalid extraction key {key}");
+            let artifact = self
+                .source_artifact(namespace_id, document_id, root)
+                .await?;
+            let available = artifact.is_some();
+            let (created_at, ocr) = artifact.map_or((None, None), |artifact| {
+                (
+                    Some(artifact.metadata.created_at),
+                    Some(artifact.metadata.parser.ocr),
+                )
+            });
+            history.push(ExtractionVersion {
+                revision: revision.to_owned(),
+                current: head.revision() == Some(revision),
+                available,
+                created_at,
+                ocr,
+            });
+        }
+        doc.close().await?;
+        history.sort_unstable_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.revision.cmp(&b.revision))
+        });
+        Ok(history)
     }
 
     /// Every cataloged `(source, root)` pair in a collection.
@@ -1697,6 +1758,7 @@ mod tests {
 
     fn extraction(text: &str, mime: &str) -> Extraction {
         Extraction {
+            parser: Default::default(),
             mime: mime.to_string(),
             text: text.to_string(),
             figures: Vec::new(),

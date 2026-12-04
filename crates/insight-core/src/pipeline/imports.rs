@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 
+use anyhow::Context;
 use futures::{stream, StreamExt};
 use iroh_docs::NamespaceId;
 use serde::Serialize;
@@ -12,6 +13,7 @@ use tokio::sync::{Mutex, RwLockReadGuard, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::extraction::extract_cancellable;
+use crate::ocr::OcrPreferences;
 use crate::storage::Storage;
 
 use super::admission::LocalOperation;
@@ -168,8 +170,12 @@ impl Pipeline {
         if paths.is_empty() {
             return ImportReport::default();
         }
-        let operation = match self.operations.enter(namespace_id) {
-            Ok(operation) => operation,
+        let (operation, ocr) = match self
+            .operations
+            .enter(namespace_id)
+            .and_then(|operation| Ok((operation, self.ocr_preferences()?)))
+        {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 return ImportReport {
                     imported: Vec::new(),
@@ -177,7 +183,7 @@ impl Pipeline {
                         .into_iter()
                         .map(|path| FailedFile {
                             path,
-                            message: error.to_string(),
+                            message: format!("{error:#}"),
                             kind: ImportFailureKind::Import,
                         })
                         .collect(),
@@ -193,7 +199,7 @@ impl Pipeline {
         // here also shields a started publication from a dropped caller.
         tokio::spawn(async move {
             pipeline
-                .run_import(namespace_id, paths, request, operation)
+                .run_import(namespace_id, paths, request, operation, ocr)
                 .await
         })
         .await
@@ -206,12 +212,13 @@ impl Pipeline {
         paths: Vec<PathBuf>,
         request: ImportRequest,
         operation: LocalOperation,
+        ocr: OcrPreferences,
     ) -> ImportReport {
         let mut report = ImportReport::default();
         let files = stream::iter(paths)
             .map(|path| async {
                 let result = self
-                    .import_file(namespace_id, &path, &request, operation.cancel())
+                    .import_file(namespace_id, &path, &request, &ocr, operation.cancel())
                     .await;
                 (path, result)
             })
@@ -256,6 +263,7 @@ impl Pipeline {
         namespace_id: NamespaceId,
         path: &Path,
         request: &ImportRequest,
+        ocr: &OcrPreferences,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(String, Option<ImportIndexOutcome>)> {
         let prepared = {
@@ -292,8 +300,14 @@ impl Pipeline {
             let extraction = {
                 let reading = request.reading(prepared.name.clone()).await;
                 let bytes = self.original_bytes(&document_id, cancel).await?;
-                extract_cancellable(bytes, &prepared.name, cancel, Some(reading.page_counter()))
-                    .await?
+                extract_cancellable(
+                    bytes,
+                    &prepared.name,
+                    ocr,
+                    cancel,
+                    Some(reading.page_counter()),
+                )
+                .await?
             };
             anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
             // Once publication starts, drain it through catalog, membership and
@@ -350,20 +364,31 @@ impl Pipeline {
             .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))
     }
 
-    /// Explicitly create another extraction without changing the shared default.
+    fn ocr_preferences(&self) -> anyhow::Result<OcrPreferences> {
+        let ocr = self
+            .settings
+            .load()
+            .context("reading extraction preferences")?
+            .ocr;
+        ocr.validate()?;
+        Ok(ocr)
+    }
+
+    /// Run with the saved preferences without changing the shared selection.
     pub async fn create_extraction(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> anyhow::Result<()> {
         let operation = self.operations.enter(namespace_id)?;
+        let ocr = self.ocr_preferences()?;
         let pipeline = self.clone();
         let document_id = document_id.to_owned();
         tokio::spawn(async move {
             let collection = namespace_id.to_string();
             pipeline.progress.add_background(&collection).await;
             let result = pipeline
-                .create_extraction_inner(namespace_id, &document_id, operation.cancel())
+                .create_extraction_inner(namespace_id, &document_id, &ocr, operation.cancel())
                 .await;
             pipeline.progress.finish_background(&collection).await;
             result
@@ -375,6 +400,7 @@ impl Pipeline {
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
+        ocr: &OcrPreferences,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let (name, size) = {
@@ -398,7 +424,7 @@ impl Pipeline {
         };
         let _extraction = self.imports.extraction(size, cancel).await?;
         let bytes = self.original_bytes(document_id, cancel).await?;
-        let extraction = extract_cancellable(bytes, &name, cancel, None).await?;
+        let extraction = extract_cancellable(bytes, &name, ocr, cancel, None).await?;
         anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
         self.import_storage(cancel)
             .await?

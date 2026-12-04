@@ -29,7 +29,8 @@
 use iroh_docs::AuthorId;
 use serde::{Deserialize, Serialize};
 
-use crate::extraction::Diagnostics;
+use crate::extraction::{Diagnostics, ParserProvenance};
+use crate::ocr::OcrPreferences;
 
 /// Key for the collection's display metadata.
 pub const COLLECTION_KEY: &[u8] = b"collection";
@@ -151,7 +152,7 @@ pub struct ArtifactMetadata {
     /// of assuming a source/recipe identity.
     pub created_at: String,
     /// The parser's identity, version and configuration.
-    pub parser: serde_json::Value,
+    pub parser: ParserProvenance,
     /// The MIME type the extractor detected for the original.
     pub mime: String,
     /// How the text was produced and what could not be read.
@@ -160,6 +161,21 @@ pub struct ArtifactMetadata {
     /// Figures in occurrence order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub figures: Vec<FigureMeta>,
+}
+
+/// One cataloged revision and its metadata when the artifact is local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtractionVersion {
+    /// Exact retained artifact root.
+    pub revision: String,
+    /// Whether this revision is selected for search and research.
+    pub current: bool,
+    /// Whether the complete artifact is locally available.
+    pub available: bool,
+    /// Time the result was stored, or absent while syncing.
+    pub created_at: Option<String>,
+    /// OCR settings requested by the run, or absent while syncing.
+    pub ocr: Option<OcrPreferences>,
 }
 
 /// One figure's name and media type inside an extraction collection.

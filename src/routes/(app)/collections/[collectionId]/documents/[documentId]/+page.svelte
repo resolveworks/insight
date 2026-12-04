@@ -16,26 +16,35 @@
 		sourceOrigin,
 	} from '#lib/navigation/source-origin.js';
 	import CanonicalMarkdown from './CanonicalMarkdown.svelte';
+	import ExtractionHistory from './ExtractionHistory.svelte';
 	import type { PageProps } from './$types';
 
 	let { data, params }: PageProps = $props();
 	const { collectionId, documentId } = $derived(params);
-	const { summary, request, extraction, problem } = $derived(data);
+	const { summary, request, extraction, problem, extractionHistory } =
+		$derived(data);
 	const origin = $derived(sourceOrigin(page.state));
 	const listHref = $derived(resolve(`collections/${collectionId}/documents`));
+	const readerHref = $derived(
+		resolve(`collections/${collectionId}/documents/${documentId}`),
+	);
 	const trashed = $derived(
 		summary?.membership?.state === 'trashed' ? summary.membership : null,
 	);
-	const cited = $derived(
+	const noncurrent = $derived(
 		request.kind === 'read' &&
 			request.revision !== null &&
 			extraction !== null &&
 			request.revision !== extraction.current_revision,
 	);
+	const cited = $derived(
+		request.kind === 'read' &&
+			(request.ranges.length > 0 || /^#figure-\d+$/.test(page.url.hash)),
+	);
 	const currentHref = $derived(
 		extraction?.current_revision == null
 			? null
-			: `${resolve(`collections/${collectionId}/documents/${documentId}`)}?${new URLSearchParams({ rev: extraction.current_revision })}`,
+			: `${readerHref}?${new URLSearchParams({ rev: extraction.current_revision })}`,
 	);
 
 	let openingOriginal = $state(false);
@@ -71,7 +80,7 @@
 	}
 </script>
 
-{#key page.url.pathname + page.url.search + page.url.hash}
+{#key readerHref + page.url.search + page.url.hash}
 	<Page measure="prose">
 		<div>
 			<div class="mb-2 flex flex-wrap items-center gap-2">
@@ -119,9 +128,9 @@
 
 		{#if originalError}<Alert>{originalError}</Alert>{/if}
 
-		{#if cited}
+		{#if noncurrent}
 			<Alert variant="warning">
-				<span>Cited extraction</span>
+				<span>{cited ? 'Cited extraction' : 'Noncurrent extraction'}</span>
 				{#if currentHref}
 					<span aria-hidden="true"> · </span>
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
@@ -136,6 +145,15 @@
 				<p class="font-medium">In trash</p>
 				<p>Trashed by {trashed.by} on {formatTimestamp(trashed.at)}.</p>
 			</Alert>
+		{/if}
+
+		{#if extractionHistory !== null}
+			<!-- The reader URL key also scopes pending actions and errors to this view. -->
+			<ExtractionHistory
+				{collectionId}
+				{documentId}
+				history={extractionHistory}
+			/>
 		{/if}
 
 		{#if request.kind === 'invalid'}

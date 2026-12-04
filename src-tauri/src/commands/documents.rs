@@ -15,6 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::pipeline::{FailedFile, ImportFailureKind};
+use crate::core::storage::ExtractionVersion;
 use crate::core::{
     AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
 };
@@ -102,6 +103,21 @@ pub async fn get_document_extraction(
             revision.as_deref(),
             &ranges,
         )
+        .await?)
+}
+
+/// List the saved runs for one document without reading their content.
+#[tauri::command]
+pub async fn get_extraction_history(
+    collection_id: CollectionId,
+    document_id: String,
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<ExtractionVersion>> {
+    Ok(state
+        .storage
+        .read()
+        .await
+        .extraction_history(collection_id.namespace(), &document_id)
         .await?)
 }
 
@@ -487,6 +503,20 @@ pub async fn create_extraction(
         .create_extraction(namespace_id, &document_id)
         .await?;
     Ok(())
+}
+
+/// Make a retained extraction current and queue search reconciliation.
+#[tauri::command]
+pub async fn select_extraction(
+    collection_id: CollectionId,
+    document_id: String,
+    revision: String,
+    state: State<'_, AppState>,
+) -> CommandResult<()> {
+    Ok(state
+        .pipeline
+        .select_extraction(collection_id.namespace(), &document_id, &revision)
+        .await?)
 }
 
 /// Trash a document: hide it and its figures from listings, search and

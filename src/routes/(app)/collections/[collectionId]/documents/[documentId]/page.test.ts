@@ -1,4 +1,5 @@
 import {
+	act,
 	cleanup,
 	render,
 	screen,
@@ -8,14 +9,16 @@ import {
 import userEvent from '@testing-library/user-event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { goto } from '$app/navigation';
+import { goto, invalidate } from '$app/navigation';
 import { page } from '$app/state';
 import Chat from '#lib/components/Chat.svelte';
+import { formatTimestamp } from '#lib/format.js';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type { TranscriptItem } from '#lib/types/chat.js';
 import type {
 	DocumentExtraction,
 	DocumentSummary,
+	ExtractionHistoryEntry,
 	SourceRange,
 } from '#lib/types/documents.js';
 import { load } from './+page';
@@ -70,6 +73,8 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 				return summary;
 			case 'get_document_extraction':
 				return extraction();
+			case 'get_extraction_history':
+				return [];
 			case 'open_document_original':
 				return undefined;
 			default:
@@ -80,11 +85,15 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 	return call;
 }
 
-async function loadData(query = '') {
-	page.url = new URL(readerPath + query, 'http://localhost');
+async function loadData(query = '', target = params) {
+	const { collectionId, documentId } = target;
+	page.url = new URL(
+		`/collections/${collectionId}/documents/${documentId}${query}`,
+		'http://localhost',
+	);
 	const depends = vi.fn();
 	const data = (await load({
-		params,
+		params: target,
 		url: page.url,
 		depends,
 	} as unknown as Parameters<typeof load>[0])) as PageProps['data'];
@@ -329,6 +338,12 @@ describe('Document reader', () => {
 		expect(screen.getByText('In trash')).toBeVisible();
 		expect(screen.getByRole('article')).toBeVisible();
 		expect(screen.queryByText('Cited extraction')).not.toBeInTheDocument();
+		expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
+		expect(
+			screen.queryByRole('button', {
+				name: 'Re-extract with current settings',
+			}),
+		).not.toBeInTheDocument();
 	});
 
 	it.each([
@@ -346,6 +361,7 @@ describe('Document reader', () => {
 			const calls = serve();
 			await openReader(url);
 			expect(screen.getByText('Invalid source link')).toBeVisible();
+			expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
 			expect(calls).not.toHaveBeenCalledWith(
 				'get_document_extraction',
 				expect.anything(),
@@ -369,6 +385,12 @@ describe('Document reader', () => {
 			await openReader('?rev=exact&start=1&end=2');
 			expect(screen.getByText(message)).toBeVisible();
 			expect(screen.queryByRole('article')).not.toBeInTheDocument();
+			if (code === 'invalid_range') {
+				expect(calls).not.toHaveBeenCalledWith(
+					'get_extraction_history',
+					params,
+				);
+			}
 			expect(calls).not.toHaveBeenCalledWith(
 				'get_document_extraction',
 				expect.objectContaining({ revision: null }),
@@ -384,6 +406,264 @@ describe('Document reader', () => {
 		});
 		await openReader('?rev=exact');
 		expect(screen.getByText('This document is not available')).toBeVisible();
+	});
+});
+
+const currentEntry: ExtractionHistoryEntry = {
+	revision: 'current-root',
+	current: true,
+	available: true,
+	created_at: '2024-01-15T10:30:00Z',
+	ocr: {
+		engine: 'automatic',
+		languages: [],
+		tessdata: null,
+		paddle_model: null,
+	},
+};
+const newEntry: ExtractionHistoryEntry = {
+	revision: 'new-root',
+	current: false,
+	available: true,
+	created_at: '2024-02-26T14:00:00Z',
+	ocr: {
+		engine: 'tesseract',
+		languages: ['eng', 'deu'],
+		tessdata: 'best',
+		paddle_model: null,
+	},
+};
+const reextractLabel = 'Re-extract with current settings';
+const selectLabel = 'Use for search and research';
+
+function historyEntry(revision: string) {
+	return within(screen.getByText(revision).closest('li')!);
+}
+
+async function showHistory() {
+	await userEvent.click(screen.getByText('Extraction history'));
+}
+
+describe('Extraction history', () => {
+	it('shows backend-ordered history and opens an exact revision without selecting it', async () => {
+		const unavailable: ExtractionHistoryEntry = {
+			revision: 'peer-root',
+			current: false,
+			available: false,
+			created_at: null,
+			ocr: null,
+		};
+		const calls = serve({
+			get_extraction_history: () => [newEntry, currentEntry, unavailable],
+			get_document_extraction: (payload) =>
+				(payload as { revision: string | null }).revision === newEntry.revision
+					? extraction('# Exact retained text', { revision: newEntry.revision })
+					: extraction(),
+		});
+		const reader = await openReader();
+		expect(calls).toHaveBeenCalledWith('get_extraction_history', params);
+		await showHistory();
+
+		const rows = within(
+			screen.getByRole('list', { name: 'Extraction revisions' }),
+		).getAllByRole('listitem');
+		expect(rows).toHaveLength(3);
+		expect(rows[0]).toHaveTextContent(newEntry.revision);
+		expect(rows[1]).toHaveTextContent(currentEntry.revision);
+		expect(rows[2]).toHaveTextContent(unavailable.revision);
+		const newest = historyEntry(newEntry.revision);
+		expect(
+			newest.getByText(formatTimestamp(newEntry.created_at!)),
+		).toBeVisible();
+		expect(
+			newest.getByText(
+				'Requested OCR: Tesseract only · Languages: English, German · Tesseract packs: Best',
+			),
+		).toBeVisible();
+		expect(
+			historyEntry(currentEntry.revision).getByText('Current'),
+		).toBeVisible();
+		expect(
+			historyEntry(currentEntry.revision).getByRole('button', {
+				name: selectLabel,
+			}),
+		).toBeDisabled();
+		const peer = historyEntry(unavailable.revision);
+		expect(peer.getByText('Not available on this device')).toBeVisible();
+		expect(peer.getByText('Requested OCR: Unavailable')).toBeVisible();
+		expect(
+			peer.getByRole('button', { name: 'Open extraction' }),
+		).toBeDisabled();
+		expect(peer.getByRole('button', { name: selectLabel })).toBeDisabled();
+
+		const href = newest
+			.getByRole('link', { name: 'Open extraction' })
+			.getAttribute('href')!;
+		expect(href).toBe(`${readerPath}?rev=new-root`);
+		reader.unmount();
+		await openReader(new URL(href, 'http://localhost').search);
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			...params,
+			revision: newEntry.revision,
+			ranges: [],
+		});
+		expect(
+			screen.getByRole('heading', { name: 'Exact retained text' }),
+		).toBeVisible();
+		expect(screen.getByText('Noncurrent extraction')).toBeVisible();
+		expect(screen.queryByText('Cited extraction')).not.toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'View current' })).toHaveAttribute(
+			'href',
+			`${readerPath}?rev=current-root`,
+		);
+		expect(calls).not.toHaveBeenCalledWith(
+			'select_extraction',
+			expect.anything(),
+		);
+	});
+
+	it('keeps the extraction readable and re-extraction available when the history read fails', async () => {
+		serve({
+			get_extraction_history: () => {
+				throw { code: 'internal', message: 'History read failed' };
+			},
+		});
+		await openReader();
+		expect(screen.getByRole('alert')).toHaveTextContent(
+			'Failed to load extraction history: History read failed',
+		);
+		expect(screen.getByRole('article')).toBeVisible();
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
+	});
+
+	it('re-extracts an active document without providing OCR overrides or selecting the result', async () => {
+		const job = Promise.withResolvers<void>();
+		let entries: ExtractionHistoryEntry[] = [];
+		const calls = serve({
+			get_document_extraction: () => {
+				throw { code: 'not_extracted', message: 'No current extraction' };
+			},
+			get_extraction_history: () => entries,
+			create_extraction: () => job.promise,
+		});
+		const reader = await openReader();
+		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+		expect(calls).toHaveBeenCalledWith('create_extraction', params);
+		expect(
+			screen.getByRole('button', { name: 'Re-extracting…' }),
+		).toBeDisabled();
+		expect(screen.getByText('No extractions yet.')).toBeVisible();
+		expect(invalidate).not.toHaveBeenCalled();
+
+		entries = [newEntry];
+		job.resolve();
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+		);
+		await reader.rerender({ data: (await loadData()).data, params });
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
+		expect(
+			historyEntry(newEntry.revision).getByRole('button', {
+				name: selectLabel,
+			}),
+		).toBeEnabled();
+		expect(screen.getByText('No current extraction')).toBeVisible();
+		expect(calls).not.toHaveBeenCalledWith(
+			'select_extraction',
+			expect.anything(),
+		);
+	});
+
+	it('selects only the requested revision and waits for the backend before refreshing', async () => {
+		const job = Promise.withResolvers<void>();
+		let selected = currentEntry.revision;
+		const calls = serve({
+			get_document_extraction: () =>
+				extraction('# Named extraction', {
+					revision: newEntry.revision,
+					current_revision: selected,
+				}),
+			get_extraction_history: () =>
+				[newEntry, currentEntry].map((entry) => ({
+					...entry,
+					current: entry.revision === selected,
+				})),
+			select_extraction: () => job.promise,
+		});
+		const reader = await openReader(query(newEntry.revision));
+		await showHistory();
+		await userEvent.click(
+			historyEntry(newEntry.revision).getByRole('button', {
+				name: selectLabel,
+			}),
+		);
+		expect(calls).toHaveBeenCalledWith('select_extraction', {
+			...params,
+			revision: newEntry.revision,
+		});
+		expect(
+			historyEntry(newEntry.revision).getByRole('button', {
+				name: 'Selecting…',
+			}),
+		).toBeDisabled();
+		expect(
+			historyEntry(currentEntry.revision).getByText('Current'),
+		).toBeVisible();
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeDisabled();
+		expect(invalidate).not.toHaveBeenCalled();
+
+		selected = newEntry.revision;
+		job.resolve();
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+		);
+		await reader.rerender({
+			data: (await loadData(query(newEntry.revision))).data,
+			params,
+		});
+		expect(historyEntry(newEntry.revision).getByText('Current')).toBeVisible();
+		expect(
+			historyEntry(currentEntry.revision).getByRole('button', {
+				name: selectLabel,
+			}),
+		).toBeEnabled();
+		expect(screen.queryByText('Noncurrent extraction')).not.toBeInTheDocument();
+		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('does not let a previous reader’s pending action clear the next reader’s busy state or show its error', async () => {
+		const first = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		const other = { ...params, documentId: 'doc2' };
+		serve({
+			create_extraction: (payload) =>
+				(payload as typeof params).documentId === params.documentId
+					? first.promise
+					: next.promise,
+		});
+		const reader = await openReader();
+		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+		await reader.rerender({
+			data: (await loadData('', other)).data,
+			params: other,
+		});
+		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+
+		await act(async () => {
+			first.reject({ code: 'internal', message: 'First extraction failed' });
+			await first.promise.catch(() => {});
+		});
+		expect(
+			screen.getByRole('button', { name: 'Re-extracting…' }),
+		).toBeDisabled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+		next.reject({ code: 'internal', message: 'Second extraction failed' });
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Failed to re-extract document: Second extraction failed',
+		);
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 });
 
@@ -540,6 +820,7 @@ describe('Canonical Markdown render', () => {
 		const repeat = screen.getByRole('img', { name: 'repeat' });
 		expect(screen.getAllByRole('img')).toEqual([first, repeat]);
 		expect(scroll.mock.instances).toEqual([first]);
+		expect(screen.getByText('Cited extraction')).toBeVisible();
 		expect(calls).not.toHaveBeenCalledWith(
 			'get_document_figure',
 			expect.anything(),

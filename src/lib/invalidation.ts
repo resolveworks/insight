@@ -17,6 +17,7 @@ export const dataKeys = {
 	collections: 'app:collections',
 	sharing: 'app:sharing',
 	provider: 'app:provider',
+	ocr: 'app:ocr',
 	collection: (collectionId: string): `app:collection:${string}` =>
 		`app:collection:${collectionId}`,
 	listing: (collectionId: string): `app:listing:${string}` =>

@@ -7,7 +7,7 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::core::{providers, AppState, Settings};
+use crate::core::{providers, AppState};
 use crate::error::{CommandResult, ResultExt};
 
 /// Snapshot of the chat provider's state for the UI.
@@ -24,7 +24,7 @@ pub struct ProviderStatus {
 /// Get the current chat provider status.
 #[tauri::command]
 pub async fn get_provider_status(state: State<'_, AppState>) -> CommandResult<ProviderStatus> {
-    let settings = Settings::load(&state.config.settings_file).storage_err()?;
+    let settings = state.settings.load().storage_err()?;
     let status = match settings.provider {
         Some(provider) => ProviderStatus {
             family: Some(provider.family.clone()),

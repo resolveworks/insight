@@ -7,8 +7,8 @@ use tauri::{ipc::Channel, State};
 
 use super::CollectionId;
 use crate::core::{
-    from_messages, providers, runtime, AppState, ChatEvent, ConversationSummary, Settings,
-    TranscriptItem, DEFAULT_TITLE,
+    from_messages, providers, runtime, AppState, ChatEvent, ConversationSummary, TranscriptItem,
+    DEFAULT_TITLE,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -78,7 +78,7 @@ pub async fn load_conversation(
 
 /// Whether the configured chat provider passes validation.
 async fn provider_ready(state: &AppState) -> CommandResult<bool> {
-    let settings = Settings::load(&state.config.settings_file).storage_err()?;
+    let settings = state.settings.load().storage_err()?;
     Ok(settings
         .provider
         .as_ref()

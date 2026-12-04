@@ -1,4 +1,5 @@
 /** App-owned document contracts, mirroring the Tauri boundary. */
+import type { OcrPreferences } from '#lib/types/ocr.js';
 
 /** A collection as returned by the command layer. */
 export interface Collection {
@@ -98,6 +99,15 @@ export interface DocumentExtraction {
 	diagnostics: Diagnostics;
 	/** Whether search coverage is partial for this document. */
 	partially_indexed: boolean | null;
+}
+
+/** One retained revision and the OCR settings requested when it was created. */
+export interface ExtractionHistoryEntry {
+	revision: string;
+	current: boolean;
+	available: boolean;
+	created_at: string | null;
+	ocr: OcrPreferences | null;
 }
 
 /** Progress for one period of overlapping imports into a collection. */

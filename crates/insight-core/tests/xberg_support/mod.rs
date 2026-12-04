@@ -405,6 +405,7 @@ impl App {
 /// Evidence for known text with no figures or diagnostics.
 pub fn text_extraction(text: &str) -> Extraction {
     Extraction {
+        parser: Default::default(),
         mime: "text/plain".to_string(),
         text: text.to_string(),
         figures: Vec::new(),

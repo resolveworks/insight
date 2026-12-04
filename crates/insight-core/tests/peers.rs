@@ -132,6 +132,7 @@ impl Peer {
 
 fn extraction(text: &str, image: &[u8]) -> Extraction {
     Extraction {
+        parser: Default::default(),
         mime: "application/octet-stream".into(),
         text: text.into(),
         figures: vec![ExtractedFigure {

@@ -16,6 +16,7 @@ pub mod chat;
 pub mod config;
 pub mod extraction;
 pub mod memory;
+pub mod ocr;
 pub mod pipeline;
 pub mod providers;
 pub mod research;
@@ -57,7 +58,7 @@ pub struct CollectionInfo {
 }
 
 pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
-pub use config::{Config, Settings, SettingsError};
+pub use config::{Config, Settings, SettingsError, SettingsFile};
 pub use extraction::{Diagnostics, Extraction, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress};
@@ -283,6 +284,8 @@ impl CollectionAdmin {
 pub struct AppState {
     /// Paths and settings file location.
     pub config: Config,
+    /// Shared device-local preferences.
+    pub settings: Arc<SettingsFile>,
     /// Storage - initialized in setup(), always available to commands.
     pub storage: Arc<RwLock<Storage>>,
     /// Search index - shared for reads, writes go through the index worker.
@@ -328,11 +331,14 @@ impl AppState {
             config.conversations_dir.clone(),
         )?);
 
-        let (pipeline, events_rx) = Pipeline::new(storage.clone(), index_worker.clone());
+        let settings = Arc::new(SettingsFile::new(config.settings_file.clone()));
+        let (pipeline, events_rx) =
+            Pipeline::new(storage.clone(), index_worker.clone(), settings.clone());
 
         Ok((
             Self {
                 config,
+                settings,
                 storage,
                 search,
                 index_worker,
@@ -442,9 +448,7 @@ impl AppState {
             self.watch_existing_collections().await;
         }
 
-        let settings = Settings::load(&self.config.settings_file)
-            .map_err(|e| anyhow::anyhow!(e))
-            .context("failed to load settings")?;
+        let settings = self.settings.load().context("failed to load settings")?;
         if let Some(ref provider) = settings.provider {
             match providers::build_model(provider) {
                 Ok(_) => tracing::info!(

@@ -1,4 +1,9 @@
-import { getDocument, getDocumentExtraction } from '#lib/api/document.js';
+import {
+	getDocument,
+	getDocumentExtraction,
+	getExtractionHistory,
+} from '#lib/api/document.js';
+import { describeError } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 import { parseReaderRequest } from './reader-request.js';
 import type { PageLoad } from './$types';
@@ -11,7 +16,11 @@ const readProblems = {
 	not_extracted: 'This document has no readable extraction',
 };
 
-type ReadProblem = { title: string; message: string };
+type ReadProblem = {
+	code: keyof typeof readProblems;
+	title: string;
+	message: string;
+};
 
 /** Do not turn operational failures into claims about the source's availability. */
 function readProblem(error: unknown): ReadProblem {
@@ -24,12 +33,21 @@ function readProblem(error: unknown): ReadProblem {
 		'message' in error &&
 		typeof error.message === 'string'
 	) {
-		return {
-			title: readProblems[error.code as keyof typeof readProblems],
-			message: error.message,
-		};
+		const code = error.code as keyof typeof readProblems;
+		return { code, title: readProblems[code], message: error.message };
 	}
 	throw error;
+}
+
+async function loadExtractionHistory(collectionId: string, documentId: string) {
+	try {
+		return {
+			entries: await getExtractionHistory(collectionId, documentId),
+			error: null,
+		};
+	} catch (error) {
+		return { entries: null, error: describeError(error) };
+	}
 }
 
 /** A named extraction is read even when the member is in trash or not current. */
@@ -47,22 +65,38 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 			request,
 			extraction: null,
 			problem: readProblem(error),
+			extractionHistory: null,
 		};
 	}
 
 	if (request.kind === 'invalid') {
-		return { summary, request, extraction: null, problem: null };
+		return {
+			summary,
+			request,
+			extraction: null,
+			problem: null,
+			extractionHistory: null,
+		};
 	}
 
+	let extraction = null;
+	let problem = null;
 	try {
-		const extraction = await getDocumentExtraction(
+		extraction = await getDocumentExtraction(
 			collectionId,
 			documentId,
 			request.revision,
 			request.ranges,
 		);
-		return { summary, request, extraction, problem: null };
 	} catch (error) {
-		return { summary, request, extraction: null, problem: readProblem(error) };
+		problem = readProblem(error);
 	}
+
+	const extractionHistory =
+		summary.membership?.state === 'active' &&
+		problem?.code !== 'invalid_range' &&
+		problem?.code !== 'document_not_found'
+			? await loadExtractionHistory(collectionId, documentId)
+			: null;
+	return { summary, request, extraction, problem, extractionHistory };
 };

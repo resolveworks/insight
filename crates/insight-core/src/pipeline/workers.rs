@@ -368,6 +368,7 @@ mod tests {
 
     fn extraction(text: &str) -> Extraction {
         Extraction {
+            parser: Default::default(),
             mime: "text/plain".to_string(),
             text: text.to_string(),
             figures: Vec::new(),

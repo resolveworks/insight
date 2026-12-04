@@ -5,7 +5,7 @@ use tauri::State;
 
 use crate::core::{
     providers::{self, ModelChoice, ProviderSettings},
-    AppState, Settings,
+    AppState,
 };
 use crate::error::{CommandResult, ResultExt};
 
@@ -42,9 +42,10 @@ pub async fn configure_provider(
     // Construction performs no network I/O but validates key/URL inputs.
     providers::build_model(&provider).external_err()?;
 
-    let mut settings = Settings::load(&state.config.settings_file).storage_err()?;
-    settings.provider = Some(provider);
-    settings.save(&state.config.settings_file).storage_err()?;
+    state
+        .settings
+        .update(|settings| settings.provider = Some(provider))
+        .storage_err()?;
 
     tracing::info!("Chat provider configured");
     Ok(())
@@ -54,9 +55,10 @@ pub async fn configure_provider(
 #[tauri::command]
 pub async fn disable_provider(state: State<'_, AppState>) -> CommandResult<()> {
     tracing::info!("Disabling chat provider");
-    let mut settings = Settings::load(&state.config.settings_file).storage_err()?;
-    settings.provider = None;
-    settings.save(&state.config.settings_file).storage_err()?;
+    state
+        .settings
+        .update(|settings| settings.provider = None)
+        .storage_err()?;
     Ok(())
 }
 
@@ -65,6 +67,6 @@ pub async fn disable_provider(state: State<'_, AppState>) -> CommandResult<()> {
 pub async fn get_current_provider(
     state: State<'_, AppState>,
 ) -> CommandResult<Option<ProviderSettings>> {
-    let settings = Settings::load(&state.config.settings_file).storage_err()?;
+    let settings = state.settings.load().storage_err()?;
     Ok(settings.provider)
 }
