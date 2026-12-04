@@ -18,6 +18,8 @@ dev.bat
 # Tracked tooling lives in scripts/, everything else there is local
 /scripts/*
 !/scripts/fetch-samples.sh
+!/scripts/stage-onnxruntime.py
+/src-tauri/onnxruntime/
 # Rust build artifacts (workspace target at root)
 /target
 styles.css

@@ -16,10 +16,10 @@ iroh-docs = "0.101"
 iroh-gossip = "0.101"
 
 # Xberg is the only document text extractor: native PDF, Office/Excel, and
-# local English Tesseract OCR with the trained data embedded. Its
-# `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
-# remote OCR, layout models, embeddings and LLM extraction stay out.
-xberg = { version = "=1.5.5", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
+# local Tesseract OCR with Xberg's PaddleOCR fallback. Xberg downloads model
+# data on demand; the desktop bundle supplies ONNX Runtime for dynamic loading.
+# `full`, URL ingestion, remote OCR, layout models, embeddings and LLM extraction stay out.
+xberg = { version = "=1.5.5", features = ["pdf", "office", "excel", "ocr", "paddle-ocr", "ort-dynamic"] }
 
 # milli from meilisearch — full-text keyword search
 milli = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0" }

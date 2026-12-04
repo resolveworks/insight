@@ -124,8 +124,8 @@ async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+/// Start the desktop app with its generated Tauri context.
+pub fn run(context: tauri::Context<tauri::Wry>) {
     tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::new()
@@ -209,7 +209,7 @@ pub fn run() {
             commands::providers::disable_provider,
             commands::providers::get_current_provider,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // The run loop would exit as soon as the last window is gone. Take

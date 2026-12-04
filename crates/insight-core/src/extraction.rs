@@ -241,11 +241,12 @@ impl ProgressSink for OcrProgress {
     }
 }
 
-/// Parser identity and the extraction configuration this build uses.
+/// Parser identity, compiled OCR capabilities and extraction configuration.
 pub fn provenance() -> serde_json::Value {
     serde_json::json!({
         "identity": "xberg",
         "version": "1.5.5",
+        "ocr_backends": ["tesseract", "paddleocr"],
         "configuration": profile(),
     })
 }
