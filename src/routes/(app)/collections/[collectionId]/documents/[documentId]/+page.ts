@@ -3,6 +3,7 @@ import {
 	getDocumentExtraction,
 	getExtractionHistory,
 } from '#lib/api/document.js';
+import { getOcrSettings } from '#lib/api/ocr.js';
 import { describeError } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 import { parseReaderRequest } from './reader-request.js';
@@ -50,6 +51,14 @@ async function loadExtractionHistory(collectionId: string, documentId: string) {
 	}
 }
 
+async function loadOcrSettings() {
+	try {
+		return { settings: await getOcrSettings(), error: null };
+	} catch (error) {
+		return { settings: null, error: describeError(error) };
+	}
+}
+
 /** A named extraction is read even when the member is in trash or not current. */
 export const load: PageLoad = async ({ params, depends, url }) => {
 	const { collectionId, documentId } = params;
@@ -65,7 +74,7 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 			request,
 			extraction: null,
 			problem: readProblem(error),
-			extractionHistory: null,
+			extractionActions: null,
 		};
 	}
 
@@ -75,7 +84,7 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 			request,
 			extraction: null,
 			problem: null,
-			extractionHistory: null,
+			extractionActions: null,
 		};
 	}
 
@@ -92,11 +101,18 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 		problem = readProblem(error);
 	}
 
-	const extractionHistory =
+	let extractionActions = null;
+	if (
 		summary.membership?.state === 'active' &&
 		problem?.code !== 'invalid_range' &&
 		problem?.code !== 'document_not_found'
-			? await loadExtractionHistory(collectionId, documentId)
-			: null;
-	return { summary, request, extraction, problem, extractionHistory };
+	) {
+		depends(dataKeys.ocr);
+		const [history, ocr] = await Promise.all([
+			loadExtractionHistory(collectionId, documentId),
+			loadOcrSettings(),
+		]);
+		extractionActions = { history, ocr };
+	}
+	return { summary, request, extraction, problem, extractionActions };
 };

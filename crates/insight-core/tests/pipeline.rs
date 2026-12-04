@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use insight_core::ocr::OcrPreferences;
 use insight_core::pipeline::ImportFailureKind;
 use insight_core::{search, AppEvent, AppState, Config};
 use iroh_docs::NamespaceId;
@@ -132,7 +133,11 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
             .unwrap(),
         b"published evidence"
     );
-    state.pipeline.create_extraction(ns, id).await.unwrap();
+    state
+        .pipeline
+        .create_extraction(ns, id, OcrPreferences::default())
+        .await
+        .unwrap();
     assert_eq!(
         state
             .storage

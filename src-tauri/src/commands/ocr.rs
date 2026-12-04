@@ -15,7 +15,7 @@ pub async fn get_ocr_settings(state: State<'_, AppState>) -> CommandResult<OcrSe
     OcrSettings::new(settings.ocr).external_err()
 }
 
-/// Save the user's preferences for subsequent imports and re-extraction runs.
+/// Save the user's OCR defaults for subsequent imports.
 #[tauri::command]
 pub async fn set_ocr_preferences(
     preferences: OcrPreferences,

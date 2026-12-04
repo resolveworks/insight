@@ -11,6 +11,7 @@ import type {
 	PipelineProgress,
 	SourceRange,
 } from '#lib/types/documents.js';
+import type { OcrPreferences } from '#lib/types/ocr.js';
 
 /** List one bounded page of a collection's documents. */
 export async function listDocuments(
@@ -92,12 +93,13 @@ export async function openDocumentOriginal(
 	});
 }
 
-/** Save a noncurrent extraction using current OCR settings, then re-read. */
+/** Save a noncurrent extraction using the requested OCR settings, then re-read. */
 export async function createExtraction(
 	collectionId: string,
 	documentId: string,
+	preferences: OcrPreferences,
 ): Promise<void> {
-	await invoke('create_extraction', { collectionId, documentId });
+	await invoke('create_extraction', { collectionId, documentId, preferences });
 	await refreshCollection(collectionId);
 }
 

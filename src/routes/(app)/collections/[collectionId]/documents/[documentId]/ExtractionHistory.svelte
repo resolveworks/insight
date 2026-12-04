@@ -5,6 +5,8 @@
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import { buttonClasses } from '#lib/components/button-classes.js';
+	import Modal from '#lib/components/Modal.svelte';
+	import OcrPreferenceFields from '#lib/components/OcrPreferenceFields.svelte';
 	import { formatTimestamp } from '#lib/format.js';
 	import {
 		ocrEngineLabels,
@@ -15,17 +17,30 @@
 	import type { OcrPreferences } from '#lib/types/ocr.js';
 	import type { PageData } from './$types';
 
-	interface Props {
+	interface Props extends NonNullable<PageData['extractionActions']> {
 		collectionId: string;
 		documentId: string;
-		history: NonNullable<PageData['extractionHistory']>;
 	}
 
-	let { collectionId, documentId, history }: Props = $props();
+	let { collectionId, documentId, history, ocr }: Props = $props();
 	let expanded = $state(false);
-	type Action = { kind: 'create' } | { kind: 'select'; revision: string };
+	let draft = $state<OcrPreferences | null>(null);
+	type Action =
+		| { kind: 'create'; preferences: OcrPreferences }
+		| { kind: 'select'; revision: string };
 	let pending = $state<Action | null>(null);
 	let actionError = $state<string | null>(null);
+
+	function openReextract() {
+		if (ocr.settings === null) return;
+		draft = ocr.settings.preferences;
+		actionError = null;
+	}
+
+	function closeReextract() {
+		draft = null;
+		actionError = null;
+	}
 
 	function formatRecipe(ocr: OcrPreferences): string {
 		const parts = [ocrEngineLabels[ocr.engine]];
@@ -48,8 +63,9 @@
 		actionError = null;
 		try {
 			if (action.kind === 'create') {
+				await createExtraction(collectionId, documentId, action.preferences);
+				closeReextract();
 				expanded = true;
-				await createExtraction(collectionId, documentId);
 			} else {
 				await selectExtraction(collectionId, documentId, action.revision);
 			}
@@ -67,14 +83,17 @@
 	<Button
 		variant="outline"
 		size="sm"
-		disabled={pending !== null}
-		onclick={() => run({ kind: 'create' })}
+		disabled={pending !== null || ocr.settings === null}
+		onclick={openReextract}
 	>
-		{pending?.kind === 'create'
+		{pending?.kind === 'create' && draft === null
 			? 'Re-extracting…'
-			: 'Re-extract with current settings'}
+			: 'Re-extract…'}
 	</Button>
-	{#if actionError}<Alert>{actionError}</Alert>{/if}
+	{#if ocr.settings === null}
+		<Alert>Couldn’t load OCR preferences: {ocr.error}</Alert>
+	{/if}
+	{#if actionError && draft === null}<Alert>{actionError}</Alert>{/if}
 
 	{#if history.entries !== null}
 		<details
@@ -157,3 +176,40 @@
 		<Alert>Failed to load extraction history: {history.error}</Alert>
 	{/if}
 </div>
+
+{#if ocr.settings !== null && draft !== null}
+	{@const preferences = draft}
+	<Modal title="Re-extract document" onClose={closeReextract}>
+		<p class="text-sm text-neutral-600" role="status">
+			{#if pending?.kind === 'create'}
+				You can close this dialog while re-extraction runs.
+			{:else}
+				These settings start with your saved OCR defaults. Changes apply only to
+				this run. The new extraction won’t replace the current one.
+			{/if}
+		</p>
+		<OcrPreferenceFields
+			settings={ocr.settings}
+			{preferences}
+			disabled={pending !== null}
+			onEdit={(edited) => {
+				draft = edited;
+				actionError = null;
+			}}
+		/>
+		{#if actionError}<Alert>{actionError}</Alert>{/if}
+		{#snippet footer()}
+			<Button variant="outline" onclick={closeReextract} autofocus>
+				{pending?.kind === 'create' ? 'Close' : 'Cancel'}
+			</Button>
+			<Button
+				variant="solid"
+				disabled={pending !== null}
+				onclick={() =>
+					run({ kind: 'create', preferences: $state.snapshot(preferences) })}
+			>
+				{pending?.kind === 'create' ? 'Re-extracting…' : 'Re-extract'}
+			</Button>
+		{/snippet}
+	</Modal>
+{/if}

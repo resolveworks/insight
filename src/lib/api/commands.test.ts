@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
+import type { OcrPreferences } from '#lib/types/ocr.js';
 import {
 	collectionDisplayName,
 	createCollection,
@@ -376,8 +377,16 @@ describe('Document commands', () => {
 			}
 		});
 
-		await createExtraction('col1', 'doc1');
-		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
+		const preferences: OcrPreferences = {
+			engine: 'tesseract',
+			languages: ['eng', 'deu'],
+			tessdata: 'best',
+			paddle_model: null,
+		};
+		await createExtraction('col1', 'doc1', preferences);
+		expect(invoked).toEqual([
+			{ collectionId: 'col1', documentId: 'doc1', preferences },
+		]);
 		expect(invalidate).toHaveBeenCalledWith('app:collections');
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});

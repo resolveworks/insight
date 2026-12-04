@@ -374,21 +374,27 @@ impl Pipeline {
         Ok(ocr)
     }
 
-    /// Run with the saved preferences without changing the shared selection.
+    /// Run with the requested preferences without changing the shared selection.
     pub async fn create_extraction(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
         document_id: &str,
+        preferences: OcrPreferences,
     ) -> anyhow::Result<()> {
+        preferences.validate()?;
         let operation = self.operations.enter(namespace_id)?;
-        let ocr = self.ocr_preferences()?;
         let pipeline = self.clone();
         let document_id = document_id.to_owned();
         tokio::spawn(async move {
             let collection = namespace_id.to_string();
             pipeline.progress.add_background(&collection).await;
             let result = pipeline
-                .create_extraction_inner(namespace_id, &document_id, &ocr, operation.cancel())
+                .create_extraction_inner(
+                    namespace_id,
+                    &document_id,
+                    &preferences,
+                    operation.cancel(),
+                )
                 .await;
             pipeline.progress.finish_background(&collection).await;
             result

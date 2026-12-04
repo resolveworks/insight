@@ -17,6 +17,7 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
+use insight_lib::core::ocr::OcrPreferences;
 use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
 use insight_lib::core::{AppEvent, AppState, Config, Storage};
 
@@ -294,7 +295,7 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn saved_ocr_preferences_apply_to_subsequent_runs_without_selecting_them() {
+fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaults_untouched() {
     let boundary = Boundary::new();
     let defaults = boundary.call("get_ocr_settings", json!({})).unwrap();
     assert_eq!(
@@ -334,17 +335,16 @@ fn saved_ocr_preferences_apply_to_subsequent_runs_without_selecting_them() {
     });
     boundary
         .call(
-            "set_ocr_preferences",
-            json!({"preferences": rerun_preferences}),
+            "create_extraction",
+            json!({
+                "collectionId": collection, "documentId": document, "preferences": rerun_preferences,
+            }),
         )
         .unwrap();
     let saved = boundary.call("get_ocr_settings", json!({})).unwrap();
-    assert_eq!(saved["preferences"], rerun_preferences);
-    boundary.call("create_extraction", args.clone()).unwrap();
+    assert_eq!(saved["preferences"], import_preferences);
 
-    let history = boundary
-        .call("get_extraction_history", args.clone())
-        .unwrap();
+    let history = boundary.call("get_extraction_history", args).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 2);
     assert_eq!(history[0]["ocr"], rerun_preferences);
     assert_eq!(history[0]["available"], true);
@@ -385,6 +385,58 @@ fn saved_ocr_preferences_apply_to_subsequent_runs_without_selecting_them() {
     assert_eq!(
         original["revision"], first,
         "previous saved version stays readable"
+    );
+
+    let later_collection = boundary.create_collection("Later imports");
+    let later_note = boundary.write_file("later.txt", b"More research evidence");
+    assert_eq!(
+        boundary.import(&later_collection, &[later_note])["failed"],
+        json!([])
+    );
+    let later_member = boundary.only_document(&later_collection);
+    let later_history = boundary
+        .call(
+            "get_extraction_history",
+            json!({"collectionId": later_collection, "documentId": later_member["id"]}),
+        )
+        .unwrap();
+    assert_eq!(later_history[0]["ocr"], import_preferences);
+    assert_eq!(later_history[0]["current"], true);
+}
+
+#[test]
+fn reextraction_requires_valid_explicit_ocr_preferences() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Invalid OCR recipe");
+    let note = boundary.write_file("note.txt", b"Local research evidence");
+    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    let member = boundary.only_document(&collection);
+    let args = json!({"collectionId": collection, "documentId": member["id"]});
+    let history = boundary
+        .call("get_extraction_history", args.clone())
+        .unwrap();
+    let missing = boundary.call_err("create_extraction", args.clone());
+    assert!(missing.as_str().unwrap().contains("preferences"));
+
+    let invalid = boundary.call_err(
+        "create_extraction",
+        json!({
+            "collectionId": collection, "documentId": member["id"],
+            "preferences": {
+                "engine": "paddleocr", "languages": ["jpn", "eng"],
+                "tessdata": null, "paddle_model": "v5_mobile",
+            },
+        }),
+    );
+    assert_eq!(invalid["code"], "external_error");
+    assert_eq!(
+        invalid["message"],
+        "PaddleOCR only accepts one recognition language"
+    );
+    assert_eq!(
+        boundary.call("get_extraction_history", args).unwrap(),
+        history,
+        "rejected requests must not publish or select a revision"
     );
 }
 
@@ -498,7 +550,10 @@ fn collections_report_lightweight_counts() {
     boundary
         .call(
             "create_extraction",
-            json!({ "collectionId": collection, "documentId": blank_id }),
+            json!({
+                "collectionId": collection, "documentId": blank_id,
+                "preferences": OcrPreferences::default(),
+            }),
         )
         .expect("create_extraction should accept a ready document");
     assert_eq!(

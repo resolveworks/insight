@@ -21,6 +21,7 @@ import type {
 	ExtractionHistoryEntry,
 	SourceRange,
 } from '#lib/types/documents.js';
+import type { OcrSettings } from '#lib/types/ocr.js';
 import { load } from './+page';
 import DocumentPage from './+page.svelte';
 import type { PageProps } from './$types';
@@ -31,6 +32,16 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 const params = { collectionId: 'col1', documentId: 'doc1' };
 const readerPath = '/collections/col1/documents/doc1';
+const ocrSettings: OcrSettings = {
+	preferences: {
+		engine: 'automatic',
+		languages: ['eng'],
+		tessdata: 'fast',
+		paddle_model: null,
+	},
+	tesseract_languages: ['eng', 'deu'],
+	paddle_languages: ['eng', 'deu'],
+};
 const summary: DocumentSummary = {
 	id: params.documentId,
 	name: 'notes.pdf',
@@ -75,6 +86,8 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 				return extraction();
 			case 'get_extraction_history':
 				return [];
+			case 'get_ocr_settings':
+				return ocrSettings;
 			case 'open_document_original':
 				return undefined;
 			default:
@@ -339,10 +352,9 @@ describe('Document reader', () => {
 		expect(screen.getByRole('article')).toBeVisible();
 		expect(screen.queryByText('Cited extraction')).not.toBeInTheDocument();
 		expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
+		expect(calls).not.toHaveBeenCalledWith('get_ocr_settings', {});
 		expect(
-			screen.queryByRole('button', {
-				name: 'Re-extract with current settings',
-			}),
+			screen.queryByRole('button', { name: reextractLabel }),
 		).not.toBeInTheDocument();
 	});
 
@@ -433,8 +445,13 @@ const newEntry: ExtractionHistoryEntry = {
 		paddle_model: null,
 	},
 };
-const reextractLabel = 'Re-extract with current settings';
+const reextractLabel = 'Re-extract…';
 const selectLabel = 'Use for search and research';
+
+async function openReextract() {
+	await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+	return within(screen.getByRole('dialog', { name: 'Re-extract document' }));
+}
 
 function historyEntry(revision: string) {
 	return within(screen.getByText(revision).closest('li')!);
@@ -536,7 +553,61 @@ describe('Extraction history', () => {
 		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
 	});
 
-	it('re-extracts an active document without providing OCR overrides or selecting the result', async () => {
+	it('keeps the extraction and history usable when OCR preferences cannot be read', async () => {
+		serve({
+			get_ocr_settings: () => {
+				throw { code: 'io', message: 'Unreadable settings' };
+			},
+			get_extraction_history: () => [currentEntry, newEntry],
+		});
+		await openReader();
+		await showHistory();
+		expect(screen.getByRole('article')).toBeVisible();
+		expect(
+			historyEntry(newEntry.revision).getByRole('button', {
+				name: selectLabel,
+			}),
+		).toBeEnabled();
+		expect(screen.getByRole('alert')).toHaveTextContent(
+			'Couldn’t load OCR preferences: Unreadable settings',
+		);
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeDisabled();
+	});
+
+	it('discards canceled edits and lets the user re-extract with the saved defaults unchanged', async () => {
+		const calls = serve({ create_extraction: () => undefined });
+		const { depends } = await openReader();
+		expect(depends).toHaveBeenCalledWith('app:ocr');
+		let dialog = await openReextract();
+		await userEvent.selectOptions(
+			dialog.getByLabelText('OCR engine'),
+			'PaddleOCR only',
+		);
+		await userEvent.selectOptions(
+			dialog.getByLabelText('PaddleOCR model'),
+			'PP-OCRv6 Small',
+		);
+		await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(calls).not.toHaveBeenCalledWith(
+			'create_extraction',
+			expect.anything(),
+		);
+
+		dialog = await openReextract();
+		expect(dialog.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
+		expect(
+			dialog.getByLabelText('PaddleOCR fallback model'),
+		).toHaveDisplayValue('Default');
+		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
+		expect(calls).toHaveBeenCalledWith('create_extraction', {
+			...params,
+			preferences: ocrSettings.preferences,
+		});
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('re-extracts with the edited OCR preferences without changing defaults or selecting the result', async () => {
 		const job = Promise.withResolvers<void>();
 		let entries: ExtractionHistoryEntry[] = [];
 		const calls = serve({
@@ -547,12 +618,44 @@ describe('Extraction history', () => {
 			create_extraction: () => job.promise,
 		});
 		const reader = await openReader();
-		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
-		expect(calls).toHaveBeenCalledWith('create_extraction', params);
+		const dialog = await openReextract();
+		expect(dialog.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
+		expect(
+			dialog.getByLabelText('Tesseract language packs'),
+		).toHaveDisplayValue('Fast');
+		expect(
+			dialog.getByRole('list', { name: 'Selected OCR languages' }),
+		).toHaveTextContent('English');
+		await userEvent.selectOptions(
+			dialog.getByLabelText('OCR engine'),
+			'Tesseract only',
+		);
+		await userEvent.selectOptions(
+			dialog.getByLabelText('Add an OCR language'),
+			'German',
+		);
+		await userEvent.selectOptions(
+			dialog.getByLabelText('Tesseract language packs'),
+			'Best',
+		);
+		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
+		expect(calls).toHaveBeenCalledWith('create_extraction', {
+			...params,
+			preferences: newEntry.ocr,
+		});
+		expect(calls).not.toHaveBeenCalledWith(
+			'set_ocr_preferences',
+			expect.anything(),
+		);
+		expect(
+			dialog.getByRole('button', { name: 'Re-extracting…' }),
+		).toBeDisabled();
+		expect(dialog.getByLabelText('OCR engine')).toBeDisabled();
+		await userEvent.click(dialog.getByRole('button', { name: 'Close' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(
 			screen.getByRole('button', { name: 'Re-extracting…' }),
 		).toBeDisabled();
-		expect(screen.getByText('No extractions yet.')).toBeVisible();
 		expect(invalidate).not.toHaveBeenCalled();
 
 		entries = [newEntry];
@@ -561,6 +664,7 @@ describe('Extraction history', () => {
 			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
 		);
 		await reader.rerender({ data: (await loadData()).data, params });
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
 		expect(
 			historyEntry(newEntry.revision).getByRole('button', {
@@ -642,12 +746,20 @@ describe('Extraction history', () => {
 					: next.promise,
 		});
 		const reader = await openReader();
-		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+		const firstDialog = await openReextract();
+		await userEvent.click(
+			firstDialog.getByRole('button', { name: 'Re-extract' }),
+		);
 		await reader.rerender({
 			data: (await loadData('', other)).data,
 			params: other,
 		});
-		await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
+		const nextDialog = await openReextract();
+		const engine = nextDialog.getByLabelText('OCR engine');
+		await userEvent.selectOptions(engine, 'Tesseract only');
+		await userEvent.click(
+			nextDialog.getByRole('button', { name: 'Re-extract' }),
+		);
 
 		await act(async () => {
 			first.reject({ code: 'internal', message: 'First extraction failed' });
@@ -659,10 +771,13 @@ describe('Extraction history', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
 		next.reject({ code: 'internal', message: 'Second extraction failed' });
-		expect(await screen.findByRole('alert')).toHaveTextContent(
+		expect(await nextDialog.findByRole('alert')).toHaveTextContent(
 			'Failed to re-extract document: Second extraction failed',
 		);
-		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
+		expect(engine).toHaveDisplayValue('Tesseract only');
+		expect(
+			nextDialog.getByRole('button', { name: 'Re-extract' }),
+		).toBeEnabled();
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 });

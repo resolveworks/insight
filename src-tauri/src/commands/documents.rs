@@ -14,6 +14,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
+use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
 use crate::core::pipeline::{FailedFile, ImportFailureKind};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
@@ -488,21 +489,25 @@ pub async fn get_pipeline_progress(
 
 /// Create another extraction of a document's stored original.
 ///
-/// The extraction is explicit and records a new immutable result; it never
-/// mutates or selects an earlier one. Nothing extracts again on its own.
+/// The supplied preferences apply only to this run. The new immutable result
+/// does not change the current selection.
 #[tauri::command]
 pub async fn create_extraction(
     collection_id: CollectionId,
     document_id: String,
+    preferences: OcrPreferences,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
     tracing::info!("Creating extraction of {document_id} in {namespace_id}");
     state
         .pipeline
-        .create_extraction(namespace_id, &document_id)
-        .await?;
-    Ok(())
+        .create_extraction(namespace_id, &document_id, preferences)
+        .await
+        .map_err(|error| match error.downcast::<OcrPreferencesError>() {
+            Ok(invalid) => CommandError::external(invalid.to_string()),
+            Err(error) => error.into(),
+        })
 }
 
 /// Make a retained extraction current and queue search reconciliation.

@@ -21,7 +21,7 @@
 
 	let { data, params }: PageProps = $props();
 	const { collectionId, documentId } = $derived(params);
-	const { summary, request, extraction, problem, extractionHistory } =
+	const { summary, request, extraction, problem, extractionActions } =
 		$derived(data);
 	const origin = $derived(sourceOrigin(page.state));
 	const listHref = $derived(resolve(`collections/${collectionId}/documents`));
@@ -147,13 +147,9 @@
 			</Alert>
 		{/if}
 
-		{#if extractionHistory !== null}
+		{#if extractionActions !== null}
 			<!-- The reader URL key also scopes pending actions and errors to this view. -->
-			<ExtractionHistory
-				{collectionId}
-				{documentId}
-				history={extractionHistory}
-			/>
+			<ExtractionHistory {collectionId} {documentId} {...extractionActions} />
 		{/if}
 
 		{#if request.kind === 'invalid'}
