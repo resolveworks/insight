@@ -19,11 +19,7 @@ iroh-gossip = "0.101"
 # local English Tesseract OCR with the trained data embedded. Its
 # `tokio-runtime` and `simd-utf8` defaults stay on; `full`, URL ingestion,
 # remote OCR, layout models, embeddings and LLM extraction stay out.
-#
-# 1.5.5 is tagged but not published (the registry's newest release is 1.5.4).
-# Pin the source commit: upstream has moved the `v1.5.5` tag, so the tag alone
-# does not identify the source we build.
-xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
+xberg = { version = "=1.5.5", features = ["pdf", "office", "excel", "ocr", "bundle-tessdata-eng"] }
 
 # milli from meilisearch — full-text keyword search
 milli = { git = "https://github.com/meilisearch/meilisearch.git", tag = "v1.58.0" }
@@ -47,7 +43,8 @@ time = "0.3"
 # Remote LLM providers — rig (LLM framework: providers, agent runtime, tools, memory)
 # Tracks released crates.io versions. The corresponding tag in the local
 # ~/Projects/rig checkout is the API reference for this dependency.
-rig = "0.47"
+# Use rig-core's Rustls default, not the umbrella feature that also resolves FastEmbed.
+rig = { version = "0.47", default-features = false, features = ["agent", "reqwest", "derive"] }
 # Direct companion-crate access for DynModel, directory sessions, and tool schemas.
 rig-core = "0.47"
 rig-memory = { version = "0.47", features = ["fs"] }
@@ -62,4 +59,4 @@ tokio-util = "0.7"
 
 [dev-dependencies]
 # Test-only rig features (mock completion models for runtime tests).
-rig = { version = "0.47", features = ["test-utils"] }
+rig = { version = "0.47", default-features = false, features = ["test-utils"] }

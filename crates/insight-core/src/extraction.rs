@@ -245,7 +245,7 @@ impl ProgressSink for OcrProgress {
 pub fn provenance() -> serde_json::Value {
     serde_json::json!({
         "identity": "xberg",
-        "version": "1.5.5+a4a72defc89a2a2cc38e9e9c2c58fa1fac7b0bc1",
+        "version": "1.5.5",
         "configuration": profile(),
     })
 }
