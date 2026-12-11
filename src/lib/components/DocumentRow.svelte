@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { followSource } from '#lib/navigation/source-origin.js';
+	import { followFromDocumentList } from '#lib/navigation/links.js';
 	import Button from './Button.svelte';
 	import Icon from './Icon.svelte';
 	import ListRow from './ListRow.svelte';
@@ -35,7 +35,7 @@
 
 <ListRow
 	href={active ? href : undefined}
-	onlinkclick={(event) => followSource(event, href, 'Back to documents')}
+	onlinkclick={(event) => followFromDocumentList(event, href)}
 >
 	<div class="flex flex-wrap items-center gap-2">
 		<span class="text-sm text-neutral-800">{name}</span>

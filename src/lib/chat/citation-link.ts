@@ -7,10 +7,16 @@ type SourceAddress = Pick<
 	'collection_id' | 'document_id' | 'revision'
 >;
 
-function extractionPath(source: SourceAddress): string {
-	return resolve(
-		`collections/${encodeURIComponent(source.collection_id)}/documents/${encodeURIComponent(source.document_id)}`,
-	);
+/** This collection's workspace, without a preview selected. */
+export function researchHref(collectionId: string): string {
+	return resolve(`collections/${encodeURIComponent(collectionId)}/research`);
+}
+
+function sourceQuery(source: SourceAddress): URLSearchParams {
+	return new URLSearchParams({
+		source: source.document_id,
+		rev: source.revision,
+	});
 }
 
 /** Address the evidence itself, never a document's mutable selection. */
@@ -20,15 +26,17 @@ export function citationHref(
 		? [citation]
 		: [],
 ): string {
-	const query = new URLSearchParams({ rev: citation.revision });
+	const query = sourceQuery(citation);
 	for (const range of ranges) {
 		query.append('start', String(range.start_byte));
 		query.append('end', String(range.end_byte));
 	}
-	return `${extractionPath(citation)}?${query}`;
+	return `${researchHref(citation.collection_id)}?${query}`;
 }
 
+/** Open the named figure occurrence within its retained extraction. */
 export function figureHref(figure: FigureRef): string {
-	const query = new URLSearchParams({ rev: figure.revision });
-	return `${extractionPath(figure)}?${query}#figure-${figure.occurrence}`;
+	const query = sourceQuery(figure);
+	query.set('figure', String(figure.occurrence));
+	return `${researchHref(figure.collection_id)}?${query}`;
 }

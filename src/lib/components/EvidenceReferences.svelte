@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { citationHref, figureHref } from '#lib/chat/citation-link.js';
-	import { followSource } from '#lib/navigation/source-origin.js';
 	import List from './List.svelte';
 	import ListRow from './ListRow.svelte';
 	import type { EvidenceRef } from '#lib/types/chat.js';
@@ -20,11 +19,7 @@
 				'figure' in reference
 					? figureHref(reference.figure)
 					: citationHref(reference.citation)}
-			<ListRow
-				{href}
-				onlinkclick={(event) =>
-					followSource(event, href, 'Back to conversation')}
-			>
+			<ListRow {href}>
 				<span class="text-sm text-neutral-800">
 					{'figure' in reference
 						? `Figure ${reference.figure.occurrence + 1}`

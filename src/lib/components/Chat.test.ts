@@ -218,7 +218,7 @@ describe('Chat', () => {
 		const link = screen.getByRole('link', { name: `“${quote}” (Unverified)` });
 		expect(link).toHaveAttribute(
 			'href',
-			'/collections/col1/documents/doc-1?rev=rev-1&start=100&end=120',
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=120',
 		);
 		expect(link).toBeVisible();
 		expect(screen.getAllByRole('link')).toEqual([link]);
@@ -305,7 +305,8 @@ describe('Chat', () => {
 		const [quoted, filenameOnly] = screen.getAllByRole('link');
 
 		const href = new URL(quoted.getAttribute('href')!, 'http://localhost');
-		expect(href.pathname).toBe('/collections/col1/documents/doc-1');
+		expect(href.pathname).toBe('/collections/col1/research');
+		expect(href.searchParams.get('source')).toBe('doc-1');
 		expect(href.searchParams.get('rev')).toBe('rev/1:a');
 		expect(href.searchParams.get('start')).toBe('40');
 		expect(href.searchParams.get('end')).toBe('55');
@@ -318,7 +319,8 @@ describe('Chat', () => {
 			filenameOnly.getAttribute('href')!,
 			'http://localhost',
 		);
-		expect(filenameHref.pathname).toBe('/collections/col1/documents/doc-2');
+		expect(filenameHref.pathname).toBe('/collections/col1/research');
+		expect(filenameHref.searchParams.get('source')).toBe('doc-2');
 		expect(filenameHref.searchParams.get('rev')).toBe('rev-2');
 		expect(filenameHref.searchParams.has('start')).toBe(false);
 		expect(filenameHref.searchParams.has('end')).toBe(false);

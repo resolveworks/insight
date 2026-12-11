@@ -62,11 +62,13 @@ describe('EvidenceReferences', () => {
 		expect(links).toHaveLength(2);
 
 		const [first, second] = links.map(hrefOf);
-		expect(first.pathname).toBe('/collections/col1/documents/doc-1');
+		expect(first.pathname).toBe('/collections/col1/research');
+		expect(first.searchParams.get('source')).toBe('doc-1');
 		expect(first.searchParams.get('rev')).toBe('rev-a');
 		expect(first.searchParams.get('start')).toBe('12');
 		expect(first.searchParams.get('end')).toBe('34');
-		expect(second.pathname).toBe('/collections/col1/documents/doc-2');
+		expect(second.pathname).toBe('/collections/col1/research');
+		expect(second.searchParams.get('source')).toBe('doc-2');
 		expect(second.searchParams.get('rev')).toBe('rev-b');
 		expect(second.searchParams.get('start')).toBe('90');
 		expect(second.searchParams.get('end')).toBe('91');
@@ -99,10 +101,10 @@ describe('EvidenceReferences', () => {
 
 		const link = screen.getByRole('link');
 		expect(link.textContent?.trim()).toBe('notes.txt');
-		expect(hrefOf(link).pathname).toBe('/collections/col1/documents/doc-2');
+		expect(hrefOf(link).pathname).toBe('/collections/col1/research');
 	});
 
-	it('encodes the collection and document path segments', () => {
+	it('encodes the collection path and document query', () => {
 		render(EvidenceReferences, {
 			props: {
 				evidence: [
@@ -118,7 +120,7 @@ describe('EvidenceReferences', () => {
 		});
 
 		const href = screen.getByRole('link').getAttribute('href')!;
-		expect(href).toContain('/collections/col%20one/documents/doc%2Fone?');
+		expect(href).toContain('/collections/col%20one/research?source=doc%2Fone&');
 		expect(href).toContain('start=100');
 		expect(href).toContain('end=120');
 	});
@@ -139,9 +141,10 @@ describe('EvidenceReferences', () => {
 			},
 		});
 		const href = hrefOf(screen.getByRole('link', { name: 'Figure 4' }));
-		expect(href.pathname).toBe('/collections/col1/documents/doc-1');
-		expect(href.search).toBe('?rev=retained-root');
-		expect(href.hash).toBe('#figure-3');
+		expect(href.pathname).toBe('/collections/col1/research');
+		expect(href.searchParams.get('source')).toBe('doc-1');
+		expect(href.searchParams.get('rev')).toBe('retained-root');
+		expect(href.searchParams.get('figure')).toBe('3');
 	});
 
 	it('renders nothing when the tool cited no passage', () => {

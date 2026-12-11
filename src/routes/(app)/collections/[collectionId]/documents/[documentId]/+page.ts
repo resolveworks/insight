@@ -6,25 +6,17 @@ import {
 import { getOcrSettings } from '#lib/api/ocr.js';
 import { describeError } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
-import { parseReaderRequest } from './reader-request.js';
 import type { PageLoad } from './$types';
 
 const readProblems = {
 	document_not_found: 'This document is not available',
 	artifact_not_found: 'This extraction is not retained',
-	invalid_range: 'This citation is not a valid range of the extraction',
 	waiting_for_content: 'Waiting for content',
 	not_extracted: 'This document has no readable extraction',
 };
 
-type ReadProblem = {
-	code: keyof typeof readProblems;
-	title: string;
-	message: string;
-};
-
-/** Do not turn operational failures into claims about the source's availability. */
-function readProblem(error: unknown): ReadProblem {
+/** Do not turn operational failures into claims about the extraction's availability. */
+function readProblem(error: unknown) {
 	if (
 		typeof error === 'object' &&
 		error !== null &&
@@ -34,8 +26,10 @@ function readProblem(error: unknown): ReadProblem {
 		'message' in error &&
 		typeof error.message === 'string'
 	) {
-		const code = error.code as keyof typeof readProblems;
-		return { code, title: readProblems[code], message: error.message };
+		return {
+			title: readProblems[error.code as keyof typeof readProblems],
+			message: error.message,
+		};
 	}
 	throw error;
 }
@@ -59,11 +53,11 @@ async function loadOcrSettings() {
 	}
 }
 
-/** A named extraction is read even when the member is in trash or not current. */
 export const load: PageLoad = async ({ params, depends, url }) => {
 	const { collectionId, documentId } = params;
 	depends(dataKeys.collection(collectionId));
-	const request = parseReaderRequest(url.searchParams);
+	const requestedTab = url.searchParams.get('tab');
+	const revisions = url.searchParams.getAll('rev');
 
 	let summary;
 	try {
@@ -71,48 +65,55 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 	} catch (error) {
 		return {
 			summary: null,
-			request,
-			extraction: null,
-			problem: readProblem(error),
-			extractionActions: null,
+			view: {
+				kind: 'problem' as const,
+				revision: null,
+				problem: readProblem(error),
+			},
 		};
 	}
 
-	if (request.kind === 'invalid') {
-		return {
-			summary,
-			request,
-			extraction: null,
-			problem: null,
-			extractionActions: null,
-		};
-	}
-
-	let extraction = null;
-	let problem = null;
-	try {
-		extraction = await getDocumentExtraction(
-			collectionId,
-			documentId,
-			request.revision,
-			request.ranges,
-		);
-	} catch (error) {
-		problem = readProblem(error);
-	}
-
-	let extractionActions = null;
-	if (
-		summary.membership?.state === 'active' &&
-		problem?.code !== 'invalid_range' &&
-		problem?.code !== 'document_not_found'
-	) {
+	const active = summary.membership?.state === 'active';
+	if (active && requestedTab === 'extractions') {
 		depends(dataKeys.ocr);
 		const [history, ocr] = await Promise.all([
 			loadExtractionHistory(collectionId, documentId),
 			loadOcrSettings(),
 		]);
-		extractionActions = { history, ocr };
+		return { summary, view: { kind: 'extractions' as const, history, ocr } };
 	}
-	return { summary, request, extraction, problem, extractionActions };
+
+	const revision = revisions[0] ?? null;
+	if (
+		revisions.length > 1 ||
+		(revision !== null && (!revision || revision.trim() !== revision))
+	) {
+		return { summary, view: { kind: 'invalid' as const } };
+	}
+
+	// A named extraction can be read even when the member is in trash or not main.
+	let extraction;
+	try {
+		extraction = await getDocumentExtraction(
+			collectionId,
+			documentId,
+			revision,
+			[],
+		);
+	} catch (error) {
+		return {
+			summary,
+			view: { kind: 'problem' as const, revision, problem: readProblem(error) },
+		};
+	}
+	const history = active
+		? await loadExtractionHistory(collectionId, documentId)
+		: null;
+	const version =
+		history?.entries?.find((entry) => entry.revision === extraction.revision) ??
+		null;
+	return {
+		summary,
+		view: { kind: 'read' as const, revision, extraction, version },
+	};
 };

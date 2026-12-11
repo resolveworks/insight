@@ -1,8 +1,28 @@
-import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/svelte';
+import {
+	describe,
+	it,
+	expect,
+	beforeAll,
+	beforeEach,
+	afterEach,
+	vi,
+} from 'vitest';
+import {
+	act,
+	cleanup,
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+	within,
+} from '@testing-library/svelte';
+import { goto } from '$app/navigation';
+import type { Citation, TranscriptItem } from '#lib/types/chat.js';
+import type { DocumentExtraction } from '#lib/types/documents.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { page } from '$app/state';
 import { load as rootLoad } from '../../../../+layout';
+import { load as researchLayoutLoad } from './+layout';
 import { load as researchLoad } from './+page';
 import type { PageProps } from './$types';
 
@@ -58,6 +78,13 @@ beforeEach(() => {
 	mockDefaultIPC();
 });
 
+afterEach(() => {
+	cleanup();
+	vi.mocked(goto).mockReset();
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
 function renderPage(data: PageProps['data']) {
 	page.data = data;
 	return render(Page, {
@@ -72,12 +99,10 @@ describe('Research conversations load', () => {
 		});
 		const depends = vi.fn();
 
-		const data = (await researchLoad({
+		const data = await researchLayoutLoad({
 			params: { collectionId: 'col1' },
 			depends,
-		} as unknown as Parameters<typeof researchLoad>[0])) as {
-			conversations: typeof conversations;
-		};
+		} as unknown as Parameters<typeof researchLayoutLoad>[0]);
 
 		expect(depends).toHaveBeenCalledWith('app:conversations:col1');
 		expect(data.conversations).toEqual(conversations);
@@ -98,6 +123,7 @@ describe('Pending collection research workspace', () => {
 			conversations: [],
 			provider,
 			providerError: null,
+			source: null,
 			progress: undefined,
 		});
 
@@ -115,6 +141,7 @@ describe('Research workspace without a chat provider', () => {
 			conversations,
 			provider,
 			providerError: null,
+			source: null,
 			progress: undefined,
 		});
 
@@ -148,6 +175,7 @@ describe('Research workspace without a chat provider', () => {
 		} as unknown as Parameters<typeof rootLoad>[0])) as PageProps['data'];
 		renderPage({
 			...data,
+			source: null,
 			collection,
 			conversations: [],
 		});
@@ -158,5 +186,469 @@ describe('Research workspace without a chat provider', () => {
 		expect(
 			screen.queryByPlaceholderText('Ask about your documents...'),
 		).not.toBeInTheDocument();
+	});
+});
+
+const readyProvider = {
+	current: null,
+	status: { family: 'openai', model: 'test-model', error: null },
+} as const;
+
+function item(
+	fields: Pick<TranscriptItem, 'key' | 'kind' | 'text'> &
+		Partial<TranscriptItem>,
+): TranscriptItem {
+	return {
+		name: '',
+		provisional: false,
+		is_error: false,
+		streaming: false,
+		evidence: [],
+		answer_citations: [],
+		...fields,
+	};
+}
+
+function range(prefix: string, word: string) {
+	const utf8 = new TextEncoder();
+	return {
+		start_byte: utf8.encode(prefix).length,
+		end_byte: utf8.encode(prefix + word).length,
+	};
+}
+
+function extraction(
+	markdown: string,
+	overrides: Partial<DocumentExtraction> = {},
+): DocumentExtraction {
+	return {
+		document_id: 'doc-1',
+		name: 'Report',
+		revision: 'retained-root',
+		current_revision: 'current-root',
+		mime: 'application/pdf',
+		diagnostics: {},
+		figures: [],
+		markdown,
+		partially_indexed: false,
+		...overrides,
+	};
+}
+
+async function openResearch(collectionId: string, query = '') {
+	const workspace = `/collections/${collectionId}/research`;
+	const currentCollection = { ...collection, id: collectionId };
+	const layout = await researchLayoutLoad({
+		params: { collectionId },
+		depends: vi.fn(),
+	} as unknown as Parameters<typeof researchLayoutLoad>[0]);
+	function loadAt(href: string) {
+		const data = researchLoad({
+			params: { collectionId },
+			url: new URL(href, 'http://localhost'),
+		} as unknown as Parameters<typeof researchLoad>[0]);
+		return {
+			...layout,
+			...data,
+			collection: currentCollection,
+			collections: [currentCollection],
+			provider: readyProvider,
+			providerError: null,
+			progress: undefined,
+		};
+	}
+	let href = workspace + query;
+	const rendered = renderPage(loadAt(href));
+	vi.mocked(goto).mockImplementation(async (destination) => {
+		if (href !== String(destination)) {
+			href = String(destination);
+			await rendered.rerender({ data: loadAt(href) });
+		}
+	});
+	return { workspace };
+}
+
+function mockResearchIPC(
+	handler: (cmd: string, args: unknown) => unknown,
+	transcript: TranscriptItem[] = [],
+) {
+	const calls = vi.fn((cmd, args) => {
+		if (cmd === 'list_conversations') return conversations;
+		if (cmd === 'load_conversation') return { ...conversations[0], transcript };
+		return handler(cmd, args);
+	});
+	mockIPC(calls);
+	return calls;
+}
+
+// jsdom supplies neither layout nor observers. Deliver notifications at the
+// webview boundary while keeping all preview behavior and IPC real to the test.
+function mockFigureViewport() {
+	const intersections = new Map<Element, IntersectionObserverCallback>();
+	const sizes = new Map<Element, ResizeObserverCallback>();
+	vi.stubGlobal(
+		'IntersectionObserver',
+		class {
+			constructor(private readonly notify: IntersectionObserverCallback) {}
+			observe(node: Element) {
+				intersections.set(node, this.notify);
+			}
+			unobserve(node: Element) {
+				intersections.delete(node);
+			}
+			disconnect() {
+				intersections.clear();
+			}
+		},
+	);
+	vi.stubGlobal(
+		'ResizeObserver',
+		class {
+			constructor(private readonly notify: ResizeObserverCallback) {}
+			observe(node: Element) {
+				sizes.set(node, this.notify);
+			}
+			disconnect() {
+				sizes.clear();
+			}
+		},
+	);
+	vi.stubGlobal(
+		'URL',
+		class extends URL {
+			static createObjectURL() {
+				return 'blob:retained-figure';
+			}
+			static revokeObjectURL() {}
+		},
+	);
+	return {
+		show(image: HTMLElement) {
+			intersections.get(image)?.(
+				[
+					{
+						target: image,
+						isIntersecting: true,
+					} as unknown as IntersectionObserverEntry,
+				],
+				{} as IntersectionObserver,
+			);
+		},
+		resize(article: HTMLElement) {
+			sizes.get(article)?.([], {} as ResizeObserver);
+		},
+	};
+}
+
+function previewGeometry(contentTop: (element: Element) => number) {
+	const browserRect = Element.prototype.getBoundingClientRect;
+	vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(
+		function (this: Element) {
+			const viewport = this.closest('[aria-label="Source content"]');
+			if (this === viewport) return new DOMRect(0, 50, 350, 450);
+			if (viewport)
+				return new DOMRect(
+					0,
+					50 + contentTop(this) - viewport.scrollTop,
+					60,
+					16,
+				);
+			return browserRect.call(this);
+		},
+	);
+	vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(450);
+}
+
+describe('Research source preview', () => {
+	it('keeps chat in place, replaces a pending quote with the selected ranges and closes back to its trigger', async () => {
+		mockFigureViewport();
+		const collectionId = 'with-quotes';
+		const markdown =
+			'Outside the quote.\n\nCafé, 東京, then café again.\n\nThe full ending.';
+		const firstRange = range('', 'Outside');
+		// The address orders the later phrase first; both are half-open UTF-8 ranges.
+		const selected = [
+			range('Outside the quote.\n\nCafé, 東京, then ', 'café'),
+			range('Outside the quote.\n\nCafé, ', '東京'),
+		];
+		const citation: Citation = {
+			collection_id: collectionId,
+			document_id: 'doc-1',
+			document_name: 'Report',
+			revision: 'retained-root',
+			...range('', markdown),
+		};
+		const first = Promise.withResolvers<DocumentExtraction>();
+		const next = Promise.withResolvers<DocumentExtraction>();
+		const calls = mockResearchIPC(
+			(cmd, args) => {
+				if (cmd === 'get_document_extraction') {
+					return (args as { ranges: typeof selected }).ranges[0].start_byte ===
+						0
+						? first.promise
+						: next.promise;
+				}
+			},
+			[
+				item({
+					key: '1-0',
+					kind: 'assistant_text',
+					text: '[[insight-citation:0]] and [[insight-citation:1]]. [External link](https://example.test/)',
+					answer_citations: [
+						{
+							quote: 'Outside',
+							verified: true,
+							citation,
+							ranges: [firstRange],
+						},
+						{
+							quote: 'café or 東京',
+							verified: true,
+							citation,
+							ranges: selected,
+						},
+					],
+				}),
+			],
+		);
+		const { workspace } = await openResearch(collectionId);
+		const outside = await screen.findByRole('link', { name: '“Outside”' });
+		const quote = screen.getByRole('link', { name: '“café or 東京”' });
+		const external = screen.getByRole('link', { name: 'External link' });
+		const log = screen.getByRole('log');
+		const prompt = screen.getByPlaceholderText('Ask about your documents...');
+		log.scrollTop = 321;
+		await fireEvent.input(prompt, { target: { value: 'A pending question' } });
+
+		// Suppress jsdom's unsupported navigation only after the app sees the click.
+		document.addEventListener('click', (event) => event.preventDefault(), {
+			once: true,
+		});
+		await fireEvent.click(quote, { ctrlKey: true });
+		expect(goto).not.toHaveBeenCalled();
+		expect(quote.getAttribute('href')).toContain(workspace + '?');
+		document.addEventListener('click', (event) => event.preventDefault(), {
+			once: true,
+		});
+		await fireEvent.click(external);
+		expect(goto).not.toHaveBeenCalled();
+		expect(external).toHaveAttribute('target', '_blank');
+
+		await fireEvent.click(outside);
+		expect(
+			await screen.findByRole('status', { name: 'Loading source' }),
+		).toBeVisible();
+		expect(prompt).toHaveValue('A pending question');
+		expect(log.scrollTop).toBe(321);
+		await fireEvent.click(quote);
+		const expectedReads = [
+			{
+				collectionId,
+				documentId: 'doc-1',
+				revision: 'retained-root',
+				ranges: [firstRange],
+			},
+			{
+				collectionId,
+				documentId: 'doc-1',
+				revision: 'retained-root',
+				ranges: selected,
+			},
+		];
+		expect(
+			calls.mock.calls
+				.filter(([cmd]) => cmd === 'get_document_extraction')
+				.map(([, args]) => args),
+		).toEqual(expectedReads);
+		next.resolve(extraction(markdown));
+		const preview = screen.getByRole('complementary', {
+			name: 'Source preview',
+		});
+		const article = await within(preview).findByRole('article');
+		expect(article).toHaveTextContent('Outside the quote.');
+		expect(article).toHaveTextContent('The full ending.');
+		expect(
+			[...article.querySelectorAll('mark')].map((mark) => mark.textContent),
+		).toEqual(['東京', 'café']);
+		expect(
+			within(preview).queryByRole('button', { name: /original/i }),
+		).not.toBeInTheDocument();
+		await act(async () => first.resolve(extraction('A superseded read.')));
+		expect(article).toBeInTheDocument();
+		expect(screen.queryByText('A superseded read.')).not.toBeInTheDocument();
+
+		await fireEvent.click(
+			within(preview).getByRole('button', { name: 'Close source preview' }),
+		);
+		await waitFor(() => expect(preview).not.toBeInTheDocument());
+		expect(goto).toHaveBeenLastCalledWith(workspace, {
+			replace: true,
+			reset: false,
+		});
+		expect(quote).toHaveFocus();
+		expect(screen.getByRole('log')).toBe(log);
+		expect(log.scrollTop).toBe(321);
+		expect(prompt).toHaveValue('A pending question');
+	});
+
+	it('reports a retained extraction read failure in the pane without starting another read', async () => {
+		const calls = mockResearchIPC(
+			(cmd) => {
+				if (cmd === 'get_document_extraction')
+					throw { code: 'internal', message: 'could not read retained bytes' };
+			},
+			[item({ key: '0-0', kind: 'user_text', text: 'Earlier question' })],
+		);
+		await openResearch(
+			'source-read-error',
+			'?source=doc-1&rev=retained-root&start=0&end=3',
+		);
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Failed to open source: could not read retained bytes',
+		);
+		expect(await screen.findByText('Earlier question')).toBeVisible();
+		expect(
+			calls.mock.calls.filter(([cmd]) => cmd.startsWith('get_document')),
+		).toEqual([
+			[
+				'get_document_extraction',
+				{
+					collectionId: 'source-read-error',
+					documentId: 'doc-1',
+					revision: 'retained-root',
+					ranges: [{ start_byte: 0, end_byte: 3 }],
+				},
+			],
+		]);
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Close source preview' }),
+		);
+		expect(screen.getByRole('log')).toHaveFocus();
+	});
+
+	it('holds the initial quote during lazy image growth until the preview is scrolled', async () => {
+		const viewport = mockFigureViewport();
+		const prefix = '![Above the quote](image_0.png)\n\n';
+		const citation = range(prefix, 'The cited sentence');
+		const calls = mockResearchIPC((cmd) => {
+			if (cmd === 'get_document_extraction')
+				return extraction(prefix + 'The cited sentence has context.', {
+					figures: [{ occurrence: 0, mime: 'image/png' }],
+				});
+			if (cmd === 'get_document_figure') return new Uint8Array([0]).buffer;
+		});
+		let growth = 0;
+		previewGeometry((element) =>
+			element.tagName === 'MARK' ? 600 + growth : 0,
+		);
+		const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
+		await openResearch(
+			'stable-landing',
+			`?source=doc-1&rev=retained-root&start=${citation.start_byte}&end=${citation.end_byte}`,
+		);
+		const scrollport = screen.getByRole('region', { name: 'Source content' });
+		const log = screen.getByRole('log');
+		log.scrollTop = 123;
+		const article = await within(scrollport).findByRole('article');
+		const mark = within(article).getByText('The cited sentence');
+		expect(mark.getBoundingClientRect().top).toBe(200);
+		await fireEvent.scroll(scrollport); // delivery of the reader's initial scroll
+		const image = within(article).getByRole('img', { name: 'Above the quote' });
+		expect(image).not.toHaveAttribute('src');
+		viewport.show(image);
+		await waitFor(() =>
+			expect(image).toHaveAttribute('src', 'blob:retained-figure'),
+		);
+		expect(calls).toHaveBeenCalledWith('get_document_figure', {
+			collectionId: 'stable-landing',
+			documentId: 'doc-1',
+			revision: 'retained-root',
+			occurrence: 0,
+		});
+		growth += 280;
+		viewport.resize(article);
+		expect(mark.getBoundingClientRect().top).toBe(200);
+		expect(scrollport.scrollTop).toBe(730);
+		expect(log.scrollTop).toBe(123);
+		expect(scrollIntoView).not.toHaveBeenCalled();
+
+		scrollport.scrollTop += 30;
+		await fireEvent.scroll(scrollport);
+		growth += 80;
+		viewport.resize(article);
+		expect(scrollport.scrollTop).toBe(760);
+		expect(mark.getBoundingClientRect().top).toBe(250);
+	});
+
+	it('opens an activity figure link to its exact occurrence in the extraction', async () => {
+		const viewport = mockFigureViewport();
+		previewGeometry((element) =>
+			element.getAttribute('alt') === 'Second' ? 700 : 20,
+		);
+		const collectionId = 'with-figure';
+		const figure = {
+			collection_id: collectionId,
+			document_id: 'doc-1',
+			revision: 'retained-root',
+			occurrence: 1,
+		};
+		const calls = mockResearchIPC(
+			(cmd) => {
+				if (cmd === 'get_document_extraction')
+					return extraction('![First](image_0.png)\n\n![Second](image_1.png)', {
+						figures: [0, 1].map((occurrence) => ({
+							occurrence,
+							mime: 'image/png',
+						})),
+					});
+				if (cmd === 'get_document_figure') return new Uint8Array([0]).buffer;
+			},
+			[
+				item({
+					key: '0-0',
+					kind: 'tool_call',
+					name: 'read',
+					text: JSON.stringify({ figure: 1 }),
+				}),
+				item({
+					key: '0-1',
+					kind: 'tool_result',
+					name: 'read',
+					text: '{}',
+					evidence: [{ figure }],
+				}),
+			],
+		);
+		await openResearch(collectionId);
+		const step = await screen.findByText('Read source');
+		await fireEvent.click(step);
+		await fireEvent.click(screen.getByRole('link', { name: 'Figure 2' }));
+		const pane = screen.getByRole('complementary', { name: 'Source preview' });
+		const target = await within(pane).findByRole('img', { name: 'Second' });
+		expect(target.getBoundingClientRect().top).toBe(200);
+		viewport.show(target);
+		await waitFor(() =>
+			expect(target).toHaveAttribute('src', 'blob:retained-figure'),
+		);
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+			collectionId,
+			documentId: 'doc-1',
+			revision: 'retained-root',
+			ranges: [],
+		});
+		expect(
+			calls.mock.calls.filter(([cmd]) => cmd === 'get_document_figure'),
+		).toEqual([
+			[
+				'get_document_figure',
+				{
+					collectionId,
+					documentId: 'doc-1',
+					revision: 'retained-root',
+					occurrence: 1,
+				},
+			],
+		]);
+		expect(step.closest('details')).toHaveAttribute('open');
 	});
 });

@@ -122,7 +122,7 @@ it('opens a document with its paginated collection list as the return destinatio
 	renderPage({ view: 'all', page: 2, total: 26 });
 	await fireEvent.click(screen.getByRole('link', { name: /report.pdf/ }));
 	expect(goto).toHaveBeenCalledWith('/collections/col1/documents/doc1', {
-		state: { sourceOrigin: { label: 'Back to documents', href: listUrl } },
+		state: { documentListHref: listUrl },
 	});
 });
 

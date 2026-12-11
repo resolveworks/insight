@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { getDocumentFigure } from '#lib/api/document.js';
+	import { describeError } from '#lib/api/provider.js';
 	import type {
 		DocumentExtraction,
 		SourceRange,
@@ -9,36 +10,102 @@
 	interface Props {
 		collectionId: string;
 		extraction: DocumentExtraction;
-		ranges: SourceRange[];
-		fragment: string;
+		ranges?: SourceRange[];
+		figure?: number;
+		/** Scope landing and lazy figures to an independent reader viewport. */
+		scrollContainer?: HTMLElement;
+		onFigureError?: (message: string) => void;
 	}
 
-	let { collectionId, extraction, ranges, fragment }: Props = $props();
+	let {
+		collectionId,
+		extraction,
+		ranges = [],
+		figure,
+		scrollContainer,
+		onFigureError,
+	}: Props = $props();
 	let article: HTMLElement;
 	const html = $derived(
 		renderCanonicalMarkdown(extraction.markdown, extraction.figures, ranges),
 	);
 
 	$effect(() => {
-		// Depend on the rendered content, not just the article's mount. A new
-		// link can cite a different range of the very same document.
-		if (!html) return;
+		const viewport = scrollContainer;
+		if (!viewport || (!html && figure === undefined)) return;
 		// A rendered highlight takes priority over a block marking hidden syntax.
 		const target = ranges.length
 			? (article.querySelector('[data-first-citation]') ??
 				article.querySelector('[data-citation-block]'))
-			: /^#figure-\d+$/.test(fragment)
-				? article.querySelector(fragment)
+			: figure !== undefined
+				? article.querySelector(`img[data-figure="${figure}"]`)
 				: null;
-		target?.scrollIntoView({ block: 'center' });
+		if (!target) {
+			if (figure !== undefined)
+				onFigureError?.(
+					`Failed to show figure ${figure + 1}: no renderable image at that occurrence.`,
+				);
+			return;
+		}
+		if (figure !== undefined) target.setAttribute('data-selected-figure', '');
+		return landInPreview(viewport, target);
 	});
+
+	function landInPreview(viewport: HTMLElement, target: Element) {
+		const offset = () =>
+			target.getBoundingClientRect().top -
+			viewport.getBoundingClientRect().top -
+			viewport.clientTop;
+		// Put the beginning of a long quote or tall figure within view, rather
+		// than trying to center a target that may be taller than the pane.
+		viewport.scrollTop += offset() - viewport.clientHeight / 3;
+		const landedAt = offset();
+		let expectedScrollTop = viewport.scrollTop;
+		let tracking = true;
+
+		const resize = new ResizeObserver(() => {
+			if (!tracking || hasScrolled()) return;
+			// Lazy images may gain an intrinsic size before their load event;
+			// keep the target where it actually landed (including at the edges).
+			viewport.scrollTop += offset() - landedAt;
+			expectedScrollTop = viewport.scrollTop;
+		});
+		resize.observe(article);
+
+		function hasScrolled() {
+			if (viewport.scrollTop === expectedScrollTop) return false;
+			stop();
+			return true;
+		}
+
+		function stop() {
+			tracking = false;
+			resize.disconnect();
+			viewport.removeEventListener('scroll', hasScrolled);
+			viewport.removeEventListener('wheel', stop);
+			viewport.removeEventListener('touchmove', stop);
+		}
+
+		// A plain scroll event also covers scrollbar drags and keyboard
+		// scrolling without mistaking this reader's own writes for user input.
+		viewport.addEventListener('scroll', hasScrolled, { passive: true });
+		viewport.addEventListener('wheel', stop, { passive: true });
+		viewport.addEventListener('touchmove', stop, { passive: true });
+		return () => {
+			stop();
+			target.removeAttribute('data-selected-figure');
+		};
+	}
 
 	$effect(() => {
 		const { document_id, revision, figures } = extraction;
 		const collection = collectionId;
+		const root = scrollContainer;
+		const selected = figure;
+		const report = onFigureError;
 		if (!html || figures.length === 0) return;
-		const images =
-			article.querySelectorAll<HTMLImageElement>('img[data-figure]');
+		const node = article;
+		const images = node.querySelectorAll<HTMLImageElement>('img[data-figure]');
 		if (images.length === 0) return;
 		const mime = new Map(
 			figures.map((figure) => [figure.occurrence, figure.mime]),
@@ -62,7 +129,11 @@
 				);
 				urls.push(url);
 				return url;
-			} catch {
+			} catch (error) {
+				if (active && occurrence === selected)
+					report?.(
+						`Failed to load figure ${occurrence + 1}: ${describeError(error)}`,
+					);
 				return null;
 			}
 		}
@@ -87,12 +158,21 @@
 					});
 				}
 			},
-			{ rootMargin: '200px' },
+			{ root, rootMargin: '200px' },
 		);
+		function onImageError(event: Event) {
+			const image = event.target as HTMLImageElement;
+			const occurrence = Number(image.dataset.figure);
+			if (occurrence === selected)
+				report?.(`Failed to display figure ${occurrence + 1}.`);
+		}
 		for (const image of images) observer.observe(image);
+		if (report && selected !== undefined)
+			node.addEventListener('error', onImageError, true);
 		return () => {
 			active = false;
 			observer.disconnect();
+			node.removeEventListener('error', onImageError, true);
 			for (const url of urls) URL.revokeObjectURL(url);
 		};
 	});
@@ -184,7 +264,7 @@
 		color: var(--color-neutral-900);
 	}
 	.reader-markdown :global(mark img),
-	.reader-markdown :global(img:target) {
+	.reader-markdown :global(img[data-selected-figure]) {
 		outline: 2px solid var(--color-yellow-500);
 	}
 </style>

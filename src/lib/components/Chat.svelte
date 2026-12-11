@@ -26,7 +26,7 @@
 	}: Props = $props();
 
 	const collectionName = $derived(collectionDisplayName(collection));
-	const column = 'mx-auto w-full max-w-2xl px-6';
+	const column = 'mx-auto w-full max-w-2xl px-3 sm:px-6';
 
 	// Reactive reads from the conversations store
 	const transcript = $derived(chat.getItems());
@@ -88,7 +88,12 @@
 
 <div class="flex h-full flex-col bg-neutral-50">
 	<!-- Transcript -->
-	<div bind:this={scrollElement} role="log" class="flex-1 overflow-y-auto">
+	<div
+		bind:this={scrollElement}
+		role="log"
+		tabindex="-1"
+		class="flex-1 overflow-y-auto"
+	>
 		<div class="{column} py-6">
 			{#if transcript.length === 0}
 				<EmptyState title={`Ask questions about ${collectionName}`} />
@@ -145,7 +150,7 @@
 		<!-- Composer -->
 		<div class="{column} shrink-0 pb-6">
 			<form class="flex items-center gap-2" onsubmit={handleSubmit}>
-				<div class="flex-1">
+				<div class="min-w-0 flex-1">
 					<Input
 						type="text"
 						bind:value={inputValue}
@@ -164,7 +169,9 @@
 		</div>
 	{:else}
 		<!-- The provider form lives in Settings; research only points at it. -->
-		<div class="{column} flex shrink-0 items-center justify-between gap-4 pb-6">
+		<div
+			class="{column} flex shrink-0 flex-wrap items-center justify-between gap-4 pb-6"
+		>
 			<p class="text-sm text-neutral-500">
 				No language model configured. Research needs one.
 			</p>

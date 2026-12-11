@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { renderChatMarkdown } from '#lib/chat/markdown.js';
-	import { followSource } from '#lib/navigation/source-origin.js';
 	import type { AnswerCitation } from '#lib/types/chat.js';
 
 	type Props = {
@@ -10,26 +9,9 @@
 
 	let { content, citations = [] }: Props = $props();
 	const html = $derived(renderChatMarkdown(content, citations));
-
-	function sourceLinks(node: HTMLElement) {
-		function click(event: MouseEvent) {
-			if (!(event.target instanceof Element)) return;
-			const link = event.target.closest<HTMLAnchorElement>(
-				'a[data-answer-citation]',
-			);
-			if (link)
-				followSource(
-					event,
-					link.pathname + link.search,
-					'Back to conversation',
-				);
-		}
-		node.addEventListener('click', click);
-		return { destroy: () => node.removeEventListener('click', click) };
-	}
 </script>
 
-<div class="markdown" use:sourceLinks>
+<div class="markdown">
 	<!-- eslint-disable-next-line svelte/no-at-html-tags -- isolated renderer escapes raw HTML, URLs and quotes -->
 	{@html html}
 </div>
