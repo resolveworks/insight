@@ -8,6 +8,7 @@
 	import DeletedDocumentRow from '#lib/components/DeletedDocumentRow.svelte';
 	import DocumentRow from '#lib/components/DocumentRow.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import List from '#lib/components/List.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import {
@@ -43,27 +44,39 @@
 	const collection = $derived(data.collection);
 	const collectionId = $derived(data.collection.id);
 	const view = $derived(data.view);
+	const query = $derived(data.query);
+	const searching = $derived(query.trim() !== '');
 	const page = $derived(data.page);
 	const total = $derived(data.total);
 	const pageCount = $derived(Math.max(1, Math.ceil(total / data.pageSize)));
 	const documents = $derived(data.documents);
-	const canImport = $derived(collection.name !== null || total > 0);
 	const collectionHasDocuments = $derived(collection.document_count > 0);
+	const canImport = $derived(
+		collection.name !== null || collectionHasDocuments || total > 0,
+	);
 	const processing = $derived(
 		pipelineProgressFor(collectionId)?.active ?? false,
 	);
 
 	const totalLabel = $derived(
-		view === 'active'
-			? `${total} active ${total === 1 ? 'document' : 'documents'}`
-			: `${total} ${total === 1 ? 'document' : 'documents'} in this collection, including deleted`,
+		searching
+			? `${total} matching ${total === 1 ? 'document' : 'documents'}`
+			: view === 'active'
+				? `${total} active ${total === 1 ? 'document' : 'documents'}`
+				: `${total} ${total === 1 ? 'document' : 'documents'} in this collection, including deleted`,
 	);
 
-	function go(nextView: DocumentsView, nextPage: number) {
-		// The current route with its query replaced; resolve() cannot type a runtime query.
-		const href = `${resolve(`collections/${collectionId}/documents`)}?view=${nextView}&page=${nextPage}`;
-		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		void goto(href);
+	function go(nextView: DocumentsView, nextPage: number, nextQuery?: string) {
+		const params = new URLSearchParams({
+			view: nextView,
+			page: String(nextPage),
+			q: nextQuery ?? query,
+		});
+		// Typing updates the listing without moving focus or adding history entries.
+		void goto(
+			resolve(`collections/${collectionId}/documents?${params}`),
+			nextQuery === undefined ? undefined : { replace: true, reset: false },
+		);
 	}
 
 	async function importDocuments() {
@@ -173,8 +186,27 @@
 		{/if}
 	</div>
 
+	<Field id="filename-search" label="Search by filename">
+		<input
+			id="filename-search"
+			type="search"
+			class="w-full max-w-md field"
+			value={query}
+			oninput={(event) => go(view, 1, event.currentTarget.value)}
+		/>
+	</Field>
+
+	<p role="status" class="text-xs text-neutral-500" class:sr-only={total === 0}>
+		{searching || total > 0 ? totalLabel : ''}
+	</p>
+
 	{#if total === 0}
-		{#if collection.name === null && !processing}
+		{#if searching}
+			<EmptyState
+				title="No matching documents"
+				description="Try a different filename or clear the search to browse documents."
+			/>
+		{:else if collection.name === null && !processing}
 			<EmptyState
 				title="Waiting for collection data"
 				description="Documents will appear here after a peer syncs this collection."
@@ -202,8 +234,6 @@
 			/>
 		{/if}
 	{:else}
-		<p class="text-xs text-neutral-500">{totalLabel}</p>
-
 		{#if documents.length === 0}
 			<EmptyState
 				title="No documents on this page"
