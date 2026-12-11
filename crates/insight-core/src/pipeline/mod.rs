@@ -203,7 +203,7 @@ impl Pipeline {
             .context("failed to repopulate search index")
     }
 
-    /// Hide a retained source and reconcile search.
+    /// Hide a retained source and update its catalog row before returning.
     pub async fn trash_document(
         &self,
         namespace_id: NamespaceId,
@@ -215,13 +215,12 @@ impl Pipeline {
             .await
             .trash_document(namespace_id, document_id)
             .await?;
-        self.index_queue
-            .enqueue(namespace_id, document_id.to_string())
+        self.update_membership_catalog(namespace_id, document_id)
             .await;
         Ok(())
     }
 
-    /// Restore a source without invoking a parser.
+    /// Restore a source and update its catalog row without invoking a parser.
     pub async fn restore_document(
         &self,
         namespace_id: NamespaceId,
@@ -233,10 +232,36 @@ impl Pipeline {
             .await
             .restore_document(namespace_id, document_id)
             .await?;
-        self.index_queue
-            .enqueue(namespace_id, document_id.to_string())
+        self.update_membership_catalog(namespace_id, document_id)
             .await;
         Ok(())
+    }
+
+    async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_id: &str) {
+        let result = {
+            // Read the current winner after saving and inside the same lane as
+            // rebuild and background reconciliation. Do not replay our write.
+            let _lane = self.index_lane.lock().await;
+            workers::reconcile_document_catalog(
+                &self.storage,
+                &self.index_worker,
+                namespace_id,
+                document_id,
+            )
+            .await
+        };
+        match result {
+            Ok(true) => {
+                self.index_queue
+                    .enqueue(namespace_id, document_id.to_string())
+                    .await;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::error!(
+                %namespace_id, %document_id, error = %format_args!("{error:#}"),
+                "Catalog reconciliation failed after saving membership"
+            ),
+        }
     }
 
     /// Current collection progress.

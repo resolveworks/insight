@@ -383,7 +383,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn index_failure_leaves_the_published_document_readable_and_is_not_an_import_failure() {
+async fn unavailable_index_writer_does_not_fail_storage_mutations() {
     let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Unavailable search writer").await;
     let path = temp.path().join("note.txt");
@@ -417,6 +417,60 @@ async fn index_failure_leaves_the_published_document_readable_and_is_not_an_impo
     assert!(search::indexed_document_ids(&state.search, &collection)
         .unwrap()
         .is_empty());
+
+    state.pipeline.trash_document(ns, id).await.unwrap();
+    let trashed = state.research().document(ns, id).await.unwrap().unwrap();
+    assert!(!trashed.is_active());
+    let error = state.pipeline.trash_document(ns, id).await.unwrap_err();
+    assert!(
+        error.to_string().contains("not an active member"),
+        "{error}"
+    );
+
+    state.pipeline.restore_document(ns, id).await.unwrap();
+    let restored = state.research().document(ns, id).await.unwrap().unwrap();
+    assert!(restored.is_active());
+    let error = state.pipeline.restore_document(ns, id).await.unwrap_err();
+    assert!(error.to_string().contains("not trashed"), "{error}");
+    let evidence = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(evidence.revision, stored.revision);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Retained evidence").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"retained evidence").unwrap();
+    let report = state.pipeline.import_files(ns, vec![path]).await;
+    let id = &report.imported[0].document_id;
+    let collection = ns.to_string();
+    wait_for_idle(&mut events, &collection).await;
+
+    state.pipeline.trash_document(ns, id).await.unwrap();
+    // Rebuilding lists trashed members but does not index their evidence.
+    state.rebuild_search_index().await.unwrap();
+    let external_id = search::document_external_id(&collection, id);
+    assert!(
+        search::get_indexed_document_by_external_id(&state.search, &external_id)
+            .unwrap()
+            .is_none()
+    );
+
+    state.pipeline.restore_document(ns, id).await.unwrap();
+    let page = search::catalog_page(&state.search, &collection, false, "", 0, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(&page.documents[0].id, id);
+
+    wait_for_idle(&mut events, &collection).await;
+    let result = state.research().search(ns, "evidence", 10).await.unwrap();
+    assert_eq!(result.total_hits, 1);
+    assert_eq!(&result.hits[0].document_id, id);
     state.shutdown().await.unwrap();
 }
 

@@ -151,6 +151,74 @@ pub(super) async fn rebuild_documents(
     Ok(())
 }
 
+/// Refresh one row after a local membership write, returning whether it needs
+/// evidence indexing. The caller holds the lane through the catalog commit.
+pub(super) async fn reconcile_document_catalog(
+    storage: &RwLock<Storage>,
+    index_worker: &IndexWorkerHandle,
+    namespace: NamespaceId,
+    document_id: &str,
+) -> anyhow::Result<bool> {
+    let (catalog, artifact_error) = {
+        let storage = storage.read().await;
+        let head = storage
+            .document_head(namespace, document_id)
+            .await
+            .context("read winning document head")?;
+        match head {
+            Some(head) => catalog_document(&storage, namespace, &head).await,
+            None => {
+                drop(storage);
+                index_worker
+                    .delete_document(namespace.to_string(), document_id.to_string())
+                    .await
+                    .context("evict absent member")?;
+                return Ok(false);
+            }
+        }
+    };
+    if let Some(error) = artifact_error {
+        tracing::error!(error = %format_args!("{error:#}"), "Catalog reconciliation failed");
+    }
+    let needs_body = index_worker
+        .write_catalog(vec![catalog])
+        .await
+        .context("commit catalog metadata")?;
+    Ok(needs_body[0])
+}
+
+/// Project the winning head without reading evidence bodies. A failed
+/// completeness check still leaves enough information to write the metadata.
+async fn catalog_document(
+    storage: &Storage,
+    namespace: NamespaceId,
+    head: &DocumentHead,
+) -> (CatalogDocument, Option<anyhow::Error>) {
+    let selected_revision = match &head.result {
+        ResultState::Ready { revision, .. } => Some(revision.as_str()),
+        _ => None,
+    };
+    let (evidence_available, error) = match selected_revision.filter(|_| head.record.is_some()) {
+        Some(revision) => match storage.artifact_complete(revision).await {
+            Ok(complete) => (complete, None),
+            Err(error) => (
+                false,
+                Some(error.context(format!(
+                    "check selected artifact {revision} for {namespace}/{}",
+                    head.id
+                ))),
+            ),
+        },
+        None => (false, None),
+    };
+    let catalog = CatalogDocument {
+        collection_id: namespace.to_string(),
+        summary: summary_of(head, evidence_available, None),
+        selected_revision: selected_revision.map(str::to_owned),
+    };
+    (catalog, error)
+}
+
 /// Reconcile known members in two commits, so evidence reads and writes never
 /// roll back the metadata. Failure of an individual artifact doesn't skip the
 /// rest of the batch. Neither mode downloads content or invokes an extractor.
@@ -171,28 +239,9 @@ async fn reconcile_members(
             if cancel.is_cancelled() {
                 return errors;
             }
-            let selected_revision = match &head.result {
-                ResultState::Ready { revision, .. } => Some(revision.clone()),
-                _ => None,
-            };
-            let mut evidence_available = false;
-            if let Some(revision) = selected_revision
-                .as_deref()
-                .filter(|_| head.record.is_some())
-            {
-                match storage.artifact_complete(revision).await {
-                    Ok(complete) => evidence_available = complete,
-                    Err(error) => errors.push(error.context(format!(
-                        "check selected artifact {revision} for {namespace}/{}",
-                        head.id
-                    ))),
-                }
-            }
-            catalog.push(CatalogDocument {
-                collection_id: namespace.to_string(),
-                summary: summary_of(head, evidence_available, None),
-                selected_revision,
-            });
+            let (document, artifact_error) = catalog_document(&storage, *namespace, head).await;
+            catalog.push(document);
+            errors.extend(artifact_error);
         }
     }
     if cancel.is_cancelled() {

@@ -282,9 +282,7 @@ impl Boundary {
             // set_hash above is local to this fixture, not a remote-insert
             // event. Rebuild the catalog from the injected entry.
             let state = app.state::<AppState>();
-            state.rebuild_search_index()
-                .await
-                .unwrap();
+            state.rebuild_search_index().await.unwrap();
         });
     }
 
@@ -587,7 +585,7 @@ fn collections_report_visible_catalog_counts() {
             json!({ "collectionId": collection, "documentId": blank_id }),
         )
         .expect("trash_document should succeed");
-    eventually(counts, |summary| summary["document_count"] == 0);
+    assert_eq!(counts()["document_count"], 0);
 
     boundary
         .call(
@@ -595,10 +593,7 @@ fn collections_report_visible_catalog_counts() {
             json!({ "collectionId": collection, "documentId": blank_id }),
         )
         .expect("restore_document should succeed");
-    assert_eq!(
-        eventually(counts, |s| s["document_count"] == 1),
-        after_import
-    );
+    assert_eq!(counts(), after_import);
 
     // Another extraction is explicit and leaves the document ready.
     boundary
@@ -860,10 +855,9 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("trash_document should succeed");
 
-    eventually(
-        || boundary.documents(&collection, false, "tra", 0, 10),
-        |page| page["total"] == 0,
-    );
+    let active = boundary.documents(&collection, false, "tra", 0, 10);
+    assert_eq!(active["total"], 0);
+    assert_eq!(active["documents"], json!([]));
     let with_trashed = boundary.documents(&collection, true, "tra", 0, 10);
     assert_eq!(with_trashed["total"], 1);
     assert_eq!(
@@ -892,10 +886,10 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("restore_document should succeed");
 
-    eventually(
-        || boundary.documents(&collection, false, "tra", 0, 10),
-        |page| page["total"] == 1,
-    );
+    let active = boundary.documents(&collection, false, "tra", 0, 10);
+    assert_eq!(active["total"], 1);
+    assert_eq!(active["documents"][0]["id"], document_id);
+    assert_eq!(active["documents"][0]["membership"]["state"], "active");
     let restored = boundary.extraction(&collection, document_id);
     assert_eq!(
         restored["revision"],
