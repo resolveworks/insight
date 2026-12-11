@@ -272,7 +272,6 @@ impl Boundary {
         let doc = self.collection_doc(collection);
         let author = self.author();
         let app = &self._app;
-        let namespace = NamespaceId::from_str(collection).unwrap();
         tauri::async_runtime::block_on(async move {
             doc.set_hash(author, doc_key(document_id).into_bytes(), missing, len)
                 .await
@@ -281,11 +280,9 @@ impl Boundary {
                 .await
                 .expect("closing the replica should succeed");
             // set_hash above is local to this fixture, not a remote-insert
-            // event. Hand the injected entry to regular catalog reconciliation.
+            // event. Rebuild the catalog from the injected entry.
             let state = app.state::<AppState>();
-            state
-                .pipeline
-                .resume_collection(namespace, &state.search)
+            state.rebuild_search_index()
                 .await
                 .unwrap();
         });

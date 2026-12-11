@@ -1023,7 +1023,7 @@ fn collection_prefix(collection_id: &str) -> String {
 /// The index's external-ID key space *is* the list of its records, so a
 /// collection's records are found by their ID prefix: no placeholder query is
 /// ranked, no score vector is built, and no document body is read for the
-/// documents that are only being compared against storage.
+/// collection.
 fn collection_external_ids(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
