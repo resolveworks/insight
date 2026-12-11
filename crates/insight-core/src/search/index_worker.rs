@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::Context;
-use milli::update::IndexerConfig;
+use milli::update::{ClearDocuments, IndexerConfig};
 use milli::Index;
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,6 +47,10 @@ enum IndexRequest {
     DeleteDocuments {
         collection_id: String,
         document_ids: Vec<String>,
+        response_tx: oneshot::Sender<anyhow::Result<()>>,
+    },
+    /// Clear all documents while retaining index settings.
+    ClearDocuments {
         response_tx: oneshot::Sender<anyhow::Result<()>>,
     },
     /// Delete every document index record in a collection.
@@ -191,6 +195,19 @@ impl IndexWorkerHandle {
                 document_ids,
                 response_tx,
             })
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
+        response_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
+    }
+
+    /// Clear all documents while retaining index settings. Returns after commit.
+    pub async fn clear_documents(&self) -> anyhow::Result<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.worker
+            .tx
+            .send(IndexRequest::ClearDocuments { response_tx })
             .await
             .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
         response_rx
@@ -365,6 +382,20 @@ fn process_request(
                     .remove(&collection_id);
             }
 
+            let _ = response_tx.send(result);
+        }
+
+        IndexRequest::ClearDocuments { response_tx } => {
+            let result = (|| -> anyhow::Result<()> {
+                let mut txn = index.write_txn()?;
+                ClearDocuments::new(&mut txn, index).execute()?;
+                txn.commit()?;
+                terms_cache
+                    .lock()
+                    .expect("terms cache lock poisoned")
+                    .clear();
+                Ok(())
+            })();
             let _ = response_tx.send(result);
         }
 

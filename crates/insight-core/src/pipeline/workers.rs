@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use futures::TryStreamExt;
 use iroh_docs::NamespaceId;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::research::summary_of;
@@ -27,12 +27,18 @@ pub fn spawn_index_worker(
     queue: IndexQueue,
     storage: Arc<RwLock<Storage>>,
     index_worker: IndexWorkerHandle,
+    index_lane: Arc<Mutex<()>>,
     progress: ProgressTracker,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            let batch = reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs);
+            let batch = async {
+                // Wait without holding storage. Work queued during a rebuild
+                // must read current heads, not write a pre-rebuild snapshot.
+                let _lane = index_lane.lock().await;
+                reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs).await;
+            };
             tokio::pin!(batch);
             tokio::select! {
                 biased;
@@ -103,7 +109,6 @@ async fn reconcile_batch(
 
 /// Populate a cleared index from local iroh membership and available evidence.
 /// The caller excludes normal reconciliation for the duration of the rebuild.
-#[allow(dead_code)] // Used by the manual rebuild wiring.
 pub(super) async fn rebuild_documents(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
@@ -400,6 +405,7 @@ mod tests {
                 self.queue.clone(),
                 self.storage.clone(),
                 self.writer.clone(),
+                Arc::default(),
                 self.progress.clone(),
                 self.cancel.child_token(),
             )

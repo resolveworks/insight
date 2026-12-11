@@ -247,7 +247,7 @@ struct ShutdownState {
     completed: bool,
 }
 
-/// Serializes changes to collection lifetimes, not document operations.
+/// Serializes collection lifetimes with global index rebuilds, not document operations.
 #[derive(Default)]
 struct CollectionAdmin {
     serial: tokio::sync::Mutex<()>,
@@ -568,6 +568,14 @@ impl AppState {
         Ok(namespace_id)
     }
 
+    /// Rebuild the disposable search index for all local collections from
+    /// their published extractions, without downloading or extracting anything.
+    /// Searches may see incomplete results until the rebuild succeeds.
+    pub async fn rebuild_search_index(&self) -> anyhow::Result<()> {
+        let _admin = self.collection_admin.enter().await?;
+        self.pipeline.rebuild_search_index().await
+    }
+
     /// Delete a collection, its conversations and its search index entries.
     ///
     /// Cancels in-flight conversations and drains the collection's pipeline
@@ -678,6 +686,11 @@ mod tests {
                 .expect("new admin calls must not wait for shutdown")
                 .unwrap_err();
         assert!(error.to_string().contains("shutting down"), "{error}");
+        let error = tokio::time::timeout(Duration::from_secs(5), state.rebuild_search_index())
+            .await
+            .expect("a new rebuild must not wait for shutdown")
+            .unwrap_err();
+        assert!(error.to_string().contains("shutting down"), "{error}");
         assert!(state
             .storage
             .read()
@@ -688,6 +701,18 @@ mod tests {
 
         release.send(()).unwrap();
         shutdown.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebuild_reports_when_the_index_cannot_be_cleared() {
+        let (_dir, state) = test_state().await;
+        state.index_worker.shutdown().await.unwrap();
+        let error = state.rebuild_search_index().await.unwrap_err();
+        assert!(
+            error.to_string().contains("failed to clear search index"),
+            "{error:#}"
+        );
+        state.shutdown().await.unwrap();
     }
 
     #[tokio::test]

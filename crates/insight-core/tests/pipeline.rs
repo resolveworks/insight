@@ -466,3 +466,105 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
         .is_empty());
     state.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
+    let (temp, state, _events) = app().await;
+    let ns = collection(&state, "Import during rebuild").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"published during rebuild").unwrap();
+
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let index = state.search.clone();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _txn = index.write_txn().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.blocking_recv();
+    });
+    timeout(WAIT, locked_rx).await.unwrap().unwrap();
+
+    // Start the rebuild while no background index work is queued. It cannot
+    // complete while LMDB's writer is held, but the import can still finish.
+    let rebuild = state.rebuild_search_index();
+    tokio::pin!(rebuild);
+    assert!(futures::poll!(&mut rebuild).is_pending());
+    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
+        .await
+        .expect("an import must be able to publish during a rebuild");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let id = &report.imported[0].document_id;
+    assert!(state.research().extraction(ns, id, None, &[]).await.is_ok());
+
+    let delete = state.delete_collection(ns);
+    tokio::pin!(delete);
+    assert!(futures::poll!(&mut delete).is_pending());
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let (rebuilt, deleted) = timeout(WAIT, async { tokio::join!(rebuild, delete) })
+        .await
+        .expect("the rebuild and deletion must both settle");
+    rebuilt.unwrap();
+    deleted.unwrap();
+    assert!(!state
+        .storage
+        .read()
+        .await
+        .collection_exists(ns)
+        .await
+        .unwrap());
+    assert!(search::indexed_document_ids(&state.search, &ns.to_string())
+        .unwrap()
+        .is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_reports_repopulation_failure_without_losing_evidence() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Writer failure during rebuild").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"retained evidence").unwrap();
+    let report = state.pipeline.import_files(ns, vec![path]).await;
+    let id = &report.imported[0].document_id;
+    let collection = ns.to_string();
+    wait_for_idle(&mut events, &collection).await;
+    assert!(search::indexed_document_ids(&state.search, &collection)
+        .unwrap()
+        .contains(id));
+
+    // Let clear commit, but block the collection reads for repopulation until
+    // the real index writer has been taken offline.
+    let storage = state.storage.write().await;
+    let rebuild = state.rebuild_search_index();
+    tokio::pin!(rebuild);
+    timeout(WAIT, async {
+        tokio::select! {
+            result = &mut rebuild => panic!("rebuild settled before repopulation: {result:?}"),
+            () = async {
+                while !search::indexed_document_ids(&state.search, &collection).unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("the index clear must commit");
+    state.index_worker.shutdown().await.unwrap();
+    drop(storage);
+
+    let error = timeout(WAIT, rebuild).await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to repopulate search index"),
+        "{error:#}"
+    );
+    let stored = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert!(stored.markdown.contains("retained evidence"));
+    state.shutdown().await.unwrap();
+}
