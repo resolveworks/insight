@@ -9,13 +9,13 @@
 //! └── {collection_id}/
 //!     └── {conversation_id}/
 //!         ├── logs/{conversation_id}.jsonl  # rig conversation history
-//!         ├── files/meta.json               # rig SessionMeta
+//!         ├── files/meta.json               # Insight conversation metadata
 //!         └── .rig-memory.lock
 //! ```
 //!
 //! Collection ids are canonical [`iroh_docs::NamespaceId`] strings, so the
-//! directory names cannot escape the root. `SessionMeta` is the only
-//! app-owned metadata: `title` and `updated` (milliseconds since the epoch).
+//! directory names cannot escape the root. [`ConversationMeta`] keeps the
+//! title, last update time, and original system prompt beside the rig log.
 //! An empty title means no title has been generated yet; the display
 //! fallback ([`DEFAULT_TITLE`]) is applied when building summaries, never
 //! persisted.
@@ -26,8 +26,10 @@ use std::str::FromStr;
 use iroh_docs::NamespaceId;
 use rig::completion::Message;
 use rig_core::now_ms;
-use rig_memory::{DirStore, Files, SessionError, SessionMeta, Store, META};
-use serde::Serialize;
+use rig_memory::{DirStore, Files, SessionError, Store};
+use serde::{Deserialize, Serialize};
+
+const META: &str = "meta.json";
 
 /// The title a conversation is shown with until one is generated.
 pub const DEFAULT_TITLE: &str = "New conversation";
@@ -66,6 +68,17 @@ pub enum MemoryStoreError {
     /// The conversation id is not valid as a single path part.
     #[error("invalid conversation id: {0}")]
     InvalidConversationId(String),
+}
+
+/// Insight-owned metadata stored beside a conversation's message history.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMeta {
+    /// Empty until a title is generated.
+    pub title: String,
+    /// When the conversation last changed, in milliseconds since the Unix epoch.
+    pub updated: u64,
+    /// The exact system prompt saved at creation and used on every run.
+    pub system_prompt: String,
 }
 
 /// Summary of a conversation for list views.
@@ -117,42 +130,44 @@ impl FileConversationMemory {
         Ok((dir, store))
     }
 
-    fn read_meta(&self, store: &DirStore) -> Result<Option<SessionMeta>, MemoryStoreError> {
-        if let Some(meta) = SessionMeta::read(store) {
-            return Ok(Some(meta));
-        }
-        // `SessionMeta::read` reports a missing file and an unreadable one
-        // alike; a file that is there must not read as no metadata.
+    fn read_meta(&self, store: &DirStore) -> Result<Option<ConversationMeta>, MemoryStoreError> {
         match store.read_file(META) {
-            Ok(_) => Err(MemoryStoreError::InvalidMetadata(format!(
-                "{META} does not parse"
-            ))),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| MemoryStoreError::InvalidMetadata(format!("{META} does not parse"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    fn write_meta(&self, store: &DirStore, meta: &SessionMeta) -> Result<(), MemoryStoreError> {
-        meta.write(store)?;
+    fn write_meta(
+        &self,
+        store: &DirStore,
+        meta: &ConversationMeta,
+    ) -> Result<(), MemoryStoreError> {
+        let bytes = serde_json::to_vec_pretty(meta).map_err(std::io::Error::from)?;
+        store.write_file(META, &bytes)?;
         Ok(())
     }
 
-    /// Create a new conversation with an empty title. Fails if one already
-    /// exists in the collection.
+    /// Create a conversation with an empty title and snapshot its system prompt.
+    /// Fails if one already exists in the collection.
     pub async fn create(
         &self,
         collection_id: &str,
         conversation_id: &str,
-    ) -> Result<SessionMeta, MemoryStoreError> {
+        system_prompt: &str,
+    ) -> Result<ConversationMeta, MemoryStoreError> {
         let (_, store) = self.open(collection_id, conversation_id)?;
         if self.read_meta(&store)?.is_some() {
             return Err(MemoryStoreError::AlreadyExists(format!(
                 "{collection_id}/{conversation_id}"
             )));
         }
-        let meta = SessionMeta {
+        let meta = ConversationMeta {
+            title: String::new(),
             updated: now_ms(),
-            ..Default::default()
+            system_prompt: system_prompt.to_owned(),
         };
         self.write_meta(&store, &meta)?;
         Ok(meta)
@@ -163,7 +178,7 @@ impl FileConversationMemory {
         &self,
         collection_id: &str,
         conversation_id: &str,
-    ) -> Result<Option<SessionMeta>, MemoryStoreError> {
+    ) -> Result<Option<ConversationMeta>, MemoryStoreError> {
         let (_, store) = self.open(collection_id, conversation_id)?;
         self.read_meta(&store)
     }
@@ -302,6 +317,8 @@ mod tests {
     use super::*;
     use rig::completion::message::AssistantContent;
 
+    const PROMPT: &str = "  Investigate the collection.\nCite ‘exact’ quotes.\n";
+
     fn temp_store() -> (tempfile::TempDir, FileConversationMemory) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = FileConversationMemory::new(dir.path().to_path_buf()).unwrap();
@@ -352,14 +369,20 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_load_meta_round_trip() {
-        let (_dir, store) = temp_store();
+        let (dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let created = store.create(&collection, "conv").await.unwrap();
+        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
         assert!(created.title.is_empty());
         assert!(created.updated > 0);
 
-        let loaded = store.load_meta(&collection, "conv").await.unwrap().unwrap();
+        let reopened = FileConversationMemory::new(dir.path().to_path_buf()).unwrap();
+        let loaded = reopened
+            .load_meta(&collection, "conv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.system_prompt, PROMPT);
         assert_eq!(loaded, created);
     }
 
@@ -369,8 +392,8 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv").await.unwrap();
-        store.create(&second, "conv").await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
+        store.create(&second, "conv", PROMPT).await.unwrap();
         store.set_title(&first, "conv", "First").await.unwrap();
 
         assert_eq!(
@@ -391,7 +414,7 @@ mod tests {
             .is_empty());
         assert!(
             matches!(
-                store.create(&first, "conv").await,
+                store.create(&first, "conv", PROMPT).await,
                 Err(MemoryStoreError::AlreadyExists(_))
             ),
             "creating the same conversation twice fails"
@@ -404,7 +427,7 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv").await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
         save_messages(&store, &first, "conv", vec![Message::user("hi")]).await;
 
         assert!(store.load_meta(&second, "conv").await.unwrap().is_none());
@@ -412,11 +435,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_title_preserves_updated_and_requires_existence() {
+    async fn set_title_preserves_updated_and_prompt_and_requires_existence() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let created = store.create(&collection, "conv").await.unwrap();
+        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
         store
             .set_title(&collection, "conv", "A Title")
             .await
@@ -425,6 +448,7 @@ mod tests {
         let meta = store.load_meta(&collection, "conv").await.unwrap().unwrap();
         assert_eq!(meta.title, "A Title");
         assert_eq!(meta.updated, created.updated);
+        assert_eq!(meta.system_prompt, PROMPT);
 
         assert!(matches!(
             store.set_title(&collection, "missing", "x").await,
@@ -433,16 +457,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn touch_bumps_updated() {
+    async fn touch_bumps_updated_and_preserves_title_and_prompt() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let created = store.create(&collection, "conv").await.unwrap();
+        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
+        store
+            .set_title(&collection, "conv", "A Title")
+            .await
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         store.touch(&collection, "conv").await.unwrap();
 
         let meta = store.load_meta(&collection, "conv").await.unwrap().unwrap();
         assert!(meta.updated > created.updated);
+        assert_eq!(meta.title, "A Title");
+        assert_eq!(meta.system_prompt, PROMPT);
     }
 
     #[tokio::test]
@@ -451,14 +481,14 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "older").await.unwrap();
+        store.create(&first, "older", PROMPT).await.unwrap();
         store
             .set_title(&first, "older", "Older title")
             .await
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        store.create(&first, "newer").await.unwrap();
-        store.create(&second, "other").await.unwrap();
+        store.create(&first, "newer", PROMPT).await.unwrap();
+        store.create(&second, "other", PROMPT).await.unwrap();
 
         let summaries = store.list_summaries(&first).await.unwrap();
         let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
@@ -484,7 +514,7 @@ mod tests {
     async fn corrupt_meta_fails_listing() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
-        store.create(&collection, "conv").await.unwrap();
+        store.create(&collection, "conv", PROMPT).await.unwrap();
 
         let meta_path = store
             .conversation_dir(&collection, "conv")
@@ -503,7 +533,7 @@ mod tests {
     async fn corrupt_meta_is_invalid_and_absent_meta_is_none() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
-        store.create(&collection, "conv").await.unwrap();
+        store.create(&collection, "conv", PROMPT).await.unwrap();
 
         store
             .store(&collection, "conv")
@@ -520,6 +550,22 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_without_a_system_prompt_is_invalid() {
+        let (_dir, store) = temp_store();
+        let collection = collection_id(1);
+        store
+            .store(&collection, "conv")
+            .unwrap()
+            .write_file(META, br#"{"title":"A Title","updated":1}"#)
+            .unwrap();
+
+        assert!(matches!(
+            store.load_meta(&collection, "conv").await,
+            Err(MemoryStoreError::InvalidMetadata(_))
+        ));
     }
 
     #[tokio::test]
@@ -540,9 +586,9 @@ mod tests {
         let collection = collection_id(1);
         let other = collection_id(2);
 
-        store.create(&collection, "keep").await.unwrap();
-        store.create(&collection, "gone").await.unwrap();
-        store.create(&other, "gone").await.unwrap();
+        store.create(&collection, "keep", PROMPT).await.unwrap();
+        store.create(&collection, "gone", PROMPT).await.unwrap();
+        store.create(&other, "gone", PROMPT).await.unwrap();
         save_messages(&store, &collection, "gone", vec![Message::user("hi")]).await;
 
         store.delete(&collection, "gone").await.unwrap();
@@ -572,8 +618,8 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv").await.unwrap();
-        store.create(&second, "conv").await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
+        store.create(&second, "conv", PROMPT).await.unwrap();
 
         store.delete_collection(&first).await.unwrap();
         assert!(store.list_summaries(&first).await.unwrap().is_empty());
@@ -589,19 +635,19 @@ mod tests {
         let collection = collection_id(1);
 
         assert!(matches!(
-            store.create("not-a-namespace", "conv").await,
+            store.create("not-a-namespace", "conv", PROMPT).await,
             Err(MemoryStoreError::InvalidCollection(_))
         ));
         assert!(matches!(
-            store.create(&collection, "").await,
+            store.create(&collection, "", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
         assert!(matches!(
-            store.create(&collection, "..").await,
+            store.create(&collection, "..", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
         assert!(matches!(
-            store.create(&collection, "nested/conv").await,
+            store.create(&collection, "nested/conv", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
     }
@@ -610,7 +656,7 @@ mod tests {
     async fn message_round_trip_with_tool_blocks() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
-        store.create(&collection, "conv").await.unwrap();
+        store.create(&collection, "conv", PROMPT).await.unwrap();
         let expected = messages_with_tools();
         save_messages(&store, &collection, "conv", expected.clone()).await;
 

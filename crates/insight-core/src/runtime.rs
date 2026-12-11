@@ -26,9 +26,8 @@ use crate::search::TermFrequency;
 use crate::tools::{self, ToolState};
 use crate::AppState;
 
-/// System prompt for the research agent. Stable across the life of the app —
-/// the conversation's collection arrives as a run document on every turn,
-/// not baked into the preamble.
+/// System prompt snapshotted when a conversation is created. The collection's
+/// context arrives separately as run documents on every turn.
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
 
 Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
@@ -120,36 +119,12 @@ pub async fn send_message(
     on_event: impl Fn(ChatEvent) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let meta = state
-        .memory
-        .load_meta(collection_id, conversation_id)
-        .await
-        .map_err(|e| anyhow!("failed to load conversation meta: {e}"))?
-        .ok_or_else(|| anyhow!("conversation not found: {collection_id}/{conversation_id}"))?;
-
-    let namespace_id = NamespaceId::from_str(collection_id)
-        .map_err(|_| anyhow!("invalid collection id: {collection_id}"))?;
-    let (exists, metadata) = {
-        let storage = state.storage.read().await;
-        (
-            storage.collection_exists(namespace_id).await?,
-            storage.get_collection_metadata(namespace_id).await?,
-        )
-    };
-    anyhow::ensure!(exists, "collection not found: {collection_id}");
-    let collection_name =
-        metadata.map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
-
-    let configured = build_configured_model(state)?;
-    run_agent(
+    send_message_with_model(
         state,
         collection_id,
         conversation_id,
-        &collection_name,
-        meta.title.is_empty(),
         message,
-        configured.model,
-        configured.native_images,
+        build_configured_model,
         on_event,
         cancel,
     )
@@ -175,13 +150,14 @@ fn build_agent(
     state: &AppState,
     collection_id: &str,
     conversation_id: &str,
+    system_prompt: String,
     model: DynModel<Completion>,
     native_images: bool,
     history_len: usize,
 ) -> Result<rig::Agent> {
     let tool_state = ToolState::new(state, collection_id.to_string(), native_images, history_len);
     Ok(AgentBuilder::new(model)
-        .preamble(BASE_SYSTEM_PROMPT)
+        .preamble(system_prompt)
         .tool(tools::Search::new(tool_state.clone()))
         .tool(tools::Read::new(tool_state.clone()))
         .tool(tools::ListDocuments::new(tool_state))
@@ -191,22 +167,42 @@ fn build_agent(
         .build())
 }
 
-/// Drive the agent stream for one user message.
-///
-/// Split from [`send_message`] so tests can inject a mock model.
-#[allow(clippy::too_many_arguments)]
-async fn run_agent(
+/// Load the conversation and drive its agent run, with model construction
+/// injected so tests exercise the same path without provider settings.
+async fn send_message_with_model(
     state: &AppState,
     collection_id: &str,
     conversation_id: &str,
-    collection_name: &str,
-    needs_title: bool,
     message: String,
-    model: DynModel<Completion>,
-    native_images: bool,
+    build_model: impl FnOnce(&AppState) -> Result<providers::BuiltModel>,
     on_event: impl Fn(ChatEvent) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let meta = state
+        .memory
+        .load_meta(collection_id, conversation_id)
+        .await
+        .map_err(|e| anyhow!("failed to load conversation meta: {e}"))?
+        .ok_or_else(|| anyhow!("conversation not found: {collection_id}/{conversation_id}"))?;
+
+    let namespace_id = NamespaceId::from_str(collection_id)
+        .map_err(|_| anyhow!("invalid collection id: {collection_id}"))?;
+    let (exists, metadata) = {
+        let storage = state.storage.read().await;
+        (
+            storage.collection_exists(namespace_id).await?,
+            storage.get_collection_metadata(namespace_id).await?,
+        )
+    };
+    anyhow::ensure!(exists, "collection not found: {collection_id}");
+    let collection_name =
+        metadata.map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
+
+    let providers::BuiltModel {
+        model,
+        native_images,
+    } = build_model(state)?;
+    let needs_title = meta.title.is_empty();
     let initial_history = load_history(state, collection_id, conversation_id).await?;
     let base = initial_history.len();
     on_event(ChatEvent::ItemUpserted {
@@ -217,13 +213,14 @@ async fn run_agent(
         state,
         collection_id,
         conversation_id,
+        meta.system_prompt,
         model.clone(),
         native_images,
         base,
     )?;
     let scope_document = Document {
         id: "active_collection".to_string(),
-        text: format_scope_document(collection_name),
+        text: format_scope_document(&collection_name),
         additional_props: Default::default(),
     };
     let terms_document = collection_terms_document(state, collection_id)?;
@@ -414,13 +411,13 @@ mod tests {
     }
 
     /// Create a real collection and a conversation belonging to it.
-    /// Returns the collection id and name.
     async fn setup_conversation(
         state: &AppState,
         conversation_id: &str,
         collection_name: &str,
-    ) -> (String, String) {
-        let (namespace_id, metadata) = state
+        system_prompt: &str,
+    ) -> String {
+        let (namespace_id, _) = state
             .storage
             .write()
             .await
@@ -430,10 +427,10 @@ mod tests {
         let collection_id = namespace_id.to_string();
         state
             .memory
-            .create(&collection_id, conversation_id)
+            .create(&collection_id, conversation_id, system_prompt)
             .await
             .unwrap();
-        (collection_id, metadata.name)
+        collection_id
     }
 
     /// A streaming mock turn that answers with plain text.
@@ -463,8 +460,15 @@ mod tests {
         ]
     }
 
-    fn handle(model: MockCompletionModel) -> DynModel<Completion> {
-        model.erase()
+    fn mock_model(
+        model: MockCompletionModel,
+    ) -> impl FnOnce(&AppState) -> Result<providers::BuiltModel> {
+        |_| {
+            Ok(providers::BuiltModel {
+                model: model.erase(),
+                native_images: false,
+            })
+        }
     }
 
     /// The text of one run document sent with the probe's first completion
@@ -486,23 +490,15 @@ mod tests {
     }
 
     /// Send one message and return the collection-term context the model saw.
-    async fn terms_sent(
-        state: &AppState,
-        collection_id: &str,
-        conversation_id: &str,
-        collection_name: &str,
-    ) -> String {
+    async fn terms_sent(state: &AppState, collection_id: &str, conversation_id: &str) -> String {
         let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
         let requests = probe.clone();
-        run_agent(
+        send_message_with_model(
             state,
             collection_id,
             conversation_id,
-            collection_name,
-            false,
             "summarize".into(),
-            handle(probe),
-            false,
+            mock_model(probe),
             |_| {},
             CancellationToken::new(),
         )
@@ -554,24 +550,22 @@ mod tests {
     async fn send_message_happy_path_persists_and_emits() {
         let (_tmp, state) = test_state().await;
         let id = "conv-happy";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+        let model = mock_model(MockCompletionModel::from_stream_turns([text_stream_turn(
             "The reports mention rising sea levels.",
         )]));
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            true,
             "What do the reports say?".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -618,26 +612,24 @@ mod tests {
     async fn the_conversation_list_shows_the_new_title_when_the_run_commits() {
         let (_tmp, state) = test_state().await;
         let id = "conv-commit";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let at_commit: std::sync::Arc<Mutex<Option<Vec<ConversationSummary>>>> =
             std::sync::Arc::new(Mutex::new(None));
         let observed = at_commit.clone();
         let memory = state.memory.clone();
         let list_collection = collection_id.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+        let model = mock_model(MockCompletionModel::from_stream_turns([text_stream_turn(
             "The reports mention rising sea levels.",
         )]));
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            true,
             "What do the reports say?".into(),
             model,
-            false,
             move |event| {
                 if matches!(event, ChatEvent::RunFinished { .. }) {
                     let listed = tokio::task::block_in_place(|| {
@@ -664,25 +656,23 @@ mod tests {
     async fn tool_call_run_commits_the_same_transcript_it_streamed() {
         let (_tmp, state) = test_state().await;
         let id = "conv-tools";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([
+        let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn(),
             text_stream_turn("The collection has no matching passages."),
         ]));
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "What do the reports say?".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -763,7 +753,7 @@ mod tests {
 
         let (temp, state) = test_state().await;
         let id = "conv-evidence";
-        let (collection_id, name) = setup_conversation(&state, id, "Documents").await;
+        let collection_id = setup_conversation(&state, id, "Documents", BASE_SYSTEM_PROMPT).await;
         let namespace: NamespaceId = collection_id.parse().unwrap();
 
         let path = temp.path().join("text.pdf");
@@ -793,7 +783,7 @@ mod tests {
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([
+        let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("digital"),
             vec![
                 MockStreamEvent::text("The document describes counting in digital form. ["),
@@ -807,15 +797,12 @@ mod tests {
             ],
         ]));
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "What does the document say?".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -910,7 +897,7 @@ mod tests {
         let follow_up = format!(
             r#"Earlier [[cite:{{"passage":"p0-1","quote":"count as digital"}}]], and narrowly [[cite:{{"passage":"p{base}-1","quote":"count as digital"}}]]."#
         );
-        let model = handle(MockCompletionModel::from_stream_turns([
+        let model = mock_model(MockCompletionModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call(
                     "call-2",
@@ -928,15 +915,12 @@ mod tests {
         ]));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "Can you narrow that down?".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -971,22 +955,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_uses_the_saved_system_prompt_without_recording_it_in_history() {
+        let (_tmp, state) = test_state().await;
+        let id = "conv-saved-prompt";
+        let saved_prompt =
+            "  Compare the reports by publication date.\nFlag ‘preliminary’ findings.\n";
+        let collection_id = setup_conversation(&state, id, "Climate Reports", saved_prompt).await;
+        let title_prompt = Message::user(TITLE_PROMPT);
+
+        for (question, stored_count) in [("Which report came first?", 2), ("What did it find?", 4)]
+        {
+            let probe = MockCompletionModel::from_stream_turns([text_stream_turn("An answer.")]);
+            send_message_with_model(
+                &state,
+                &collection_id,
+                id,
+                question.into(),
+                mock_model(probe.clone()),
+                |_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+            let requests = probe.requests();
+            let chat_requests: Vec<_> = requests
+                .iter()
+                .filter(|request| {
+                    request.chat_history.last().map(AsRef::as_ref) != Some(&title_prompt)
+                })
+                .collect();
+            let [request] = chat_requests.as_slice() else {
+                panic!("expected one chat request for {question:?}");
+            };
+            let system_messages: Vec<_> = request
+                .chat_history
+                .iter()
+                .filter_map(|message| match message.as_ref() {
+                    Message::System { content } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                system_messages,
+                [saved_prompt],
+                "chat request for {question:?}"
+            );
+
+            let history = state.memory.load(&collection_id, id).await.unwrap();
+            assert!(
+                !history
+                    .iter()
+                    .any(|message| matches!(message, Message::System { .. })),
+                "system prompt leaked into the stored history after {question:?}"
+            );
+            assert_eq!(
+                history.len(),
+                stored_count,
+                "stored history after {question:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_second_run_continues_the_committed_keys() {
         let (_tmp, state) = test_state().await;
         let id = "conv-second-run";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "First question".into(),
-            handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+            mock_model(MockCompletionModel::from_stream_turns([text_stream_turn(
                 "First answer",
             )])),
-            false,
             |_| {},
             CancellationToken::new(),
         )
@@ -1001,19 +1046,16 @@ mod tests {
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([
+        let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn(),
             text_stream_turn("Second answer"),
         ]));
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "Second question".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -1054,7 +1096,8 @@ mod tests {
     async fn cancelled_before_first_poll_is_deterministic() {
         let (_tmp, state) = test_state().await;
         let id = "conv-cancel";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -1062,19 +1105,16 @@ mod tests {
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+        let model = mock_model(MockCompletionModel::from_stream_turns([text_stream_turn(
             "too late",
         )]));
 
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            true,
             "hello".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             cancel,
         )
@@ -1099,24 +1139,22 @@ mod tests {
     async fn stream_error_returns_err_without_terminal_event() {
         let (_tmp, state) = test_state().await;
         let id = "conv-stream-error";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = handle(MockCompletionModel::from_stream_turns([vec![
+        let model = mock_model(MockCompletionModel::from_stream_turns([vec![
             MockStreamEvent::error("provider exploded"),
         ]]));
 
-        let err = run_agent(
+        let err = send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            true,
             "hello".into(),
             model,
-            false,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
         )
@@ -1135,9 +1173,10 @@ mod tests {
     async fn run_seeds_terms_and_refreshes_them_after_indexing() {
         let (_tmp, state) = test_state().await;
         let id = "conv-terms";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
-        let empty = terms_sent(&state, &collection_id, id, &name).await;
+        let empty = terms_sent(&state, &collection_id, id).await;
         assert_eq!(empty, "The collection has no indexed terms yet.");
 
         let document = |document_id: &str, content: &str| crate::search::DocumentToIndex {
@@ -1153,7 +1192,7 @@ mod tests {
             .index_documents(vec![document("doc1", "climate")])
             .await
             .unwrap();
-        let initial = terms_sent(&state, &collection_id, id, &name).await;
+        let initial = terms_sent(&state, &collection_id, id).await;
         let climate = initial
             .lines()
             .find(|line| line.split(' ').any(|term| term == "climate"))
@@ -1168,7 +1207,7 @@ mod tests {
             .index_documents(vec![document("doc2", "climate budget")])
             .await
             .unwrap();
-        let refreshed = terms_sent(&state, &collection_id, id, &name).await;
+        let refreshed = terms_sent(&state, &collection_id, id).await;
         let climate = refreshed
             .lines()
             .find(|line| line.split(' ').any(|term| term == "climate"))
@@ -1187,19 +1226,17 @@ mod tests {
     async fn run_injects_scope_document_naming_the_collection() {
         let (_tmp, state) = test_state().await;
         let id = "conv-scope";
-        let (collection_id, name) = setup_conversation(&state, id, "Budget Filings").await;
+        let name = "Budget Filings";
+        let collection_id = setup_conversation(&state, id, name, BASE_SYSTEM_PROMPT).await;
 
         let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
         let first_probe = probe.clone();
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            true,
             "summarize".into(),
-            handle(probe),
-            false,
+            mock_model(probe),
             |_| {},
             CancellationToken::new(),
         )
@@ -1208,7 +1245,7 @@ mod tests {
 
         let scope = first_scope_text(&first_probe);
         assert!(
-            scope.contains(&name),
+            scope.contains(name),
             "scope text names the conversation's collection: {scope}"
         );
     }
@@ -1243,7 +1280,7 @@ mod tests {
             .to_string();
         state
             .memory
-            .create(&collection_id, "conv-pending")
+            .create(&collection_id, "conv-pending", BASE_SYSTEM_PROMPT)
             .await
             .unwrap();
         let settings = Settings {
@@ -1296,7 +1333,11 @@ mod tests {
 
         // A conversation whose collection is gone.
         let id = "conv-orphan";
-        state.memory.create(&collection_id, id).await.unwrap();
+        state
+            .memory
+            .create(&collection_id, id, BASE_SYSTEM_PROMPT)
+            .await
+            .unwrap();
         let err = send_message(
             &state,
             &collection_id,
@@ -1366,22 +1407,20 @@ mod tests {
     async fn agent_passes_recorded_tool_result_images_to_the_completion_model() {
         let (_tmp, state) = test_state().await;
         let id = "conv-image-replay";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
         let store = state.memory.store(&collection_id, id).unwrap();
         let mut log = rig_memory::load_async(&store, id).await.unwrap();
         log.extend(tool_result_image_history());
         rig_memory::save_async(&store, id, &mut log).await.unwrap();
 
         let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
-        run_agent(
+        send_message_with_model(
             &state,
             &collection_id,
             id,
-            &name,
-            false,
             "Continue".into(),
-            handle(probe.clone()),
-            false,
+            mock_model(probe.clone()),
             |_| {},
             CancellationToken::new(),
         )
@@ -1400,10 +1439,11 @@ mod tests {
     async fn title_generation_uses_model_output() {
         let (_tmp, state) = test_state().await;
         let id = "conv-title";
-        let (collection_id, _) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let history = vec![Message::user("What is the total carbon budget?")];
-        let model = handle(MockCompletionModel::text("Carbon Budget Question"));
+        let model = MockCompletionModel::text("Carbon Budget Question").erase();
 
         generate_title_with(&state, &collection_id, id, &history, &model)
             .await
@@ -1456,7 +1496,8 @@ mod tests {
     async fn a_cancelled_owned_run_records_no_history() {
         let (_tmp, state) = test_state().await;
         let id = "conv-owned-cancel";
-        let (collection_id, name) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let started = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
@@ -1464,13 +1505,11 @@ mod tests {
         let run_proceed = proceed.clone();
         let run_state = state.clone();
         let run_collection = collection_id.clone();
-        let run_name = name.clone();
         let run_id = id.to_string();
         state
             .start_chat_run(id, move |cancel| {
                 let state = run_state.clone();
                 let collection_id = run_collection.clone();
-                let name = run_name.clone();
                 let id = run_id.clone();
                 async move {
                     run_started.notify_one();
@@ -1478,17 +1517,14 @@ mod tests {
                     // starts, so the run observes cancellation before its first
                     // stream poll and cannot win a race with the mock model.
                     run_proceed.notified().await;
-                    run_agent(
+                    send_message_with_model(
                         &state,
                         &collection_id,
                         &id,
-                        &name,
-                        true,
                         "hello".into(),
-                        handle(MockCompletionModel::from_stream_turns([text_stream_turn(
+                        mock_model(MockCompletionModel::from_stream_turns([text_stream_turn(
                             "too late",
                         )])),
-                        false,
                         |_| {},
                         cancel,
                     )
@@ -1565,14 +1601,15 @@ mod tests {
     async fn title_generation_falls_back_to_first_user_message() {
         let (_tmp, state) = test_state().await;
         let id = "conv-title-fallback";
-        let (collection_id, _) = setup_conversation(&state, id, "Climate Reports").await;
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
 
         let long_question = "Why did the agency reject the permit application for the coastal "
             .to_string()
             + "development project in the northern sector despite the environmental ";
         let history = vec![Message::user(long_question.clone())];
         // A mock with no scripted turn makes the completion fail → fallback.
-        let model = handle(MockCompletionModel::from_turns([]));
+        let model = MockCompletionModel::from_turns([]).erase();
 
         generate_title_with(&state, &collection_id, id, &history, &model)
             .await

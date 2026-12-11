@@ -8,7 +8,7 @@ use tauri::{ipc::Channel, State};
 use super::CollectionId;
 use crate::core::{
     from_messages, providers, runtime, AppState, ChatEvent, ConversationSummary, TranscriptItem,
-    DEFAULT_TITLE,
+    BASE_SYSTEM_PROMPT, DEFAULT_TITLE,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -107,7 +107,7 @@ pub async fn start_chat(
     let id = uuid::Uuid::new_v4().to_string();
     let meta = state
         .memory
-        .create(&collection_id, &id)
+        .create(&collection_id, &id, BASE_SYSTEM_PROMPT)
         .await
         .storage_err()?;
 

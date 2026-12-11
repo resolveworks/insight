@@ -701,7 +701,11 @@ mod tests {
             .await
             .unwrap();
         let collection = namespace.to_string();
-        state.memory.create(&collection, "chat").await.unwrap();
+        state
+            .memory
+            .create(&collection, "chat", BASE_SYSTEM_PROMPT)
+            .await
+            .unwrap();
         state.index_worker.shutdown().await.unwrap();
 
         state.delete_collection(namespace).await.unwrap();
