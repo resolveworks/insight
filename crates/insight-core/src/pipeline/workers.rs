@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Context;
+use futures::TryStreamExt;
+use iroh_docs::NamespaceId;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use crate::search::{document_external_id, DocumentToIndex, IndexWorkerHandle};
+use crate::research::summary_of;
+use crate::search::{CatalogDocument, DocumentBody, IndexWorkerHandle};
 use crate::storage::{DocumentHead, ResultState, Storage};
 
 use super::index_queue::IndexQueue;
@@ -53,126 +57,201 @@ async fn reconcile_batch(
     cancel: &CancellationToken,
     jobs: Vec<IndexJob>,
 ) {
-    let mut documents = Vec::new();
-    let mut upserts = Vec::new();
-    let mut evictions: HashMap<String, Vec<IndexJob>> = HashMap::new();
-    for job in jobs {
+    let mut members = Vec::new();
+    let mut evictions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut errors = Vec::new();
+    for job in &jobs {
         if cancel.is_cancelled() {
-            finish(progress, job, None).await;
-            continue;
+            break;
         }
-        match reconcile_document(storage, index_worker, &job).await {
-            Ok(Prepared::Evict) => evictions
+        match storage
+            .read()
+            .await
+            .document_head(job.namespace_id, &job.document_id)
+            .await
+        {
+            Ok(Some(head)) => members.push((job.namespace_id, head)),
+            Ok(None) => evictions
                 .entry(job.namespace_id.to_string())
                 .or_default()
-                .push(job),
-            Ok(Prepared::Upsert(document)) => {
-                documents.push(document);
-                upserts.push(job);
-            }
-            Ok(Prepared::Unchanged) => finish(progress, job, None).await,
-            Err(error) => finish(progress, job, Some(&error)).await,
+                .push(job.document_id.clone()),
+            Err(error) => errors.push(error.context(format!(
+                "read head for {}/{}",
+                job.namespace_id, job.document_id
+            ))),
         }
     }
 
-    if !upserts.is_empty() {
-        // This result covers a single transaction, not any of the evictions.
-        let error = if cancel.is_cancelled() {
-            None
-        } else {
-            index_worker.index_documents(documents).await.err()
-        };
-        for job in upserts {
-            finish(progress, job, error.as_ref()).await;
+    errors.extend(reconcile_members(storage, index_worker, cancel, members).await);
+    for (collection, ids) in evictions {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Err(error) = index_worker.delete_documents(collection.clone(), ids).await {
+            errors.push(error.context(format!("evict absent members of {collection}")));
         }
     }
-    for (collection, jobs) in evictions {
-        let error = if cancel.is_cancelled() {
-            None
-        } else {
-            let ids = jobs.iter().map(|job| job.document_id.clone()).collect();
-            index_worker.delete_documents(collection, ids).await.err()
-        };
-        for job in jobs {
-            finish(progress, job, error.as_ref()).await;
-        }
+    for error in errors {
+        tracing::error!(error = %format_args!("{error:#}"), "Index reconciliation failed");
+    }
+    for job in jobs {
+        progress
+            .finish_background(&job.namespace_id.to_string())
+            .await;
     }
 }
 
-async fn finish(progress: &ProgressTracker, job: IndexJob, error: Option<&anyhow::Error>) {
-    let collection = job.namespace_id.to_string();
-    if let Some(error) = error {
-        tracing::error!(%collection, document = %job.document_id, error = %format_args!("{error:#}"), "Index reconciliation failed");
-    }
-    progress.finish_background(&collection).await;
-}
-
-enum Prepared {
-    Evict,
-    Unchanged,
-    Upsert(DocumentToIndex),
-}
-
-async fn active_selected_head(
-    storage: &Storage,
-    job: &IndexJob,
-) -> anyhow::Result<Option<DocumentHead>> {
-    let head = storage
-        .document_head(job.namespace_id, &job.document_id)
-        .await?;
-    Ok(head.filter(|head| head.is_active() && matches!(head.result, ResultState::Ready { .. })))
-}
-
-async fn reconcile_document(
+/// Populate a cleared index from local iroh membership and available evidence.
+/// The caller excludes normal reconciliation for the duration of the rebuild.
+#[allow(dead_code)] // Used by the manual rebuild wiring.
+pub(super) async fn rebuild_documents(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
-    job: &IndexJob,
-) -> anyhow::Result<Prepared> {
-    let namespace = job.namespace_id;
-    let collection = namespace.to_string();
-    let storage = storage.read().await;
-    let Some(head) = active_selected_head(&storage, job).await? else {
-        return Ok(Prepared::Evict);
-    };
-    let revision = head
-        .revision()
-        .expect("active selected head has a revision");
-    let record = head.record.as_ref().expect("active head has a record");
-    if !storage.artifact_complete(revision).await? {
-        return Ok(Prepared::Evict);
-    }
-    if index_worker
-        .indexed_identity(&collection, &head.id)
+) -> anyhow::Result<()> {
+    let namespaces: Vec<_> = storage
+        .read()
+        .await
+        .docs()
+        .list()
         .await?
-        .is_some_and(|(indexed_revision, name)| indexed_revision == revision && name == record.name)
+        .map_ok(|(namespace, _)| namespace)
+        .try_collect()
+        .await?;
+    let cancel = CancellationToken::new();
+    for namespace in namespaces {
+        let mut heads = storage
+            .read()
+            .await
+            .document_heads(namespace)
+            .await?
+            .into_iter();
+        loop {
+            let members: Vec<_> = heads
+                .by_ref()
+                .take(INDEX_BATCH)
+                .map(|head| (namespace, head))
+                .collect();
+            if members.is_empty() {
+                break;
+            }
+            if let Some(error) = reconcile_members(storage, index_worker, &cancel, members)
+                .await
+                .into_iter()
+                .next()
+            {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile known members in two commits, so evidence reads and writes never
+/// roll back the metadata. Failure of an individual artifact doesn't skip the
+/// rest of the batch. Neither mode downloads content or invokes an extractor.
+async fn reconcile_members(
+    storage: &RwLock<Storage>,
+    index_worker: &IndexWorkerHandle,
+    cancel: &CancellationToken,
+    members: Vec<(NamespaceId, DocumentHead)>,
+) -> Vec<anyhow::Error> {
+    let mut errors = Vec::new();
+    if members.is_empty() {
+        return errors;
+    }
+    let mut catalog = Vec::with_capacity(members.len());
     {
-        return Ok(Prepared::Unchanged);
+        let storage = storage.read().await;
+        for (namespace, head) in &members {
+            if cancel.is_cancelled() {
+                return errors;
+            }
+            let selected_revision = match &head.result {
+                ResultState::Ready { revision, .. } => Some(revision.clone()),
+                _ => None,
+            };
+            let mut evidence_available = false;
+            if let Some(revision) = selected_revision
+                .as_deref()
+                .filter(|_| head.record.is_some())
+            {
+                match storage.artifact_complete(revision).await {
+                    Ok(complete) => evidence_available = complete,
+                    Err(error) => errors.push(error.context(format!(
+                        "check selected artifact {revision} for {namespace}/{}",
+                        head.id
+                    ))),
+                }
+            }
+            catalog.push(CatalogDocument {
+                collection_id: namespace.to_string(),
+                summary: summary_of(head, evidence_available, None),
+                selected_revision,
+            });
+        }
     }
-    let evidence = storage
-        .evidence(namespace, &head)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("complete selected artifact {revision} has no evidence"))?;
-    Ok(Prepared::Upsert(DocumentToIndex {
-        id: document_external_id(&collection, &head.id),
-        document_id: head.id.clone(),
-        document_name: record.name.clone(),
-        content: evidence.text,
-        result_revision: revision.to_string(),
-        collection_id: collection,
-    }))
+    if cancel.is_cancelled() {
+        return errors;
+    }
+    let needs_body = match index_worker.write_catalog(catalog).await {
+        Ok(needs_body) => needs_body,
+        Err(error) => {
+            errors.push(error.context("commit catalog metadata"));
+            return errors;
+        }
+    };
+
+    let mut bodies = Vec::new();
+    if needs_body.contains(&true) {
+        let storage = storage.read().await;
+        for ((namespace, head), needed) in members.into_iter().zip(needs_body) {
+            if cancel.is_cancelled() {
+                return errors;
+            }
+            if !needed {
+                continue;
+            }
+            let revision = head.revision().expect("body needs a selected revision");
+            match storage.evidence(namespace, &head).await.with_context(|| {
+                format!(
+                    "read selected artifact {revision} for {namespace}/{}",
+                    head.id
+                )
+            }) {
+                Ok(Some(evidence)) => bodies.push(DocumentBody {
+                    result_revision: revision.to_string(),
+                    document_id: head.id,
+                    content: evidence.text,
+                    collection_id: namespace.to_string(),
+                }),
+                Ok(None) => errors.push(anyhow::anyhow!(
+                    "complete selected artifact {revision} for {namespace}/{} has no evidence",
+                    head.id
+                )),
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+    if !bodies.is_empty() && !cancel.is_cancelled() {
+        if let Err(error) = index_worker.index_bodies(bodies).await {
+            errors.push(error.context("commit catalog evidence"));
+        }
+    }
+    errors
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use iroh_docs::NamespaceId;
     use milli::update::IndexerConfig;
     use milli::Index;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
+    use crate::research::{DocumentStatus, DocumentSummary, Research};
+    use crate::storage::{doc_key, selection_key, SelectionRecord};
     use crate::{search, AppEvent, Diagnostics, Extraction};
 
     use super::*;
@@ -217,12 +296,22 @@ mod tests {
         }
 
         async fn publish(&self, namespace: NamespaceId) -> (String, String) {
-            let path = self.dir.path().join("source.txt");
-            std::fs::write(&path, "original bytes").unwrap();
+            self.publish_file(namespace, "source.txt", "original evidence")
+                .await
+        }
+
+        async fn publish_file(
+            &self,
+            namespace: NamespaceId,
+            filename: &str,
+            body: &str,
+        ) -> (String, String) {
+            let path = self.dir.path().join(filename);
+            std::fs::write(&path, filename).unwrap();
             let storage = self.storage.read().await;
             let prepared = storage.prepare_import(namespace, &path).await.unwrap();
             let published = storage
-                .publish_import(namespace, prepared, extraction("original evidence"))
+                .publish_import(namespace, prepared, extraction(body))
                 .await
                 .unwrap();
             let revision = published.document.revision().unwrap().to_owned();
@@ -252,12 +341,58 @@ mod tests {
             .expect("index reconciliation did not finish");
         }
 
-        async fn indexed_revision(&self, id: &str) -> Option<String> {
-            self.writer
-                .indexed_identity(&self.namespace.to_string(), id)
-                .await
-                .unwrap()
-                .map(|(revision, _)| revision)
+        fn row(&self, id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+            let txn = self.index.read_txn().unwrap();
+            let key = search::document_external_id(&self.namespace.to_string(), id);
+            let internal = self
+                .index
+                .external_documents_ids()
+                .get(&txn, &key)
+                .unwrap()?;
+            search::get_document(&self.index, &txn, internal).unwrap()
+        }
+
+        fn indexed_revision(&self, id: &str) -> Option<String> {
+            let row = self.row(id)?;
+            row.get("result_revision")
+                .map(|revision| revision.as_str().unwrap().to_string())
+        }
+
+        fn research(&self) -> Research {
+            Research::new(self.index.clone(), self.storage.clone())
+        }
+
+        async fn set_selection(&self, id: &str, revision: &str) {
+            let storage = self.storage.read().await;
+            let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
+            doc.set_bytes(
+                storage.author_id(),
+                selection_key(id),
+                serde_json::to_vec(&SelectionRecord {
+                    root: revision.to_string(),
+                    mime: "text/plain".to_string(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            doc.close().await.unwrap();
+        }
+
+        async fn discover_unnamed_member(&self) -> String {
+            let storage = self.storage.read().await;
+            let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
+            let id = iroh_blobs::Hash::new(b"unknown-source").to_hex();
+            doc.set_hash(
+                storage.author_id(),
+                doc_key(&id),
+                iroh_blobs::Hash::new(b"not here yet"),
+                12,
+            )
+            .await
+            .unwrap();
+            doc.close().await.unwrap();
+            id
         }
 
         fn start(&self) -> JoinHandle<()> {
@@ -290,81 +425,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_selection_changed_during_a_write_is_indexed_by_a_follow_up() {
+    async fn unavailable_replacement_keeps_catalog_but_removes_stale_research_coverage() {
         let mut test = Fixture::new().await;
-        let (id, _) = test.publish(test.namespace).await;
-        let second = test
-            .storage
-            .read()
-            .await
-            .publish_extraction(test.namespace, &id, extraction("replacement evidence"))
-            .await
-            .unwrap();
+        let (id, original) = test.publish(test.namespace).await;
+        let worker = test.start();
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.wait_idle(test.namespace).await;
+        let research = test.research();
+        assert_eq!(
+            research
+                .search(test.namespace, "evidence", 1)
+                .await
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            research
+                .document(test.namespace, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .partially_indexed,
+            Some(false)
+        );
 
-        // An already searchable document in a different collection goes idle
-        // without waiting for the batch to write any changes.
-        let (other, _) = test
-            .storage
-            .read()
+        let missing = iroh_blobs::Hash::new(b"unavailable extraction").to_hex();
+        test.set_selection(&id, &missing).await;
+        // Live checks still protect readers while reconciliation is behind iroh.
+        assert!(research
+            .search(test.namespace, "evidence", 1)
             .await
-            .create_collection("Already indexed")
-            .await
-            .unwrap();
-        let (other_id, other_revision) = test.publish(other).await;
-        let other_collection = other.to_string();
-        test.writer
-            .index_documents(vec![DocumentToIndex {
-                id: document_external_id(&other_collection, &other_id),
-                document_id: other_id.clone(),
-                document_name: "source.txt".to_string(),
-                content: "original evidence".to_string(),
-                result_revision: other_revision.clone(),
-                collection_id: other_collection,
-            }])
-            .await
-            .unwrap();
-
-        // Hold the real LMDB writer so reconciliation can observe the first
-        // selection, but cannot commit it yet. Readers are not blocked.
-        let (locked_tx, locked_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
-        let index = test.index.clone();
-        let blocker = tokio::task::spawn_blocking(move || {
-            let _txn = index.write_txn().unwrap();
-            locked_tx.send(()).unwrap();
-            let _ = release_rx.blocking_recv();
-        });
-        timeout(DEADLINE, locked_rx).await.unwrap().unwrap();
+            .unwrap()
+            .hits
+            .is_empty());
+        assert_eq!(
+            research
+                .document(test.namespace, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .partially_indexed,
+            None
+        );
 
         test.queue.enqueue(test.namespace, id.clone()).await;
-        test.queue.enqueue(other, other_id).await;
-        let worker = test.start();
-        test.wait_idle(other).await;
-        assert!(test.is_active(test.namespace).await);
+        test.wait_idle(test.namespace).await;
+        let row = test.row(&id).unwrap();
+        let summary: DocumentSummary = serde_json::from_value(row["summary"].clone()).unwrap();
+        assert_eq!(summary.status, DocumentStatus::WaitingForEvidence);
+        assert_eq!(summary.name.as_deref(), Some("source.txt"));
+        assert_eq!(row["selected_revision"], missing);
+        assert_eq!(row["research_ready"], false);
+        assert!(!row.contains_key("content"));
+        assert_eq!(
+            research
+                .search(test.namespace, "source", 1)
+                .await
+                .unwrap()
+                .total_hits,
+            0
+        );
 
         test.storage
             .read()
             .await
-            .select_extraction(test.namespace, &id, &second)
+            .select_extraction(test.namespace, &id, &original)
             .await
             .unwrap();
         test.queue.enqueue(test.namespace, id.clone()).await;
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap();
-
         test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id).await, Some(second));
+        assert_eq!(test.indexed_revision(&id), Some(original));
         test.stop(worker).await;
     }
 
     #[tokio::test]
-    async fn reconciliation_evicts_the_search_record_of_a_trashed_document() {
+    async fn trash_and_restore_keep_current_body_but_only_active_rows_rank() {
         let mut test = Fixture::new().await;
         let (id, revision) = test.publish(test.namespace).await;
+        let (other, _) = test
+            .publish_file(test.namespace, "second.txt", "original too")
+            .await;
         let worker = test.start();
         test.queue.enqueue(test.namespace, id.clone()).await;
+        test.queue.enqueue(test.namespace, other.clone()).await;
         test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id).await, Some(revision));
+        assert_eq!(test.indexed_revision(&id), Some(revision.clone()));
 
         test.storage
             .read()
@@ -374,7 +521,114 @@ mod tests {
             .unwrap();
         test.queue.enqueue(test.namespace, id.clone()).await;
         test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id).await, None);
+        let row = test.row(&id).unwrap();
+        assert_eq!(row["visible"], false);
+        assert_eq!(row["named"], true);
+        assert_eq!(row["research_ready"], false);
+        assert_eq!(row["content"], "original evidence");
+        let result = test
+            .research()
+            .search(test.namespace, "original", 1)
+            .await
+            .unwrap();
+        assert_eq!(result.total_hits, 1);
+        assert_eq!(result.hits[0].document_id, other);
+        assert!(
+            !search::get_collection_terms(&test.index, &test.namespace.to_string(), 30)
+                .unwrap()
+                .iter()
+                .any(|term| term.term == "evidence")
+        );
+
+        test.storage
+            .read()
+            .await
+            .restore_document(test.namespace, &id)
+            .await
+            .unwrap();
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.wait_idle(test.namespace).await;
+        assert_eq!(test.indexed_revision(&id), Some(revision));
+        assert_eq!(test.row(&id).unwrap()["research_ready"], true);
+        assert_eq!(
+            test.research()
+                .search(test.namespace, "evidence", 1)
+                .await
+                .unwrap()
+                .total_hits,
+            1
+        );
+        test.stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_includes_unnamed_and_trashed_members_until_membership_disappears() {
+        let mut test = Fixture::new().await;
+        let (active, revision) = test.publish(test.namespace).await;
+        let (trashed, _) = test
+            .publish_file(test.namespace, "trash.txt", "trashed body")
+            .await;
+        test.storage
+            .read()
+            .await
+            .trash_document(test.namespace, &trashed)
+            .await
+            .unwrap();
+        let unknown = test.discover_unnamed_member().await;
+        rebuild_documents(&test.storage, &test.writer)
+            .await
+            .unwrap();
+
+        assert_eq!(test.indexed_revision(&active), Some(revision));
+        let row = test.row(&trashed).unwrap();
+        assert_eq!(row["document_name"], "trash.txt");
+        assert_eq!(row["visible"], false);
+        assert!(!row.contains_key("content"));
+        let row = test.row(&unknown).unwrap();
+        let summary: DocumentSummary = serde_json::from_value(row["summary"].clone()).unwrap();
+        assert_eq!(row["visible"], true);
+        assert_eq!(row["named"], false);
+        assert_eq!(row["research_ready"], false);
+        assert!(!row.contains_key("document_name"));
+        assert_eq!(summary.status, DocumentStatus::WaitingForContent);
+        assert_eq!(summary.name, None);
+        assert_eq!(summary.membership, None);
+
+        {
+            let storage = test.storage.read().await;
+            let doc = storage.docs().open(test.namespace).await.unwrap().unwrap();
+            doc.del(storage.author_id(), doc_key(&unknown))
+                .await
+                .unwrap();
+            doc.close().await.unwrap();
+        }
+        let worker = test.start();
+        test.queue.enqueue(test.namespace, unknown.clone()).await;
+        test.wait_idle(test.namespace).await;
+        assert!(test.row(&unknown).is_none());
+        assert!(test.row(&active).is_some());
+        assert!(test.row(&trashed).is_some());
+        test.stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn rebuild_returns_evidence_errors_without_rolling_back_catalog() {
+        let test = Fixture::new().await;
+        let (active, _) = test.publish(test.namespace).await;
+        let (other, wrong_source_root) = test
+            .publish_file(test.namespace, "other.txt", "valid body")
+            .await;
+        test.set_selection(&active, &wrong_source_root).await;
+        let error = rebuild_documents(&test.storage, &test.writer)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("belongs to"));
+        let row = test.row(&active).unwrap();
+        assert_eq!(row["document_name"], "source.txt");
+        assert_eq!(row["research_ready"], false);
+        assert!(!row.contains_key("result_revision"));
+        assert_eq!(test.indexed_revision(&other), Some(wrong_source_root));
+        let worker = test.start();
         test.stop(worker).await;
     }
 
@@ -399,12 +653,12 @@ mod tests {
         test.wait_idle(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
-        assert_eq!(test.indexed_revision(&id).await, None);
+        assert_eq!(test.indexed_revision(&id), None);
 
         test.queue.open_collection(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id).await, Some(revision));
+        assert_eq!(test.indexed_revision(&id), Some(revision));
         test.stop(worker).await;
     }
 
@@ -419,7 +673,7 @@ mod tests {
         timeout(DEADLINE, worker).await.unwrap().unwrap();
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
-        assert_eq!(test.indexed_revision(&id).await, None);
+        assert_eq!(test.indexed_revision(&id), None);
         test.progress.shutdown().await.unwrap();
         test.writer.shutdown().await.unwrap();
         test.storage.read().await.shutdown().await.unwrap();

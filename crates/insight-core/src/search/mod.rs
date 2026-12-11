@@ -1,11 +1,10 @@
-//! The local search index: one milli record per active, ready document.
+//! The local catalog and search index: one milli record per collection member.
 //!
-//! The index is disposable and local. It is keyed by collection and document,
-//! and stores the document's filename, the complete plain evidence text and the
-//! revision of the result record that text came from. Everything the app does
-//! with a hit — the exact quote, the citation, the passage — is served from
-//! storage against that revision, so the index never becomes a second source of
-//! truth and a rebuild never needs an extraction.
+//! The index is disposable and local. Catalog metadata is keyed by collection
+//! and document and stored separately from optional evidence and its revision.
+//! Exact quotes, citations and passages are served from storage against that
+//! revision, so the index never becomes a second source of truth. Rebuilding
+//! the index does not run an extractor.
 
 mod index_worker;
 
@@ -37,8 +36,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
+const FILTERABLE_FIELDS: [&str; 5] = [
+    "collection_id",
+    "document_id",
+    "visible",
+    "named",
+    "research_ready",
+];
+const SORTABLE_FIELDS: [&str; 2] = ["document_name", "document_id"];
 
 /// Default map size for the LMDB environment (10 GB).
 const DEFAULT_MAP_SIZE: usize = 10 * 1024 * 1024 * 1024;
@@ -51,9 +60,12 @@ fn indexed_field_equals(field: &str, value: &str) -> IndexFilterCondition {
     }
 }
 
-/// Restrict a search to one collection.
-fn collection_filter(collection_id: &str) -> IndexFilter {
-    IndexFilter::from(indexed_field_equals("collection_id", collection_id))
+/// Only active members whose selected, locally readable body has been indexed.
+fn research_filter(collection_id: &str) -> IndexFilter {
+    IndexFilter::from(IndexFilterCondition::And(vec![
+        indexed_field_equals("collection_id", collection_id),
+        indexed_field_equals("research_ready", "true"),
+    ]))
 }
 
 /// Open or create the local search index.
@@ -68,19 +80,9 @@ pub fn open_index(path: &Path) -> Result<Index> {
         .context("Failed to create milli index")?;
 
     let needs_setup = {
-        let rtxn = index.read_txn()?;
-        let searchable = index.user_defined_searchable_fields(&rtxn)?;
-        let filterable = index.filterable_attributes_rules(&rtxn)?;
-        let has_searchable = searchable.as_deref() == Some(SEARCHABLE_FIELDS.as_slice());
-        let has_collection_filter = filterable.iter().any(|rule| {
-            matches!(rule, FilterableAttributesRule::Field(field) if field == "collection_id")
-        });
-        let has_document_filter = filterable.iter().any(
-            |rule| matches!(rule, FilterableAttributesRule::Field(field) if field == "document_id"),
-        );
-        !has_searchable || !has_collection_filter || !has_document_filter
+        let txn = index.read_txn()?;
+        index.primary_key(&txn)?.is_none()
     };
-
     if needs_setup {
         let indexer_config = IndexerConfig::default();
         let mut wtxn = index.write_txn()?;
@@ -92,10 +94,12 @@ pub fn open_index(path: &Path) -> Result<Index> {
                 .map(|field| field.to_string())
                 .collect(),
         );
-        settings.set_filterable_fields(vec![
-            FilterableAttributesRule::Field("collection_id".to_string()),
-            FilterableAttributesRule::Field("document_id".to_string()),
-        ]);
+        settings.set_filterable_fields(
+            FILTERABLE_FIELDS
+                .map(|field| FilterableAttributesRule::Field(field.to_string()))
+                .into(),
+        );
+        settings.set_sortable_fields(SORTABLE_FIELDS.map(str::to_string).into());
         settings.execute(
             &MustStopProcessing::default(),
             &Progress::quiet(),
@@ -123,23 +127,54 @@ pub fn document_external_id(collection_id: &str, document_id: &str) -> String {
     format!("{}{document_id}", collection_prefix(collection_id))
 }
 
-/// One document to be indexed.
-pub struct DocumentToIndex {
-    /// Unique index ID, see [`document_external_id`].
-    pub id: String,
-    /// The document's original hash.
+/// A collection member's catalog metadata, independent of indexed evidence.
+pub(crate) struct CatalogDocument {
+    pub collection_id: String,
+    pub summary: DocumentSummary,
+    pub selected_revision: Option<String>,
+}
+
+impl CatalogDocument {
+    fn readable(&self) -> bool {
+        matches!(self.summary.status, DocumentStatus::Ready { .. })
+    }
+
+    fn fields(self, id: String, research_ready: bool) -> Result<Map<String, Value>> {
+        let mut fields = Map::from_iter([
+            ("id".into(), id.into()),
+            ("collection_id".into(), self.collection_id.into()),
+            ("document_id".into(), self.summary.id.clone().into()),
+            (
+                "visible".into(),
+                (!matches!(
+                    self.summary.membership,
+                    Some(MembershipView::Trashed { .. })
+                ))
+                .into(),
+            ),
+            ("named".into(), self.summary.name.is_some().into()),
+            ("research_ready".into(), research_ready.into()),
+            ("summary".into(), serde_json::to_value(&self.summary)?),
+        ]);
+        if let Some(name) = self.summary.name {
+            fields.insert("document_name".into(), name.into());
+        }
+        if let Some(revision) = self.selected_revision {
+            fields.insert("selected_revision".into(), revision.into());
+        }
+        Ok(fields)
+    }
+}
+
+/// Evidence to attach to an existing catalog row for this exact selection.
+pub(crate) struct DocumentBody {
     pub document_id: String,
-    /// Document filename, indexed as its own searchable field.
-    pub document_name: String,
-    /// The complete plain evidence text.
     pub content: String,
-    /// Content hash of the effective `result/<id>` entry.
     pub result_revision: String,
-    /// Collection this document belongs to.
     pub collection_id: String,
 }
 
-/// A document as stored in the search index.
+/// An indexed evidence body and its identity.
 #[derive(Debug, Deserialize)]
 pub struct IndexedDocument {
     /// Unique index ID, see [`document_external_id`].
@@ -167,57 +202,117 @@ impl IndexedDocument {
     }
 }
 
-/// Index a batch of whole documents in one transaction. Batch size is the
-/// caller's responsibility, so one result describes exactly one commit.
-pub fn index_documents_batch(
+/// Commit catalog metadata, reporting which rows still need their selected
+/// evidence indexed. Catalog-only rows are valid, including after a body write
+/// fails. Only replace a row when clearing fields; otherwise update in place,
+/// leaving a current indexed body untouched.
+fn write_catalog_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
-    documents: Vec<DocumentToIndex>,
-) -> Result<()> {
-    if documents.is_empty() {
-        return Ok(());
+    documents: Vec<CatalogDocument>,
+) -> Result<(Vec<bool>, HashSet<String>)> {
+    let mut changed_terms = HashSet::new();
+    let mut needs_body = Vec::with_capacity(documents.len());
+    let mut replacements = Vec::new();
+    let mut updates = Vec::new();
+    {
+        let txn = index.read_txn()?;
+        let fields = index.fields_ids_map(&txn)?;
+        let external_ids = index.external_documents_ids();
+        for document in documents {
+            let id = document_external_id(&document.collection_id, &document.summary.id);
+            let can_index = document.summary.is_active() && document.readable();
+            let Some(internal_id) = external_ids.get(&txn, &id)? else {
+                needs_body.push(can_index);
+                replacements.push(document.fields(id, false)?);
+                continue;
+            };
+            let rows = index.documents(&txn, [internal_id])?;
+            let (_, row) = rows.first().context("missing catalog row")?;
+            let field = |name| fields.id(name).and_then(|id| row.get(id));
+            let summary: DocumentSummary =
+                serde_json::from_slice(field("summary").context("catalog row has no summary")?)?;
+            let selected: Option<String> = field("selected_revision")
+                .map(serde_json::from_slice)
+                .transpose()?;
+            let indexed: Option<String> = field("result_revision")
+                .map(serde_json::from_slice)
+                .transpose()?;
+            let was_ready: bool = serde_json::from_slice(
+                field("research_ready").context("catalog row has no Research eligibility")?,
+            )?;
+            let keep_body =
+                document.readable() && indexed.is_some() && indexed == document.selected_revision;
+            let research_ready = can_index && keep_body;
+            needs_body.push(can_index && !keep_body);
+
+            if (indexed.is_some() && !keep_body)
+                || (summary.name.is_some() && document.summary.name.is_none())
+                || (selected.is_some() && document.selected_revision.is_none())
+            {
+                if was_ready {
+                    changed_terms.insert(document.collection_id.clone());
+                }
+                replacements.push(document.fields(id, false)?);
+            } else if summary != document.summary
+                || selected != document.selected_revision
+                || was_ready != research_ready
+            {
+                if was_ready != research_ready
+                    || (research_ready && summary.name != document.summary.name)
+                {
+                    changed_terms.insert(document.collection_id.clone());
+                }
+                updates.push(document.fields(id, research_ready)?);
+            }
+        }
     }
+    index_documents(index, indexer_config, replacements, updates)?;
+    Ok((needs_body, changed_terms))
+}
 
-    let partially_indexed = {
-        let rtxn = index.read_txn()?;
-        documents
-            .iter()
-            .map(|document| exceeds_position_limit(index, &rtxn, &document.content))
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    let json_docs: Vec<Map<String, Value>> = documents
-        .into_iter()
-        .zip(partially_indexed)
-        .map(|(document, partially_indexed)| {
-            let mut m = Map::new();
-            m.insert("id".to_string(), Value::String(document.id));
-            m.insert(
-                "document_id".to_string(),
-                Value::String(document.document_id),
+/// Attach whole evidence bodies and enable Research in the same commit.
+fn index_bodies_batch(
+    index: &Index,
+    indexer_config: &IndexerConfig,
+    bodies: Vec<DocumentBody>,
+) -> Result<()> {
+    let mut updates = Vec::with_capacity(bodies.len());
+    {
+        let txn = index.read_txn()?;
+        let fields = index.fields_ids_map(&txn)?;
+        let external_ids = index.external_documents_ids();
+        for body in bodies {
+            let id = document_external_id(&body.collection_id, &body.document_id);
+            let internal_id = external_ids
+                .get(&txn, &id)?
+                .with_context(|| format!("missing catalog row for {id}"))?;
+            let rows = index.documents(&txn, [internal_id])?;
+            let (_, row) = rows.first().context("missing catalog row")?;
+            let field = |name| fields.id(name).and_then(|id| row.get(id));
+            let summary: DocumentSummary =
+                serde_json::from_slice(field("summary").context("catalog row has no summary")?)?;
+            let selection: String = serde_json::from_slice(
+                field("selected_revision").context("catalog row has no readable selection")?,
+            )?;
+            anyhow::ensure!(
+                summary.is_active()
+                    && matches!(summary.status, DocumentStatus::Ready { .. })
+                    && selection == body.result_revision,
+                "catalog row for {id} is not ready for body {}",
+                body.result_revision
             );
-            m.insert(
-                "document_name".to_string(),
-                Value::String(document.document_name),
-            );
-            m.insert("content".to_string(), Value::String(document.content));
-            m.insert(
-                "result_revision".to_string(),
-                Value::String(document.result_revision),
-            );
-            m.insert(
-                "collection_id".to_string(),
-                Value::String(document.collection_id),
-            );
-            m.insert(
-                "partially_indexed".to_string(),
-                Value::Bool(partially_indexed),
-            );
-            m
-        })
-        .collect();
-
-    index_documents(index, indexer_config, json_docs)
+            let partial = exceeds_position_limit(index, &txn, &body.content)?;
+            updates.push(Map::from_iter([
+                ("id".into(), id.into()),
+                ("content".into(), body.content.into()),
+                ("result_revision".into(), body.result_revision.into()),
+                ("partially_indexed".into(), partial.into()),
+                ("research_ready".into(), true.into()),
+            ]));
+        }
+    }
+    index_documents(index, indexer_config, Vec::new(), updates)
 }
 
 /// Whether any token in `text` would land beyond milli's per-field position
@@ -290,17 +385,15 @@ fn token_positions_overflow<'a>(tokens: impl Iterator<Item = milli::tokenizer::T
     false
 }
 
-#[allow(clippy::result_large_err)]
-fn index_documents(
-    index: &Index,
-    indexer_config: &IndexerConfig,
-    json_docs: Vec<Map<String, Value>>,
-) -> Result<()> {
+fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {
+    if documents.is_empty() {
+        return Ok(None);
+    }
     // Stage as milli does, but return temp-space failures to the caller
     // instead of panicking on the writer thread.
     let file = tempfile::tempfile().context("create index staging file")?;
     let mut writer = BufWriter::new(file);
-    for document in json_docs {
+    for document in documents {
         serde_json::to_writer(&mut writer, &document).context("write index staging file")?;
         writer
             .write_all(b"\n")
@@ -313,13 +406,32 @@ fn index_documents(
     // SAFETY: this anonymous file has no other handles, and we never mutate
     // it after writing the payload. The read-only mapping keeps it alive.
     let mmap = unsafe { memmap2::Mmap::map(&file) }.context("map index staging file")?;
+    Ok(Some(mmap))
+}
 
+#[allow(clippy::result_large_err)]
+fn index_documents(
+    index: &Index,
+    indexer_config: &IndexerConfig,
+    replacements: Vec<Map<String, Value>>,
+    updates: Vec<Map<String, Value>>,
+) -> Result<()> {
+    if replacements.is_empty() && updates.is_empty() {
+        return Ok(());
+    }
+    let replacements = stage_documents(replacements)?;
+    let updates = stage_documents(updates)?;
     let rtxn = index.read_txn()?;
     let db_fields_ids_map = index.fields_ids_map(&rtxn)?;
     let mut new_fields_ids_map = db_fields_ids_map.clone();
 
     let mut operation = IndexOperations::new();
-    operation.replace_documents(&mmap, MissingDocumentPolicy::Create)?;
+    if let Some(mmap) = &replacements {
+        operation.replace_documents(mmap, MissingDocumentPolicy::Create)?;
+    }
+    if let Some(mmap) = &updates {
+        operation.update_documents(mmap, MissingDocumentPolicy::Create)?;
+    }
 
     let indexer_alloc = Bump::new();
     let must_stop = MustStopProcessing::default();
@@ -527,7 +639,7 @@ fn execute_search(
     search.scoring_strategy(ScoringStrategy::Detailed);
     search.exhaustive_number_hits(true);
     search.terms_matching_strategy(TermsMatchingStrategy::Last);
-    search.filter(Some(collection_filter(collection_id)));
+    search.filter(Some(research_filter(collection_id)));
 
     Ok(search.execute()?)
 }
@@ -627,18 +739,19 @@ pub fn get_document(
     }
 }
 
-/// Get a typed indexed document using an existing transaction.
+/// Get an indexed body and its metadata, if the catalog row holds a body.
 pub fn get_indexed_document(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
     doc_id: u32,
 ) -> Result<Option<IndexedDocument>> {
     get_document(index, rtxn, doc_id)?
+        .filter(|fields| fields.contains_key("result_revision"))
         .map(IndexedDocument::from_document)
         .transpose()
 }
 
-/// Get a typed indexed document by its external ID.
+/// Get an indexed body by its catalog row’s external ID.
 pub fn get_indexed_document_by_external_id(
     index: &Index,
     external_id: &str,
@@ -659,97 +772,56 @@ fn indexed_document_by_external_id(
     }
 }
 
-/// Whether one document's search coverage is partial, when it is indexed.
-///
-/// Reads only the derived status field, not the document's content.
-pub fn is_partially_indexed(
-    index: &Index,
-    collection_id: &str,
-    document_id: &str,
-) -> Result<Option<bool>> {
-    Ok(partially_indexed_documents(index, collection_id, [document_id])?.remove(document_id))
-}
-
-/// Search coverage of the exact extraction, or `None` when the index does
-/// not cover this root. Read both fields from the same index snapshot.
+/// Search coverage of the exact selected extraction, or `None` when the
+/// catalog row does not qualify for Research. Only read the indexed flags
+/// and revision; never deserialize the body to check coverage.
 pub(crate) fn extraction_index_coverage(
     index: &Index,
     collection_id: &str,
     document_id: &str,
     revision: &str,
 ) -> Result<Option<bool>> {
-    let rtxn = index.read_txn()?;
-    let external_id = document_external_id(collection_id, document_id);
-    let Some(id) = index.external_documents_ids().get(&rtxn, &external_id)? else {
-        return Ok(None);
-    };
-    let fields = index.fields_ids_map(&rtxn)?;
-    let documents = index.documents(&rtxn, [id])?;
-    let (_, obkv) = documents.first().context("missing indexed document")?;
-    let field = |name| {
-        let id = fields
-            .id(name)
-            .with_context(|| format!("missing index field {name}"))?;
-        obkv.get(id)
-            .with_context(|| format!("missing indexed value for {name}"))
-    };
-    let indexed: String = serde_json::from_slice(field("result_revision")?)?;
-    if indexed != revision {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::from_slice(field("partially_indexed")?)?))
+    Ok(
+        extractions_index_coverage(index, collection_id, [(document_id, revision)])?
+            .remove(document_id),
+    )
 }
 
-/// Whether each of `document_ids` has partial search coverage, in one
-/// transaction.
-///
-/// Documents with no index record are absent from the map. One read
-/// transaction serves a whole listing page, so reading coverage does not cost
-/// one transaction per document.
-pub fn partially_indexed_documents<'a>(
+/// Read coverage for the requested revisions from one index snapshot.
+pub(crate) fn extractions_index_coverage<'a>(
     index: &Index,
     collection_id: &str,
-    document_ids: impl IntoIterator<Item = &'a str>,
+    documents: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<HashMap<String, bool>> {
-    let ids: Vec<&str> = document_ids.into_iter().collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
     let rtxn = index.read_txn()?;
     let external_ids = index.external_documents_ids();
-
-    let mut internal: Vec<u32> = Vec::with_capacity(ids.len());
-    let mut by_internal: HashMap<u32, &str> = HashMap::with_capacity(ids.len());
-    for document_id in ids {
+    let fields = index.fields_ids_map(&rtxn)?;
+    let mut by_internal = HashMap::new();
+    for (document_id, revision) in documents {
         let external_id = document_external_id(collection_id, document_id);
-        if let Some(doc_id) = external_ids.get(&rtxn, &external_id)? {
-            internal.push(doc_id);
-            by_internal.insert(doc_id, document_id);
+        if let Some(id) = external_ids.get(&rtxn, &external_id)? {
+            by_internal.insert(id, (document_id, revision));
         }
     }
-    if internal.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let field_id = fields_ids_map
-        .id("partially_indexed")
-        .context("indexed documents have no partially_indexed field")?;
-
-    let mut statuses = HashMap::with_capacity(internal.len());
-    for (doc_id, obkv) in index.documents(&rtxn, internal)? {
-        let document_id = by_internal
-            .get(&doc_id)
-            .context("index returned a document that was not asked for")?;
-        let value = obkv
-            .get(field_id)
-            .context("indexed document has no partially_indexed value")?;
-        statuses.insert(
-            (*document_id).to_string(),
-            serde_json::from_slice(value)
-                .context("indexed document has an invalid partially_indexed value")?,
-        );
+    let mut statuses = HashMap::with_capacity(by_internal.len());
+    for (id, row) in index.documents(&rtxn, by_internal.keys().copied())? {
+        let field = |name| {
+            fields
+                .id(name)
+                .and_then(|id| row.get(id))
+                .with_context(|| format!("missing indexed value for {name}"))
+        };
+        if !serde_json::from_slice::<bool>(field("research_ready")?)? {
+            continue;
+        }
+        let (document_id, revision) = by_internal[&id];
+        let indexed: String = serde_json::from_slice(field("result_revision")?)?;
+        if indexed == revision {
+            statuses.insert(
+                document_id.to_string(),
+                serde_json::from_slice(field("partially_indexed")?)?,
+            );
+        }
     }
     Ok(statuses)
 }
@@ -785,142 +857,18 @@ fn collection_external_ids(
     Ok(ids)
 }
 
-/// The identity fields one index record holds.
-struct IndexedIdentity {
-    /// The document's original hash.
-    document_id: String,
-    /// The filename the record was written with.
-    document_name: String,
-    /// Content hash of the result record the text came from.
-    result_revision: String,
-}
-
-/// Every index record in exactly `collection_id`, with only its identity
-/// fields.
-///
-/// The records are enumerated from the index's external IDs, so this reads one
-/// lightweight row per document in one transaction. The stored evidence content
-/// — the largest field by far — is never deserialized.
-fn collection_identities(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    collection_id: &str,
-) -> Result<Vec<IndexedIdentity>> {
-    let external_ids = collection_external_ids(index, rtxn, collection_id)?;
-    if external_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let external_documents_ids = index.external_documents_ids();
-    let mut internal = Vec::with_capacity(external_ids.len());
-    for external_id in &external_ids {
-        let doc_id = external_documents_ids
-            .get(rtxn, external_id)?
-            .with_context(|| format!("index record {external_id} has no internal id"))?;
-        internal.push(doc_id);
-    }
-
-    let fields = index.fields_ids_map(rtxn)?;
-    let document_id = fields
-        .id("document_id")
-        .context("missing indexed document_id field")?;
-    let document_name = fields
-        .id("document_name")
-        .context("missing indexed document_name field")?;
-    let result_revision = fields
-        .id("result_revision")
-        .context("missing indexed result_revision field")?;
-
-    index
-        .documents(rtxn, internal)?
-        .into_iter()
-        .map(|(_, stored)| {
-            Ok(IndexedIdentity {
-                document_id: serde_json::from_slice(
-                    stored
-                        .get(document_id)
-                        .context("missing indexed document ID")?,
-                )?,
-                document_name: serde_json::from_slice(
-                    stored
-                        .get(document_name)
-                        .context("missing indexed document name")?,
-                )?,
-                result_revision: serde_json::from_slice(
-                    stored
-                        .get(result_revision)
-                        .context("missing indexed result revision")?,
-                )?,
-            })
-        })
-        .collect()
-}
-
-/// Source document IDs that are currently indexed in exactly `collection_id`.
+/// Source document IDs that have catalog rows in exactly `collection_id`.
 pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
     let rtxn = index.read_txn()?;
-    Ok(collection_identities(index, &rtxn, collection_id)?
+    let prefix = collection_prefix(collection_id);
+    collection_external_ids(index, &rtxn, collection_id)?
         .into_iter()
-        .map(|identity| identity.document_id)
-        .collect())
-}
-
-/// What each of a collection's indexed documents holds: its result revision and
-/// filename.
-///
-/// Read in one transaction and without reading any stored content, so a warm
-/// start compares the index against storage's lightweight heads and re-indexes
-/// only what actually changed.
-pub fn indexed_identities(
-    index: &Index,
-    collection_id: &str,
-) -> Result<HashMap<String, (String, String)>> {
-    let rtxn = index.read_txn()?;
-    Ok(collection_identities(index, &rtxn, collection_id)?
-        .into_iter()
-        .map(|identity| {
-            (
-                identity.document_id,
-                (identity.result_revision, identity.document_name),
-            )
+        .map(|id| {
+            id.strip_prefix(&prefix)
+                .map(str::to_string)
+                .context("invalid collection id prefix")
         })
-        .collect())
-}
-
-/// The revision and filename an index record currently holds for one document.
-///
-/// Reads only the two fields the reconciliation compares, not the content, so
-/// deciding that a record is already current never reads a document body.
-pub fn indexed_identity(
-    index: &Index,
-    collection_id: &str,
-    document_id: &str,
-) -> Result<Option<(String, String)>> {
-    let external_id = document_external_id(collection_id, document_id);
-    let rtxn = index.read_txn()?;
-    let external_ids = index.external_documents_ids();
-    let Some(doc_id) = external_ids.get(&rtxn, &external_id)? else {
-        return Ok(None);
-    };
-
-    let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let name = fields_ids_map
-        .id("document_name")
-        .context("indexed documents have no document_name field")?;
-    let revision = fields_ids_map
-        .id("result_revision")
-        .context("indexed documents have no result_revision field")?;
-    let documents = index.documents(&rtxn, [doc_id])?;
-    let Some((_id, obkv)) = documents.first() else {
-        return Ok(None);
-    };
-    Ok(Some((
-        serde_json::from_slice(
-            obkv.get(revision)
-                .context("indexed document has no revision")?,
-        )?,
-        serde_json::from_slice(obkv.get(name).context("indexed document has no name")?)?,
-    )))
+        .collect()
 }
 
 /// Delete several documents' index records from one collection.
@@ -1004,7 +952,10 @@ pub fn get_collection_terms(
     let rtxn = index.read_txn()?;
 
     let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let target_docs = collection_filter(collection_id).evaluate(&rtxn, index, &fields_ids_map)?;
+    let target_docs = research_filter(collection_id).evaluate(&rtxn, index, &fields_ids_map)?;
+    if target_docs.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let fst = index.words_fst(&rtxn)?;
 
@@ -1111,21 +1062,45 @@ mod tests {
         IndexerConfig::default()
     }
 
-    /// A whole-document record for testing.
     fn make_document(
         document_id: &str,
         document_name: &str,
         content: &str,
         collection_id: &str,
-    ) -> DocumentToIndex {
-        DocumentToIndex {
-            id: document_external_id(collection_id, document_id),
-            document_id: document_id.to_string(),
-            document_name: document_name.to_string(),
-            content: content.to_string(),
-            result_revision: "test-revision".to_string(),
-            collection_id: collection_id.to_string(),
-        }
+    ) -> (CatalogDocument, DocumentBody) {
+        (
+            CatalogDocument {
+                collection_id: collection_id.to_string(),
+                selected_revision: Some("test-revision".to_string()),
+                summary: DocumentSummary {
+                    id: document_id.to_string(),
+                    name: Some(document_name.to_string()),
+                    membership: Some(MembershipView::Active),
+                    imported_by: None,
+                    imported_at: None,
+                    status: DocumentStatus::Ready {
+                        mime: "text/plain".to_string(),
+                    },
+                    partially_indexed: None,
+                },
+            },
+            DocumentBody {
+                document_id: document_id.to_string(),
+                content: content.to_string(),
+                result_revision: "test-revision".to_string(),
+                collection_id: collection_id.to_string(),
+            },
+        )
+    }
+
+    fn index_documents_batch(
+        index: &Index,
+        config: &IndexerConfig,
+        documents: Vec<(CatalogDocument, DocumentBody)>,
+    ) -> Result<()> {
+        let (catalog, bodies) = documents.into_iter().unzip();
+        write_catalog_batch(index, config, catalog)?;
+        index_bodies_batch(index, config, bodies)
     }
 
     fn search(index: &Index, collection_id: &str, query: &str) -> SearchResults {
@@ -1518,7 +1493,7 @@ mod tests {
         let hit = &results.hits[0];
         assert!(hit.partially_indexed);
         assert_eq!(
-            is_partially_indexed(&index, "col1", "doc1").unwrap(),
+            extraction_index_coverage(&index, "col1", "doc1", "test-revision").unwrap(),
             Some(true)
         );
 
@@ -1545,11 +1520,11 @@ mod tests {
         assert_eq!(results.hits.len(), 1);
         assert!(!results.hits[0].partially_indexed);
         assert_eq!(
-            is_partially_indexed(&index, "col1", "doc1").unwrap(),
+            extraction_index_coverage(&index, "col1", "doc1", "test-revision").unwrap(),
             Some(false)
         );
         assert_eq!(
-            is_partially_indexed(&index, "col1", "missing").unwrap(),
+            extraction_index_coverage(&index, "col1", "missing", "test-revision").unwrap(),
             None
         );
     }

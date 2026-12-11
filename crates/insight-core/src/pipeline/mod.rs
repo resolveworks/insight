@@ -189,9 +189,10 @@ impl Pipeline {
             .document_heads(namespace_id)
             .await?;
         let mut ids: std::collections::HashSet<_> = heads.into_iter().map(|head| head.id).collect();
-        ids.extend(
-            crate::search::indexed_identities(index, &namespace_id.to_string())?.into_keys(),
-        );
+        ids.extend(crate::search::indexed_document_ids(
+            index,
+            &namespace_id.to_string(),
+        )?);
         for id in ids {
             self.index_queue.enqueue(namespace_id, id).await;
         }

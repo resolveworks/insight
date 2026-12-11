@@ -16,20 +16,25 @@ use milli::Index;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    delete_document, delete_documents, delete_documents_by_collection, index_documents_batch,
-    DocumentToIndex,
+    delete_document, delete_documents, delete_documents_by_collection, index_bodies_batch,
+    write_catalog_batch, CatalogDocument, DocumentBody,
 };
 
 /// Rendered collection-term context, cleared when a collection's documents change.
 pub type TermsCache = Arc<Mutex<HashMap<String, String>>>;
 
 /// Request to the index worker.
-pub enum IndexRequest {
+enum IndexRequest {
     /// Stop after every request queued before this one.
     Shutdown { response_tx: oneshot::Sender<()> },
-    /// Index a batch of whole documents in one transaction.
-    Index {
-        documents: Vec<DocumentToIndex>,
+    /// Commit metadata, leaving a current body in place.
+    Catalog {
+        documents: Vec<CatalogDocument>,
+        response_tx: oneshot::Sender<anyhow::Result<Vec<bool>>>,
+    },
+    /// Update a batch of catalog rows with evidence in one transaction.
+    IndexBodies {
+        documents: Vec<DocumentBody>,
         response_tx: oneshot::Sender<anyhow::Result<()>>,
     },
     /// Delete a document's index record in one collection.
@@ -43,12 +48,6 @@ pub enum IndexRequest {
         collection_id: String,
         document_ids: Vec<String>,
         response_tx: oneshot::Sender<anyhow::Result<()>>,
-    },
-    /// Read what a document's index record currently holds.
-    Identity {
-        collection_id: String,
-        document_id: String,
-        response_tx: oneshot::Sender<anyhow::Result<Option<(String, String)>>>,
     },
     /// Delete every document index record in a collection.
     DeleteCollection {
@@ -117,14 +116,32 @@ impl IndexWorkerHandle {
         self.terms_cache.clone()
     }
 
-    /// Index a batch of whole documents in one transaction.
-    ///
-    /// Returns after the commit or failure of that transaction.
-    pub async fn index_documents(&self, documents: Vec<DocumentToIndex>) -> anyhow::Result<()> {
+    /// Commit catalog metadata independently of evidence. The returned flags,
+    /// in input order, indicate which rows still need their selected evidence.
+    pub(crate) async fn write_catalog(
+        &self,
+        documents: Vec<CatalogDocument>,
+    ) -> anyhow::Result<Vec<bool>> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
-            .send(IndexRequest::Index {
+            .send(IndexRequest::Catalog {
+                documents,
+                response_tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
+        response_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
+    }
+
+    /// Index a batch of whole bodies after their catalog rows have committed.
+    pub(crate) async fn index_bodies(&self, documents: Vec<DocumentBody>) -> anyhow::Result<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.worker
+            .tx
+            .send(IndexRequest::IndexBodies {
                 documents,
                 response_tx,
             })
@@ -172,31 +189,6 @@ impl IndexWorkerHandle {
             .send(IndexRequest::DeleteDocuments {
                 collection_id,
                 document_ids,
-                response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
-    }
-
-    /// The revision and filename a document's index record holds, when it has
-    /// one.
-    ///
-    /// Reads the two fields a reconciliation compares, not the content, so
-    /// deciding a record is already current never reads a document body.
-    pub async fn indexed_identity(
-        &self,
-        collection_id: &str,
-        document_id: &str,
-    ) -> anyhow::Result<Option<(String, String)>> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.worker
-            .tx
-            .send(IndexRequest::Identity {
-                collection_id: collection_id.to_string(),
-                document_id: document_id.to_string(),
                 response_tx,
             })
             .await
@@ -282,30 +274,32 @@ fn process_request(
         IndexRequest::Shutdown { .. } => {
             unreachable!("shutdown is handled by the worker's request loop")
         }
-        IndexRequest::Index {
+        IndexRequest::Catalog {
             documents,
             response_tx,
         } => {
-            let document_count = documents.len();
-            tracing::debug!(document_count, "Processing index request");
-
-            let collections: HashSet<String> = documents
+            let result = write_catalog_batch(index, indexer_config, documents).map(
+                |(needs_body, collections)| {
+                    if !collections.is_empty() {
+                        invalidate_terms(terms_cache, collections);
+                    }
+                    needs_body
+                },
+            );
+            let _ = response_tx.send(result);
+        }
+        IndexRequest::IndexBodies {
+            documents,
+            response_tx,
+        } => {
+            let collections = documents
                 .iter()
                 .map(|document| document.collection_id.clone())
                 .collect();
-            let result = index_documents_batch(index, indexer_config, documents);
-
-            if let Err(ref e) = result {
-                tracing::error!(error = %e, "Failed to index documents");
-            } else {
-                let mut cache = terms_cache.lock().expect("terms cache lock poisoned");
-                for collection_id in collections {
-                    cache.remove(&collection_id);
-                }
-                tracing::debug!(document_count, "Indexed documents successfully");
+            let result = index_bodies_batch(index, indexer_config, documents);
+            if result.is_ok() {
+                invalidate_terms(terms_cache, collections);
             }
-
-            // Send response (ignore if receiver dropped)
             let _ = response_tx.send(result);
         }
 
@@ -374,15 +368,6 @@ fn process_request(
             let _ = response_tx.send(result);
         }
 
-        IndexRequest::Identity {
-            collection_id,
-            document_id,
-            response_tx,
-        } => {
-            let result = super::indexed_identity(index, &collection_id, &document_id);
-            let _ = response_tx.send(result);
-        }
-
         IndexRequest::DeleteCollection {
             collection_id,
             response_tx,
@@ -406,6 +391,13 @@ fn process_request(
     }
 }
 
+fn invalidate_terms(cache: &TermsCache, collections: HashSet<String>) {
+    let mut cache = cache.lock().expect("terms cache lock poisoned");
+    for id in collections {
+        cache.remove(&id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,28 +411,82 @@ mod tests {
         (dir, Arc::new(index), config)
     }
 
-    fn document(collection_id: &str, document_id: &str, content: &str) -> DocumentToIndex {
-        DocumentToIndex {
-            id: search::document_external_id(collection_id, document_id),
-            document_id: document_id.to_string(),
-            document_name: "test.pdf".to_string(),
-            content: content.to_string(),
-            result_revision: "test-revision".to_string(),
+    fn document(collection_id: &str, document_id: &str) -> CatalogDocument {
+        use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+        CatalogDocument {
             collection_id: collection_id.to_string(),
+            selected_revision: Some("test-revision".to_string()),
+            summary: DocumentSummary {
+                id: document_id.to_string(),
+                name: Some("test.pdf".to_string()),
+                membership: Some(MembershipView::Active),
+                imported_by: None,
+                imported_at: None,
+                status: DocumentStatus::Ready {
+                    mime: "text/plain".to_string(),
+                },
+                partially_indexed: None,
+            },
+        }
+    }
+
+    fn body(document_id: &str, revision: &str) -> DocumentBody {
+        DocumentBody {
+            document_id: document_id.to_string(),
+            content: "indexed evidence".to_string(),
+            result_revision: revision.to_string(),
+            collection_id: "col".to_string(),
         }
     }
 
     #[tokio::test]
-    async fn failed_index_request_never_leaves_an_earlier_chunk_committed() {
+    async fn failed_catalog_request_never_leaves_an_earlier_chunk_committed() {
         let (_dir, index, config) = test_index();
         let handle = spawn_index_worker(index.clone(), config);
-        let mut documents: Vec<_> = (0..20)
-            .map(|id| document("col", &id.to_string(), "valid content"))
-            .collect();
-        documents.push(document("col", "invalid id!", "bad primary key"));
+        let mut documents: Vec<_> = (0..20).map(|id| document("col", &id.to_string())).collect();
+        documents.push(document("col", "invalid id!"));
 
-        assert!(handle.index_documents(documents).await.is_err());
+        assert!(handle.write_catalog(documents).await.is_err());
         assert!(search::indexed_document_ids(&index, "col")
+            .unwrap()
+            .is_empty());
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_body_request_keeps_catalog_rows_but_does_not_make_them_searchable() {
+        let (_dir, index, config) = test_index();
+        let handle = spawn_index_worker(index.clone(), config);
+        handle
+            .write_catalog(vec![document("col", "doc1"), document("col", "doc2")])
+            .await
+            .unwrap();
+        assert!(handle
+            .index_bodies(vec![
+                body("doc1", "test-revision"),
+                body("doc2", "different-revision")
+            ])
+            .await
+            .is_err());
+        assert_eq!(
+            search::indexed_document_ids(&index, "col").unwrap(),
+            HashSet::from(["doc1".into(), "doc2".into()])
+        );
+        let result = search::search_index(
+            &index,
+            search::SearchParams {
+                query: "test",
+                limit: 10,
+                offset: 0,
+                collection_id: "col",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.total_hits, 0,
+            "even a filename match must not qualify for Research"
+        );
+        assert!(search::get_collection_terms(&index, "col", 10)
             .unwrap()
             .is_empty());
         handle.shutdown().await.unwrap();
@@ -450,30 +496,23 @@ mod tests {
     async fn test_index_worker_delete_is_scoped_to_collection() {
         let (_dir, index, config) = test_index();
         let handle = spawn_index_worker(index.clone(), config);
-
-        let documents = vec![
-            document("col1", "doc1", "First collection content"),
-            document("col2", "doc1", "Second collection content"),
-        ];
-        handle.index_documents(documents).await.unwrap();
+        handle
+            .write_catalog(vec![document("col1", "doc1"), document("col2", "doc1")])
+            .await
+            .unwrap();
 
         let deleted = handle
             .delete_document("col1".to_string(), "doc1".to_string())
             .await
             .unwrap();
         assert!(deleted);
-
-        assert!(search::get_indexed_document_by_external_id(
-            &index,
-            &search::document_external_id("col1", "doc1")
-        )
-        .unwrap()
-        .is_none());
-        assert!(search::get_indexed_document_by_external_id(
-            &index,
-            &search::document_external_id("col2", "doc1")
-        )
-        .unwrap()
-        .is_some());
+        assert!(search::indexed_document_ids(&index, "col1")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            search::indexed_document_ids(&index, "col2").unwrap(),
+            HashSet::from(["doc1".into()])
+        );
+        handle.shutdown().await.unwrap();
     }
 }
