@@ -204,6 +204,14 @@ impl IndexedDocument {
     }
 }
 
+/// Acknowledgement of a catalog metadata batch.
+pub(crate) struct CatalogCommit {
+    /// Whether each input row still needs its selected evidence indexed.
+    pub needs_body: Vec<bool>,
+    /// Collections whose catalog rows actually changed.
+    pub changed_collections: HashSet<String>,
+}
+
 /// Commit catalog metadata, reporting which rows still need their selected
 /// evidence indexed. Catalog-only rows are valid, including after a body write
 /// fails. Only replace a row when clearing fields; otherwise update in place,
@@ -212,7 +220,8 @@ fn write_catalog_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
     documents: Vec<CatalogDocument>,
-) -> Result<(Vec<bool>, HashSet<String>)> {
+) -> Result<(CatalogCommit, HashSet<String>)> {
+    let mut changed_collections = HashSet::new();
     let mut changed_terms = HashSet::new();
     let mut needs_body = Vec::with_capacity(documents.len());
     let mut replacements = Vec::new();
@@ -226,6 +235,7 @@ fn write_catalog_batch(
             let can_index = document.summary.is_active() && document.readable();
             let Some(internal_id) = external_ids.get(&txn, &id)? else {
                 needs_body.push(can_index);
+                changed_collections.insert(document.collection_id.clone());
                 replacements.push(document.fields(id, false)?);
                 continue;
             };
@@ -255,6 +265,7 @@ fn write_catalog_batch(
                 if was_ready {
                     changed_terms.insert(document.collection_id.clone());
                 }
+                changed_collections.insert(document.collection_id.clone());
                 replacements.push(document.fields(id, false)?);
             } else if summary != document.summary
                 || selected != document.selected_revision
@@ -265,12 +276,19 @@ fn write_catalog_batch(
                 {
                     changed_terms.insert(document.collection_id.clone());
                 }
+                changed_collections.insert(document.collection_id.clone());
                 updates.push(document.fields(id, research_ready)?);
             }
         }
     }
     index_documents(index, indexer_config, replacements, updates)?;
-    Ok((needs_body, changed_terms))
+    Ok((
+        CatalogCommit {
+            needs_body,
+            changed_collections,
+        },
+        changed_terms,
+    ))
 }
 
 /// Attach whole evidence bodies and enable Research in the same commit.
@@ -1057,14 +1075,13 @@ pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSe
 
 /// Delete several documents' index records from one collection.
 ///
-/// Deleting a record that is not there is not an error: the caller asks for the
-/// collection to hold no record for these documents.
+/// Returns whether any records were deleted. Missing records are ignored.
 pub fn delete_documents(
     index: &Index,
     indexer_config: &IndexerConfig,
     collection_id: &str,
     document_ids: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     let mut external_ids: Vec<String> = Vec::with_capacity(document_ids.len());
     {
         let rtxn = index.read_txn()?;
@@ -1076,10 +1093,7 @@ pub fn delete_documents(
             }
         }
     }
-    if external_ids.is_empty() {
-        return Ok(());
-    }
-    delete_documents_by_id(index, indexer_config, &external_ids).map(|_| ())
+    delete_documents_by_id(index, indexer_config, &external_ids)
 }
 
 /// Delete one document's index record in one collection.

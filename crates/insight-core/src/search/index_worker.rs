@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     delete_document, delete_documents, delete_documents_by_collection, index_bodies_batch,
-    write_catalog_batch, CatalogDocument, DocumentBody,
+    write_catalog_batch, CatalogCommit, CatalogDocument, DocumentBody,
 };
 
 /// Rendered collection-term context, cleared when a collection's documents change.
@@ -30,12 +30,12 @@ enum IndexRequest {
     /// Commit metadata, leaving a current body in place.
     Catalog {
         documents: Vec<CatalogDocument>,
-        response_tx: oneshot::Sender<anyhow::Result<Vec<bool>>>,
+        response_tx: oneshot::Sender<anyhow::Result<CatalogCommit>>,
     },
     /// Update a batch of catalog rows with evidence in one transaction.
     IndexBodies {
         documents: Vec<DocumentBody>,
-        response_tx: oneshot::Sender<anyhow::Result<()>>,
+        response_tx: oneshot::Sender<anyhow::Result<HashSet<String>>>,
     },
     /// Delete a document's index record in one collection.
     DeleteDocument {
@@ -47,7 +47,7 @@ enum IndexRequest {
     DeleteDocuments {
         collection_id: String,
         document_ids: Vec<String>,
-        response_tx: oneshot::Sender<anyhow::Result<()>>,
+        response_tx: oneshot::Sender<anyhow::Result<bool>>,
     },
     /// Clear all documents while retaining index settings.
     ClearDocuments {
@@ -120,12 +120,11 @@ impl IndexWorkerHandle {
         self.terms_cache.clone()
     }
 
-    /// Commit catalog metadata independently of evidence. The returned flags,
-    /// in input order, indicate which rows still need their selected evidence.
+    /// Commit catalog metadata independently of evidence.
     pub(crate) async fn write_catalog(
         &self,
         documents: Vec<CatalogDocument>,
-    ) -> anyhow::Result<Vec<bool>> {
+    ) -> anyhow::Result<CatalogCommit> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
@@ -140,8 +139,11 @@ impl IndexWorkerHandle {
             .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
     }
 
-    /// Index a batch of whole bodies after their catalog rows have committed.
-    pub(crate) async fn index_bodies(&self, documents: Vec<DocumentBody>) -> anyhow::Result<()> {
+    /// Index whole bodies and return the collections updated by the commit.
+    pub(crate) async fn index_bodies(
+        &self,
+        documents: Vec<DocumentBody>,
+    ) -> anyhow::Result<HashSet<String>> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
@@ -181,12 +183,12 @@ impl IndexWorkerHandle {
 
     /// Delete several documents' index records from one collection.
     ///
-    /// Records that are not there are not an error.
+    /// Returns whether any records were deleted. Missing records are ignored.
     pub async fn delete_documents(
         &self,
         collection_id: String,
         document_ids: Vec<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
@@ -296,11 +298,11 @@ fn process_request(
             response_tx,
         } => {
             let result = write_catalog_batch(index, indexer_config, documents).map(
-                |(needs_body, collections)| {
-                    if !collections.is_empty() {
-                        invalidate_terms(terms_cache, collections);
+                |(commit, changed_terms)| {
+                    if !changed_terms.is_empty() {
+                        invalidate_terms(terms_cache, &changed_terms);
                     }
-                    needs_body
+                    commit
                 },
             );
             let _ = response_tx.send(result);
@@ -313,10 +315,10 @@ fn process_request(
                 .iter()
                 .map(|document| document.collection_id.clone())
                 .collect();
-            let result = index_bodies_batch(index, indexer_config, documents);
-            if result.is_ok() {
-                invalidate_terms(terms_cache, collections);
-            }
+            let result = index_bodies_batch(index, indexer_config, documents).map(|()| {
+                invalidate_terms(terms_cache, &collections);
+                collections
+            });
             let _ = response_tx.send(result);
         }
 
@@ -375,7 +377,7 @@ fn process_request(
                     error = %e,
                     "Failed to delete documents"
                 );
-            } else {
+            } else if let Ok(true) = result {
                 terms_cache
                     .lock()
                     .expect("terms cache lock poisoned")
@@ -422,10 +424,10 @@ fn process_request(
     }
 }
 
-fn invalidate_terms(cache: &TermsCache, collections: HashSet<String>) {
+fn invalidate_terms(cache: &TermsCache, collections: &HashSet<String>) {
     let mut cache = cache.lock().expect("terms cache lock poisoned");
     for id in collections {
-        cache.remove(&id);
+        cache.remove(id);
     }
 }
 

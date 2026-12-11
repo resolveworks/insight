@@ -359,7 +359,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     assert!(stored.markdown.contains("evidence before indexing"));
     let progress = state.pipeline.get_progress(&collection).await.unwrap();
     assert!(progress.active, "index work is still outstanding");
-    assert!(progress.listing_revision > 0);
+    assert_eq!(progress.listing_revision, 0, "nothing has committed yet");
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (1, 1));
@@ -368,7 +368,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     release_tx.send(()).unwrap();
     blocker.await.unwrap();
     let idle = wait_for_idle(&mut events, &collection).await;
-    assert_eq!(idle.listing_revision, progress.listing_revision);
+    assert!(idle.listing_revision > progress.listing_revision);
     assert_eq!(idle.import, Some(import));
     let hits = state
         .research()
@@ -404,7 +404,7 @@ async fn unavailable_index_writer_does_not_fail_storage_mutations() {
     assert!(stored.markdown.contains("still readable without search"));
     let collection = ns.to_string();
     let progress = wait_for_idle(&mut events, &collection).await;
-    assert!(progress.listing_revision > 0);
+    assert_eq!(progress.listing_revision, 0, "the catalog commit failed");
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (1, 1));

@@ -293,7 +293,6 @@ impl Pipeline {
         if duplicate {
             return Ok((document_id, true));
         }
-        request.published().await;
         self.index_queue
             .enqueue(namespace_id, document_id.clone())
             .await;

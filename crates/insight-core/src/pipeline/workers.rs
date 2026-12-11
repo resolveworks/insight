@@ -88,13 +88,17 @@ async fn reconcile_batch(
         }
     }
 
-    errors.extend(reconcile_members(storage, index_worker, cancel, members).await);
+    errors.extend(reconcile_members(storage, index_worker, Some(progress), cancel, members).await);
     for (collection, ids) in evictions {
         if cancel.is_cancelled() {
             break;
         }
-        if let Err(error) = index_worker.delete_documents(collection.clone(), ids).await {
-            errors.push(error.context(format!("evict absent members of {collection}")));
+        match index_worker.delete_documents(collection.clone(), ids).await {
+            Ok(true) => progress.catalog_changed(&collection).await,
+            Ok(false) => {}
+            Err(error) => {
+                errors.push(error.context(format!("evict absent members of {collection}")))
+            }
         }
     }
     for error in errors {
@@ -139,7 +143,7 @@ pub(super) async fn rebuild_documents(
             if members.is_empty() {
                 break;
             }
-            if let Some(error) = reconcile_members(storage, index_worker, &cancel, members)
+            if let Some(error) = reconcile_members(storage, index_worker, None, &cancel, members)
                 .await
                 .into_iter()
                 .next()
@@ -180,11 +184,11 @@ pub(super) async fn reconcile_document_catalog(
     if let Some(error) = artifact_error {
         tracing::error!(error = %format_args!("{error:#}"), "Catalog reconciliation failed");
     }
-    let needs_body = index_worker
+    let commit = index_worker
         .write_catalog(vec![catalog])
         .await
         .context("commit catalog metadata")?;
-    Ok(needs_body[0])
+    Ok(commit.needs_body[0])
 }
 
 /// Project the winning head without reading evidence bodies. A failed
@@ -221,10 +225,12 @@ async fn catalog_document(
 
 /// Reconcile known members in two commits, so evidence reads and writes never
 /// roll back the metadata. Failure of an individual artifact doesn't skip the
-/// rest of the batch. Neither mode downloads content or invokes an extractor.
+/// rest of the batch. Rebuilds refresh explicitly and do not report progress
+/// here. Neither mode downloads content or invokes an extractor.
 async fn reconcile_members(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
+    progress: Option<&ProgressTracker>,
     cancel: &CancellationToken,
     members: Vec<(NamespaceId, DocumentHead)>,
 ) -> Vec<anyhow::Error> {
@@ -247,18 +253,24 @@ async fn reconcile_members(
     if cancel.is_cancelled() {
         return errors;
     }
-    let needs_body = match index_worker.write_catalog(catalog).await {
-        Ok(needs_body) => needs_body,
+    let commit = match index_worker.write_catalog(catalog).await {
+        Ok(commit) => commit,
         Err(error) => {
             errors.push(error.context("commit catalog metadata"));
             return errors;
         }
     };
 
+    if let Some(progress) = progress {
+        for collection in commit.changed_collections {
+            progress.catalog_changed(&collection).await;
+        }
+    }
+
     let mut bodies = Vec::new();
-    if needs_body.contains(&true) {
+    if commit.needs_body.contains(&true) {
         let storage = storage.read().await;
-        for ((namespace, head), needed) in members.into_iter().zip(needs_body) {
+        for ((namespace, head), needed) in members.into_iter().zip(commit.needs_body) {
             if cancel.is_cancelled() {
                 return errors;
             }
@@ -287,8 +299,15 @@ async fn reconcile_members(
         }
     }
     if !bodies.is_empty() && !cancel.is_cancelled() {
-        if let Err(error) = index_worker.index_bodies(bodies).await {
-            errors.push(error.context("commit catalog evidence"));
+        match index_worker.index_bodies(bodies).await {
+            Ok(changed_collections) => {
+                if let Some(progress) = progress {
+                    for collection in changed_collections {
+                        progress.catalog_changed(&collection).await;
+                    }
+                }
+            }
+            Err(error) => errors.push(error.context("commit catalog evidence")),
         }
     }
     errors
@@ -306,7 +325,7 @@ mod tests {
 
     use crate::research::{DocumentStatus, DocumentSummary, Research};
     use crate::storage::{doc_key, selection_key, SelectionRecord};
-    use crate::{search, AppEvent, Diagnostics, Extraction};
+    use crate::{search, AppEvent, Diagnostics, Extraction, PipelineProgress};
 
     use super::*;
 
@@ -380,19 +399,28 @@ mod tests {
                 .is_active()
         }
 
-        async fn wait_idle(&mut self, namespace: NamespaceId) {
+        async fn wait_idle(&mut self, namespace: NamespaceId) -> PipelineProgress {
+            self.wait_progress(namespace, |progress| !progress.is_active())
+                .await
+        }
+
+        async fn wait_progress(
+            &mut self,
+            namespace: NamespaceId,
+            matches: impl Fn(&PipelineProgress) -> bool,
+        ) -> PipelineProgress {
             let collection = namespace.to_string();
             timeout(DEADLINE, async {
                 loop {
                     if let AppEvent::Progress(progress) = self.events.recv().await.unwrap() {
-                        if progress.collection_id == collection && !progress.is_active() {
-                            break;
+                        if progress.collection_id == collection && matches(&progress) {
+                            return progress;
                         }
                     }
                 }
             })
             .await
-            .expect("index reconciliation did not finish");
+            .expect("expected reconciliation progress")
         }
 
         fn row(&self, id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -477,6 +505,91 @@ mod tests {
             figures: Vec::new(),
             diagnostics: Diagnostics::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_and_eviction_commits_refresh_the_listing_while_busy() {
+        let mut test = Fixture::new().await;
+        let id = test.discover_unnamed_member().await;
+        let namespace = test.namespace;
+        let collection = namespace.to_string();
+        let worker = test.start();
+        // Keep the pipeline busy independently of the reconciliation job.
+        test.progress.add_background(&collection).await;
+        test.queue.enqueue(namespace, id.clone()).await;
+        let metadata = test
+            .wait_progress(namespace, |p| p.listing_revision > 0)
+            .await;
+        assert!(metadata.is_active());
+        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.documents[0].id, id);
+        assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
+
+        test.queue.enqueue(namespace, id.clone()).await;
+        test.progress.finish_background(&collection).await;
+        let idle = test.wait_idle(namespace).await;
+        assert_eq!(idle.listing_revision, metadata.listing_revision);
+
+        {
+            let storage = test.storage.read().await;
+            let doc = storage.docs().open(namespace).await.unwrap().unwrap();
+            doc.del(storage.author_id(), doc_key(&id)).await.unwrap();
+            doc.close().await.unwrap();
+        }
+        test.progress.add_background(&collection).await;
+        test.queue.enqueue(namespace, id.clone()).await;
+        let eviction = test
+            .wait_progress(namespace, |p| p.listing_revision > idle.listing_revision)
+            .await;
+        assert!(eviction.is_active());
+        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        assert_eq!(page.total, 0);
+
+        test.queue.enqueue(namespace, id).await;
+        test.progress.finish_background(&collection).await;
+        let idle = test.wait_idle(namespace).await;
+        assert_eq!(idle.listing_revision, eviction.listing_revision);
+        test.stop(worker).await;
+    }
+
+    #[tokio::test]
+    async fn evidence_commit_refreshes_coverage_while_busy() {
+        let mut test = Fixture::new().await;
+        let (id, revision) = test.publish(test.namespace).await;
+        let namespace = test.namespace;
+        let collection = namespace.to_string();
+        let summary = test
+            .research()
+            .document(namespace, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Start with committed metadata but no indexed evidence, as after a
+        // local action that enqueues a follow-up for the selected body.
+        test.writer
+            .write_catalog(vec![CatalogDocument {
+                collection_id: collection.clone(),
+                summary,
+                selected_revision: Some(revision),
+            }])
+            .await
+            .unwrap();
+        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        assert_eq!(page.documents[0].partially_indexed, None);
+
+        let worker = test.start();
+        test.progress.add_background(&collection).await;
+        test.queue.enqueue(namespace, id).await;
+        let coverage = test
+            .wait_progress(namespace, |p| p.listing_revision > 0)
+            .await;
+        assert!(coverage.is_active());
+        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        assert_eq!(page.documents[0].partially_indexed, Some(false));
+        test.progress.finish_background(&collection).await;
+        test.wait_idle(namespace).await;
+        test.stop(worker).await;
     }
 
     #[tokio::test]

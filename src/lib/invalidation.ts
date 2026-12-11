@@ -97,12 +97,13 @@ export function observePipelineProgress(
 
 	const id = progress.collection_id;
 	if (!progress.active) {
+		// Refresh sidebar counts and open collection views when all work drains.
 		pendingPipelineRefreshes.add(dataKeys.collections);
 		pendingPipelineRefreshes.add(dataKeys.collection(id));
 	} else if (
 		progress.listing_revision !== (change.previous?.listing_revision ?? 0)
 	) {
-		// Publication and failure changes affect Documents, not the whole workspace.
+		// Committed catalog changes and retained failures can show up while busy.
 		pendingPipelineRefreshes.add(dataKeys.listing(id));
 	}
 	if (
