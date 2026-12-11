@@ -19,6 +19,7 @@ pub use types::IndexJob;
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use futures::StreamExt;
 use iroh::Watcher;
 use iroh_docs::NamespaceId;
@@ -55,6 +56,9 @@ pub struct Pipeline {
     storage: Arc<RwLock<Storage>>,
     settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
+    index_worker: IndexWorkerHandle,
+    // Serializes observing storage and writing the result, not queue admission.
+    index_lane: Arc<Mutex<()>>,
     watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
     progress: ProgressTracker,
     events: mpsc::UnboundedSender<AppEvent>,
@@ -79,11 +83,13 @@ impl Pipeline {
         let operations = LocalOperations::new(local_cancel.clone());
         let progress = ProgressTracker::new(events.clone(), cancel.child_token());
         let index_queue = IndexQueue::new(progress.clone());
+        let index_lane = Arc::new(Mutex::new(()));
         let relay = spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
         let index = workers::spawn_index_worker(
             index_queue.clone(),
             storage.clone(),
-            index_worker,
+            index_worker.clone(),
+            index_lane.clone(),
             progress.clone(),
             cancel.child_token(),
         );
@@ -92,6 +98,8 @@ impl Pipeline {
                 storage,
                 settings,
                 index_queue,
+                index_worker,
+                index_lane,
                 watchers: RwLock::new(std::collections::HashMap::new()),
                 progress,
                 events,
@@ -199,6 +207,20 @@ impl Pipeline {
             watcher.acquire_catalog();
         }
         Ok(())
+    }
+
+    /// Rebuild from local storage, excluding collection deletion and shutdown
+    /// through the caller's collection-admin guard. Producers can still publish
+    /// and queue reconciliation; that work observes storage after this rebuild.
+    pub(crate) async fn rebuild_search_index(&self) -> anyhow::Result<()> {
+        let _lane = self.index_lane.lock().await;
+        self.index_worker
+            .clear_documents()
+            .await
+            .context("failed to clear search index")?;
+        workers::rebuild_documents(&self.storage, &self.index_worker)
+            .await
+            .context("failed to repopulate search index")
     }
 
     /// Hide a retained source and reconcile search.

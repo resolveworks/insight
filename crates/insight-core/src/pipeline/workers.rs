@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::search::{document_external_id, DocumentToIndex, IndexWorkerHandle};
@@ -12,6 +12,10 @@ use crate::storage::{DocumentHead, ResultState, Storage};
 use super::index_queue::IndexQueue;
 use super::progress::ProgressTracker;
 use super::types::IndexJob;
+
+// TEMPORARY: drop this module and re-export when merging the catalog worker.
+mod rebuild_current_schema;
+pub(super) use rebuild_current_schema::rebuild_documents;
 
 // Whole-document content is larger than typical milli records; keep the
 // documents in one transaction bounded as well as the queue's active work.
@@ -23,12 +27,18 @@ pub fn spawn_index_worker(
     queue: IndexQueue,
     storage: Arc<RwLock<Storage>>,
     index_worker: IndexWorkerHandle,
+    index_lane: Arc<Mutex<()>>,
     progress: ProgressTracker,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            let batch = reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs);
+            let batch = async {
+                // Wait without holding storage. Work queued during a rebuild
+                // must read current heads, not write a pre-rebuild snapshot.
+                let _lane = index_lane.lock().await;
+                reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs).await;
+            };
             tokio::pin!(batch);
             tokio::select! {
                 biased;
@@ -265,6 +275,7 @@ mod tests {
                 self.queue.clone(),
                 self.storage.clone(),
                 self.writer.clone(),
+                Arc::default(),
                 self.progress.clone(),
                 self.cancel.child_token(),
             )

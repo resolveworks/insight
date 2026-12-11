@@ -257,3 +257,65 @@ it('keeps the language model section usable when the OCR settings read fails', a
 	).toBeInTheDocument();
 	expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
 });
+
+it('awaits rebuilding the global search index before refreshing document views or showing success', async () => {
+	const user = userEvent.setup();
+	const write = Promise.withResolvers<void>();
+	const rebuild = vi.fn<(_args: unknown) => Promise<void>>(() => write.promise);
+	mockIPC((cmd, args) => {
+		if (cmd === 'list_providers') return [];
+		if (cmd === 'get_ocr_settings') return settings;
+		if (cmd === 'rebuild_search_index') return rebuild(args);
+	});
+	await renderPage();
+
+	await user.click(
+		screen.getByRole('button', { name: 'Rebuild search index' }),
+	);
+	const pending = screen.getByRole('button', { name: 'Rebuilding…' });
+	expect(pending).toBeDisabled();
+	await user.click(pending);
+	expect(rebuild).toHaveBeenCalledExactlyOnceWith({});
+	expect(screen.queryByText('Search index rebuilt.')).not.toBeInTheDocument();
+	expect(invalidate).not.toHaveBeenCalled();
+
+	write.resolve();
+	expect(await screen.findByText('Search index rebuilt.')).toBeInTheDocument();
+	expect(
+		screen.getByRole('button', { name: 'Rebuild search index' }),
+	).toBeEnabled();
+	expect(invalidate).toHaveBeenCalledOnce();
+	const [matches] = vi.mocked(invalidate).mock.calls[0];
+	if (typeof matches !== 'function')
+		throw new Error('Expected a collection-view matcher');
+	expect(matches(new URL('app:collection:first'))).toBe(true);
+	expect(matches(new URL('app:collection:second'))).toBe(true);
+	expect(matches(new URL('app:ocr'))).toBe(false);
+});
+
+it('shows rebuild failures and lets the user try again', async () => {
+	const user = userEvent.setup();
+	const rebuild = vi.fn().mockRejectedValueOnce({
+		code: 'internal_error',
+		message: 'Disk is read-only',
+	});
+	mockIPC((cmd) => {
+		if (cmd === 'list_providers') return [];
+		if (cmd === 'get_ocr_settings') return settings;
+		if (cmd === 'rebuild_search_index') return rebuild();
+	});
+	await renderPage();
+
+	await user.click(
+		screen.getByRole('button', { name: 'Rebuild search index' }),
+	);
+	expect(await screen.findByRole('alert')).toHaveTextContent(
+		'Couldn’t rebuild the search index: Disk is read-only',
+	);
+	expect(screen.queryByText('Search index rebuilt.')).not.toBeInTheDocument();
+	const retry = screen.getByRole('button', { name: 'Rebuild search index' });
+	expect(retry).toBeEnabled();
+	await user.click(retry);
+	expect(await screen.findByText('Search index rebuilt.')).toBeInTheDocument();
+	expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});

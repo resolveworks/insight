@@ -212,6 +212,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::providers::get_current_provider,
             commands::ocr::get_ocr_settings,
             commands::ocr::set_ocr_preferences,
+            commands::search::rebuild_search_index,
         ])
         .build(context)
         .expect("error while building tauri application")
