@@ -15,7 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
-use crate::core::pipeline::{FailedFile, ImportFailureKind};
+use crate::core::pipeline::FailedFile;
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
     AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
@@ -383,15 +383,13 @@ fn prune_staged(root: &Path) {
 // Import
 // =============================================================================
 
-/// A file that could not be imported or indexed for search.
+/// A file that could not be imported.
 #[derive(Debug, Clone, Serialize)]
 pub struct FailedImport {
     /// The path that failed.
     pub path: String,
     /// Why it failed.
     pub message: String,
-    /// Whether the failure prevented import or only search indexing.
-    pub kind: ImportFailureKind,
 }
 
 impl From<FailedFile> for FailedImport {
@@ -399,7 +397,6 @@ impl From<FailedFile> for FailedImport {
         Self {
             path: failure.path.to_string_lossy().into_owned(),
             message: failure.message,
-            kind: failure.kind,
         }
     }
 }
@@ -407,15 +404,13 @@ impl From<FailedFile> for FailedImport {
 /// Failures attributable to one import request.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportReport {
-    /// Files this request could not import or index for search.
+    /// Files this request could not import.
     pub failed: Vec<FailedImport>,
 }
 
-/// Import files into a collection and wait for each path's outcome.
+/// Import files into a collection and return any publication failures.
 ///
-/// A failed import leaves no new member; a failed index write leaves the
-/// published document readable but not searchable. Re-read the listing for
-/// successful imports.
+/// Indexing runs separately. Re-read the listing for successful imports.
 #[tauri::command]
 pub async fn start_import(
     paths: Vec<String>,
@@ -435,7 +430,6 @@ pub async fn start_import(
         tracing::error!(
             path = %failure.path.display(),
             error = %failure.message,
-            kind = ?failure.kind,
             "Import failed"
         );
     }

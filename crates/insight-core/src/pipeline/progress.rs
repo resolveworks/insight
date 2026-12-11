@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{AppEvent, FailedFile, ImportFailureKind};
+use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -51,8 +51,6 @@ pub struct ImportProgress {
     pub active: bool,
     /// Number of files that could not be imported.
     pub failed_to_import: usize,
-    /// Number of imported files that could not be indexed.
-    pub failed_to_index: usize,
     /// Page counts reported by one in-progress extraction, if available.
     pub reading: Option<ReadingProgress>,
 }
@@ -241,7 +239,6 @@ impl ProgressTracker {
                 done: 0,
                 active: true,
                 failed_to_import: 0,
-                failed_to_index: 0,
                 reading: None,
             });
             collection.failures = Vec::new();
@@ -380,7 +377,7 @@ pub struct ImportRequest {
 }
 
 impl ImportRequest {
-    /// Record a new publication in the document listing, before waiting for search.
+    /// Record a new publication in the document listing.
     pub(super) async fn published(&self) {
         let mut state = self.tracker.state.lock().await;
         assert!(
@@ -414,10 +411,7 @@ impl ImportRequest {
         import.done += 1;
         let failed = failure.is_some();
         if let Some(failure) = failure {
-            match failure.kind {
-                ImportFailureKind::Import => import.failed_to_import += 1,
-                ImportFailureKind::Index => import.failed_to_index += 1,
-            }
+            import.failed_to_import += 1;
             collection.failures.push(failure);
         }
         import.active = !collection.outstanding.is_empty();
@@ -555,16 +549,12 @@ mod tests {
         let (progress, _) = tracker();
         let request = progress.begin_import(COLLECTION, 2).await;
         let mut current = progress.get(COLLECTION).await.unwrap();
-        for (i, kind) in [ImportFailureKind::Import, ImportFailureKind::Index]
-            .into_iter()
-            .enumerate()
-        {
+        for i in 0..2 {
             let path = format!("failed-{i}.pdf");
             request
                 .settle(Some(FailedFile {
                     path: path.clone().into(),
                     message: format!("failed {path}"),
-                    kind,
                 }))
                 .await;
             let next = progress.get(COLLECTION).await.unwrap();
@@ -573,11 +563,10 @@ mod tests {
             assert_eq!(failures.len(), i + 1);
             assert_eq!(failures[i].path.to_str(), Some(path.as_str()));
             assert_eq!(failures[i].message, format!("failed {path}"));
-            assert_eq!(failures[i].kind, kind);
             current = next;
         }
         let import = current.import.unwrap();
-        assert_eq!((import.failed_to_import, import.failed_to_index), (1, 1));
+        assert_eq!(import.failed_to_import, 2);
 
         let _request = progress.begin_import(COLLECTION, 1).await;
         let next = progress.get(COLLECTION).await.unwrap();

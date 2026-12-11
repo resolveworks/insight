@@ -132,7 +132,6 @@
 			>
 				{#each data.failures as failure, index (index)}
 					<li>
-						{failure.kind === 'import' ? 'Import failed' : 'Indexing failed'} —
 						{failure.path}: {failure.message}
 					</li>
 				{/each}

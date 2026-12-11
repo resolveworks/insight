@@ -393,9 +393,7 @@ describe('Document commands', () => {
 
 	it('re-reads the collection and its documents after an import', async () => {
 		const report = {
-			failed: [
-				{ path: '/tmp/bad.xyz', message: 'unsupported input', kind: 'import' },
-			],
+			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
 		};
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
@@ -442,8 +440,7 @@ describe('Document commands', () => {
 					total: 3,
 					done: 3,
 					active: false,
-					failed_to_import: 0,
-					failed_to_index: 1,
+					failed_to_import: 1,
 					reading: null,
 				},
 			},
@@ -460,9 +457,7 @@ describe('Document commands', () => {
 	});
 
 	it('reads the latest failure details by collection', async () => {
-		const failures = [
-			{ path: '/tmp/report.pdf', message: 'index unavailable', kind: 'index' },
-		];
+		const failures = [{ path: '/tmp/report.pdf', message: 'invalid PDF' }];
 		mockIPC((cmd, args) => {
 			if (cmd === 'get_import_failures') {
 				expect(commandArgs(args)).toEqual({ collectionId: 'col1' });

@@ -117,7 +117,6 @@ export interface ImportProgress {
 	done: number;
 	active: boolean;
 	failed_to_import: number;
-	failed_to_index: number;
 	reading: { name: string; pages_read: number } | null;
 }
 
@@ -136,11 +135,10 @@ export interface ImportCapabilities {
 	extensions: string[];
 }
 
-/** A file that could not be imported or could not be indexed for search. */
+/** A file that could not be imported. */
 export interface ImportFailure {
 	path: string;
 	message: string;
-	kind: 'import' | 'index';
 }
 
 /** Failures attributable to one import request. */

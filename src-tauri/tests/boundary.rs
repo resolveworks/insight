@@ -633,13 +633,31 @@ fn import_ipc_reports_only_failures_and_retains_them_per_collection() {
         .expect("failure message");
     assert!(!message.is_empty());
     let failure = json!({
-        "path": missing.to_string_lossy(), "message": message, "kind": "import",
+        "path": missing.to_string_lossy(), "message": message,
     });
     assert_eq!(report, json!({ "failed": [failure] }));
     assert_eq!(boundary.import_failures(&collection), report["failed"]);
 
     let other = boundary.create_collection("Other collection");
     assert_eq!(boundary.import_failures(&other), json!([]));
+}
+
+#[test]
+fn import_ipc_does_not_report_an_unavailable_index_writer_as_a_failure() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Stored without search");
+    let path = boundary.write_file("note.txt", b"Readable without search.");
+    let state = boundary._app.state::<AppState>();
+    tauri::async_runtime::block_on(state.index_worker.shutdown()).unwrap();
+
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    let document = boundary.only_document(&collection);
+    let content = boundary.extraction(&collection, document["id"].as_str().unwrap());
+    assert_eq!(content["markdown"], "Readable without search.\n");
+    assert_eq!(boundary.import_failures(&collection), json!([]));
 }
 
 #[test]
@@ -735,7 +753,6 @@ fn an_unreadable_file_is_refused_at_import_without_a_member() {
     let report = boundary.import(&collection, &[path]);
     let failed = report["failed"].as_array().unwrap();
     assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["kind"], "import");
     assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
     assert!(
         !failed[0]["message"].as_str().unwrap().is_empty(),

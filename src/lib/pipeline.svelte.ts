@@ -28,7 +28,6 @@ export function mergePipelineProgress(
 		activity &&
 		!activity.active &&
 		activity.failed_to_import === 0 &&
-		activity.failed_to_index === 0 &&
 		(!sameImport || previous?.import?.active)
 	) {
 		completeUntil = Date.now() + COMPLETE_DISPLAY_MS;

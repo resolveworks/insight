@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::search::{document_external_id, DocumentToIndex, IndexWorkerHandle};
 use crate::storage::{DocumentHead, ResultState, Storage};
 
-use super::index_queue::{ImportIndexOutcome, IndexQueue};
+use super::index_queue::IndexQueue;
 use super::progress::ProgressTracker;
 use super::types::IndexJob;
 
@@ -28,7 +28,7 @@ pub fn spawn_index_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            let batch = reconcile_batch(&storage, &index_worker, &queue, &progress, &cancel, jobs);
+            let batch = reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs);
             tokio::pin!(batch);
             tokio::select! {
                 biased;
@@ -49,7 +49,6 @@ pub fn spawn_index_worker(
 async fn reconcile_batch(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
-    queue: &IndexQueue,
     progress: &ProgressTracker,
     cancel: &CancellationToken,
     jobs: Vec<IndexJob>,
@@ -59,10 +58,7 @@ async fn reconcile_batch(
     let mut evictions: HashMap<String, Vec<IndexJob>> = HashMap::new();
     for job in jobs {
         if cancel.is_cancelled() {
-            finish(queue, progress, job, None, |_| {
-                ImportIndexOutcome::Superseded
-            })
-            .await;
+            finish(progress, job, None).await;
             continue;
         }
         match reconcile_document(storage, index_worker, &job).await {
@@ -70,23 +66,12 @@ async fn reconcile_batch(
                 .entry(job.namespace_id.to_string())
                 .or_default()
                 .push(job),
-            Ok(Prepared::Selected { revision, document }) => match document {
-                Ok(Some(document)) => {
-                    documents.push(document);
-                    upserts.push((job, revision));
-                }
-                result => {
-                    let error = result.err().map(|error| error.to_string());
-                    finish_selected(storage, queue, progress, cancel, job, revision, error).await;
-                }
-            },
-            Err(error) => {
-                let error = error.to_string();
-                finish(queue, progress, job, Some(&error), |_| {
-                    ImportIndexOutcome::Failed(error.clone())
-                })
-                .await;
+            Ok(Prepared::Upsert(document)) => {
+                documents.push(document);
+                upserts.push(job);
             }
+            Ok(Prepared::Unchanged) => finish(progress, job, None).await,
+            Err(error) => finish(progress, job, Some(&error)).await,
         }
     }
 
@@ -95,23 +80,10 @@ async fn reconcile_batch(
         let error = if cancel.is_cancelled() {
             None
         } else {
-            index_worker
-                .index_documents(documents)
-                .await
-                .err()
-                .map(|error| error.to_string())
+            index_worker.index_documents(documents).await.err()
         };
-        for (job, revision) in upserts {
-            finish_selected(
-                storage,
-                queue,
-                progress,
-                cancel,
-                job,
-                revision,
-                error.clone(),
-            )
-            .await;
+        for job in upserts {
+            finish(progress, job, error.as_ref()).await;
         }
     }
     for (collection, jobs) in evictions {
@@ -119,88 +91,26 @@ async fn reconcile_batch(
             None
         } else {
             let ids = jobs.iter().map(|job| job.document_id.clone()).collect();
-            index_worker
-                .delete_documents(collection, ids)
-                .await
-                .err()
-                .map(|error| error.to_string())
+            index_worker.delete_documents(collection, ids).await.err()
         };
         for job in jobs {
-            // Whether or not deletion succeeded, this observation cannot
-            // report an available revision to an import.
-            finish(queue, progress, job, error.as_deref(), |_| {
-                ImportIndexOutcome::Superseded
-            })
-            .await;
+            finish(progress, job, error.as_ref()).await;
         }
     }
 }
 
-async fn finish_selected(
-    storage: &RwLock<Storage>,
-    queue: &IndexQueue,
-    progress: &ProgressTracker,
-    cancel: &CancellationToken,
-    job: IndexJob,
-    revision: String,
-    mut error: Option<String>,
-) {
-    // Recheck only revisions we can acknowledge, after commit or the existing
-    // identity read. Selection or membership can change while milli writes.
-    let mut outcome = ImportIndexOutcome::Superseded;
-    if !cancel.is_cancelled() && job.imports.iter().any(|reply| reply.revision == revision) {
-        let current = storage
-            .read()
-            .await
-            .is_active_revision_complete(job.namespace_id, &job.document_id, &revision)
-            .await;
-        match current {
-            Ok(true) => {
-                outcome = match &error {
-                    Some(error) => ImportIndexOutcome::Failed(error.clone()),
-                    None => ImportIndexOutcome::Searchable,
-                };
-            }
-            Ok(false) => {}
-            Err(check) => {
-                outcome = ImportIndexOutcome::Failed(
-                    error.get_or_insert_with(|| check.to_string()).clone(),
-                );
-            }
-        }
-    }
-    finish(queue, progress, job, error.as_deref(), |requested| {
-        if requested == revision {
-            outcome.clone()
-        } else {
-            ImportIndexOutcome::Superseded
-        }
-    })
-    .await;
-}
-
-async fn finish(
-    queue: &IndexQueue,
-    progress: &ProgressTracker,
-    job: IndexJob,
-    error: Option<&str>,
-    outcome: impl Fn(&str) -> ImportIndexOutcome,
-) {
+async fn finish(progress: &ProgressTracker, job: IndexJob, error: Option<&anyhow::Error>) {
     let collection = job.namespace_id.to_string();
     if let Some(error) = error {
-        tracing::error!(document = %job.document_id, %error, "Index reconciliation failed");
+        tracing::error!(%collection, document = %job.document_id, error = %format_args!("{error:#}"), "Index reconciliation failed");
     }
     progress.finish_background(&collection).await;
-    queue.reply(job, outcome).await;
 }
 
 enum Prepared {
     Evict,
-    Selected {
-        revision: String,
-        // None means milli already holds this revision and name.
-        document: anyhow::Result<Option<DocumentToIndex>>,
-    },
+    Unchanged,
+    Upsert(DocumentToIndex),
 }
 
 async fn active_selected_head(
@@ -228,43 +138,28 @@ async fn reconcile_document(
         .revision()
         .expect("active selected head has a revision");
     let record = head.record.as_ref().expect("active head has a record");
-    match storage.artifact_complete(revision).await {
-        Ok(true) => {}
-        Ok(false) => return Ok(Prepared::Evict),
-        Err(error) => {
-            return Ok(Prepared::Selected {
-                revision: revision.to_string(),
-                document: Err(error),
-            })
-        }
+    if !storage.artifact_complete(revision).await? {
+        return Ok(Prepared::Evict);
     }
-    let document = async {
-        if index_worker
-            .indexed_identity(&collection, &head.id)
-            .await?
-            .is_some_and(|(indexed_revision, name)| {
-                indexed_revision == revision && name == record.name
-            })
-        {
-            return Ok(None);
-        }
-        let evidence = storage.evidence(namespace, &head).await?.ok_or_else(|| {
-            anyhow::anyhow!("complete selected artifact {revision} has no evidence")
-        })?;
-        Ok(Some(DocumentToIndex {
-            id: document_external_id(&collection, &head.id),
-            document_id: head.id.clone(),
-            document_name: record.name.clone(),
-            content: evidence.text,
-            result_revision: revision.to_string(),
-            collection_id: collection,
-        }))
+    if index_worker
+        .indexed_identity(&collection, &head.id)
+        .await?
+        .is_some_and(|(indexed_revision, name)| indexed_revision == revision && name == record.name)
+    {
+        return Ok(Prepared::Unchanged);
     }
-    .await;
-    Ok(Prepared::Selected {
-        revision: revision.to_string(),
-        document,
-    })
+    let evidence = storage
+        .evidence(namespace, &head)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("complete selected artifact {revision} has no evidence"))?;
+    Ok(Prepared::Upsert(DocumentToIndex {
+        id: document_external_id(&collection, &head.id),
+        document_id: head.id.clone(),
+        document_name: record.name.clone(),
+        content: evidence.text,
+        result_revision: revision.to_string(),
+        collection_id: collection,
+    }))
 }
 
 #[cfg(test)]
@@ -278,7 +173,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use crate::{search, Diagnostics, Extraction};
+    use crate::{search, AppEvent, Diagnostics, Extraction};
 
     use super::*;
 
@@ -293,6 +188,7 @@ mod tests {
         progress: ProgressTracker,
         queue: IndexQueue,
         cancel: CancellationToken,
+        events: mpsc::UnboundedReceiver<AppEvent>,
     }
 
     impl Fixture {
@@ -304,8 +200,8 @@ mod tests {
             let index = Arc::new(search::open_index(&dir.path().join("search")).unwrap());
             let writer = search::spawn_index_worker(index.clone(), IndexerConfig::default());
             let cancel = CancellationToken::new();
-            let (events, _) = mpsc::unbounded_channel();
-            let progress = ProgressTracker::new(events, cancel.child_token());
+            let (tx, events) = mpsc::unbounded_channel();
+            let progress = ProgressTracker::new(tx, cancel.child_token());
             let queue = IndexQueue::new(progress.clone());
             Self {
                 dir,
@@ -316,6 +212,7 @@ mod tests {
                 progress,
                 queue,
                 cancel,
+                events,
             }
         }
 
@@ -328,7 +225,8 @@ mod tests {
                 .publish_import(namespace, prepared, extraction("original evidence"))
                 .await
                 .unwrap();
-            (published.document.id, published.published_revision.unwrap())
+            let revision = published.document.revision().unwrap().to_owned();
+            (published.document.id, revision)
         }
 
         async fn is_active(&self, namespace: NamespaceId) -> bool {
@@ -337,6 +235,21 @@ mod tests {
                 .await
                 .unwrap()
                 .is_active()
+        }
+
+        async fn wait_idle(&mut self, namespace: NamespaceId) {
+            let collection = namespace.to_string();
+            timeout(DEADLINE, async {
+                loop {
+                    if let AppEvent::Progress(progress) = self.events.recv().await.unwrap() {
+                        if progress.collection_id == collection && !progress.is_active() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("index reconciliation did not finish");
         }
 
         async fn indexed_revision(&self, id: &str) -> Option<String> {
@@ -376,63 +289,10 @@ mod tests {
         }
     }
 
-    async fn outcome(rx: oneshot::Receiver<ImportIndexOutcome>) -> ImportIndexOutcome {
-        timeout(DEADLINE, rx).await.unwrap().unwrap()
-    }
-
     #[tokio::test]
-    async fn reconciles_coalesced_replies_for_their_exact_revision() {
-        let test = Fixture::new().await;
-        let (id, revision) = test.publish(test.namespace).await;
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        let first = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
-        let second = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
-        let stale = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), "old revision".to_string())
-            .await;
-        assert!(test.is_active(test.namespace).await);
-        let worker = test.start();
-
-        assert_eq!(outcome(first).await, ImportIndexOutcome::Searchable);
-        assert_eq!(outcome(second).await, ImportIndexOutcome::Searchable);
-        assert_eq!(outcome(stale).await, ImportIndexOutcome::Superseded);
-        assert_eq!(
-            test.indexed_revision(&id).await.as_deref(),
-            Some(revision.as_str())
-        );
-        assert!(!test.is_active(test.namespace).await);
-
-        let confirmed = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
-        assert_eq!(outcome(confirmed).await, ImportIndexOutcome::Searchable);
-        test.storage
-            .read()
-            .await
-            .trash_document(test.namespace, &id)
-            .await
-            .unwrap();
-        let evicted = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision)
-            .await;
-        assert_eq!(outcome(evicted).await, ImportIndexOutcome::Superseded);
-        assert_eq!(test.indexed_revision(&id).await, None);
-        test.stop(worker).await;
-    }
-
-    #[tokio::test]
-    async fn selection_changed_before_commit_supersedes_old_reply_and_indexes_follow_up() {
-        let test = Fixture::new().await;
-        let (id, first) = test.publish(test.namespace).await;
+    async fn a_selection_changed_during_a_write_is_indexed_by_a_follow_up() {
+        let mut test = Fixture::new().await;
+        let (id, _) = test.publish(test.namespace).await;
         let second = test
             .storage
             .read()
@@ -441,8 +301,8 @@ mod tests {
             .await
             .unwrap();
 
-        // An already searchable document in a different collection can be
-        // acknowledged without waiting for any index writes in its batch.
+        // An already searchable document in a different collection goes idle
+        // without waiting for the batch to write any changes.
         let (other, _) = test
             .storage
             .read()
@@ -476,20 +336,10 @@ mod tests {
         });
         timeout(DEADLINE, locked_rx).await.unwrap().unwrap();
 
-        let first_reply = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), first)
-            .await;
-        let already_searchable = test
-            .queue
-            .enqueue_import(other, other_id, other_revision)
-            .await;
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.queue.enqueue(other, other_id).await;
         let worker = test.start();
-        assert_eq!(
-            outcome(already_searchable).await,
-            ImportIndexOutcome::Searchable
-        );
-        assert!(!test.is_active(other).await);
+        test.wait_idle(other).await;
         assert!(test.is_active(test.namespace).await);
 
         test.storage
@@ -498,62 +348,43 @@ mod tests {
             .select_extraction(test.namespace, &id, &second)
             .await
             .unwrap();
-        let second_reply = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), second.clone())
-            .await;
+        test.queue.enqueue(test.namespace, id.clone()).await;
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
 
-        assert_eq!(outcome(first_reply).await, ImportIndexOutcome::Superseded);
-        assert_eq!(outcome(second_reply).await, ImportIndexOutcome::Searchable);
+        test.wait_idle(test.namespace).await;
         assert_eq!(test.indexed_revision(&id).await, Some(second));
         test.stop(worker).await;
     }
 
     #[tokio::test]
-    async fn writer_failure_does_not_remove_the_publication() {
-        let test = Fixture::new().await;
+    async fn reconciliation_evicts_the_search_record_of_a_trashed_document() {
+        let mut test = Fixture::new().await;
         let (id, revision) = test.publish(test.namespace).await;
-        test.writer.shutdown().await.unwrap();
-        let failed = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
-        let stale = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), "old revision".to_string())
-            .await;
         let worker = test.start();
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.wait_idle(test.namespace).await;
+        assert_eq!(test.indexed_revision(&id).await, Some(revision));
 
-        assert!(matches!(
-            outcome(failed).await,
-            ImportIndexOutcome::Failed(_)
-        ));
-        assert_eq!(outcome(stale).await, ImportIndexOutcome::Superseded);
-        let storage = test.storage.read().await;
-        let head = storage
-            .document_head(test.namespace, &id)
+        test.storage
+            .read()
             .await
-            .unwrap()
+            .trash_document(test.namespace, &id)
+            .await
             .unwrap();
-        assert!(head.is_active());
-        assert_eq!(head.revision(), Some(revision.as_str()));
-        assert!(storage.artifact_complete(&revision).await.unwrap());
-        drop(storage);
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.wait_idle(test.namespace).await;
+        assert_eq!(test.indexed_revision(&id).await, None);
         test.stop(worker).await;
     }
 
     #[tokio::test]
     async fn collection_close_settles_pending_even_with_unrelated_work_ahead() {
-        let test = Fixture::new().await;
+        let mut test = Fixture::new().await;
         let (id, revision) = test.publish(test.namespace).await;
         let unrelated = NamespaceId::from([1u8; 32]);
         test.queue.enqueue(unrelated, id.clone()).await;
-        let pending = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
+        test.queue.enqueue(test.namespace, id.clone()).await;
         let queue = test.queue.clone();
         let close = queue.close_collection(test.namespace);
         tokio::pin!(close);
@@ -564,44 +395,33 @@ mod tests {
         let storage = test.storage.write().await;
         let worker = test.start();
         timeout(DEADLINE, close).await.unwrap();
-        assert_eq!(outcome(pending).await, ImportIndexOutcome::Superseded);
-        assert!(!test.is_active(test.namespace).await);
-        let rejected = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
-        assert_eq!(outcome(rejected).await, ImportIndexOutcome::Superseded);
         drop(storage);
+        test.wait_idle(test.namespace).await;
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        assert!(!test.is_active(test.namespace).await);
         assert_eq!(test.indexed_revision(&id).await, None);
 
         test.queue.open_collection(test.namespace).await;
-        let rejoined = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision)
-            .await;
-        assert_eq!(outcome(rejoined).await, ImportIndexOutcome::Searchable);
+        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.wait_idle(test.namespace).await;
+        assert_eq!(test.indexed_revision(&id).await, Some(revision));
         test.stop(worker).await;
     }
 
     #[tokio::test]
-    async fn shutdown_drops_pending_replies_and_balances_progress() {
+    async fn shutdown_discards_pending_jobs_and_balances_progress() {
         let test = Fixture::new().await;
-        let (id, revision) = test.publish(test.namespace).await;
-        let pending = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision.clone())
-            .await;
+        let (id, _) = test.publish(test.namespace).await;
+        test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(test.is_active(test.namespace).await);
         test.cancel.cancel();
         let worker = test.start();
-        assert!(timeout(DEADLINE, pending).await.unwrap().is_err());
-        let rejected = test
-            .queue
-            .enqueue_import(test.namespace, id.clone(), revision)
-            .await;
-        assert!(timeout(DEADLINE, rejected).await.unwrap().is_err());
+        timeout(DEADLINE, worker).await.unwrap().unwrap();
+        test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
         assert_eq!(test.indexed_revision(&id).await, None);
-        test.stop(worker).await;
+        test.progress.shutdown().await.unwrap();
+        test.writer.shutdown().await.unwrap();
+        test.storage.read().await.shutdown().await.unwrap();
     }
 }

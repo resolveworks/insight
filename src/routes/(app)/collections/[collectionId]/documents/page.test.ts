@@ -38,8 +38,7 @@ const capabilities: ImportCapabilities = {
 };
 
 const failures: ImportFailure[] = [
-	{ path: '/tmp/bad.pdf', kind: 'import', message: 'invalid PDF' },
-	{ path: '/tmp/report.pdf', kind: 'index', message: 'writer unavailable' },
+	{ path: '/tmp/bad.pdf', message: 'invalid PDF' },
 ];
 
 function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
@@ -228,18 +227,11 @@ describe('Collection documents load', () => {
 });
 
 describe('Collection documents page', () => {
-	it('shows import and indexing failure details without interaction', () => {
+	it('shows import failure details without interaction', () => {
 		renderPage({ failures });
 
 		const list = screen.getByRole('list', { name: 'Import failures' });
-		expect(
-			within(list).getByText('Import failed — /tmp/bad.pdf: invalid PDF'),
-		).toBeVisible();
-		expect(
-			within(list).getByText(
-				'Indexing failed — /tmp/report.pdf: writer unavailable',
-			),
-		).toBeVisible();
+		expect(within(list).getByText('/tmp/bad.pdf: invalid PDF')).toBeVisible();
 	});
 
 	it('explains the empty collection and offers importing documents', () => {

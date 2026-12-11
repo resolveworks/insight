@@ -36,7 +36,6 @@ function activeImport(
 			done: 0,
 			active: true,
 			failed_to_import: 0,
-			failed_to_index: 0,
 			reading: null,
 		},
 	};
