@@ -13,15 +13,17 @@ import type {
 } from '#lib/types/documents.js';
 import type { OcrPreferences } from '#lib/types/ocr.js';
 
-/** List one bounded page of a collection's documents. */
+/** List one bounded page of filename matches; an empty query browses the collection. */
 export async function listDocuments(
 	collectionId: string,
+	query: string,
 	includeTrashed = false,
 	offset = 0,
 	limit = 50,
 ): Promise<DocumentPage> {
 	return invoke<DocumentPage>('get_documents', {
 		collectionId,
+		query,
 		includeTrashed,
 		offset,
 		limit,

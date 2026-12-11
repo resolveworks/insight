@@ -83,6 +83,7 @@ function pageData(
 		providerError: null,
 		progress: undefined,
 		view: 'active',
+		query: '',
 		page: 1,
 		pageSize: 25,
 		total: documents.length,
@@ -105,20 +106,20 @@ function renderPage(overrides: Partial<PageProps['data']> = {}) {
 }
 
 function loadPage(
-	url = 'http://localhost/collections/col1/documents',
+	url: string | URL = '/collections/col1/documents',
 	depends = vi.fn(),
 ) {
 	return load({
 		params: { collectionId: 'col1' },
-		url: new URL(url),
+		url: new URL(url, 'http://localhost'),
 		depends,
 	} as unknown as Parameters<typeof load>[0]);
 }
 
-it('opens a document with its paginated collection list as the return destination', async () => {
-	const listUrl = '/collections/col1/documents?view=all&page=2';
+it('opens a document with the searched page as the return destination', async () => {
+	const listUrl = '/collections/col1/documents?view=all&page=2&q=report';
 	page.url = new URL(listUrl, 'http://localhost');
-	renderPage({ view: 'all', page: 2, total: 26 });
+	renderPage({ view: 'all', query: 'report', page: 2, total: 26 });
 	await fireEvent.click(screen.getByRole('link', { name: /report.pdf/ }));
 	expect(goto).toHaveBeenCalledWith('/collections/col1/documents/doc1', {
 		state: { documentListHref: listUrl },
@@ -142,12 +143,14 @@ describe('Collection documents load', () => {
 		expect(depends).toHaveBeenCalledWith(dataKeys.listing('col1'));
 		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
 			collectionId: 'col1',
+			query: '',
 			includeTrashed: false,
 			offset: 0,
 			limit: 25,
 		});
 		expect(data).toEqual({
 			view: 'active',
+			query: '',
 			page: 1,
 			pageSize: 25,
 			total: 1,
@@ -157,7 +160,7 @@ describe('Collection documents load', () => {
 		});
 	});
 
-	it('reads a later all-documents page with a bounded offset', async () => {
+	it('reads a later page of all-documents filename matches with a bounded offset', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
@@ -167,21 +170,43 @@ describe('Collection documents load', () => {
 		});
 
 		const data = await loadPage(
-			'http://localhost/collections/col1/documents?view=all&page=3',
+			'http://localhost/collections/col1/documents?view=all&page=3&q=archived+%26+signed',
 		);
 
 		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
 			collectionId: 'col1',
+			query: 'archived & signed',
 			includeTrashed: true,
 			offset: 50,
 			limit: 25,
 		});
 		expect(data).toMatchObject({
 			view: 'all',
+			query: 'archived & signed',
 			page: 3,
 			pageSize: 25,
 			total: 60,
 		});
+	});
+
+	it('treats a whitespace-only filename query as browsing', async () => {
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'get_documents') return { total: 1, documents: [summary()] };
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_import_failures') return [];
+		});
+		mockIPC(ipc);
+
+		const data = await loadPage('/collections/col1/documents?q=++');
+
+		expect(ipc).toHaveBeenCalledWith('get_documents', {
+			collectionId: 'col1',
+			query: '',
+			includeTrashed: false,
+			offset: 0,
+			limit: 25,
+		});
+		expect(data.documents).toEqual([summary()]);
 	});
 
 	it('falls back to the first page when a page would overflow its offset', async () => {
@@ -200,11 +225,12 @@ describe('Collection documents load', () => {
 
 		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
 			collectionId: 'col1',
+			query: '',
 			includeTrashed: false,
 			offset: 0,
 			limit: 25,
 		});
-		expect((data as { page: number }).page).toBe(1);
+		expect(data.page).toBe(1);
 	});
 
 	it('falls back to the first page for absent or invalid page input', async () => {
@@ -214,12 +240,8 @@ describe('Collection documents load', () => {
 			if (cmd === 'get_import_failures') return [];
 		});
 
-		const negative = (await loadPage(
-			'http://localhost/collections/col1/documents?page=-4',
-		)) as { page: number };
-		const nonsense = (await loadPage(
-			'http://localhost/collections/col1/documents?page=abc',
-		)) as { page: number };
+		const negative = await loadPage('/collections/col1/documents?page=-4');
+		const nonsense = await loadPage('/collections/col1/documents?page=abc');
 
 		expect(negative.page).toBe(1);
 		expect(nonsense.page).toBe(1);
@@ -253,6 +275,13 @@ describe('Collection documents page', () => {
 		expect(
 			screen.getByRole('button', { name: 'Add files' }),
 		).toBeInTheDocument();
+	});
+
+	it('shows no filename matches instead of an empty collection', () => {
+		renderPage({ query: 'missing.pdf', documents: [], total: 0 });
+
+		expect(screen.getByText('No matching documents')).toBeVisible();
+		expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
 	});
 
 	it('waits for a pending collection’s data without offering local import', () => {
@@ -427,7 +456,8 @@ describe('Collection documents page', () => {
 			screen.getByRole('button', { name: 'View all documents' }),
 		);
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1',
+			'/collections/col1/documents?view=all&page=1&q=',
+			undefined,
 		);
 	});
 
@@ -441,7 +471,8 @@ describe('Collection documents page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1',
+			'/collections/col1/documents?view=all&page=1&q=',
+			undefined,
 		);
 	});
 
@@ -454,46 +485,118 @@ describe('Collection documents page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1',
+			'/collections/col1/documents?view=all&page=1&q=',
+			undefined,
 		);
 	});
 
-	it('resets to the first page when the membership filter changes', async () => {
-		renderPage({
-			documents: [summary()],
-			total: 60,
-			page: 3,
-		});
+	it('resets to the first page without dropping the query when the membership filter changes', async () => {
+		renderPage({ query: 'report', total: 60, page: 3 });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1',
+			'/collections/col1/documents?view=all&page=1&q=report',
+			undefined,
 		);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Active' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=1',
+			'/collections/col1/documents?view=active&page=1&q=report',
+			undefined,
 		);
 	});
 
-	it('moves between bounded pages without accumulating a list', async () => {
-		renderPage({
-			documents: [summary()],
-			total: 60,
-			page: 2,
-		});
+	it('keeps the filename query when paging through matches', async () => {
+		renderPage({ query: 'report', total: 60, page: 2 });
 
+		expect(
+			screen.getByRole('searchbox', { name: 'Search by filename' }),
+		).toHaveValue('report');
+		expect(screen.getByRole('status')).toHaveTextContent(
+			'60 matching documents',
+		);
 		expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=3',
+			'/collections/col1/documents?view=active&page=3&q=report',
+			undefined,
 		);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=1',
+			'/collections/col1/documents?view=active&page=1&q=report',
+			undefined,
 		);
+	});
+
+	it('searches beyond the rendered page as the query changes and browses when it is cleared', async () => {
+		const matchName = 'Budget & notes.pdf';
+		const match = summary({ id: 'outside-page', name: matchName });
+		const ipc = vi.fn((cmd: string, args?: unknown) => {
+			if (cmd === 'get_documents') {
+				return (args as { query: string }).query === 'Budget & notes'
+					? { documents: [match], total: 1 }
+					: { documents: [summary()], total: 60 };
+			}
+			if (cmd === 'get_import_capabilities') return capabilities;
+			if (cmd === 'get_import_failures') return [];
+		});
+		mockIPC(ipc);
+
+		const listHref = '/collections/col1/documents';
+		const params = { collectionId: 'col1' };
+		const rendered = render(Page, {
+			props: {
+				params,
+				data: pageData(await loadPage(`${listHref}?view=all&page=3`)),
+			},
+		});
+		const input = screen.getByRole('searchbox', { name: 'Search by filename' });
+		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
+		const searchOptions = { replace: true, reset: false };
+
+		ipc.mockClear();
+		await fireEvent.input(input, { target: { value: 'Budget & notes' } });
+		const [searchedHref] = vi.mocked(goto).mock.lastCall!;
+		expect(goto).toHaveBeenLastCalledWith(
+			`${listHref}?view=all&page=1&q=Budget+%26+notes`,
+			searchOptions,
+		);
+		await rendered.rerender({
+			params,
+			data: pageData(await loadPage(searchedHref)),
+		});
+		expect(ipc).toHaveBeenCalledWith('get_documents', {
+			collectionId: 'col1',
+			query: 'Budget & notes',
+			includeTrashed: true,
+			offset: 0,
+			limit: 25,
+		});
+		expect(screen.getByText(matchName)).toBeVisible();
+		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
+
+		ipc.mockClear();
+		await fireEvent.input(input, { target: { value: '' } });
+		const [browseHref] = vi.mocked(goto).mock.lastCall!;
+		expect(goto).toHaveBeenLastCalledWith(
+			`${listHref}?view=all&page=1&q=`,
+			searchOptions,
+		);
+		await rendered.rerender({
+			params,
+			data: pageData(await loadPage(browseHref)),
+		});
+		expect(ipc).toHaveBeenCalledWith('get_documents', {
+			collectionId: 'col1',
+			query: '',
+			includeTrashed: true,
+			offset: 0,
+			limit: 25,
+		});
+		expect(screen.getByText('report.pdf')).toBeVisible();
+		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
 	});
 
 	it('uses the extractor’s supported extensions in the file picker', async () => {
