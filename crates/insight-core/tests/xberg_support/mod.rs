@@ -258,16 +258,26 @@ impl App {
         extraction: Extraction,
     ) -> String {
         let path = self.path(name, original);
-        let storage = self.state.storage.read().await;
-        let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-        assert!(!prepared.duplicate, "{name} was already a member");
-        let document_id = prepared.document_id.clone();
-        let outcome = storage
-            .publish_import(namespace, prepared, extraction)
+        let outcome = {
+            let storage = self.state.storage.read().await;
+            let prepared = storage.prepare_import(namespace, &path).await.unwrap();
+            assert!(!prepared.duplicate, "{name} was already a member");
+            storage
+                .publish_import(namespace, prepared, extraction)
+                .await
+                .unwrap()
+        };
+        assert!(!outcome.duplicate, "{name}'s extraction was not published");
+        self.state
+            .pipeline
+            .select_extraction(
+                namespace,
+                &outcome.document.id,
+                outcome.document.revision().unwrap(),
+            )
             .await
             .unwrap();
-        assert!(!outcome.duplicate, "{name}'s extraction was not published");
-        document_id
+        outcome.document.id
     }
 
     /// Publish known text as a document's extraction and select it, returning
@@ -278,19 +288,23 @@ impl App {
         document_id: &str,
         text: &str,
     ) -> String {
-        let storage = self.state.storage.read().await;
-        let root = storage
+        let root = self
+            .state
+            .storage
+            .read()
+            .await
             .publish_extraction(namespace, document_id, text_extraction(text))
             .await
             .unwrap();
-        storage
+        self.state
+            .pipeline
             .select_extraction(namespace, document_id, &root)
             .await
             .unwrap();
         root
     }
 
-    /// Queue the index writes a startup would queue, without extracting.
+    /// Temporary helper for the rebuild test until it uses the manual command.
     pub async fn reindex(&self, namespace: NamespaceId) {
         self.state
             .pipeline

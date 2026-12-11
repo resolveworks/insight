@@ -137,8 +137,6 @@ async fn search_hits_cite_their_own_extractions() {
             text_extraction("evidence evidence evidence evidence evidence fills this document"),
         )
         .await;
-    app.reindex(namespace).await;
-
     let response = app.wait_for_hits(namespace, "evidence", 2).await;
     assert_eq!(response.total_hits, 2);
     assert_eq!(
@@ -250,8 +248,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
             text_extraction(&text),
         )
         .await;
-    app.reindex(namespace).await;
-
     // Early content is indexed and the document is marked partial.
     let response = app.wait_for_hits(namespace, "word", 1).await;
     assert!(
@@ -397,8 +393,7 @@ async fn retained_citations_survive_selection_and_trash() {
 
     assert!(app.search(namespace, "figure", 10).await.hits.is_empty());
 
-    // Rebuilding from storage serves the selected root.
-    app.reindex(namespace).await;
+    // The selection change indexes the replacement evidence.
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
     assert_eq!(
@@ -926,8 +921,6 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
             text_extraction(text),
         )
         .await;
-    app.reindex(namespace).await;
-
     for (query, expected) in [
         ("café", "café"),
         ("œuvre", "Œuvre"),
@@ -971,7 +964,6 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
             text_extraction(combining),
         )
         .await;
-    app.reindex(namespace).await;
     let response = app.wait_for_hits(namespace, "café", 2).await;
     let hit = response
         .hits

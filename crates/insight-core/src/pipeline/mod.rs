@@ -1,7 +1,7 @@
 //! Local extraction, whole-artifact acquisition, and disposable indexing.
 //!
-//! Only import and explicit extraction creation invoke a parser. Startup and
-//! peer changes acquire finished publications and reconcile the selected root.
+//! Only import and explicit extraction creation invoke a parser. Startup
+//! resumes acquisition; peer changes reconcile search against the catalog.
 
 mod acquisition;
 mod admission;
@@ -174,12 +174,20 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Reconcile local index records and request the ordinary catalog acquisition.
-    /// No startup operation invokes a parser.
+    /// Request ordinary catalog acquisition on an already watched collection.
+    pub(crate) async fn acquire_catalog(&self, namespace_id: NamespaceId) {
+        if let Some(watcher) = self.watchers.read().await.get(&namespace_id) {
+            watcher.acquire_catalog();
+        }
+    }
+
+    /// Temporary entry point for the rebuild integration test. Remove when the
+    /// test uses `AppState::rebuild_search_index`; live sync never calls this.
+    #[doc(hidden)]
     pub async fn resume_collection(
         &self,
         namespace_id: NamespaceId,
-        index: &milli::Index,
+        _index: &milli::Index,
     ) -> anyhow::Result<()> {
         let _operation = self.operations.enter(namespace_id)?;
         let heads = self
@@ -188,15 +196,8 @@ impl Pipeline {
             .await
             .document_heads(namespace_id)
             .await?;
-        let mut ids: std::collections::HashSet<_> = heads.into_iter().map(|head| head.id).collect();
-        ids.extend(
-            crate::search::indexed_identities(index, &namespace_id.to_string())?.into_keys(),
-        );
-        for id in ids {
-            self.index_queue.enqueue(namespace_id, id).await;
-        }
-        if let Some(watcher) = self.watchers.read().await.get(&namespace_id) {
-            watcher.acquire_catalog();
+        for head in heads {
+            self.index_queue.enqueue(namespace_id, head.id).await;
         }
         Ok(())
     }

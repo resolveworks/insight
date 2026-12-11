@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::acquisition::{self, AcquisitionQueue};
 use super::{AppEvent, IndexQueue};
-use crate::storage::{LastSyncSummary, LiveEvent, Storage};
+use crate::storage::{document_id_from_key, LastSyncSummary, LiveEvent, Storage};
 
 pub(super) struct CollectionWatcher {
     cancel: CancellationToken,
@@ -36,7 +36,7 @@ impl CollectionWatcher {
                 namespace,
                 storage,
                 work.clone(),
-                index,
+                index.clone(),
                 events.clone(),
                 stop.child_token(),
             ));
@@ -57,7 +57,17 @@ impl CollectionWatcher {
                     }
                 };
                 match event {
-                    LiveEvent::InsertRemote { entry, .. } => work.entry(entry),
+                    LiveEvent::InsertRemote { entry, .. } => {
+                        if let Some(id) = std::str::from_utf8(entry.key())
+                            .ok()
+                            .and_then(document_id_from_key)
+                        {
+                            // A new winning entry can make the old row stale
+                            // before its replacement bytes can be fetched.
+                            index.enqueue(namespace, id.to_string()).await;
+                        }
+                        work.remote_entry(entry);
+                    }
                     LiveEvent::NeighborUp(peer) => {
                         sharing.peer_connected(namespace, peer).await;
                         let _ = events.send(AppEvent::SharingStatusChanged {

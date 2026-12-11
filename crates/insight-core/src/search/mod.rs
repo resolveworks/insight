@@ -767,7 +767,7 @@ fn collection_prefix(collection_id: &str) -> String {
 /// The index's external-ID key space *is* the list of its records, so a
 /// collection's records are found by their ID prefix: no placeholder query is
 /// ranked, no score vector is built, and no document body is read for the
-/// documents that are only being compared against storage.
+/// collection.
 fn collection_external_ids(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
@@ -785,105 +785,13 @@ fn collection_external_ids(
     Ok(ids)
 }
 
-/// The identity fields one index record holds.
-struct IndexedIdentity {
-    /// The document's original hash.
-    document_id: String,
-    /// The filename the record was written with.
-    document_name: String,
-    /// Content hash of the result record the text came from.
-    result_revision: String,
-}
-
-/// Every index record in exactly `collection_id`, with only its identity
-/// fields.
-///
-/// The records are enumerated from the index's external IDs, so this reads one
-/// lightweight row per document in one transaction. The stored evidence content
-/// — the largest field by far — is never deserialized.
-fn collection_identities(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    collection_id: &str,
-) -> Result<Vec<IndexedIdentity>> {
-    let external_ids = collection_external_ids(index, rtxn, collection_id)?;
-    if external_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let external_documents_ids = index.external_documents_ids();
-    let mut internal = Vec::with_capacity(external_ids.len());
-    for external_id in &external_ids {
-        let doc_id = external_documents_ids
-            .get(rtxn, external_id)?
-            .with_context(|| format!("index record {external_id} has no internal id"))?;
-        internal.push(doc_id);
-    }
-
-    let fields = index.fields_ids_map(rtxn)?;
-    let document_id = fields
-        .id("document_id")
-        .context("missing indexed document_id field")?;
-    let document_name = fields
-        .id("document_name")
-        .context("missing indexed document_name field")?;
-    let result_revision = fields
-        .id("result_revision")
-        .context("missing indexed result_revision field")?;
-
-    index
-        .documents(rtxn, internal)?
-        .into_iter()
-        .map(|(_, stored)| {
-            Ok(IndexedIdentity {
-                document_id: serde_json::from_slice(
-                    stored
-                        .get(document_id)
-                        .context("missing indexed document ID")?,
-                )?,
-                document_name: serde_json::from_slice(
-                    stored
-                        .get(document_name)
-                        .context("missing indexed document name")?,
-                )?,
-                result_revision: serde_json::from_slice(
-                    stored
-                        .get(result_revision)
-                        .context("missing indexed result revision")?,
-                )?,
-            })
-        })
-        .collect()
-}
-
 /// Source document IDs that are currently indexed in exactly `collection_id`.
 pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
     let rtxn = index.read_txn()?;
-    Ok(collection_identities(index, &rtxn, collection_id)?
+    let prefix_len = collection_prefix(collection_id).len();
+    Ok(collection_external_ids(index, &rtxn, collection_id)?
         .into_iter()
-        .map(|identity| identity.document_id)
-        .collect())
-}
-
-/// What each of a collection's indexed documents holds: its result revision and
-/// filename.
-///
-/// Read in one transaction and without reading any stored content, so a warm
-/// start compares the index against storage's lightweight heads and re-indexes
-/// only what actually changed.
-pub fn indexed_identities(
-    index: &Index,
-    collection_id: &str,
-) -> Result<HashMap<String, (String, String)>> {
-    let rtxn = index.read_txn()?;
-    Ok(collection_identities(index, &rtxn, collection_id)?
-        .into_iter()
-        .map(|identity| {
-            (
-                identity.document_id,
-                (identity.result_revision, identity.document_name),
-            )
-        })
+        .map(|id| id[prefix_len..].to_string())
         .collect())
 }
 

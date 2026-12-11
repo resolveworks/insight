@@ -1518,9 +1518,9 @@ impl Storage {
     ///
     /// An extraction entry is a `HashSeq` root and is fetched as a whole
     /// collection; every other entry is a small metadata body. Local
-    /// completeness is checked before any peer is asked, so a peer that already
-    /// holds the content does no network work.
-    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<()> {
+    /// completeness is checked before any peer is asked. Returns `true` if
+    /// the content was incomplete at that check and is now available.
+    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<bool> {
         let key = std::str::from_utf8(entry.key())
             .with_context(|| format!("entry key {:?} is not UTF-8", entry.key()))?;
         if let Some((source, root)) = extraction_key_parts(key) {
@@ -1541,8 +1541,9 @@ impl Storage {
         namespace_id: NamespaceId,
         document_id: &str,
         root: Hash,
-    ) -> Result<()> {
-        if !self.artifact_complete(&root.to_hex()).await? {
+    ) -> Result<bool> {
+        let was_incomplete = !self.artifact_complete(&root.to_hex()).await?;
+        if was_incomplete {
             // Retain before any transfer: a root this collection is acquiring
             // belongs to it even if the download is interrupted.
             self.retain_artifact(namespace_id, root).await?;
@@ -1573,13 +1574,13 @@ impl Storage {
             artifact.metadata.source
         );
         self.retain_artifact(namespace_id, root).await?;
-        Ok(())
+        Ok(was_incomplete)
     }
 
     /// Fetch one raw metadata body from the collection's peers.
-    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<()> {
+    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<bool> {
         if self.raw_complete(hash).await? {
-            return Ok(());
+            return Ok(false);
         }
         let peers = self.content_peers(namespace_id).await?;
         anyhow::ensure!(
@@ -1596,7 +1597,7 @@ impl Storage {
             self.raw_complete(hash).await?,
             "metadata {hash} is still incomplete after download"
         );
-        Ok(())
+        Ok(true)
     }
 
     /// Whether one raw blob is complete locally.

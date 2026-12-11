@@ -219,11 +219,22 @@ async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_re
         .unwrap();
     let unpublished_id = prepared.document_id.clone();
     drop(prepared);
-    state
-        .pipeline
-        .resume_collection(ns, &state.search)
-        .await
-        .unwrap();
+    let config = state.config.clone();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let (state, mut events) = AppState::new(config).await.unwrap();
+    state.restore_configs_from_settings().await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let AppEvent::CollectionInvalidated { namespace } = events.recv().await.unwrap() {
+                if namespace == ns {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("startup catalog acquisition should finish");
     assert!(state
         .storage
         .read()
