@@ -13,6 +13,7 @@ vite.config.ts.timestamp-*
 nul
 
 # Local dev scripts and config
+.key/
 .claude/settings.local.json
 dev.bat
 # Tracked tooling lives in scripts/, everything else there is local
