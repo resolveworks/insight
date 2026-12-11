@@ -1,14 +1,13 @@
 //! Collection commands: listing, creation, deletion, sharing and import.
 //!
-//! A collection is one iroh-docs namespace; the boundary exposes core's
-//! [`CollectionInfo`], whose counts come from the collection's lightweight
-//! membership and result records. Listing never reads an evidence body or an
-//! image.
+//! Collection identity and metadata come from iroh; the sidebar's visible
+//! document counts come from the local search catalog.
 
 use serde::Serialize;
 use tauri::State;
 
 use super::CollectionId;
+use crate::core::search;
 use crate::core::storage::CollectionSharingStatus;
 use crate::core::{AppState, CollectionInfo};
 use crate::error::{CommandResult, ResultExt};
@@ -24,37 +23,39 @@ pub struct SharingStatusChanged {
 
 /// Get every collection with its visible document count.
 ///
-/// Counts come from membership records: a known document whose membership
-/// record has not downloaded is visible and counted; a trashed document is not.
+/// Counts reflect the catalog, including unnamed members but not trash.
 #[tauri::command]
 pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<CollectionInfo>> {
-    let collections = {
-        let storage = state.storage.read().await;
-        storage.list_collections().await.storage_err()?
-    };
+    let collections: Vec<_> = state
+        .storage
+        .read()
+        .await
+        .list_collections()
+        .await
+        .storage_err()?
+        .into_iter()
+        .map(|(id, metadata)| (id.to_string(), metadata))
+        .collect();
+    let counts =
+        search::catalog_counts(&state.search, collections.iter().map(|(id, _)| id.as_str()))
+            .internal_err()?;
 
-    let mut result = Vec::with_capacity(collections.len());
-    for (namespace_id, metadata) in collections {
-        let counts = {
-            let storage = state.storage.read().await;
-            storage
-                .collection_counts(namespace_id)
-                .await
-                .storage_err()?
-        };
-        let (name, created_at) = match metadata {
-            Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
-            None => (None, None),
-        };
-        result.push(CollectionInfo {
-            id: namespace_id.to_string(),
-            name,
-            document_count: counts.documents,
-            created_at,
-        });
-    }
-
-    Ok(result)
+    Ok(collections
+        .into_iter()
+        .zip(counts)
+        .map(|((id, metadata), document_count)| {
+            let (name, created_at) = match metadata {
+                Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
+                None => (None, None),
+            };
+            CollectionInfo {
+                id,
+                name,
+                document_count,
+                created_at,
+            }
+        })
+        .collect())
 }
 
 /// Create a new collection.

@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use iroh_docs::NamespaceId;
 use serde_json::{json, Value};
@@ -147,16 +148,46 @@ impl Boundary {
         .expect("start_import should succeed")
     }
 
-    /// Read the only active document in a collection, through the listing.
+    fn documents(
+        &self,
+        collection: &str,
+        include_trashed: bool,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Value {
+        self.call(
+            "get_documents",
+            json!({
+                "collectionId": collection, "includeTrashed": include_trashed,
+                "query": query, "offset": offset, "limit": limit,
+            }),
+        )
+        .expect("get_documents should succeed")
+    }
+
+    /// Read the only active document after asynchronous indexing makes it visible.
     fn only_document(&self, collection: &str) -> Value {
-        let page = self
-            .call(
-                "get_documents",
-                json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
-            )
-            .expect("get_documents should succeed");
-        assert_eq!(page["total"], 1, "expected one member: {page}");
+        let page = eventually(
+            || self.documents(collection, false, "", 0, 10),
+            |page| page["total"] == 1,
+        );
         page["documents"][0].clone()
+    }
+
+    fn collections(&self) -> Value {
+        self.call("get_collections", json!({}))
+            .expect("get_collections should succeed")
+    }
+
+    fn collection_summary(&self, collection: &str) -> Value {
+        self.collections()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|summary| summary["id"] == collection)
+            .expect("collection is listed")
+            .clone()
     }
 
     fn import_failures(&self, collection: &str) -> Value {
@@ -240,6 +271,8 @@ impl Boundary {
 
         let doc = self.collection_doc(collection);
         let author = self.author();
+        let app = &self._app;
+        let namespace = NamespaceId::from_str(collection).unwrap();
         tauri::async_runtime::block_on(async move {
             doc.set_hash(author, doc_key(document_id).into_bytes(), missing, len)
                 .await
@@ -247,6 +280,14 @@ impl Boundary {
             doc.close()
                 .await
                 .expect("closing the replica should succeed");
+            // set_hash above is local to this fixture, not a remote-insert
+            // event. Hand the injected entry to regular catalog reconciliation.
+            let state = app.state::<AppState>();
+            state
+                .pipeline
+                .resume_collection(namespace, &state.search)
+                .await
+                .unwrap();
         });
     }
 
@@ -281,6 +322,23 @@ impl Boundary {
                 .unwrap();
             root
         })
+    }
+}
+
+// Storage mutations return before indexing. Wait for the observable catalog
+// state, not for a fixed delay or an internal job to have been queued.
+fn eventually(read: impl Fn() -> Value, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let value = read();
+        if ready(&value) {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "catalog did not converge: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -485,7 +543,7 @@ fn import_capabilities_report_normalized_extensions() {
 }
 
 #[test]
-fn collections_report_lightweight_counts() {
+fn collections_report_visible_catalog_counts() {
     let boundary = Boundary::new();
     let empty = boundary
         .call("get_collections", json!({}))
@@ -515,17 +573,14 @@ fn collections_report_lightweight_counts() {
     assert_eq!(document["status"]["status"], "ready");
     let blank_id = document["id"].as_str().unwrap();
 
-    let counts = |boundary: &Boundary| {
-        boundary
-            .call("get_collections", json!({}))
-            .expect("get_collections should succeed")[0]
-            .clone()
-    };
-    let after_import = counts(&boundary);
+    let other = boundary.create_collection("Other");
+    let counts = || boundary.collection_summary(&collection);
+    let after_import = counts();
     assert_eq!(
         after_import["document_count"], 1,
-        "a blank document with a published extraction is a member"
+        "a blank document is a member"
     );
+    assert_eq!(boundary.collection_summary(&other)["document_count"], 0);
 
     // Trash hides a document from the summary, restore brings it back; neither
     // re-extracts anything.
@@ -535,8 +590,7 @@ fn collections_report_lightweight_counts() {
             json!({ "collectionId": collection, "documentId": blank_id }),
         )
         .expect("trash_document should succeed");
-    let trashed = counts(&boundary);
-    assert_eq!(trashed["document_count"], 0, "trash is not visible");
+    eventually(counts, |summary| summary["document_count"] == 0);
 
     boundary
         .call(
@@ -544,7 +598,10 @@ fn collections_report_lightweight_counts() {
             json!({ "collectionId": collection, "documentId": blank_id }),
         )
         .expect("restore_document should succeed");
-    assert_eq!(counts(&boundary), after_import);
+    assert_eq!(
+        eventually(counts, |s| s["document_count"] == 1),
+        after_import
+    );
 
     // Another extraction is explicit and leaves the document ready.
     boundary
@@ -576,21 +633,23 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     let arriving_id = "a".repeat(64);
     boundary.add_unknown_member(&collection, &arriving_id, "arriving.txt");
 
-    let collections = boundary
-        .call("get_collections", json!({}))
-        .expect("get_collections should succeed");
+    let page = eventually(
+        || boundary.documents(&collection, false, "", 0, 10),
+        |page| page["total"] == 2,
+    );
     assert_eq!(
-        collections[0]["document_count"], 2,
+        boundary.collection_summary(&collection)["document_count"],
+        2,
         "a known document is visible before its record arrives"
     );
-
-    let page = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
-    assert_eq!(page["total"], 2);
+    let filtered = boundary.documents(&collection, false, "not", 0, 10);
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["documents"][0]["name"], "note.txt");
+    assert_eq!(
+        boundary.collection_summary(&collection)["document_count"],
+        2,
+        "filename filtering does not affect sidebar counts"
+    );
     let arriving = page["documents"]
         .as_array()
         .unwrap()
@@ -654,10 +713,29 @@ fn import_ipc_does_not_report_an_unavailable_index_writer_as_a_failure() {
         boundary.import(&collection, &[path]),
         json!({ "failed": [] })
     );
-    let document = boundary.only_document(&collection);
-    let content = boundary.extraction(&collection, document["id"].as_str().unwrap());
+    let namespace = NamespaceId::from_str(&collection).unwrap();
+    let document_id = tauri::async_runtime::block_on(async {
+        let heads = state
+            .storage
+            .read()
+            .await
+            .document_heads(namespace)
+            .await
+            .unwrap();
+        assert_eq!(heads.len(), 1);
+        heads.into_iter().next().unwrap().id
+    });
+    let content = boundary.extraction(&collection, &document_id);
     assert_eq!(content["markdown"], "Readable without search.\n");
     assert_eq!(boundary.import_failures(&collection), json!([]));
+    assert_eq!(
+        boundary.documents(&collection, false, "", 0, 10)["total"],
+        0
+    );
+    assert_eq!(
+        boundary.collection_summary(&collection)["document_count"],
+        0
+    );
 }
 
 #[test]
@@ -759,12 +837,7 @@ fn an_unreadable_file_is_refused_at_import_without_a_member() {
         "the refusal names why the file was not imported"
     );
 
-    let page = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
+    let page = boundary.documents(&collection, false, "", 0, 10);
     assert_eq!(page["total"], 0, "the refused file is not a member");
     assert_eq!(page["documents"], json!([]));
 }
@@ -790,20 +863,11 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("trash_document should succeed");
 
-    let listing = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
-    assert_eq!(listing["total"], 0);
-
-    let with_trashed = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": true, "offset": 0, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
+    eventually(
+        || boundary.documents(&collection, false, "tra", 0, 10),
+        |page| page["total"] == 0,
+    );
+    let with_trashed = boundary.documents(&collection, true, "tra", 0, 10);
     assert_eq!(with_trashed["total"], 1);
     assert_eq!(
         with_trashed["documents"][0]["membership"]["state"],
@@ -831,6 +895,10 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         )
         .expect("restore_document should succeed");
 
+    eventually(
+        || boundary.documents(&collection, false, "tra", 0, 10),
+        |page| page["total"] == 1,
+    );
     let restored = boundary.extraction(&collection, document_id);
     assert_eq!(
         restored["revision"],
@@ -846,23 +914,52 @@ fn listing_pages_are_bounded() {
     let path = boundary.write_file("one.txt", "One.\n".as_bytes());
     boundary.import(&collection, &[path]);
 
-    let empty = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 0, "limit": 0 }),
-        )
-        .expect("get_documents should succeed");
+    let empty = eventually(
+        || boundary.documents(&collection, false, "", 0, 0),
+        |page| page["total"] == 1,
+    );
     assert_eq!(empty["total"], 1);
     assert_eq!(empty["documents"], json!([]));
 
-    let beyond = boundary
-        .call(
-            "get_documents",
-            json!({ "collectionId": collection, "includeTrashed": false, "offset": 50, "limit": 10 }),
-        )
-        .expect("get_documents should succeed");
+    let beyond = boundary.documents(&collection, false, "", usize::MAX, 10);
     assert_eq!(beyond["total"], 1);
     assert_eq!(beyond["documents"], json!([]));
+}
+
+#[test]
+fn orphaned_catalog_rows_do_not_expose_a_deleted_collection() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Deleted");
+    let path = boundary.write_file("note.txt", b"Stored before deletion.");
+    assert_eq!(
+        boundary.import(&collection, &[path]),
+        json!({ "failed": [] })
+    );
+    boundary.only_document(&collection);
+
+    // Simulate namespace removal with unsuccessful index cleanup.
+    let state = boundary._app.state::<AppState>();
+    let namespace = NamespaceId::from_str(&collection).unwrap();
+    tauri::async_runtime::block_on(async {
+        state.pipeline.unwatch(&namespace).await.unwrap();
+        state
+            .storage
+            .read()
+            .await
+            .delete_collection(namespace)
+            .await
+            .unwrap();
+    });
+
+    let error = boundary.call_err(
+        "get_documents",
+        json!({
+            "collectionId": collection, "includeTrashed": true,
+            "query": "", "offset": 0, "limit": 10,
+        }),
+    );
+    assert_eq!(error["code"], "collection_not_found");
+    assert_eq!(boundary.collections(), json!([]));
 }
 
 #[test]

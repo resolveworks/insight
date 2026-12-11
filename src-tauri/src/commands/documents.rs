@@ -16,11 +16,12 @@ use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
 use crate::core::pipeline::FailedFile;
+use crate::core::search;
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
     AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
 };
-use crate::error::{CommandError, CommandResult};
+use crate::error::{CommandError, CommandResult, ResultExt};
 
 /// Largest page a single `get_documents` call returns.
 pub const MAX_DOCUMENT_PAGE: usize = 200;
@@ -30,8 +31,7 @@ const STAGED_ORIGINAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Event payload for a collection whose document listing may have changed.
 ///
-/// Carries only the identity: listeners re-read storage through the document
-/// reads.
+/// Carries only the identity: listeners refresh the document catalog.
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectionInvalidated {
     pub collection_id: String,
@@ -41,28 +41,39 @@ pub struct CollectionInvalidated {
 // Listing and summaries
 // =============================================================================
 
-/// One page of a collection's documents.
+/// One alphabetic page of the local document catalog, filtered by filename.
 ///
-/// Reads only membership and result records: listing never materialises
-/// evidence text or image bytes.
+/// Catalog updates are asynchronous. Listing reads no document data from
+/// storage; only the collection's local existence is checked there.
 #[tauri::command]
 pub async fn get_documents(
     collection_id: CollectionId,
     include_trashed: bool,
+    query: String,
     offset: usize,
     limit: usize,
     state: State<'_, AppState>,
 ) -> CommandResult<DocumentPage> {
-    let page = state
-        .research()
-        .documents(
-            collection_id.namespace(),
-            include_trashed,
-            offset,
-            limit.min(MAX_DOCUMENT_PAGE),
-        )
-        .await?;
-    Ok(page)
+    let namespace = collection_id.namespace();
+    if !state
+        .storage
+        .read()
+        .await
+        .collection_exists(namespace)
+        .await
+        .storage_err()?
+    {
+        return Err(CommandError::collection_not_found());
+    }
+    search::catalog_page(
+        &state.search,
+        &namespace.to_string(),
+        include_trashed,
+        &query,
+        offset,
+        limit.min(MAX_DOCUMENT_PAGE),
+    )
+    .internal_err()
 }
 
 /// One document's summary.

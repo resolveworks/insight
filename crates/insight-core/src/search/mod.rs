@@ -20,23 +20,25 @@ use bumpalo::Bump;
 use fst::Streamer;
 
 use http_client::policy::IpPolicy;
+use milli::documents::sort::recursive_sort;
 use milli::heed::EnvOpenOptions;
 use milli::progress::{EmbedderStats, Progress};
 use milli::score_details::ScoringStrategy;
+use milli::search::facet::ascending_facet_sort;
 use milli::tokenizer::{SeparatorKind, TokenKind};
 use milli::update::new::indexer::{self, IndexOperations};
 use milli::update::new::tokenizer_builder;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
 use milli::vector::RuntimeEmbedders;
 use milli::{
-    Condition, CreateOrOpen, FilterableAttributesRule, Index, IndexFilter, IndexFilterCondition,
-    MatcherBuilder, MustStopProcessing, TermsMatchingStrategy, Token,
+    AscDesc, Condition, CreateOrOpen, FilterableAttributesRule, Index, IndexFilter,
+    IndexFilterCondition, MatcherBuilder, Member, MustStopProcessing, TermsMatchingStrategy, Token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+use crate::research::{DocumentPage, DocumentStatus, DocumentSummary, MembershipView};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -476,6 +478,188 @@ fn index_documents(
     wtxn.commit()?;
 
     Ok(())
+}
+
+// ============================================================================
+// Catalog reads
+// ============================================================================
+
+fn catalog_filter(collection_id: &str, include_trashed: bool, named_only: bool) -> IndexFilter {
+    let mut conditions = vec![indexed_field_equals("collection_id", collection_id)];
+    if !include_trashed {
+        conditions.push(indexed_field_equals("visible", "true"));
+    }
+    if named_only {
+        conditions.push(indexed_field_equals("named", "true"));
+    }
+    IndexFilter::from(IndexFilterCondition::And(conditions))
+}
+
+// Keep below milli's u8 query term IDs without silently ignoring later terms.
+const MAX_CATALOG_QUERY_TERMS: usize = 128;
+
+fn catalog_keywords(query: &str) -> Option<String> {
+    // Pass only words, not milli's quoted/negative query syntax. Discarding
+    // trailing separators also preserves last-word prefix matching.
+    let mut builder = tokenizer_builder(None, None, None);
+    let tokenizer = builder.build();
+    let mut keywords = String::new();
+    let words = tokenizer
+        .tokenize(query)
+        .filter(|token| token.is_word() && !token.lemma().is_empty());
+    for (i, token) in words.enumerate() {
+        let word = token.lemma();
+        if i >= MAX_CATALOG_QUERY_TERMS || word.len() > milli::MAX_WORD_LENGTH {
+            return None;
+        }
+        if i != 0 {
+            keywords.push(' ');
+        }
+        keywords.push_str(word);
+    }
+    (!keywords.is_empty()).then_some(keywords)
+}
+
+/// One alphabetic window of catalog metadata and its exact matching total.
+///
+/// Blank input browses the selected view, with unnamed members last. Nonblank
+/// input matches every keyword against known filenames only (prefixes and
+/// typos allowed by milli); input with no words matches nothing. The count,
+/// sort and metadata reads all use the same local index snapshot.
+pub fn catalog_page(
+    index: &Index,
+    collection_id: &str,
+    include_trashed: bool,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DocumentPage> {
+    let query = query.trim();
+    let keywords = if query.is_empty() {
+        None
+    } else {
+        let Some(keywords) = catalog_keywords(query) else {
+            return Ok(DocumentPage {
+                total: 0,
+                documents: Vec::new(),
+            });
+        };
+        Some(keywords)
+    };
+    let rtxn = index.read_txn()?;
+    let fields = index.fields_ids_map(&rtxn)?;
+    let filter = catalog_filter(collection_id, include_trashed, keywords.is_some());
+    let candidates = if let Some(keywords) = keywords {
+        let attributes = ["document_name".to_string()];
+        let progress = Progress::quiet();
+        let mut search = milli::Search::new(
+            &rtxn,
+            index,
+            &fields,
+            "insight",
+            OffsetDateTime::now_utc(),
+            &progress,
+        );
+        search
+            .query(keywords)
+            .searchable_attributes(&attributes)
+            .terms_matching_strategy(TermsMatchingStrategy::All)
+            .words_limit(MAX_CATALOG_QUERY_TERMS)
+            .filter(Some(filter))
+            .limit(0);
+        search.execute_for_candidates(false)?
+    } else {
+        filter.evaluate(&rtxn, index, &fields)?
+    };
+
+    let total = candidates.len() as usize;
+    if offset >= total || limit == 0 {
+        return Ok(DocumentPage {
+            total,
+            documents: Vec::new(),
+        });
+    }
+
+    // Walk milli's filename facets in order, appending the unnamed group.
+    // Skip groups before sorting ties: recursive_sort with both fields would
+    // open a secondary facet iterator even for each skipped singleton name.
+    let (groups, unnamed) = if let Some(field_id) = fields.id("document_name") {
+        let named = index.exists_faceted_documents_ids(&rtxn, field_id)?;
+        let groups = ascending_facet_sort(
+            &rtxn,
+            index.facet_id_string_docids.remap_key_type(),
+            field_id,
+            &candidates & &named,
+        )?;
+        (Some(groups), &candidates - &named)
+    } else {
+        (None, candidates)
+    };
+    let groups = groups
+        .into_iter()
+        .flatten()
+        .map(|group| group.map(|(ids, _)| ids))
+        .chain(std::iter::once(Ok(unnamed)));
+    let sort = [AscDesc::Asc(Member::Field("document_id".into()))];
+    let mut skip = offset;
+    let size = limit.min(total - offset);
+    let mut ids = Vec::with_capacity(size);
+    for group in groups {
+        let group = group?;
+        let len = group.len() as usize;
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        if len == 1 {
+            ids.extend(group.iter());
+        } else {
+            let sorted = recursive_sort(index, &rtxn, &fields, &sort, &group)?;
+            for id in sorted.iter()?.skip(skip).take(size - ids.len()) {
+                ids.push(id?);
+            }
+        }
+        if ids.len() == size {
+            break;
+        }
+        skip = 0;
+    }
+    let mut documents = Vec::with_capacity(ids.len());
+    for row in index.iter_documents(&rtxn, ids)? {
+        let (_, row) = row?;
+        let field = |name| {
+            fields
+                .id(name)
+                .and_then(|id| row.get(id))
+                .with_context(|| format!("missing indexed value for {name}"))
+        };
+        let mut summary: DocumentSummary = serde_json::from_slice(field("summary")?)?;
+        summary.partially_indexed = if serde_json::from_slice(field("research_ready")?)? {
+            Some(serde_json::from_slice(field("partially_indexed")?)?)
+        } else {
+            None
+        };
+        documents.push(summary);
+    }
+    Ok(DocumentPage { total, documents })
+}
+
+/// Visible catalog counts for the supplied collections, in input order.
+/// Counts include unnamed members, exclude trash and ignore filename queries.
+pub fn catalog_counts<'a>(
+    index: &Index,
+    collection_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<usize>> {
+    let rtxn = index.read_txn()?;
+    let fields = index.fields_ids_map(&rtxn)?;
+    collection_ids
+        .into_iter()
+        .map(|id| {
+            Ok(catalog_filter(id, false, false)
+                .evaluate(&rtxn, index, &fields)?
+                .len() as usize)
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -1114,6 +1298,153 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    fn page_ids(page: &DocumentPage) -> Vec<&str> {
+        page.documents.iter().map(|doc| doc.id.as_str()).collect()
+    }
+
+    #[test]
+    fn catalog_filters_filenames_in_the_requested_collection_and_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = open_index(temp.path()).unwrap();
+        let config = test_indexer_config();
+        index_documents_batch(
+            &index,
+            &config,
+            vec![
+                make_document("ready", "Climate Report.txt", "Evidence.", "docs"),
+                make_document("body-only", "Notes.txt", "climate report", "docs"),
+                make_document("missing-term", "Climate.txt", "report", "docs"),
+                make_document("trash", "Archive Climate Report.txt", "Evidence.", "docs"),
+                make_document("other", "Climate Report.txt", "Evidence.", "other"),
+            ],
+        )
+        .unwrap();
+        let (mut trash, _) = make_document("trash", "Archive Climate Report.txt", "", "docs");
+        trash.summary.membership = Some(MembershipView::Trashed {
+            by: "author".into(),
+            at: "2024-01-01T00:00:00Z".into(),
+        });
+        let (mut waiting, _) = make_document("waiting", "Alpha Climmate Report.txt", "", "docs");
+        waiting.selected_revision = None;
+        waiting.summary.status = DocumentStatus::WaitingForContent;
+        write_catalog_batch(&index, &config, vec![waiting, trash]).unwrap();
+
+        let active = catalog_page(&index, "docs", false, " climate rep. ", 0, 10).unwrap();
+        assert_eq!(active.total, 2);
+        assert_eq!(
+            page_ids(&active),
+            ["waiting", "ready"],
+            "even a typo match sorts by name"
+        );
+        assert_eq!(
+            active.documents[0].status,
+            DocumentStatus::WaitingForContent
+        );
+        assert_eq!(active.documents[0].partially_indexed, None);
+        assert_eq!(active.documents[1].partially_indexed, Some(false));
+
+        let all = catalog_page(&index, "docs", true, "\"climate\" -rep", 1, 1).unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(page_ids(&all), ["trash"]);
+        assert!(matches!(
+            all.documents[0].membership,
+            Some(MembershipView::Trashed { .. })
+        ));
+        assert_eq!(
+            all.documents[0].partially_indexed, None,
+            "retained bodies in trash are not searchable"
+        );
+
+        let symbols = catalog_page(&index, "docs", true, "--- ... \"", 0, 10).unwrap();
+        assert_eq!(
+            symbols,
+            DocumentPage {
+                total: 0,
+                documents: vec![]
+            }
+        );
+        let blank = catalog_page(&index, "docs", false, " \t ", 0, 10).unwrap();
+        assert_eq!(blank.total, 4, "whitespace browses the visible catalog");
+        assert_eq!(
+            catalog_counts(&index, ["other", "docs", "empty"]).unwrap(),
+            [1, 4, 0]
+        );
+    }
+
+    #[test]
+    fn catalog_orders_same_names_by_id_and_unnamed_members_last() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = open_index(temp.path()).unwrap();
+        let config = test_indexer_config();
+        let unnamed = |id| {
+            let (mut doc, _) = make_document(id, "", "", "docs");
+            doc.selected_revision = None;
+            doc.summary.name = None;
+            doc.summary.membership = None;
+            doc.summary.status = DocumentStatus::WaitingForContent;
+            doc
+        };
+        write_catalog_batch(
+            &index,
+            &config,
+            vec![
+                unnamed("b"),
+                make_document("z", "Notes.txt", "", "docs").0,
+                make_document("c", "notes.txt", "", "docs").0,
+                unnamed("a"),
+            ],
+        )
+        .unwrap();
+
+        let page = catalog_page(&index, "docs", false, "", 1, 3).unwrap();
+        assert_eq!(page.total, 4);
+        assert_eq!(page_ids(&page), ["z", "a", "b"]);
+        assert_eq!(page.documents[1].name, None);
+        assert_eq!(page.documents[1].membership, None);
+        let filtered = catalog_page(&index, "docs", false, "not", 0, 10).unwrap();
+        assert_eq!(filtered.total, 2);
+        assert_eq!(page_ids(&filtered), ["c", "z"]);
+        assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [4]);
+    }
+
+    #[test]
+    fn catalog_returns_bounded_deep_windows_with_exact_totals() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = open_index(temp.path()).unwrap();
+        let config = test_indexer_config();
+        let total = 10_000;
+        let rows = (0..total)
+            .rev()
+            .map(|i| {
+                let (mut row, _) = make_document(
+                    &format!("id{i:05}"),
+                    &format!("Note {i:05}.txt"),
+                    "",
+                    "docs",
+                );
+                row.summary.status = DocumentStatus::WaitingForEvidence;
+                row
+            })
+            .collect();
+        write_catalog_batch(&index, &config, rows).unwrap();
+
+        for query in ["", "note"] {
+            let last = catalog_page(&index, "docs", false, query, total - 2, 1).unwrap();
+            assert_eq!(last.total, total);
+            assert_eq!(page_ids(&last), ["id09998"]);
+        }
+        for (offset, limit) in [(0, 0), (usize::MAX, 10)] {
+            let empty = catalog_page(&index, "docs", false, "note", offset, limit).unwrap();
+            assert_eq!(
+                empty,
+                DocumentPage {
+                    total,
+                    documents: vec![]
+                }
+            );
+        }
     }
 
     #[test]
