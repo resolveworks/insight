@@ -56,7 +56,7 @@
 	</CardSection>
 	<CardSection
 		title="Search index"
-		description="Rebuild search for all collections on this device using extractions already stored here. Your documents and extractions won’t change. Search results may be incomplete while the index rebuilds."
+		description="Rebuild the Documents list and search from files and extractions already stored on this device. Nothing is re-extracted. Results may be incomplete until the rebuild finishes."
 	>
 		<div class="flex flex-col gap-3">
 			<div class="flex flex-wrap items-center gap-3">

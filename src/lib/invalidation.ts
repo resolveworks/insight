@@ -40,7 +40,11 @@ export async function refreshDocuments(collectionId: string): Promise<void> {
 
 /** Re-read any open collection view after the global index changes. */
 export async function refreshAllDocuments(): Promise<void> {
-	await invalidate((url) => url.href.startsWith(collectionPrefix));
+	await invalidate(
+		(url) =>
+			url.href === dataKeys.collections ||
+			url.href.startsWith(collectionPrefix),
+	);
 }
 
 /** Re-read a collection and the collection list. */

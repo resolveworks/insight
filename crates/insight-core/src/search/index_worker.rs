@@ -49,8 +49,8 @@ enum IndexRequest {
         document_ids: Vec<String>,
         response_tx: oneshot::Sender<anyhow::Result<bool>>,
     },
-    /// Clear all documents while retaining index settings.
-    ClearDocuments {
+    /// Clear all documents and install the current catalog settings.
+    ResetCatalog {
         response_tx: oneshot::Sender<anyhow::Result<()>>,
     },
     /// Delete every document index record in a collection.
@@ -204,12 +204,12 @@ impl IndexWorkerHandle {
             .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
     }
 
-    /// Clear all documents while retaining index settings. Returns after commit.
-    pub async fn clear_documents(&self) -> anyhow::Result<()> {
+    /// Clear all documents and install the current catalog settings. Returns after commit.
+    pub(crate) async fn reset_catalog(&self) -> anyhow::Result<()> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
-            .send(IndexRequest::ClearDocuments { response_tx })
+            .send(IndexRequest::ResetCatalog { response_tx })
             .await
             .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
         response_rx
@@ -387,10 +387,11 @@ fn process_request(
             let _ = response_tx.send(result);
         }
 
-        IndexRequest::ClearDocuments { response_tx } => {
+        IndexRequest::ResetCatalog { response_tx } => {
             let result = (|| -> anyhow::Result<()> {
                 let mut txn = index.write_txn()?;
                 ClearDocuments::new(&mut txn, index).execute()?;
+                super::configure_catalog(&mut txn, index, indexer_config)?;
                 txn.commit()?;
                 terms_cache
                     .lock()

@@ -70,7 +70,7 @@ pub use research::{
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::{spawn_index_worker, IndexWorkerHandle};
-pub use storage::{CollectionCounts, Storage};
+pub use storage::Storage;
 
 /// One active chat run, as the lifecycle registry needs it.
 struct ActiveChatRun {

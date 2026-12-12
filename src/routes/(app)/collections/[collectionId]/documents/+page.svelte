@@ -45,6 +45,7 @@
 	const collectionId = $derived(data.collection.id);
 	const view = $derived(data.view);
 	const query = $derived(data.query);
+	let draftQuery = $derived(data.query);
 	const searching = $derived(query.trim() !== '');
 	const page = $derived(data.page);
 	const total = $derived(data.total);
@@ -70,7 +71,7 @@
 		const params = new URLSearchParams({
 			view: nextView,
 			page: String(nextPage),
-			q: nextQuery ?? query,
+			q: nextQuery ?? draftQuery,
 		});
 		// Typing updates the listing without moving focus or adding history entries.
 		void goto(
@@ -191,8 +192,11 @@
 			id="filename-search"
 			type="search"
 			class="w-full max-w-md field"
-			value={query}
-			oninput={(event) => go(view, 1, event.currentTarget.value)}
+			value={draftQuery}
+			oninput={(event) => {
+				draftQuery = event.currentTarget.value;
+				go(view, 1, draftQuery);
+			}}
 		/>
 	</Field>
 

@@ -3,6 +3,10 @@ import { refreshAllDocuments } from '#lib/invalidation.js';
 
 /** Rebuild the device's search index, then refresh any open collection view. */
 export async function rebuildSearchIndex(): Promise<void> {
-	await invoke('rebuild_search_index');
-	await refreshAllDocuments();
+	try {
+		await invoke('rebuild_search_index');
+	} finally {
+		// A failed rebuild may already have cleared or repopulated part of the catalog.
+		await refreshAllDocuments();
+	}
 }

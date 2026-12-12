@@ -506,6 +506,18 @@ describe('Collection documents page', () => {
 		);
 	});
 
+	it('keeps the typed filename when switching views before the search returns', async () => {
+		renderPage({ query: 'report' });
+		await fireEvent.input(screen.getByRole('searchbox'), {
+			target: { value: 'invoices' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		expect(goto).toHaveBeenLastCalledWith(
+			'/collections/col1/documents?view=all&page=1&q=invoices',
+			undefined,
+		);
+	});
+
 	it('keeps the filename query when paging through matches', async () => {
 		renderPage({ query: 'report', total: 60, page: 2 });
 

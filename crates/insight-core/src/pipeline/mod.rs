@@ -195,7 +195,7 @@ impl Pipeline {
     pub(crate) async fn rebuild_search_index(&self) -> anyhow::Result<()> {
         let _lane = self.index_lane.lock().await;
         self.index_worker
-            .clear_documents()
+            .reset_catalog()
             .await
             .context("failed to clear search index")?;
         workers::rebuild_documents(&self.storage, &self.index_worker)

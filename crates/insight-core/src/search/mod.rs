@@ -88,26 +88,7 @@ pub fn open_index(path: &Path) -> Result<Index> {
     if needs_setup {
         let indexer_config = IndexerConfig::default();
         let mut wtxn = index.write_txn()?;
-        let mut settings = milli::update::Settings::new(&mut wtxn, &index, &indexer_config);
-        settings.set_primary_key("id".to_string());
-        settings.set_searchable_fields(
-            SEARCHABLE_FIELDS
-                .iter()
-                .map(|field| field.to_string())
-                .collect(),
-        );
-        settings.set_filterable_fields(
-            FILTERABLE_FIELDS
-                .map(|field| FilterableAttributesRule::Field(field.to_string()))
-                .into(),
-        );
-        settings.set_sortable_fields(SORTABLE_FIELDS.map(str::to_string).into());
-        settings.execute(
-            &MustStopProcessing::default(),
-            &Progress::quiet(),
-            &IpPolicy::danger_always_allow(),
-            Arc::new(EmbedderStats::default()),
-        )?;
+        configure_catalog(&mut wtxn, &index, &indexer_config)?;
         wtxn.commit()?;
         tracing::info!("Configured searchable and filterable attributes");
     }
@@ -115,6 +96,35 @@ pub fn open_index(path: &Path) -> Result<Index> {
     tracing::info!("Search index opened at {:?}", path);
 
     Ok(index)
+}
+
+/// The complete settings of a fresh or explicitly rebuilt catalog.
+fn configure_catalog<'i>(
+    wtxn: &mut milli::heed::RwTxn<'i>,
+    index: &'i Index,
+    config: &IndexerConfig,
+) -> Result<()> {
+    let mut settings = milli::update::Settings::new(wtxn, index, config);
+    settings.set_primary_key("id".to_string());
+    settings.set_searchable_fields(
+        SEARCHABLE_FIELDS
+            .iter()
+            .map(|field| field.to_string())
+            .collect(),
+    );
+    settings.set_filterable_fields(
+        FILTERABLE_FIELDS
+            .map(|field| FilterableAttributesRule::Field(field.to_string()))
+            .into(),
+    );
+    settings.set_sortable_fields(SORTABLE_FIELDS.map(str::to_string).into());
+    settings.execute(
+        &MustStopProcessing::default(),
+        &Progress::quiet(),
+        &IpPolicy::danger_always_allow(),
+        Arc::new(EmbedderStats::default()),
+    )?;
+    Ok(())
 }
 
 // ============================================================================

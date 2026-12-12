@@ -290,6 +290,7 @@ it('awaits rebuilding the global search index before refreshing document views o
 		throw new Error('Expected a collection-view matcher');
 	expect(matches(new URL('app:collection:first'))).toBe(true);
 	expect(matches(new URL('app:collection:second'))).toBe(true);
+	expect(matches(new URL('app:collections'))).toBe(true);
 	expect(matches(new URL('app:ocr'))).toBe(false);
 });
 

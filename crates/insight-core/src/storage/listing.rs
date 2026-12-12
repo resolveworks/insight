@@ -34,7 +34,7 @@ use super::records::{
     doc_key, document_id_from_key, selection_key, DocumentHead, DocumentRecord, ResultState,
     SelectionRecord, DOC_PREFIX, SELECTION_PREFIX,
 };
-use super::{CollectionCounts, Storage};
+use super::Storage;
 
 /// One bounded page of a collection's documents, ordered by display name.
 #[derive(Debug, Clone, Default)]
@@ -191,13 +191,6 @@ impl Rows {
             return self.documents.len();
         }
         self.documents.values().filter(|row| row.visible()).count()
-    }
-
-    /// Visible documents.
-    fn counts(&self) -> CollectionCounts {
-        CollectionCounts {
-            documents: self.total(false),
-        }
     }
 
     /// One page of the display order, without materializing the order.
@@ -391,18 +384,6 @@ impl Storage {
             total: rows.total(include_trashed),
             heads: rows.page(include_trashed, offset, limit),
         })
-    }
-
-    /// What a collection's summary needs: its visible members.
-    ///
-    /// Served from the collection's rows after one verification of its
-    /// entries, so a refreshed summary costs an entry scan rather than a parse
-    /// of every membership and selection record.
-    pub async fn collection_counts(&self, namespace_id: NamespaceId) -> Result<CollectionCounts> {
-        let projection = self.projections.collection(namespace_id);
-        self.verify_collection(namespace_id, &projection).await?;
-        let counts = projection.lock().await.counts();
-        Ok(counts)
     }
 
     /// Bring one collection's rows up to date with its entries.

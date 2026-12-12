@@ -5,7 +5,8 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use insight_core::extraction::ExtractedFigure;
-use insight_core::storage::{selection_key, SelectionRecord};
+use insight_core::search::catalog_page;
+use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
 use insight_core::{AppEvent, AppState, Config, Extraction};
 use iroh_blobs::{hashseq::HashSeq, Hash};
 use iroh_docs::{DocTicket, NamespaceId};
@@ -117,6 +118,10 @@ impl Peer {
         .unwrap()
         .hits
         .len()
+    }
+
+    fn page(&self, ns: NamespaceId, query: &str) -> insight_core::DocumentPage {
+        catalog_page(&self.state.search, &ns.to_string(), false, query, 0, 25).unwrap()
     }
 
     async fn wait_for_catalog_pass(&mut self, ns: NamespaceId) {
@@ -510,7 +515,7 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_selection_with_missing_bytes_evicts_stale_search_until_acquired() {
+async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_file() {
     let source = Peer::new().await;
     let target = Peer::new().await;
     let ns = source.collection().await;
@@ -564,10 +569,12 @@ async fn a_remote_selection_with_missing_bytes_evicts_stale_search_until_acquire
         doc.close().await.unwrap();
     }
     eventually(
-        "the named but unreadable selection evicts the old row",
+        "the unreadable selection hides the old text but remains findable by filename",
         || async {
             let named = target.selected(ns, &id).await;
-            named.as_deref() == Some(replacement.to_hex().as_str()) && target.hits(ns, "old") == 0
+            named.as_deref() == Some(replacement.to_hex().as_str())
+                && target.hits(ns, "old") == 0
+                && target.page(ns, "original").total == 1
         },
     )
     .await;
@@ -606,4 +613,70 @@ async fn a_remote_selection_with_missing_bytes_evicts_stale_search_until_acquire
     .await;
     source.stop().await;
     target.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovered_membership_appears_before_its_filename_and_without_evidence() {
+    let source = Peer::new().await;
+    let target = Peer::new().await;
+    let ns = source.collection().await;
+    let id = Hash::new(b"remote-only original").to_hex();
+    let bytes = {
+        let storage = source.state.storage.read().await;
+        let author = storage.author_id();
+        let record = DocumentRecord {
+            name: "April invoices.pdf".into(),
+            imported_by: author,
+            imported_at: "2026-01-01T00:00:00Z".into(),
+            membership: Membership::Active,
+        };
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let doc = storage.docs().open(ns).await.unwrap().unwrap();
+        doc.set_hash(
+            author,
+            doc_key(&id).into_bytes(),
+            Hash::new(&bytes),
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+        bytes
+    };
+    let ticket = source.ticket(ns).await;
+    target.join(&ticket).await;
+    eventually("entry without its body is browsable", || async {
+        target
+            .page(ns, "")
+            .documents
+            .iter()
+            .any(|row| row.id == id && row.name.is_none() && row.membership.is_none())
+    })
+    .await;
+    assert_eq!(target.page(ns, "invoices").total, 0);
+    // Same iroh entry; only its membership body becomes downloadable on rejoin.
+    source
+        .state
+        .storage
+        .read()
+        .await
+        .blobs
+        .add_slice(bytes)
+        .await
+        .unwrap();
+    target.join(&ticket).await;
+    eventually(
+        "downloaded filename matches without a selected extraction",
+        || async {
+            target.page(ns, "invoices").documents.iter().any(|row| {
+                row.id == id
+                    && row.is_active()
+                    && row.status == insight_core::DocumentStatus::WaitingForContent
+            })
+        },
+    )
+    .await;
+    assert_eq!(target.hits(ns, "invoices"), 0);
+    target.stop().await;
+    source.stop().await;
 }

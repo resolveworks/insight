@@ -252,14 +252,6 @@ pub struct Storage {
     closed: tokio::sync::Mutex<bool>,
 }
 
-/// What a collection's summary needs, read without touching any document body.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CollectionCounts {
-    /// Visible members: active documents, and known entries whose membership
-    /// record has not arrived yet.
-    pub documents: usize,
-}
-
 /// Load the endpoint identity from `<path>/endpoint.key`, creating it on
 /// first open.
 fn load_or_create_endpoint_key(path: &Path) -> Result<SecretKey> {
@@ -1920,14 +1912,6 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert_eq!(
-            test.storage
-                .collection_counts(test.namespace)
-                .await
-                .unwrap()
-                .documents,
-            0
-        );
     }
 
     #[tokio::test]
