@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import {
 	act,
@@ -10,16 +10,18 @@ import {
 } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { open } from '@tauri-apps/plugin-dialog';
-import { goto, invalidate } from '$app/navigation';
+import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
 import { dataKeys } from '#lib/invalidation.js';
 import Page from './+page.svelte';
+import DetailPage from './[documentId]/+page.svelte';
 import { load } from './+page';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import type { PageProps } from './$types';
 import type {
 	Collection,
 	DocumentSummary,
+	DocumentWindow,
 	ImportCapabilities,
 	ImportFailure,
 } from '#lib/types/documents.js';
@@ -73,12 +75,41 @@ const trashed = summary({
 
 beforeEach(() => {
 	vi.mocked(open).mockReset();
+	// jsdom does not lay out or resize the scroll region.
+	vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(576);
+	vi.stubGlobal(
+		'ResizeObserver',
+		class {
+			observe() {}
+			disconnect() {}
+		},
+	);
 });
 
-function pageData(
-	overrides: Partial<PageProps['data']> = {},
-): PageProps['data'] {
-	const documents = overrides.documents ?? [summary()];
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
+function documentWindow(
+	documents = [summary()],
+	total = documents.length,
+	offset = 0,
+	version = 'v1',
+): DocumentWindow {
+	return { documents, offset, total, version };
+}
+
+type PageOverrides = Partial<PageProps['data']> & {
+	documents?: DocumentSummary[];
+	total?: number;
+};
+
+function pageData({
+	documents,
+	total,
+	...overrides
+}: PageOverrides = {}): PageProps['data'] {
 	return {
 		collections: [collection],
 		collection,
@@ -87,23 +118,19 @@ function pageData(
 		progress: undefined,
 		view: 'active',
 		query: '',
-		page: 1,
-		pageSize: 25,
-		total: documents.length,
-		documents,
+		listing: documentWindow(documents, total),
 		capabilities,
 		failures: [],
 		...overrides,
 	};
 }
 
-function renderPage(overrides: Partial<PageProps['data']> = {}) {
+const params = { collectionId: 'col1' };
+
+function renderPage(overrides?: PageOverrides) {
 	const data = pageData(overrides);
 	return render(Page, {
-		props: {
-			params: { collectionId: data.collection.id },
-			data,
-		},
+		props: { params: { collectionId: data.collection.id }, data },
 	});
 }
 
@@ -118,10 +145,10 @@ function loadPage(
 	} as unknown as Parameters<typeof load>[0]);
 }
 
-it('opens a document with the searched page as the return destination', async () => {
-	const listUrl = '/collections/col1/documents?view=all&page=2&q=report';
+it('opens a document with the searched view as the return destination', async () => {
+	const listUrl = '/collections/col1/documents?view=all&q=report';
 	page.url = new URL(listUrl, 'http://localhost');
-	renderPage({ view: 'all', query: 'report', page: 2, total: 26 });
+	renderPage({ view: 'all', query: 'report' });
 	await fireEvent.click(screen.getByRole('link', { name: /report.pdf/ }));
 	expect(goto).toHaveBeenCalledWith('/collections/col1/documents/doc1', {
 		state: { documentListHref: listUrl },
@@ -129,12 +156,12 @@ it('opens a document with the searched page as the return destination', async ()
 });
 
 describe('Collection documents load', () => {
-	it('registers both dependencies and reads one bounded active page with failures', async () => {
+	it('registers both dependencies and reads one bounded active window with failures', async () => {
 		const depends = vi.fn();
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
-			if (cmd === 'get_documents') return { total: 1, documents: [summary()] };
+			if (cmd === 'get_documents') return documentWindow();
 			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'get_import_failures') return failures;
 		});
@@ -148,25 +175,22 @@ describe('Collection documents load', () => {
 			query: '',
 			includeTrashed: false,
 			offset: 0,
-			limit: 25,
+			limit: 80,
 		});
 		expect(data).toEqual({
 			view: 'active',
 			query: '',
-			page: 1,
-			pageSize: 25,
-			total: 1,
-			documents: [summary()],
+			listing: documentWindow(),
 			capabilities,
 			failures,
 		});
 	});
 
-	it('reads a later page of all-documents filename matches with a bounded offset', async () => {
+	it('reads all-documents filename matches from the start without using a page parameter', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
-			if (cmd === 'get_documents') return { total: 60, documents: [trashed] };
+			if (cmd === 'get_documents') return documentWindow([trashed], 60);
 			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'get_import_failures') return [];
 		});
@@ -179,21 +203,19 @@ describe('Collection documents load', () => {
 			collectionId: 'col1',
 			query: 'archived & signed',
 			includeTrashed: true,
-			offset: 50,
-			limit: 25,
+			offset: 0,
+			limit: 80,
 		});
 		expect(data).toMatchObject({
 			view: 'all',
 			query: 'archived & signed',
-			page: 3,
-			pageSize: 25,
-			total: 60,
+			listing: documentWindow([trashed], 60),
 		});
 	});
 
 	it('treats a whitespace-only filename query as browsing', async () => {
 		const ipc = vi.fn((cmd) => {
-			if (cmd === 'get_documents') return { total: 1, documents: [summary()] };
+			if (cmd === 'get_documents') return documentWindow();
 			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'get_import_failures') return [];
 		});
@@ -206,47 +228,9 @@ describe('Collection documents load', () => {
 			query: '',
 			includeTrashed: false,
 			offset: 0,
-			limit: 25,
+			limit: 80,
 		});
-		expect(data.documents).toEqual([summary()]);
-	});
-
-	it('falls back to the first page when a page would overflow its offset', async () => {
-		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
-			if (cmd === 'get_documents') return { total: 0, documents: [] };
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return [];
-		});
-
-		// The page number is a safe integer, but the byte offset it maps to is not.
-		const data = await loadPage(
-			'http://localhost/collections/col1/documents?page=360287970189700',
-		);
-
-		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
-			collectionId: 'col1',
-			query: '',
-			includeTrashed: false,
-			offset: 0,
-			limit: 25,
-		});
-		expect(data.page).toBe(1);
-	});
-
-	it('falls back to the first page for absent or invalid page input', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_documents') return { total: 0, documents: [] };
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return [];
-		});
-
-		const negative = await loadPage('/collections/col1/documents?page=-4');
-		const nonsense = await loadPage('/collections/col1/documents?page=abc');
-
-		expect(negative.page).toBe(1);
-		expect(nonsense.page).toBe(1);
+		expect(data.listing.documents).toEqual([summary()]);
 	});
 });
 
@@ -458,7 +442,7 @@ describe('Collection documents page', () => {
 			screen.getByRole('button', { name: 'View all documents' }),
 		);
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1&q=',
+			'/collections/col1/documents?view=all&q=',
 			undefined,
 		);
 	});
@@ -473,7 +457,7 @@ describe('Collection documents page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1&q=',
+			'/collections/col1/documents?view=all&q=',
 			undefined,
 		);
 	});
@@ -487,23 +471,23 @@ describe('Collection documents page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1&q=',
+			'/collections/col1/documents?view=all&q=',
 			undefined,
 		);
 	});
 
-	it('resets to the first page without dropping the query when the membership filter changes', async () => {
-		renderPage({ query: 'report', total: 60, page: 3 });
+	it('keeps the query when the membership filter changes', async () => {
+		renderPage({ query: 'report' });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&page=1&q=report',
+			'/collections/col1/documents?view=all&q=report',
 			undefined,
 		);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Active' }));
 		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=1&q=report',
+			'/collections/col1/documents?view=active&q=report',
 			undefined,
 		);
 	});
@@ -515,43 +499,19 @@ describe('Collection documents page', () => {
 		});
 		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		expect(goto).toHaveBeenLastCalledWith(
-			'/collections/col1/documents?view=all&page=1&q=invoices',
+			'/collections/col1/documents?view=all&q=invoices',
 			undefined,
 		);
 	});
 
-	it('keeps the filename query when paging through matches', async () => {
-		renderPage({ query: 'report', total: 60, page: 2 });
-
-		expect(
-			screen.getByRole('searchbox', { name: 'Search by filename' }),
-		).toHaveValue('report');
-		expect(screen.getByRole('status')).toHaveTextContent(
-			'60 matching documents',
-		);
-		expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=3&q=report',
-			undefined,
-		);
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&page=1&q=report',
-			undefined,
-		);
-	});
-
-	it('searches beyond the rendered page as the query changes and browses when it is cleared', async () => {
+	it('searches beyond the rendered window as the query changes and browses when it is cleared', async () => {
 		const matchName = 'Budget & notes.pdf';
-		const match = summary({ id: 'outside-page', name: matchName });
+		const match = summary({ id: 'outside-window', name: matchName });
 		const ipc = vi.fn((cmd: string, args?: unknown) => {
 			if (cmd === 'get_documents') {
 				return (args as { query: string }).query === 'Budget & notes'
-					? { documents: [match], total: 1 }
-					: { documents: [summary()], total: 60 };
+					? documentWindow([match])
+					: documentWindow();
 			}
 			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'get_import_failures') return [];
@@ -563,7 +523,7 @@ describe('Collection documents page', () => {
 		const rendered = render(Page, {
 			props: {
 				params,
-				data: pageData(await loadPage(`${listHref}?view=all&page=3`)),
+				data: pageData(await loadPage(`${listHref}?view=all`)),
 			},
 		});
 		const input = screen.getByRole('searchbox', { name: 'Search by filename' });
@@ -574,7 +534,7 @@ describe('Collection documents page', () => {
 		await fireEvent.input(input, { target: { value: 'Budget & notes' } });
 		const [searchedHref] = vi.mocked(goto).mock.lastCall!;
 		expect(goto).toHaveBeenLastCalledWith(
-			`${listHref}?view=all&page=1&q=Budget+%26+notes`,
+			`${listHref}?view=all&q=Budget+%26+notes`,
 			searchOptions,
 		);
 		await rendered.rerender({
@@ -586,7 +546,7 @@ describe('Collection documents page', () => {
 			query: 'Budget & notes',
 			includeTrashed: true,
 			offset: 0,
-			limit: 25,
+			limit: 80,
 		});
 		expect(screen.getByText(matchName)).toBeVisible();
 		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
@@ -595,7 +555,7 @@ describe('Collection documents page', () => {
 		await fireEvent.input(input, { target: { value: '' } });
 		const [browseHref] = vi.mocked(goto).mock.lastCall!;
 		expect(goto).toHaveBeenLastCalledWith(
-			`${listHref}?view=all&page=1&q=`,
+			`${listHref}?view=all&q=`,
 			searchOptions,
 		);
 		await rendered.rerender({
@@ -607,7 +567,7 @@ describe('Collection documents page', () => {
 			query: '',
 			includeTrashed: true,
 			offset: 0,
-			limit: 25,
+			limit: 80,
 		});
 		expect(screen.getByText('report.pdf')).toBeVisible();
 		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
@@ -704,43 +664,121 @@ describe('Collection documents page', () => {
 	});
 });
 
-describe('Bulk document actions', () => {
-	const secondPageDocument = summary({ id: 'doc26', name: 'notes.pdf' });
+const catalogTotal = 30_000;
 
-	function checkbox(name: string) {
-		return screen.getByRole('checkbox', { name: `Select ${name}` });
-	}
+interface CatalogRead {
+	query: string;
+	offset: number;
+	limit: number;
+	anchorDocumentId?: string | null;
+}
 
-	it('keeps ID selection through pagination and refreshed rows', async () => {
-		const ipc = vi.fn((cmd) => {
-			if (cmd === 'preview_document_batch') return { selected: 2, eligible: 2 };
-		});
-		mockIPC(ipc);
-		const rendered = renderPage({ total: 26 });
-		await fireEvent.click(checkbox('report.pdf'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-		expect(goto).toHaveBeenLastCalledWith(
-			'/collections/col1/documents?view=active&page=2&q=',
-			undefined,
+function catalogWindow(
+	{ offset, limit, anchorDocumentId }: CatalogRead,
+	{ shift = 0, version = 'v1', missingAnchor = false } = {},
+) {
+	const rank =
+		anchorDocumentId && !missingAnchor
+			? Number(anchorDocumentId.replace('catalog-', '')) + shift
+			: Math.min(offset, catalogTotal - 1);
+	const documents = Array.from(
+		{ length: Math.min(limit, catalogTotal - rank) },
+		(_, index) => {
+			const original = rank + index - shift;
+			return summary({
+				id: `catalog-${original}`,
+				name: `${version}-${original}.pdf`,
+			});
+		},
+	);
+	return documentWindow(documents, catalogTotal, rank, version);
+}
+
+function serveCatalog(
+	read: (args: CatalogRead) => unknown,
+	currentFailures = (): ImportFailure[] => [],
+) {
+	const ipc = vi.fn((command, args) => {
+		if (command === 'get_documents') return read(args as CatalogRead);
+		if (command === 'get_import_capabilities') return capabilities;
+		if (command === 'get_import_failures') return currentFailures();
+		if (command === 'preview_document_batch')
+			return { selected: 2, eligible: 2 };
+	});
+	mockIPC(ipc);
+	return ipc;
+}
+
+/** Model the nested scroll container and the space the controls take above the list. */
+function layout() {
+	const region = screen.getByRole('region', { name: 'Document results' });
+	const list = screen.getByRole('list', { name: 'Documents' });
+	const scroll = region.closest<HTMLElement>('.overflow-y-auto')!;
+	const pitch = Number.parseFloat(list.style.height) / catalogTotal;
+	const listTop = () =>
+		screen.queryByRole('list', { name: 'Import failures' }) ? 486 : 310;
+	vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(
+		() => new DOMRect(10, 78, 960, 576),
+	);
+	vi.spyOn(region, 'getBoundingClientRect').mockImplementation(
+		() =>
+			new DOMRect(
+				34,
+				78 + listTop() - scroll.scrollTop,
+				912,
+				Number.parseFloat(list.style.height),
+			),
+	);
+	const position = (rank: number, within = 0) =>
+		listTop() + rank * pitch + within;
+	return {
+		entry: screen.getByRole('group', { name: 'Scroll document results' }),
+		list,
+		scroll,
+		position,
+		async jump(rank: number, within = 0) {
+			scroll.scrollTop = position(rank, within);
+			await fireEvent.scroll(scroll);
+		},
+	};
+}
+
+const catalogLink = (version: string, rank: number) => ({
+	name: new RegExp(`${version}-${rank}\\.pdf`),
+});
+
+describe('Virtual document results', () => {
+	it('jumps to a bounded deep window, retaining offscreen IDs in bulk selection', async () => {
+		const ipc = serveCatalog(catalogWindow);
+		renderPage(await loadPage());
+		const viewport = layout();
+		const first = screen.getByRole('checkbox', { name: 'Select v1-0.pdf' });
+		first.focus();
+		await fireEvent.click(first);
+		await viewport.jump(12_345, 17);
+		const deepLink = await screen.findByRole('link', catalogLink('v1', 12_345));
+
+		expect(viewport.entry).toHaveFocus();
+		expect(first).not.toBeInTheDocument();
+		expect(deepLink.closest('li')).toHaveAttribute('aria-posinset', '12346');
+		expect(deepLink.closest('li')).toHaveAttribute('aria-setsize', '30000');
+		expect(within(viewport.list).getAllByRole('listitem').length).toBeLessThan(
+			30,
 		);
+		expect(
+			screen.queryByRole('navigation', { name: 'Document pages' }),
+		).not.toBeInTheDocument();
+		const reads = ipc.mock.calls.filter(([cmd]) => cmd === 'get_documents');
+		expect(reads).toHaveLength(2);
+		const { offset, limit } = reads[1][1] as CatalogRead;
+		expect(offset).toBeGreaterThan(12_200);
+		expect(offset + limit).toBeGreaterThan(12_345);
+		expect(limit).toBeLessThanOrEqual(200);
 
-		const params = { collectionId: 'col1' };
-		await rendered.rerender({
-			params,
-			data: pageData({ page: 2, total: 26, documents: [secondPageDocument] }),
-		});
-		expect(screen.getByText('1 selected')).toBeVisible();
-		await fireEvent.click(checkbox('notes.pdf'));
-		await rendered.rerender({
-			params,
-			data: pageData({
-				total: 26,
-				documents: [summary({ name: 'renamed.pdf' })],
-			}),
-		});
-		expect(checkbox('renamed.pdf')).toBeChecked();
+		await fireEvent.click(
+			screen.getByRole('checkbox', { name: 'Select v1-12345.pdf' }),
+		);
 		expect(screen.getByText('2 selected')).toBeVisible();
-
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Trash selected…' }),
 		);
@@ -749,10 +787,213 @@ describe('Bulk document actions', () => {
 		);
 		expect(ipc).toHaveBeenCalledWith('preview_document_batch', {
 			collectionId: 'col1',
-			documentIds: ['doc1', 'doc26'],
+			documentIds: ['catalog-0', 'catalog-12345'],
 			action: 'trash',
 		});
 	});
+
+	it('keeps native Tab and row actions while the list entry and rows can scroll by keyboard', async () => {
+		serveCatalog(catalogWindow);
+		renderPage(await loadPage());
+		const viewport = layout();
+		await viewport.jump(0);
+		viewport.entry.focus();
+		await userEvent.tab();
+		const checkbox = screen.getByRole('checkbox', { name: 'Select v1-0.pdf' });
+		expect(checkbox).toHaveFocus();
+		await userEvent.keyboard(' ');
+		expect(checkbox).toBeChecked();
+		await userEvent.tab();
+		const link = screen.getByRole('link', catalogLink('v1', 0));
+		expect(link).toHaveFocus();
+		await userEvent.keyboard('{PageDown}');
+		expect(viewport.scroll.scrollTop).toBeGreaterThan(viewport.position(0));
+		expect(viewport.entry).toHaveFocus();
+		expect(link).not.toBeInTheDocument();
+	});
+
+	it('ignores a late scroll window after a newer offset wins and after the query changes', async () => {
+		const pending: {
+			args: CatalogRead;
+			resolve: (window: DocumentWindow) => void;
+		}[] = [];
+		serveCatalog((args) => {
+			if (args.query)
+				return documentWindow(
+					[summary({ id: 'notes', name: 'notes.pdf' })],
+					1,
+					0,
+					'searched',
+				);
+			if (args.offset === 0) return catalogWindow(args);
+			return new Promise<DocumentWindow>((resolve) =>
+				pending.push({ args, resolve }),
+			);
+		});
+		const rendered = renderPage(await loadPage());
+		const viewport = layout();
+		await viewport.jump(5000);
+		await viewport.jump(10_000);
+		const [older, newer] = pending;
+		await act(() =>
+			newer.resolve(catalogWindow(newer.args, { version: 'v2' })),
+		);
+		expect(
+			await screen.findByRole('link', catalogLink('v2', 10_000)),
+		).toBeVisible();
+		await act(async () => {
+			older.resolve(catalogWindow(older.args));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		});
+		expect(screen.getByRole('link', catalogLink('v2', 10_000))).toBeVisible();
+
+		await viewport.jump(18_000);
+		const oldQuery = pending[2];
+		await fireEvent.input(screen.getByRole('searchbox'), {
+			target: { value: 'notes' },
+		});
+		// The previous query cannot publish even during the pending route navigation.
+		await act(async () => {
+			oldQuery.resolve(catalogWindow(oldQuery.args));
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		});
+		expect(
+			screen.queryByRole('link', catalogLink('v1', 18_000)),
+		).not.toBeInTheDocument();
+		const [href] = vi.mocked(goto).mock.lastCall!;
+		await rendered.rerender({ params, data: pageData(await loadPage(href)) });
+		expect(
+			await screen.findByRole('link', { name: /notes.pdf/ }),
+		).toBeVisible();
+		expect(viewport.scroll.scrollTop).toBe(0);
+	});
+
+	it.each([false, true])(
+		'restores a deep anchor after invalidation (missing: %s)',
+		async (missingAnchor) => {
+			let version = 'v1';
+			const ipc = serveCatalog(
+				(args) =>
+					catalogWindow(args, {
+						version,
+						shift: version === 'v1' ? 0 : 13,
+						missingAnchor,
+					}),
+				() => (version === 'v1' ? [] : failures),
+			);
+			const rendered = renderPage(await loadPage());
+			const viewport = layout();
+			await viewport.jump(8200, 24);
+			await screen.findByRole('link', catalogLink('v1', 8200));
+
+			version = 'v2';
+			ipc.mockClear();
+			await rendered.rerender({ params, data: pageData(await loadPage()) });
+			const restoredRank = missingAnchor ? 8200 : 8213;
+			const link = await screen.findByRole(
+				'link',
+				catalogLink('v2', restoredRank - 13),
+			);
+			expect(ipc).toHaveBeenCalledWith(
+				'get_documents',
+				expect.objectContaining({ offset: 0 }),
+			);
+			expect(ipc).toHaveBeenCalledWith(
+				'get_documents',
+				expect.objectContaining({
+					offset: 8200,
+					anchorDocumentId: 'catalog-8200',
+				}),
+			);
+			expect(viewport.scroll.scrollTop).toBe(
+				viewport.position(restoredRank, 24),
+			);
+			expect(link.closest('li')).toHaveAttribute(
+				'aria-posinset',
+				String(restoredRank + 1),
+			);
+			expect(
+				within(viewport.list).queryByRole('link', { name: /^v1-/ }),
+			).not.toBeInTheDocument();
+		},
+	);
+
+	it.each(['history', 'detail back'])(
+		'restores the document and intra-row position on %s',
+		async (path) => {
+			const listHref = '/collections/col1/documents?view=all&q=pdf';
+			page.url = new URL(listHref, 'http://localhost');
+			let shift = 0;
+			const ipc = serveCatalog((args) =>
+				catalogWindow(args, { shift, version: shift ? 'v2' : 'v1' }),
+			);
+			const original = renderPage(await loadPage(listHref));
+			const viewport = layout();
+			await viewport.jump(5300, 29);
+			const link = await screen.findByRole('link', catalogLink('v1', 5301));
+			await fireEvent.click(link);
+			// With the router mocked, simulate its snapshot boundary around navigation.
+			const previous = vi.mocked(snapshot).mock.lastCall![0].capture();
+			const [, options] = vi.mocked(goto).mock.lastCall!;
+			original.unmount();
+			if (path === 'detail back') {
+				page.state = options!.state!;
+				const detail = render(DetailPage, {
+					props: {
+						params: { ...params, documentId: 'catalog-5301' },
+						data: {
+							...pageData(),
+							summary: null,
+							view: {
+								kind: 'problem',
+								revision: null,
+								problem: {
+									title: 'No extraction',
+									message: 'Waiting for content',
+								},
+							},
+						},
+					},
+				});
+				const backLink = screen.getByRole('link', {
+					name: 'Back to documents',
+				});
+				expect(backLink).toHaveAttribute('href', listHref);
+				const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+				await fireEvent.click(backLink);
+				expect(back).toHaveBeenCalledOnce();
+				detail.unmount();
+				page.state = {};
+			}
+
+			shift = 22;
+			renderPage(await loadPage(listHref));
+			const returned = layout();
+			await act(() => vi.mocked(snapshot).mock.lastCall![0].restore(previous));
+			expect(
+				await screen.findByRole('link', catalogLink('v2', 5300)),
+			).toBeVisible();
+			expect(ipc).toHaveBeenCalledWith(
+				'get_documents',
+				expect.objectContaining({
+					query: 'pdf',
+					includeTrashed: true,
+					offset: 5300,
+					anchorDocumentId: 'catalog-5300',
+				}),
+			);
+			expect(returned.scroll.scrollTop).toBe(returned.position(5322, 29));
+			expect(screen.getByRole('searchbox')).toHaveValue('pdf');
+		},
+	);
+});
+
+describe('Bulk document actions', () => {
+	const secondPageDocument = summary({ id: 'doc26', name: 'notes.pdf' });
+
+	function checkbox(name: string) {
+		return screen.getByRole('checkbox', { name: `Select ${name}` });
+	}
 
 	it('clears selection on query and view changes without applying a stale Select all response', async () => {
 		const matches = Promise.withResolvers<string[]>();
@@ -817,7 +1058,7 @@ describe('Bulk document actions', () => {
 		mockIPC(ipc);
 		const rendered = renderPage({
 			view: 'all',
-			documents: [summary(), unnamed],
+			documents: [summary(), secondPageDocument, unnamed],
 			total: ids.length,
 		});
 		expect(checkbox('Document unnamed')).toBeDisabled();

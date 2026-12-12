@@ -5,7 +5,7 @@ import type {
 	DocumentBatchPreview,
 	DocumentBatchReport,
 	DocumentExtraction,
-	DocumentPage,
+	DocumentWindow,
 	DocumentSummary,
 	ExtractionHistoryEntry,
 	ImportCapabilities,
@@ -16,20 +16,22 @@ import type {
 } from '#lib/types/documents.js';
 import type { OcrPreferences } from '#lib/types/ocr.js';
 
-/** List one bounded page of filename matches; an empty query browses the collection. */
+/** Read a bounded list window starting at the anchor’s current rank or the numeric offset. */
 export async function listDocuments(
 	collectionId: string,
 	query: string,
 	includeTrashed = false,
 	offset = 0,
 	limit = 50,
-): Promise<DocumentPage> {
-	return invoke<DocumentPage>('get_documents', {
+	anchorDocumentId?: string | null,
+): Promise<DocumentWindow> {
+	return invoke<DocumentWindow>('get_documents', {
 		collectionId,
 		query,
 		includeTrashed,
 		offset,
 		limit,
+		...(anchorDocumentId !== undefined && { anchorDocumentId }),
 	});
 }
 

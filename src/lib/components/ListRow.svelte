@@ -1,7 +1,12 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { HTMLLiAttributes } from 'svelte/elements';
 
-	interface Props {
+	interface Props extends Pick<
+		HTMLLiAttributes,
+		'style' | 'aria-posinset' | 'aria-setsize' | 'inert'
+	> {
+		'data-document-id'?: string;
 		variant?: 'card' | 'nav';
 		active?: boolean;
 		/** Renders the row as a link. */
@@ -23,6 +28,7 @@
 		leading,
 		actions,
 		children,
+		...attributes
 	}: Props = $props();
 
 	const variantClasses: Record<NonNullable<Props['variant']>, string> = {
@@ -40,6 +46,7 @@
 </script>
 
 <li
+	{...attributes}
 	class="{variantClasses[variant]} {variant === 'nav'
 		? navStateClasses
 		: actionable
