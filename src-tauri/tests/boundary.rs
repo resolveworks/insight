@@ -1205,6 +1205,79 @@ fn listing_pages_are_bounded() {
 }
 
 #[test]
+fn listing_window_tracks_an_anchor_across_catalog_versions() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Anchored listing");
+    let window = |anchor: Option<&str>, query: &str, include_trashed: bool, offset: usize| {
+        boundary
+            .call(
+                "get_documents",
+                json!({
+                    "collectionId": collection, "includeTrashed": include_trashed,
+                    "query": query, "offset": offset, "limit": 2, "anchorDocumentId": anchor,
+                }),
+            )
+            .unwrap()
+    };
+    let version = |page: &Value| page["version"].as_str().unwrap().parse::<usize>().unwrap();
+
+    let empty = window(None, "", false, usize::MAX);
+    assert_eq!(empty["offset"], 0);
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["documents"], json!([]));
+
+    let bravo = boundary.write_file("Bravo.txt", b"Second source.");
+    let charlie = boundary.write_file("Charlie.txt", b"Third source.");
+    assert_eq!(
+        boundary.import(&collection, &[charlie, bravo])["failed"],
+        json!([])
+    );
+    let initial = eventually(|| window(None, "", false, 0), |page| page["total"] == 2);
+    assert!(version(&initial) > version(&empty));
+    assert_eq!(initial["documents"][0]["name"], "Bravo.txt");
+    assert_eq!(initial["documents"][1]["name"], "Charlie.txt");
+    let anchor = initial["documents"][0]["id"].as_str().unwrap();
+    let anchored = window(Some(anchor), "", false, 1);
+    assert_eq!(anchored["offset"], 0);
+    assert_eq!(anchored["documents"][0]["id"], anchor);
+
+    let alpha = boundary.write_file("Alpha.txt", b"First source.");
+    assert_eq!(boundary.import(&collection, &[alpha])["failed"], json!([]));
+    let moved = eventually(
+        || window(Some(anchor), "", false, 0),
+        |page| page["total"] == 3,
+    );
+    assert!(version(&moved) > version(&anchored));
+    assert_eq!(moved["offset"], 1);
+    assert_eq!(moved["documents"][0]["id"], anchor);
+    assert_eq!(moved["documents"][1]["name"], "Charlie.txt");
+
+    let missing = window(Some("missing"), "", false, usize::MAX);
+    assert_eq!(missing["offset"], 2);
+    assert_eq!(missing["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["documents"][0]["name"], "Charlie.txt");
+    let filtered = window(Some(anchor), "Charlie", false, usize::MAX);
+    assert_eq!(filtered["offset"], 0);
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["documents"][0]["name"], "Charlie.txt");
+
+    boundary
+        .call(
+            "trash_document",
+            json!({"collectionId": collection, "documentId": anchor}),
+        )
+        .unwrap();
+    let active = window(Some(anchor), "", false, 0);
+    assert_eq!(active["offset"], 0);
+    assert_eq!(active["total"], 2);
+    assert_eq!(active["documents"][0]["name"], "Alpha.txt");
+    let with_trash = window(Some(anchor), "", true, 0);
+    assert_eq!(with_trash["offset"], 1);
+    assert_eq!(with_trash["total"], 3);
+    assert_eq!(with_trash["documents"][0]["id"], anchor);
+}
+
+#[test]
 fn orphaned_catalog_rows_do_not_expose_a_deleted_collection() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Deleted");

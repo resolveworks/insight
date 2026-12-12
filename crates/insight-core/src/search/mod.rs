@@ -1532,6 +1532,29 @@ mod tests {
         assert_eq!(page_ids(&page), ["z", "a", "b"]);
         assert_eq!(page.documents[1].name, None);
         assert_eq!(page.documents[1].membership, None);
+
+        let order = ["c", "z", "a", "b"];
+        let unanchored = catalog_window(&index, "docs", false, "", 0, 10, None).unwrap();
+        for (rank, id) in order.iter().enumerate() {
+            let anchored =
+                catalog_window(&index, "docs", false, "", usize::MAX, 2, Some(id)).unwrap();
+            assert_eq!(anchored.offset, rank);
+            assert_eq!(anchored.total, order.len());
+            assert_eq!(anchored.version, unanchored.version);
+            assert_eq!(
+                anchored
+                    .documents
+                    .iter()
+                    .map(|doc| doc.id.as_str())
+                    .collect::<Vec<_>>(),
+                order[rank..order.len().min(rank + 2)]
+            );
+        }
+        let count = catalog_window(&index, "docs", false, "", 0, 0, Some("z")).unwrap();
+        assert_eq!(count.offset, 1);
+        assert_eq!(count.total, 4);
+        assert!(count.documents.is_empty());
+
         let filtered = catalog_page(&index, "docs", false, "not", 0, 10).unwrap();
         assert_eq!(filtered.total, 2);
         assert_eq!(page_ids(&filtered), ["c", "z"]);
