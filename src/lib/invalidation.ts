@@ -28,19 +28,26 @@ export const dataKeys = {
 		`app:conversations:${collectionId}`,
 } as const;
 
+function invalidateData(
+	resource: Parameters<typeof invalidate>[0],
+): Promise<void> {
+	// Data refreshes should keep navigation context, such as a reader's list origin.
+	return invalidate(resource, true);
+}
+
 /** Re-read the collection list. */
 export async function refreshCollections(): Promise<void> {
-	await invalidate(dataKeys.collections);
+	await invalidateData(dataKeys.collections);
 }
 
 /** Re-read a collection and its document list. */
 export async function refreshDocuments(collectionId: string): Promise<void> {
-	await invalidate(dataKeys.collection(collectionId));
+	await invalidateData(dataKeys.collection(collectionId));
 }
 
 /** Re-read any open collection view after the global index changes. */
 export async function refreshAllDocuments(): Promise<void> {
-	await invalidate(
+	await invalidateData(
 		(url) =>
 			url.href === dataKeys.collections ||
 			url.href.startsWith(collectionPrefix),
@@ -54,19 +61,24 @@ export async function refreshCollection(collectionId: string): Promise<void> {
 
 /** Re-read sharing status for every collection. */
 export async function refreshSharing(): Promise<void> {
-	await invalidate(dataKeys.sharing);
+	await invalidateData(dataKeys.sharing);
 }
 
 /** Re-read a collection's conversation list. */
 export async function refreshConversations(
 	collectionId: string,
 ): Promise<void> {
-	await invalidate(dataKeys.conversations(collectionId));
+	await invalidateData(dataKeys.conversations(collectionId));
 }
 
 /** Re-read the app-global provider configuration. */
 export async function refreshProvider(): Promise<void> {
-	await invalidate(dataKeys.provider);
+	await invalidateData(dataKeys.provider);
+}
+
+/** Re-read the app-global OCR configuration. */
+export async function refreshOcr(): Promise<void> {
+	await invalidateData(dataKeys.ocr);
 }
 
 const pendingPipelineRefreshes = new Set<string>();
@@ -82,7 +94,7 @@ export async function flushPipelineRefreshes(): Promise<void> {
 		while (pendingPipelineRefreshes.size > 0) {
 			const keys = [...pendingPipelineRefreshes];
 			pendingPipelineRefreshes.clear();
-			await Promise.all(keys.map((key) => invalidate(key)));
+			await Promise.all(keys.map(invalidateData));
 			if (navigating.type !== null) break;
 		}
 	} finally {

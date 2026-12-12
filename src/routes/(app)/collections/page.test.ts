@@ -79,7 +79,7 @@ describe('Collection import', () => {
 		await waitFor(() =>
 			expect(goto).toHaveBeenCalledWith('/collections/col1/documents'),
 		);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
 	it('does not navigate or clear the reopened modal when a pending import completes after close', async () => {
@@ -188,7 +188,7 @@ describe('Collections landing page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
-		expect(invalidate).toHaveBeenLastCalledWith('app:collections');
+		expect(invalidate).toHaveBeenLastCalledWith('app:collections', true);
 	});
 });
 

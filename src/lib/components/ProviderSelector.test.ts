@@ -231,7 +231,7 @@ describe('ProviderSelector', () => {
 			});
 		});
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:provider'),
+			expect(invalidate).toHaveBeenCalledWith('app:provider', true),
 		);
 	});
 
@@ -291,7 +291,7 @@ describe('ProviderSelector', () => {
 
 		await waitFor(() => expect(calls).toContain('disable_provider'));
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:provider'),
+			expect(invalidate).toHaveBeenCalledWith('app:provider', true),
 		);
 	});
 });
