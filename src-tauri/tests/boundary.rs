@@ -1200,7 +1200,8 @@ fn listing_pages_are_bounded() {
 
     let beyond = boundary.documents(&collection, false, "", usize::MAX, 10);
     assert_eq!(beyond["total"], 1);
-    assert_eq!(beyond["documents"], json!([]));
+    assert_eq!(beyond["offset"], 0);
+    assert_eq!(beyond["documents"][0]["name"], "one.txt");
 }
 
 #[test]

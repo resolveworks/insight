@@ -18,10 +18,10 @@ use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
 use crate::core::pipeline::{BatchAction, BatchPreview, BatchReport, FailedFile};
-use crate::core::search;
+use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
-    AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
+    AppState, DocumentExtraction, DocumentSummary, ExtractionRange, PipelineProgress,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -43,10 +43,11 @@ pub struct CollectionInvalidated {
 // Listing and summaries
 // =============================================================================
 
-/// One alphabetic page of the local document catalog, filtered by filename.
+/// One alphabetic window of the local document catalog, filtered by filename.
 ///
-/// Catalog updates are asynchronous. Listing reads no document data from
-/// storage; only the collection's local existence is checked there.
+/// A matching anchor starts the window at that document's current rank.
+/// Listing reads no document data from storage; only the collection's local
+/// existence is checked there.
 #[tauri::command]
 pub async fn get_documents(
     collection_id: CollectionId,
@@ -54,16 +55,18 @@ pub async fn get_documents(
     query: String,
     offset: usize,
     limit: usize,
+    anchor_document_id: Option<String>,
     state: State<'_, AppState>,
-) -> CommandResult<DocumentPage> {
+) -> CommandResult<CatalogWindow> {
     let namespace = require_collection(&state, collection_id).await?;
-    search::catalog_page(
+    search::catalog_window(
         &state.search,
         &namespace.to_string(),
         include_trashed,
         &query,
         offset,
         limit.min(MAX_DOCUMENT_PAGE),
+        anchor_document_id.as_deref(),
     )
     .internal_err()
 }
