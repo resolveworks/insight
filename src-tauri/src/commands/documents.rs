@@ -12,14 +12,16 @@ use tauri::ipc::Response;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use iroh_docs::NamespaceId;
+
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
-use crate::core::pipeline::FailedFile;
-use crate::core::search;
+use crate::core::pipeline::{BatchAction, BatchPreview, BatchReport, FailedFile};
+use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
-    AppState, DocumentExtraction, DocumentPage, DocumentSummary, ExtractionRange, PipelineProgress,
+    AppState, DocumentExtraction, DocumentSummary, ExtractionRange, PipelineProgress,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -41,10 +43,11 @@ pub struct CollectionInvalidated {
 // Listing and summaries
 // =============================================================================
 
-/// One alphabetic page of the local document catalog, filtered by filename.
+/// One alphabetic window of the local document catalog, filtered by filename.
 ///
-/// Catalog updates are asynchronous. Listing reads no document data from
-/// storage; only the collection's local existence is checked there.
+/// A matching anchor starts the window at that document's current rank.
+/// Listing reads no document data from storage; only the collection's local
+/// existence is checked there.
 #[tauri::command]
 pub async fn get_documents(
     collection_id: CollectionId,
@@ -52,8 +55,44 @@ pub async fn get_documents(
     query: String,
     offset: usize,
     limit: usize,
+    anchor_document_id: Option<String>,
     state: State<'_, AppState>,
-) -> CommandResult<DocumentPage> {
+) -> CommandResult<CatalogWindow> {
+    let namespace = require_collection(&state, collection_id).await?;
+    search::catalog_window(
+        &state.search,
+        &namespace.to_string(),
+        include_trashed,
+        &query,
+        offset,
+        limit.min(MAX_DOCUMENT_PAGE),
+        anchor_document_id.as_deref(),
+    )
+    .internal_err()
+}
+
+/// All source IDs matching the filename query and trash view, without paging.
+#[tauri::command]
+pub async fn get_matching_document_ids(
+    collection_id: CollectionId,
+    include_trashed: bool,
+    query: String,
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<String>> {
+    let namespace = require_collection(&state, collection_id).await?;
+    search::catalog_matching_ids(
+        &state.search,
+        &namespace.to_string(),
+        include_trashed,
+        &query,
+    )
+    .internal_err()
+}
+
+async fn require_collection(
+    state: &AppState,
+    collection_id: CollectionId,
+) -> CommandResult<NamespaceId> {
     let namespace = collection_id.namespace();
     if !state
         .storage
@@ -65,15 +104,7 @@ pub async fn get_documents(
     {
         return Err(CommandError::collection_not_found());
     }
-    search::catalog_page(
-        &state.search,
-        &namespace.to_string(),
-        include_trashed,
-        &query,
-        offset,
-        limit.min(MAX_DOCUMENT_PAGE),
-    )
-    .internal_err()
+    Ok(namespace)
 }
 
 /// One document's summary.
@@ -509,10 +540,60 @@ pub async fn create_extraction(
         .pipeline
         .create_extraction(namespace_id, &document_id, preferences)
         .await
-        .map_err(|error| match error.downcast::<OcrPreferencesError>() {
-            Ok(invalid) => CommandError::external(invalid.to_string()),
-            Err(error) => error.into(),
-        })
+        .map_err(extraction_command_error)
+}
+
+/// Preview the number of distinct selected IDs currently eligible for an action.
+#[tauri::command]
+pub async fn preview_document_batch(
+    collection_id: CollectionId,
+    document_ids: Vec<String>,
+    action: BatchAction,
+    state: State<'_, AppState>,
+) -> CommandResult<BatchPreview> {
+    let namespace = require_collection(&state, collection_id).await?;
+    state
+        .pipeline
+        .preview_document_batch(namespace, document_ids, action)
+        .await
+        .storage_err()
+}
+
+/// Trash distinct selected members that are still active in the collection.
+#[tauri::command]
+pub async fn trash_documents(
+    collection_id: CollectionId,
+    document_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> CommandResult<BatchReport> {
+    let namespace = require_collection(&state, collection_id).await?;
+    Ok(state
+        .pipeline
+        .trash_documents(namespace, document_ids)
+        .await?)
+}
+
+/// Extract distinct active members' local originals using one preferences snapshot.
+#[tauri::command]
+pub async fn reextract_documents(
+    collection_id: CollectionId,
+    document_ids: Vec<String>,
+    preferences: OcrPreferences,
+    state: State<'_, AppState>,
+) -> CommandResult<BatchReport> {
+    let namespace = require_collection(&state, collection_id).await?;
+    state
+        .pipeline
+        .reextract_documents(namespace, document_ids, preferences)
+        .await
+        .map_err(extraction_command_error)
+}
+
+fn extraction_command_error(error: anyhow::Error) -> CommandError {
+    match error.downcast::<OcrPreferencesError>() {
+        Ok(invalid) => CommandError::external(invalid.to_string()),
+        Err(error) => error.into(),
+    }
 }
 
 /// Make a retained extraction current and queue search reconciliation.

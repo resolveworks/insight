@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use insight_core::extraction::ExtractedFigure;
-use insight_core::search::catalog_page;
+use insight_core::search::{catalog_window, CatalogWindow};
 use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
 use insight_core::{AppEvent, AppState, Config, Extraction};
 use iroh_blobs::{hashseq::HashSeq, Hash};
@@ -120,8 +120,17 @@ impl Peer {
         .len()
     }
 
-    fn page(&self, ns: NamespaceId, query: &str) -> insight_core::DocumentPage {
-        catalog_page(&self.state.search, &ns.to_string(), false, query, 0, 25).unwrap()
+    fn page(&self, ns: NamespaceId, query: &str) -> CatalogWindow {
+        catalog_window(
+            &self.state.search,
+            &ns.to_string(),
+            false,
+            query,
+            0,
+            25,
+            None,
+        )
+        .unwrap()
     }
 
     async fn wait_for_catalog_pass(&mut self, ns: NamespaceId) {

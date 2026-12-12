@@ -67,12 +67,31 @@ export interface DocumentSummary {
 	partially_indexed: boolean | null;
 }
 
-/** One page of a collection's document listing. */
-export interface DocumentPage {
-	/** Documents matching the listing's filter, before pagination. */
+/** One bounded, contiguous window in a collection's filename listing. */
+export interface DocumentWindow {
+	/** The zero-based rank of the first row in this window. */
+	offset: number;
+	/** All documents matching the listing's filter. */
 	total: number;
-	/** The requested page. */
 	documents: DocumentSummary[];
+	/** The opaque version of the catalog snapshot this window came from. */
+	version: string;
+}
+
+/** Actions available for a set of selected document IDs. */
+export type DocumentBatchAction = 'trash' | 'reextract';
+
+/** Eligibility at preview time, before the action rechecks the selection. */
+export interface DocumentBatchPreview {
+	selected: number;
+	eligible: number;
+}
+
+/** Final outcome for the selected IDs. */
+export interface DocumentBatchReport {
+	completed: number;
+	skipped: number;
+	failed: number;
 }
 
 /** A half-open range of UTF-8 bytes in the stored canonical Markdown. */

@@ -4,8 +4,7 @@
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import { buttonClasses } from '#lib/components/button-classes.js';
-	import Modal from '#lib/components/Modal.svelte';
-	import OcrPreferenceFields from '#lib/components/OcrPreferenceFields.svelte';
+	import ReextractDialog from '#lib/components/ReextractDialog.svelte';
 	import { formatTimestamp, shortenId } from '#lib/format.js';
 	import {
 		ocrEngineLabels,
@@ -13,7 +12,7 @@
 		ocrPaddleModelLabels,
 		ocrTessdataLabels,
 	} from '#lib/ocr-labels.js';
-	import type { OcrPreferences } from '#lib/types/ocr.js';
+	import type { OcrPreferences, OcrSettings } from '#lib/types/ocr.js';
 	import type { PageData } from './$types';
 
 	interface Props {
@@ -26,22 +25,22 @@
 
 	let { view, collectionId, documentId, readerHref, followDetailLink }: Props =
 		$props();
-	let draft = $state<OcrPreferences | null>(null);
+	let reextractSettings = $state.raw<OcrSettings | null>(null);
 	let pending = $state(false);
 	let actionError = $state<string | null>(null);
 
 	$effect(() => {
 		// Close the dialog when leaving the tab, without dropping a running job.
-		if (view === null) draft = null;
+		if (view === null) reextractSettings = null;
 	});
 
-	function openReextract(preferences: OcrPreferences) {
-		draft = preferences;
+	function openReextract(settings: OcrSettings) {
+		reextractSettings = settings;
 		actionError = null;
 	}
 
 	function closeReextract() {
-		draft = null;
+		reextractSettings = null;
 		actionError = null;
 	}
 
@@ -81,14 +80,16 @@
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<h3 class="font-medium text-neutral-800">Saved extractions</h3>
 			{#if ocr.settings !== null}
-				{@const { preferences } = ocr.settings}
+				{@const settings = ocr.settings}
 				<Button
 					variant="outline"
 					size="sm"
 					disabled={pending}
-					onclick={() => openReextract(preferences)}
+					onclick={() => openReextract(settings)}
 				>
-					{pending && draft === null ? 'Re-extracting…' : 'Re-extract…'}
+					{pending && reextractSettings === null
+						? 'Re-extracting…'
+						: 'Re-extract…'}
 				</Button>
 			{:else}
 				<Button variant="outline" size="sm" disabled>Re-extract…</Button>
@@ -97,7 +98,9 @@
 		{#if ocr.settings === null}
 			<Alert>Couldn’t load OCR preferences: {ocr.error}</Alert>
 		{/if}
-		{#if actionError && draft === null}<Alert>{actionError}</Alert>{/if}
+		{#if actionError && reextractSettings === null}<Alert>
+				{actionError}
+			</Alert>{/if}
 
 		{#if history.entries === null}
 			<Alert>Failed to load extraction history: {history.error}</Alert>
@@ -156,39 +159,15 @@
 		{/if}
 	</div>
 
-	{#if ocr.settings !== null && draft !== null}
-		{@const preferences = draft}
-		<Modal title="Re-extract document" onClose={closeReextract}>
-			<p class="text-sm text-neutral-600" role="status">
-				{#if pending}
-					You can close this dialog while re-extraction runs.
-				{:else}
-					These settings start with your saved OCR defaults. Changes apply only
-					to this run. The new extraction won’t replace the main extraction.
-				{/if}
-			</p>
-			<OcrPreferenceFields
-				settings={ocr.settings}
-				{preferences}
-				disabled={pending}
-				onEdit={(edited) => {
-					draft = edited;
-					actionError = null;
-				}}
-			/>
-			{#if actionError}<Alert>{actionError}</Alert>{/if}
-			{#snippet footer()}
-				<Button variant="outline" onclick={closeReextract} autofocus>
-					{pending ? 'Close' : 'Cancel'}
-				</Button>
-				<Button
-					variant="solid"
-					disabled={pending}
-					onclick={() => run($state.snapshot(preferences))}
-				>
-					{pending ? 'Re-extracting…' : 'Re-extract'}
-				</Button>
-			{/snippet}
-		</Modal>
+	{#if reextractSettings !== null}
+		<ReextractDialog
+			title="Re-extract document"
+			settings={reextractSettings}
+			{pending}
+			error={actionError}
+			onEdit={() => (actionError = null)}
+			onConfirm={run}
+			onClose={closeReextract}
+		/>
 	{/if}
 {/if}

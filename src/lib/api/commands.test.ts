@@ -65,7 +65,12 @@ const documentSummary = {
 	partially_indexed: false,
 };
 
-const documentPage = { total: 1, documents: [documentSummary] };
+const documentWindow = {
+	offset: 0,
+	total: 1,
+	documents: [documentSummary],
+	version: 'catalog-1',
+};
 
 const extraction = {
 	document_id: 'doc1',
@@ -107,7 +112,7 @@ describe('Collection commands', () => {
 		});
 
 		expect(await createCollection('Climate Research')).toEqual(collection);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
 	it('deletes a collection and re-reads the collection list', async () => {
@@ -120,7 +125,7 @@ describe('Collection commands', () => {
 		});
 
 		await deleteCollection('col1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
 	it('creates a collaboration ticket without re-reading the collection list', async () => {
@@ -134,8 +139,10 @@ describe('Collection commands', () => {
 		});
 
 		expect(await shareCollection('col1')).toBe('ticket-123');
-		expect(invalidate).toHaveBeenCalledWith('app:sharing');
-		expect(invalidate).not.toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:sharing', true);
+		expect(
+			vi.mocked(invalidate).mock.calls.map(([resource]) => resource),
+		).not.toContain('app:collections');
 	});
 
 	it('reads sharing status without re-reading anything', async () => {
@@ -161,7 +168,7 @@ describe('Collection commands', () => {
 		});
 
 		expect(await importCollection('  ticket-123  ')).toBe('col1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
 	it('propagates a failed create without re-reading', async () => {
@@ -189,14 +196,14 @@ describe('Collection display names', () => {
 });
 
 describe('Document commands', () => {
-	it('browses the active first page with an empty filename query', async () => {
+	it('browses the active first window with an empty filename query', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentPage;
+			if (cmd === 'get_documents') return documentWindow;
 		});
 
-		expect(await listDocuments('col1', '')).toEqual(documentPage);
+		expect(await listDocuments('col1', '')).toEqual(documentWindow);
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
@@ -212,14 +219,14 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('requests a bounded page of filename matches in the chosen membership view', async () => {
+	it('requests a bounded anchored window in the chosen membership view', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentPage;
+			if (cmd === 'get_documents') return documentWindow;
 		});
 
-		await listDocuments('col1', 'annual report', true, 25, 10);
+		await listDocuments('col1', 'annual report', true, 25, 10, 'doc1');
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
@@ -229,6 +236,7 @@ describe('Document commands', () => {
 					includeTrashed: true,
 					offset: 25,
 					limit: 10,
+					anchorDocumentId: 'doc1',
 				},
 			},
 		]);
@@ -314,8 +322,8 @@ describe('Document commands', () => {
 		});
 
 		await trashDocument('col1', 'doc1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('does not re-read until the trash command resolves', async () => {
@@ -336,7 +344,7 @@ describe('Document commands', () => {
 
 		finish();
 		await pending;
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('re-reads the collection and its documents after a restore', async () => {
@@ -345,8 +353,8 @@ describe('Document commands', () => {
 		});
 
 		await restoreDocument('col1', 'doc1');
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('does not re-read until the restore command resolves', async () => {
@@ -367,7 +375,7 @@ describe('Document commands', () => {
 
 		finish();
 		await pending;
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('re-reads the collection after creating another extraction', async () => {
@@ -389,8 +397,8 @@ describe('Document commands', () => {
 		expect(invoked).toEqual([
 			{ collectionId: 'col1', documentId: 'doc1', preferences },
 		]);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('re-reads the collection and its documents after an import', async () => {
@@ -410,8 +418,8 @@ describe('Document commands', () => {
 				args: { paths: ['/tmp/report.pdf'], collectionId: 'col1' },
 			},
 		]);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('propagates a failed mutation without re-reading', async () => {
@@ -503,7 +511,7 @@ describe('Conversation commands', () => {
 		});
 
 		expect(await startChat('col1')).toEqual(view);
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
 	});
 
 	it('re-reads the conversation list after deleting a conversation', async () => {
@@ -516,6 +524,6 @@ describe('Conversation commands', () => {
 		});
 
 		await deleteConversation('col1', 'c1');
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
 	});
 });

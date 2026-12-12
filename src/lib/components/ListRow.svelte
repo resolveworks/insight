@@ -1,7 +1,12 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { HTMLLiAttributes } from 'svelte/elements';
 
-	interface Props {
+	interface Props extends Pick<
+		HTMLLiAttributes,
+		'style' | 'aria-posinset' | 'aria-setsize' | 'inert'
+	> {
+		'data-document-id'?: string;
 		variant?: 'card' | 'nav';
 		active?: boolean;
 		/** Renders the row as a link. */
@@ -9,6 +14,7 @@
 		onlinkclick?: (event: MouseEvent) => void;
 		/** Renders the row as a button. */
 		onclick?: () => void;
+		leading?: Snippet;
 		actions?: Snippet;
 		children: Snippet;
 	}
@@ -19,8 +25,10 @@
 		href,
 		onlinkclick,
 		onclick,
+		leading,
 		actions,
 		children,
+		...attributes
 	}: Props = $props();
 
 	const variantClasses: Record<NonNullable<Props['variant']>, string> = {
@@ -38,12 +46,16 @@
 </script>
 
 <li
+	{...attributes}
 	class="{variantClasses[variant]} {variant === 'nav'
 		? navStateClasses
 		: actionable
 			? 'transition-colors hover:border-neutral-400 hover:shadow-sm'
 			: ''}"
 >
+	{#if leading}
+		{@render leading()}
+	{/if}
 	{#if href}
 		<!-- Callers pass already-resolved paths. -->
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->

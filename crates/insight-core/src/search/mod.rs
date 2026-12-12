@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{DocumentPage, DocumentStatus, DocumentSummary, MembershipView};
+use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -548,63 +548,122 @@ fn catalog_keywords(query: &str) -> Option<String> {
     (!keywords.is_empty()).then_some(keywords)
 }
 
-/// One alphabetic window of catalog metadata and its exact matching total.
+// Use the bitmap exposed by milli's codec, without a separate roaring dependency.
+type CatalogCandidates = <milli::RoaringBitmapCodec as milli::heed::BytesDecode<'static>>::DItem;
+
+fn catalog_candidates(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    fields: &milli::FieldsIdsMap,
+    collection_id: &str,
+    include_trashed: bool,
+    query: &str,
+) -> Result<CatalogCandidates> {
+    let query = query.trim();
+    let filter = catalog_filter(collection_id, include_trashed, !query.is_empty());
+    if query.is_empty() {
+        return Ok(filter.evaluate(rtxn, index, fields)?);
+    }
+    let Some(keywords) = catalog_keywords(query) else {
+        return Ok(CatalogCandidates::new());
+    };
+    let attributes = ["document_name".to_string()];
+    let progress = Progress::quiet();
+    let mut search = milli::Search::new(
+        rtxn,
+        index,
+        fields,
+        "insight",
+        OffsetDateTime::now_utc(),
+        &progress,
+    );
+    search
+        .query(keywords)
+        .searchable_attributes(&attributes)
+        .terms_matching_strategy(TermsMatchingStrategy::All)
+        .words_limit(MAX_CATALOG_QUERY_TERMS)
+        .filter(Some(filter))
+        .limit(0);
+    Ok(search.execute_for_candidates(false)?)
+}
+
+/// All matching source IDs in the same view as [`catalog_window`], in unspecified
+/// order. Only the ID field is decoded, not summaries or evidence bodies.
+pub fn catalog_matching_ids(
+    index: &Index,
+    collection_id: &str,
+    include_trashed: bool,
+    query: &str,
+) -> Result<Vec<String>> {
+    let rtxn = index.read_txn()?;
+    let fields = index.fields_ids_map(&rtxn)?;
+    let candidates =
+        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id = fields
+        .id("document_id")
+        .context("catalog has no document ID field")?;
+    let rows = index.iter_documents(&rtxn, candidates)?;
+    rows.map(|row| {
+        let (_, row) = row?;
+        Ok(serde_json::from_slice(
+            row.get(id).context("catalog row has no document ID")?,
+        )?)
+    })
+    .collect()
+}
+
+/// One alphabetic window of the local document catalog.
+#[derive(Debug, Serialize)]
+pub struct CatalogWindow {
+    /// Rank at which this window starts, or zero when there are no matches.
+    pub offset: usize,
+    /// Exact number of matching documents before windowing.
+    pub total: usize,
+    /// Catalog summaries in filename order, with unnamed members last.
+    pub documents: Vec<DocumentSummary>,
+    /// LMDB transaction ID of the catalog snapshot, as a decimal string.
+    pub version: String,
+}
+
+/// Read an alphabetic catalog window from one local index snapshot.
 ///
 /// Blank input browses the selected view, with unnamed members last. Nonblank
 /// input matches every keyword against known filenames only (prefixes and
-/// typos allowed by milli); input with no words matches nothing. The count,
-/// sort and metadata reads all use the same local index snapshot.
-pub fn catalog_page(
+/// typos allowed by milli); input with no words matches nothing. A matching
+/// anchor overrides the requested offset with its rank. Otherwise the offset
+/// is clamped to the last matching row, or zero when there are no matches.
+pub fn catalog_window(
     index: &Index,
     collection_id: &str,
     include_trashed: bool,
     query: &str,
     offset: usize,
     limit: usize,
-) -> Result<DocumentPage> {
-    let query = query.trim();
-    let keywords = if query.is_empty() {
-        None
-    } else {
-        let Some(keywords) = catalog_keywords(query) else {
-            return Ok(DocumentPage {
-                total: 0,
-                documents: Vec::new(),
-            });
-        };
-        Some(keywords)
-    };
+    anchor_document_id: Option<&str>,
+) -> Result<CatalogWindow> {
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
-    let filter = catalog_filter(collection_id, include_trashed, keywords.is_some());
-    let candidates = if let Some(keywords) = keywords {
-        let attributes = ["document_name".to_string()];
-        let progress = Progress::quiet();
-        let mut search = milli::Search::new(
-            &rtxn,
-            index,
-            &fields,
-            "insight",
-            OffsetDateTime::now_utc(),
-            &progress,
-        );
-        search
-            .query(keywords)
-            .searchable_attributes(&attributes)
-            .terms_matching_strategy(TermsMatchingStrategy::All)
-            .words_limit(MAX_CATALOG_QUERY_TERMS)
-            .filter(Some(filter))
-            .limit(0);
-        search.execute_for_candidates(false)?
-    } else {
-        filter.evaluate(&rtxn, index, &fields)?
-    };
-
+    let candidates =
+        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
+    let version = rtxn.id().to_string();
     let total = candidates.len() as usize;
-    if offset >= total || limit == 0 {
-        return Ok(DocumentPage {
+    let mut offset = offset.min(total.saturating_sub(1));
+    let mut anchor = match anchor_document_id {
+        Some(id) => index
+            .external_documents_ids()
+            .get(&rtxn, document_external_id(collection_id, id))?
+            .filter(|&id| candidates.contains(id)),
+        None => None,
+    };
+    if total == 0 || (limit == 0 && anchor.is_none()) {
+        return Ok(CatalogWindow {
+            offset,
             total,
             documents: Vec::new(),
+            version,
         });
     }
 
@@ -629,28 +688,44 @@ pub fn catalog_page(
         .map(|group| group.map(|(ids, _)| ids))
         .chain(std::iter::once(Ok(unnamed)));
     let sort = [AscDesc::Asc(Member::Field("document_id".into()))];
-    let mut skip = offset;
-    let size = limit.min(total - offset);
-    let mut ids = Vec::with_capacity(size);
+    let mut ids = Vec::with_capacity(limit.min(total));
+    let mut group_end = 0;
     for group in groups {
         let group = group?;
         let len = group.len() as usize;
-        if skip >= len {
-            skip -= len;
-            continue;
-        }
+        let group_start = group_end;
+        group_end += len;
+        let skip = match anchor {
+            Some(id) if group.contains(id) => 0,
+            None if offset < group_end && len != 0 => offset.saturating_sub(group_start),
+            _ => continue,
+        };
         if len == 1 {
-            ids.extend(group.iter());
+            if anchor.take().is_some() {
+                offset = group_start;
+            }
+            ids.extend(group.iter().take(limit - ids.len()));
         } else {
             let sorted = recursive_sort(index, &rtxn, &fields, &sort, &group)?;
-            for id in sorted.iter()?.skip(skip).take(size - ids.len()) {
+            let mut sorted = sorted.iter()?;
+            if let Some(anchor) = anchor.take() {
+                for (rank, id) in sorted.by_ref().enumerate() {
+                    if id? == anchor {
+                        offset = group_start + rank;
+                        if limit != 0 {
+                            ids.push(anchor);
+                        }
+                        break;
+                    }
+                }
+            }
+            for id in sorted.skip(skip).take(limit - ids.len()) {
                 ids.push(id?);
             }
         }
-        if ids.len() == size {
+        if ids.len() == limit {
             break;
         }
-        skip = 0;
     }
     let mut documents = Vec::with_capacity(ids.len());
     for row in index.iter_documents(&rtxn, ids)? {
@@ -669,7 +744,12 @@ pub fn catalog_page(
         };
         documents.push(summary);
     }
-    Ok(DocumentPage { total, documents })
+    Ok(CatalogWindow {
+        offset,
+        total,
+        documents,
+        version,
+    })
 }
 
 /// Visible catalog counts for the supplied collections, in input order.
@@ -1324,7 +1404,7 @@ mod tests {
         .unwrap()
     }
 
-    fn page_ids(page: &DocumentPage) -> Vec<&str> {
+    fn page_ids(page: &CatalogWindow) -> Vec<&str> {
         page.documents.iter().map(|doc| doc.id.as_str()).collect()
     }
 
@@ -1355,7 +1435,7 @@ mod tests {
         waiting.summary.status = DocumentStatus::WaitingForContent;
         write_catalog_batch(&index, &config, vec![waiting, trash]).unwrap();
 
-        let active = catalog_page(&index, "docs", false, " climate rep. ", 0, 10).unwrap();
+        let active = catalog_window(&index, "docs", false, " climate rep. ", 0, 10, None).unwrap();
         assert_eq!(active.total, 2);
         assert_eq!(
             page_ids(&active),
@@ -1369,7 +1449,7 @@ mod tests {
         assert_eq!(active.documents[0].partially_indexed, None);
         assert_eq!(active.documents[1].partially_indexed, Some(false));
 
-        let all = catalog_page(&index, "docs", true, "\"climate\" -rep", 1, 1).unwrap();
+        let all = catalog_window(&index, "docs", true, "\"climate\" -rep", 1, 1, None).unwrap();
         assert_eq!(all.total, 3);
         assert_eq!(page_ids(&all), ["trash"]);
         assert!(matches!(
@@ -1381,15 +1461,10 @@ mod tests {
             "retained bodies in trash are not searchable"
         );
 
-        let symbols = catalog_page(&index, "docs", true, "--- ... \"", 0, 10).unwrap();
-        assert_eq!(
-            symbols,
-            DocumentPage {
-                total: 0,
-                documents: vec![]
-            }
-        );
-        let blank = catalog_page(&index, "docs", false, " \t ", 0, 10).unwrap();
+        let symbols = catalog_window(&index, "docs", true, "--- ... \"", 0, 10, None).unwrap();
+        assert_eq!(symbols.total, 0);
+        assert!(symbols.documents.is_empty());
+        let blank = catalog_window(&index, "docs", false, " \t ", 0, 10, None).unwrap();
         assert_eq!(blank.total, 4, "whitespace browses the visible catalog");
         assert_eq!(
             catalog_counts(&index, ["other", "docs", "empty"]).unwrap(),
@@ -1422,12 +1497,35 @@ mod tests {
         )
         .unwrap();
 
-        let page = catalog_page(&index, "docs", false, "", 1, 3).unwrap();
+        let page = catalog_window(&index, "docs", false, "", 1, 3, None).unwrap();
         assert_eq!(page.total, 4);
         assert_eq!(page_ids(&page), ["z", "a", "b"]);
         assert_eq!(page.documents[1].name, None);
         assert_eq!(page.documents[1].membership, None);
-        let filtered = catalog_page(&index, "docs", false, "not", 0, 10).unwrap();
+
+        let order = ["c", "z", "a", "b"];
+        let unanchored = catalog_window(&index, "docs", false, "", 0, 10, None).unwrap();
+        for (rank, id) in order.iter().enumerate() {
+            let anchored =
+                catalog_window(&index, "docs", false, "", usize::MAX, 2, Some(id)).unwrap();
+            assert_eq!(anchored.offset, rank);
+            assert_eq!(anchored.total, order.len());
+            assert_eq!(anchored.version, unanchored.version);
+            assert_eq!(
+                anchored
+                    .documents
+                    .iter()
+                    .map(|doc| doc.id.as_str())
+                    .collect::<Vec<_>>(),
+                order[rank..order.len().min(rank + 2)]
+            );
+        }
+        let count = catalog_window(&index, "docs", false, "", 0, 0, Some("z")).unwrap();
+        assert_eq!(count.offset, 1);
+        assert_eq!(count.total, 4);
+        assert!(count.documents.is_empty());
+
+        let filtered = catalog_window(&index, "docs", false, "not", 0, 10, None).unwrap();
         assert_eq!(filtered.total, 2);
         assert_eq!(page_ids(&filtered), ["c", "z"]);
         assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [4]);
@@ -1455,20 +1553,25 @@ mod tests {
         write_catalog_batch(&index, &config, rows).unwrap();
 
         for query in ["", "note"] {
-            let last = catalog_page(&index, "docs", false, query, total - 2, 1).unwrap();
+            let last = catalog_window(&index, "docs", false, query, total - 2, 1, None).unwrap();
             assert_eq!(last.total, total);
             assert_eq!(page_ids(&last), ["id09998"]);
+            let ids: HashSet<_> = catalog_matching_ids(&index, "docs", false, query)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(ids, (0..total).map(|i| format!("id{i:05}")).collect());
         }
-        for (offset, limit) in [(0, 0), (usize::MAX, 10)] {
-            let empty = catalog_page(&index, "docs", false, "note", offset, limit).unwrap();
-            assert_eq!(
-                empty,
-                DocumentPage {
-                    total,
-                    documents: vec![]
-                }
-            );
-        }
+        let count = catalog_window(&index, "docs", false, "note", 0, 0, None).unwrap();
+        assert_eq!(count.total, total);
+        assert_eq!(count.offset, 0);
+        assert!(count.documents.is_empty());
+
+        let clamped = catalog_window(&index, "docs", false, "note", usize::MAX, 10, None).unwrap();
+        assert_eq!(clamped.total, total);
+        assert_eq!(clamped.offset, total - 1);
+        assert_eq!(clamped.documents.len(), 1);
+        assert_eq!(clamped.documents[0].id, "id09999");
     }
 
     #[test]

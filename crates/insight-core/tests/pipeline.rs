@@ -438,6 +438,20 @@ async fn unavailable_index_writer_does_not_fail_storage_mutations() {
         .await
         .unwrap();
     assert_eq!(evidence.revision, stored.revision);
+
+    let report = state
+        .pipeline
+        .trash_documents(ns, vec![id.clone()])
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.skipped, report.failed), (1, 0, 0));
+    assert!(!state
+        .research()
+        .document(ns, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_active());
     state.shutdown().await.unwrap();
 }
 
@@ -463,7 +477,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     );
 
     state.pipeline.restore_document(ns, id).await.unwrap();
-    let page = search::catalog_page(&state.search, &collection, false, "", 0, 10).unwrap();
+    let page = search::catalog_window(&state.search, &collection, false, "", 0, 10, None).unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(&page.documents[0].id, id);
 

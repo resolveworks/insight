@@ -262,7 +262,7 @@ describe('conversations store', () => {
 			});
 		});
 		const { invalidate } = await import('$app/navigation');
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
 		expect(store.getItems()).toEqual(final);
 	});
 
@@ -361,7 +361,7 @@ describe('conversations store', () => {
 			expect(loadCalls).toEqual(['conv1']);
 		});
 		const { invalidate } = await import('$app/navigation');
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
 	});
 
 	it('ignores events for a conversation that is no longer active', async () => {
@@ -532,7 +532,7 @@ describe('conversations store', () => {
 			collectionId: 'col1',
 			conversationId: 'c1',
 		});
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
 		// No auto-create: the user lands in the draft state.
 		expect(store.getActiveId()).toBeNull();
 		expect(store.getItems()).toEqual([]);

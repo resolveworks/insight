@@ -50,8 +50,8 @@ describe('Backend invalidation signals', () => {
 	it('re-reads a collection and the collection list after a peer change', () => {
 		emit('collection-invalidated', { collection_id: 'col1' });
 
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
 	it('refreshes Documents after commits, not on import completion while indexing is outstanding', () => {
@@ -72,7 +72,10 @@ describe('Backend invalidation signals', () => {
 		const committed = { ...finishedImport, revision: 3, listing_revision: 3 };
 		emit('pipeline-progress', committed);
 		observePipelineProgress(committed);
-		expect(invalidate).toHaveBeenCalledExactlyOnceWith('app:listing:col2');
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+			'app:listing:col2',
+			true,
+		);
 	});
 
 	it('shows retained failures during an ongoing import', () => {
@@ -86,6 +89,7 @@ describe('Backend invalidation signals', () => {
 		});
 		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
 			'app:listing:col-failures',
+			true,
 		);
 	});
 
@@ -103,10 +107,13 @@ describe('Backend invalidation signals', () => {
 				listing_revision: revision,
 			});
 		}
-		expect(invalidate).toHaveBeenCalledExactlyOnceWith('app:listing:col-sync');
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+			'app:listing:col-sync',
+			true,
+		);
 		releaseRead();
 		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
-		expect(invalidate).toHaveBeenNthCalledWith(2, 'app:listing:col-sync');
+		expect(invalidate).toHaveBeenNthCalledWith(2, 'app:listing:col-sync', true);
 
 		emit('pipeline-progress', {
 			...progress,
@@ -115,8 +122,8 @@ describe('Backend invalidation signals', () => {
 			active: false,
 		});
 		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync', true);
 	});
 
 	it('waits for navigation to commit before refreshing and ignores stale idle events', () => {
@@ -137,8 +144,8 @@ describe('Backend invalidation signals', () => {
 		// Kit calls afterNavigate before it clears navigating.type.
 		flushPipelineRefreshes();
 		navigating.type = null;
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
-		expect(invalidate).toHaveBeenCalledWith('app:collection:col4');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col4', true);
 		expect(invalidate).toHaveBeenCalledTimes(2);
 	});
 
@@ -147,7 +154,7 @@ describe('Backend invalidation signals', () => {
 		(namespace) => {
 			emit('sharing-status-changed', { namespace });
 
-			expect(invalidate).toHaveBeenCalledWith('app:sharing');
+			expect(invalidate).toHaveBeenCalledWith('app:sharing', true);
 		},
 	);
 });

@@ -27,7 +27,7 @@ const EXTRACTION_LANES: usize = 2;
 const EXTRACTION_BYTES: u32 = 128 * 1024 * 1024;
 // One request can feed every stage, but cannot line up its whole path list
 // ahead of another request on the fair Tokio semaphores.
-const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
+pub(super) const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
 
 /// One imported file or existing collection member.
 #[derive(Debug, Clone)]
@@ -357,45 +357,54 @@ impl Pipeline {
                 )
                 .await;
             pipeline.progress.finish_background(&collection).await;
-            result
+            anyhow::ensure!(
+                result?,
+                "document {document_id} is not an active member with an available original"
+            );
+            Ok(())
         })
         .await?
     }
 
-    async fn create_extraction_inner(
+    /// Run one extraction, returning false if currently ineligible.
+    pub(super) async fn create_extraction_inner(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<()> {
-        let (name, size) = {
+    ) -> anyhow::Result<bool> {
+        let size = {
             let storage = self.import_storage(cancel).await?;
-            let head = storage
-                .document_head(namespace_id, document_id)
+            if storage
+                .active_document(namespace_id, document_id)
                 .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("document {document_id} is not in this collection")
-                })?;
-            anyhow::ensure!(
-                head.is_active(),
-                "document {document_id} is not an active member"
-            );
-            let name = head.record.expect("active membership has a record").name;
-            let size = storage
-                .original_size(document_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))?;
-            (name, size)
+                .is_none()
+            {
+                return Ok(false);
+            }
+            storage.original_size(document_id).await?
         };
+        let Some(size) = size else { return Ok(false) };
         let _extraction = self.imports.extraction(size, cancel).await?;
-        let bytes = self.original_bytes(document_id, cancel).await?;
+        let (name, bytes) = {
+            // Admission may wait behind other work. Check again at the point
+            // of use, without requiring the selected extraction to be local.
+            let storage = self.import_storage(cancel).await?;
+            let Some(record) = storage.active_document(namespace_id, document_id).await? else {
+                return Ok(false);
+            };
+            let Some(bytes) = storage.blob(document_id).await? else {
+                return Ok(false);
+            };
+            (record.name, bytes)
+        };
         let extraction = extract_cancellable(bytes, &name, ocr, cancel, None).await?;
         anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
         self.import_storage(cancel)
             .await?
             .publish_extraction(namespace_id, document_id, extraction)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }

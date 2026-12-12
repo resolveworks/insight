@@ -56,6 +56,10 @@ impl Boundary {
                 commands::collections::create_collection,
                 commands::collections::delete_collection,
                 commands::documents::get_documents,
+                commands::documents::get_matching_document_ids,
+                commands::documents::preview_document_batch,
+                commands::documents::trash_documents,
+                commands::documents::reextract_documents,
                 commands::documents::get_document,
                 commands::documents::get_document_extraction,
                 commands::documents::get_document_figure,
@@ -232,6 +236,56 @@ impl Boundary {
             membership: Membership::Active,
         })
         .expect("a membership record serializes")
+    }
+
+    /// Write a membership independently of Insight's commands under a second
+    /// author, as a peer would. The local catalog isn't updated by this fixture.
+    fn write_membership(&self, collection: &str, id: &str, name: &str, membership: Membership) {
+        let doc = self.collection_doc(collection);
+        let state = self._app.state::<AppState>();
+        tauri::async_runtime::block_on(async {
+            let author = state
+                .storage
+                .read()
+                .await
+                .docs()
+                .author_create()
+                .await
+                .unwrap();
+            let body = serde_json::to_vec(&DocumentRecord {
+                name: name.into(),
+                imported_by: author,
+                imported_at: "2024-01-01T00:00:00Z".into(),
+                membership,
+            })
+            .unwrap();
+            doc.set_bytes(author, doc_key(id).into_bytes(), body)
+                .await
+                .unwrap();
+            doc.close().await.unwrap();
+        });
+    }
+
+    fn original_member(
+        &self,
+        collection: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> insight_lib::core::storage::PreparedImport {
+        let path = self.write_file(name, bytes);
+        let state = self._app.state::<AppState>();
+        let namespace = NamespaceId::from_str(collection).unwrap();
+        let prepared = tauri::async_runtime::block_on(async {
+            state
+                .storage
+                .read()
+                .await
+                .prepare_import(namespace, &path)
+                .await
+                .unwrap()
+        });
+        self.write_membership(collection, &prepared.document_id, name, Membership::Active);
+        prepared
     }
 
     /// Publish a durable membership entry for a document whose record content
@@ -899,6 +953,238 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
 }
 
 #[test]
+fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Filename selection");
+    let other = boundary.create_collection("Not selected");
+    let report = boundary.write_file("Climate report.txt", b"First source.");
+    let archive = boundary.write_file("Climate republic.txt", b"Second source.");
+    let distractor = boundary.write_file("Notes.txt", b"Climate report keyword in the body only.");
+    assert_eq!(
+        boundary.import(&collection, &[report.clone(), archive, distractor])["failed"],
+        json!([])
+    );
+    assert_eq!(boundary.import(&other, &[report])["failed"], json!([]));
+    let unnamed = "a".repeat(64);
+    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
+    let page = boundary.documents(&collection, false, " climate rep. ", 0, 10);
+    assert_eq!(page["total"], 2);
+    let first = &page["documents"][0]["id"];
+    let second = &page["documents"][1]["id"];
+    boundary
+        .call(
+            "trash_document",
+            json!({"collectionId": collection, "documentId": second}),
+        )
+        .unwrap();
+
+    let matches =
+        |include_trashed, query| {
+            boundary.call("get_matching_document_ids", json!({
+        "collectionId": collection, "includeTrashed": include_trashed, "query": query,
+    })).unwrap()
+        };
+    assert_eq!(matches(false, " climate rep. "), json!([first]));
+    let ids = matches(true, r#""climate" -rep"#);
+    assert_eq!(ids.as_array().unwrap().len(), 2);
+    assert!(ids.as_array().unwrap().contains(first));
+    assert!(ids.as_array().unwrap().contains(second));
+    let visible = matches(false, " ");
+    assert_eq!(visible.as_array().unwrap().len(), 3);
+    assert!(visible.as_array().unwrap().contains(&json!(unnamed)));
+    assert_eq!(matches(true, "--- ..."), json!([]));
+}
+
+#[test]
+fn document_batch_trash_rechecks_membership_after_preview() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Trash selection");
+    let note = boundary.write_file("Note.txt", b"Retained evidence.");
+    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    let member = boundary.only_document(&collection);
+    let id = member["id"].as_str().unwrap();
+    let revision = boundary.extraction(&collection, id)["revision"].clone();
+    let remote = "1".repeat(64);
+    let no_original = "2".repeat(64);
+    let unreadable = "3".repeat(64);
+    let missing = "4".repeat(64);
+    boundary.write_membership(&collection, &remote, "Peer note.txt", Membership::Active);
+    boundary.write_membership(
+        &collection,
+        &no_original,
+        "Original unavailable.txt",
+        Membership::Active,
+    );
+    boundary.add_unknown_member(&collection, &unreadable, "Missing membership.txt");
+
+    let ids = json!([id, id, remote, no_original, unreadable, missing]);
+    assert_eq!(
+        boundary
+            .call(
+                "preview_document_batch",
+                json!({
+                    "collectionId": collection, "documentIds": ids, "action": "trash",
+                })
+            )
+            .unwrap(),
+        json!({"selected": 5, "eligible": 3})
+    );
+
+    let stamp = "2025-01-01T00:00:00Z";
+    boundary.write_membership(
+        &collection,
+        &remote,
+        "Peer note.txt",
+        Membership::Trashed {
+            by: boundary.author(),
+            at: stamp.into(),
+        },
+    );
+    assert_eq!(
+        boundary.documents(&collection, false, "peer note", 0, 10)["total"],
+        1,
+        "catalog still has the old state"
+    );
+    let report = boundary
+        .call(
+            "trash_documents",
+            json!({"collectionId": collection, "documentIds": ids}),
+        )
+        .unwrap();
+    assert_eq!(report, json!({"completed": 2, "skipped": 3, "failed": 0}));
+    let peer = boundary
+        .call(
+            "get_document",
+            json!({"collectionId": collection, "documentId": remote}),
+        )
+        .unwrap();
+    assert_eq!(
+        peer["membership"]["at"], stamp,
+        "do not rewrite the winning trash record"
+    );
+    assert_eq!(
+        boundary.documents(&collection, false, "note.txt", 0, 10)["total"],
+        1,
+        "only the stale peer row remains"
+    );
+    assert_eq!(
+        boundary.documents(&collection, false, "original unavailable", 0, 10)["total"],
+        0
+    );
+    let retained = boundary
+        .call(
+            "get_document_extraction",
+            json!({
+                "collectionId": collection, "documentId": id, "revision": revision, "ranges": [],
+            }),
+        )
+        .unwrap();
+    assert_eq!(retained["markdown"], "Retained evidence.\n");
+}
+
+#[test]
+fn document_batch_reextraction_uses_local_originals_and_reports_partial_success() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Re-extract selection");
+    let note = boundary.write_file("Selected.txt", b"Selected evidence.");
+    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    let member = boundary.only_document(&collection);
+    let selected_id = member["id"].as_str().unwrap();
+    let original_selection = boundary.extraction(&collection, selected_id)["revision"].clone();
+    let pending =
+        boundary.original_member(&collection, "Pending.txt", b"Original without extraction.");
+    let broken = boundary.original_member(&collection, "Broken.pdf", b"Not a PDF.");
+    let remote = boundary.original_member(&collection, "Peer.txt", b"Peer source.");
+    let unavailable = "5".repeat(64);
+    boundary.write_membership(
+        &collection,
+        &unavailable,
+        "Missing original.txt",
+        Membership::Active,
+    );
+
+    let history = |id: &str| {
+        boundary
+            .call(
+                "get_extraction_history",
+                json!({
+                    "collectionId": collection, "documentId": id,
+                }),
+            )
+            .unwrap()
+    };
+    assert_eq!(history(&pending.document_id), json!([]));
+    let ids = json!([
+        selected_id,
+        &pending.document_id,
+        &broken.document_id,
+        &remote.document_id,
+        unavailable,
+        &pending.document_id
+    ]);
+    assert_eq!(
+        boundary
+            .call(
+                "preview_document_batch",
+                json!({
+                    "collectionId": collection, "documentIds": ids, "action": "reextract",
+                })
+            )
+            .unwrap(),
+        json!({"selected": 5, "eligible": 4})
+    );
+    boundary.write_membership(
+        &collection,
+        &remote.document_id,
+        "Peer.txt",
+        Membership::Trashed {
+            by: boundary.author(),
+            at: "2025-01-01T00:00:00Z".into(),
+        },
+    );
+    let defaults = boundary.call("get_ocr_settings", json!({})).unwrap();
+    let preferences = json!({
+        "engine": "tesseract", "languages": ["deu"], "tessdata": "best", "paddle_model": null,
+    });
+    assert_eq!(
+        boundary
+            .call(
+                "reextract_documents",
+                json!({
+                    "collectionId": collection, "documentIds": ids, "preferences": preferences,
+                })
+            )
+            .unwrap(),
+        json!({"completed": 2, "skipped": 2, "failed": 1})
+    );
+
+    let pending_history = history(&pending.document_id);
+    assert_eq!(
+        pending_history.as_array().unwrap().len(),
+        1,
+        "duplicates run once"
+    );
+    assert_eq!(
+        pending_history[0]["current"], false,
+        "no new default for a source without one"
+    );
+    assert_eq!(pending_history[0]["ocr"], preferences);
+    let selected_history = history(selected_id);
+    assert_eq!(selected_history.as_array().unwrap().len(), 2);
+    assert_eq!(selected_history[0]["ocr"], preferences);
+    assert_eq!(
+        boundary.extraction(&collection, selected_id)["revision"],
+        original_selection
+    );
+    assert_eq!(
+        boundary.call("get_ocr_settings", json!({})).unwrap(),
+        defaults
+    );
+    assert_eq!(history(&broken.document_id), json!([]));
+    assert_eq!(history(&remote.document_id), json!([]));
+}
+
+#[test]
 fn listing_pages_are_bounded() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Paging");
@@ -914,7 +1200,81 @@ fn listing_pages_are_bounded() {
 
     let beyond = boundary.documents(&collection, false, "", usize::MAX, 10);
     assert_eq!(beyond["total"], 1);
-    assert_eq!(beyond["documents"], json!([]));
+    assert_eq!(beyond["offset"], 0);
+    assert_eq!(beyond["documents"][0]["name"], "one.txt");
+}
+
+#[test]
+fn listing_window_tracks_an_anchor_across_catalog_versions() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Anchored listing");
+    let window = |anchor: Option<&str>, query: &str, include_trashed: bool, offset: usize| {
+        boundary
+            .call(
+                "get_documents",
+                json!({
+                    "collectionId": collection, "includeTrashed": include_trashed,
+                    "query": query, "offset": offset, "limit": 2, "anchorDocumentId": anchor,
+                }),
+            )
+            .unwrap()
+    };
+    let version = |page: &Value| page["version"].as_str().unwrap().parse::<usize>().unwrap();
+
+    let empty = window(None, "", false, usize::MAX);
+    assert_eq!(empty["offset"], 0);
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["documents"], json!([]));
+
+    let bravo = boundary.write_file("Bravo.txt", b"Second source.");
+    let charlie = boundary.write_file("Charlie.txt", b"Third source.");
+    assert_eq!(
+        boundary.import(&collection, &[charlie, bravo])["failed"],
+        json!([])
+    );
+    let initial = eventually(|| window(None, "", false, 0), |page| page["total"] == 2);
+    assert!(version(&initial) > version(&empty));
+    assert_eq!(initial["documents"][0]["name"], "Bravo.txt");
+    assert_eq!(initial["documents"][1]["name"], "Charlie.txt");
+    let anchor = initial["documents"][0]["id"].as_str().unwrap();
+    let anchored = window(Some(anchor), "", false, 1);
+    assert_eq!(anchored["offset"], 0);
+    assert_eq!(anchored["documents"][0]["id"], anchor);
+
+    let alpha = boundary.write_file("Alpha.txt", b"First source.");
+    assert_eq!(boundary.import(&collection, &[alpha])["failed"], json!([]));
+    let moved = eventually(
+        || window(Some(anchor), "", false, 0),
+        |page| page["total"] == 3,
+    );
+    assert!(version(&moved) > version(&anchored));
+    assert_eq!(moved["offset"], 1);
+    assert_eq!(moved["documents"][0]["id"], anchor);
+    assert_eq!(moved["documents"][1]["name"], "Charlie.txt");
+
+    let missing = window(Some("missing"), "", false, usize::MAX);
+    assert_eq!(missing["offset"], 2);
+    assert_eq!(missing["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["documents"][0]["name"], "Charlie.txt");
+    let filtered = window(Some(anchor), "Charlie", false, usize::MAX);
+    assert_eq!(filtered["offset"], 0);
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["documents"][0]["name"], "Charlie.txt");
+
+    boundary
+        .call(
+            "trash_document",
+            json!({"collectionId": collection, "documentId": anchor}),
+        )
+        .unwrap();
+    let active = window(Some(anchor), "", false, 0);
+    assert_eq!(active["offset"], 0);
+    assert_eq!(active["total"], 2);
+    assert_eq!(active["documents"][0]["name"], "Alpha.txt");
+    let with_trash = window(Some(anchor), "", true, 0);
+    assert_eq!(with_trash["offset"], 1);
+    assert_eq!(with_trash["total"], 3);
+    assert_eq!(with_trash["documents"][0]["id"], anchor);
 }
 
 #[test]
@@ -950,6 +1310,30 @@ fn orphaned_catalog_rows_do_not_expose_a_deleted_collection() {
         }),
     );
     assert_eq!(error["code"], "collection_not_found");
+    for (command, args) in [
+        (
+            "get_matching_document_ids",
+            json!({"collectionId": collection, "includeTrashed": true, "query": ""}),
+        ),
+        (
+            "preview_document_batch",
+            json!({"collectionId": collection, "documentIds": [], "action": "trash"}),
+        ),
+        (
+            "trash_documents",
+            json!({"collectionId": collection, "documentIds": []}),
+        ),
+        (
+            "reextract_documents",
+            json!({"collectionId": collection, "documentIds": [], "preferences": OcrPreferences::default()}),
+        ),
+    ] {
+        assert_eq!(
+            boundary.call_err(command, args)["code"],
+            "collection_not_found",
+            "{command}"
+        );
+    }
     assert_eq!(boundary.collections(), json!([]));
 }
 

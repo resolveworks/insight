@@ -188,7 +188,7 @@ it('saves an ordered list and the requested models, then reads settings back', a
 	stored = { ...settings, preferences: { ...preferences, languages: ['eng'] } };
 	write.resolve();
 	expect(await screen.findByText('OCR preferences saved.')).toBeInTheDocument();
-	expect(invalidate).toHaveBeenCalledWith('app:ocr');
+	expect(invalidate).toHaveBeenCalledWith('app:ocr', true);
 	const languages = within(
 		screen.getByRole('list', { name: 'Selected OCR languages' }),
 	);
@@ -285,7 +285,8 @@ it('awaits rebuilding the global search index before refreshing document views o
 		screen.getByRole('button', { name: 'Rebuild search index' }),
 	).toBeEnabled();
 	expect(invalidate).toHaveBeenCalledOnce();
-	const [matches] = vi.mocked(invalidate).mock.calls[0];
+	const [matches, keepState] = vi.mocked(invalidate).mock.calls[0];
+	expect(keepState).toBe(true);
 	if (typeof matches !== 'function')
 		throw new Error('Expected a collection-view matcher');
 	expect(matches(new URL('app:collection:first'))).toBe(true);

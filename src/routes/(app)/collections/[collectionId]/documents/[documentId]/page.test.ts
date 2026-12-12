@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goto, invalidate } from '$app/navigation';
 import { page } from '$app/state';
 import { formatTimestamp } from '#lib/format.js';
+import { refreshCollection } from '#lib/invalidation.js';
 import type {
 	DocumentExtraction,
 	DocumentSummary,
@@ -219,6 +220,30 @@ describe('Read', () => {
 		});
 	});
 
+	it('returns through history to the filtered list after the collection refreshes', async () => {
+		const listHref = '/collections/col1/documents?view=all&q=notes';
+		page.state = { documentListHref: listHref };
+		let name = summary.name;
+		serve({ get_document: () => ({ ...summary, name }) });
+		const reader = await openReader();
+		const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+
+		name = 'updated-notes.pdf';
+		await refreshCollection(params.collectionId);
+		// With keepState Kit reruns the loads without dropping the list origin.
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
+		await reader.rerender({ data: (await loadData()).data, params });
+		expect(
+			screen.getByRole('heading', { name: 'updated-notes.pdf' }),
+		).toBeVisible();
+
+		const link = screen.getByRole('link', { name: 'Back to documents' });
+		expect(link).toHaveAttribute('href', listHref);
+		await userEvent.click(link);
+		expect(back).toHaveBeenCalledOnce();
+	});
+
 	it('keeps the original action available when Read has no extracted text', async () => {
 		const calls = serve({ get_document_extraction: () => extraction('') });
 		await openReader();
@@ -366,7 +391,7 @@ describe('Extractions', () => {
 						})
 					: extraction(),
 		});
-		const listHref = '/collections/col1/documents?view=all&page=2&q=notes';
+		const listHref = '/collections/col1/documents?view=all&q=notes';
 		page.state = {
 			documentListHref: listHref,
 		};
@@ -619,7 +644,7 @@ describe('Extractions', () => {
 		entries = [newEntry, currentEntry];
 		job.resolve();
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		await reader.rerender({
 			data: (await loadData(extractionsQuery)).data,
@@ -728,7 +753,7 @@ describe('Make main', () => {
 		selected = newEntry.revision;
 		job.resolve();
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		await reader.rerender({
 			data: (await loadData(revisionQuery)).data,
