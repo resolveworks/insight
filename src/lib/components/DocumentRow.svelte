@@ -66,7 +66,7 @@
 			aria-label={`Select ${name}`}
 			class="size-4 shrink-0 accent-neutral-800 focus-visible:focus-ring"
 			checked={selected}
-			disabled={selectionDisabled || membership === null}
+			disabled={selectionDisabled || (membership === null && !selected)}
 			onchange={(event) => onSelect(event.currentTarget.checked)}
 		/>
 	{/snippet}

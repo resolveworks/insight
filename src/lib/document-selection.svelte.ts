@@ -8,11 +8,13 @@ export function createDocumentSelection(
 	includeTrashed: boolean,
 	query: string,
 ) {
+	const scope = { collectionId, includeTrashed, query: query.trim() } as const;
 	let ids = $state.raw(new SvelteSet<string>());
 	let matchingRequest = $state<symbol>();
 	let error = $state<string | null>(null);
 
 	return {
+		scope,
 		get count() {
 			return ids.size;
 		},
@@ -35,7 +37,7 @@ export function createDocumentSelection(
 			error = null;
 		},
 		snapshot() {
-			return { collectionId, documentIds: [...ids] };
+			return { ...scope, documentIds: [...ids] };
 		},
 		async selectAll() {
 			const request = Symbol();
@@ -44,7 +46,7 @@ export function createDocumentSelection(
 			try {
 				const matches = await getMatchingDocumentIds(
 					collectionId,
-					query.trim(),
+					scope.query,
 					includeTrashed,
 				);
 				if (matchingRequest === request) ids = new SvelteSet(matches);
