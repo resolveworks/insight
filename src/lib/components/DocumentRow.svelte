@@ -89,7 +89,7 @@
 				</span>
 			{/if}
 		</div>
-		<p class="mt-1 text-xs text-neutral-500">
+		<p class="mt-1 truncate text-xs text-neutral-500">
 			{document.status.status === 'ready' ? 'Extracted' : 'Waiting for content'}
 		</p>
 	{/if}

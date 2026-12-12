@@ -394,9 +394,9 @@ describe('Collection documents page', () => {
 		);
 
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
-		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
 	});
 
@@ -424,7 +424,7 @@ describe('Collection documents page', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc2' }]);
 	});
@@ -628,7 +628,7 @@ describe('Collection documents page', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 		requests[1].finish();
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		expect(addFiles).toBeEnabled();
 		expect(screen.queryByText('new.pdf')).not.toBeInTheDocument();
@@ -1276,8 +1276,11 @@ describe('Bulk document actions', () => {
 			collectionId: 'col1',
 			documentIds: ids,
 		});
-		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'));
-		expect(invalidate).not.toHaveBeenCalledWith(dataKeys.collection('col2'));
+		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
+		expect(invalidate).not.toHaveBeenCalledWith(
+			dataKeys.collection('col2'),
+			true,
+		);
 	});
 
 	it('shows zero eligibility without offering to run re-extraction', async () => {
@@ -1367,6 +1370,6 @@ describe('Bulk document actions', () => {
 		expect(
 			await screen.findByText(/1 completed, 0 skipped, 1 failed/),
 		).toBeVisible();
-		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'));
+		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
 	});
 });

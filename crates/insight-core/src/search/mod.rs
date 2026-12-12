@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{DocumentPage, DocumentStatus, DocumentSummary, MembershipView};
+use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -587,7 +587,7 @@ fn catalog_candidates(
     Ok(search.execute_for_candidates(false)?)
 }
 
-/// All matching source IDs in the same view as [`catalog_page`], in unspecified
+/// All matching source IDs in the same view as [`catalog_window`], in unspecified
 /// order. Only the ID field is decoded, not summaries or evidence bodies.
 pub fn catalog_matching_ids(
     index: &Index,
@@ -626,31 +626,6 @@ pub struct CatalogWindow {
     pub documents: Vec<DocumentSummary>,
     /// LMDB transaction ID of the catalog snapshot, as a decimal string.
     pub version: String,
-}
-
-/// One unanchored catalog window, without the snapshot and offset metadata.
-/// See [`catalog_window`] for matching and ordering.
-pub fn catalog_page(
-    index: &Index,
-    collection_id: &str,
-    include_trashed: bool,
-    query: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<DocumentPage> {
-    let window = catalog_window(
-        index,
-        collection_id,
-        include_trashed,
-        query,
-        offset,
-        limit,
-        None,
-    )?;
-    Ok(DocumentPage {
-        total: window.total,
-        documents: window.documents,
-    })
 }
 
 /// Read an alphabetic catalog window from one local index snapshot.
@@ -1429,7 +1404,7 @@ mod tests {
         .unwrap()
     }
 
-    fn page_ids(page: &DocumentPage) -> Vec<&str> {
+    fn page_ids(page: &CatalogWindow) -> Vec<&str> {
         page.documents.iter().map(|doc| doc.id.as_str()).collect()
     }
 
@@ -1460,7 +1435,7 @@ mod tests {
         waiting.summary.status = DocumentStatus::WaitingForContent;
         write_catalog_batch(&index, &config, vec![waiting, trash]).unwrap();
 
-        let active = catalog_page(&index, "docs", false, " climate rep. ", 0, 10).unwrap();
+        let active = catalog_window(&index, "docs", false, " climate rep. ", 0, 10, None).unwrap();
         assert_eq!(active.total, 2);
         assert_eq!(
             page_ids(&active),
@@ -1474,7 +1449,7 @@ mod tests {
         assert_eq!(active.documents[0].partially_indexed, None);
         assert_eq!(active.documents[1].partially_indexed, Some(false));
 
-        let all = catalog_page(&index, "docs", true, "\"climate\" -rep", 1, 1).unwrap();
+        let all = catalog_window(&index, "docs", true, "\"climate\" -rep", 1, 1, None).unwrap();
         assert_eq!(all.total, 3);
         assert_eq!(page_ids(&all), ["trash"]);
         assert!(matches!(
@@ -1486,15 +1461,10 @@ mod tests {
             "retained bodies in trash are not searchable"
         );
 
-        let symbols = catalog_page(&index, "docs", true, "--- ... \"", 0, 10).unwrap();
-        assert_eq!(
-            symbols,
-            DocumentPage {
-                total: 0,
-                documents: vec![]
-            }
-        );
-        let blank = catalog_page(&index, "docs", false, " \t ", 0, 10).unwrap();
+        let symbols = catalog_window(&index, "docs", true, "--- ... \"", 0, 10, None).unwrap();
+        assert_eq!(symbols.total, 0);
+        assert!(symbols.documents.is_empty());
+        let blank = catalog_window(&index, "docs", false, " \t ", 0, 10, None).unwrap();
         assert_eq!(blank.total, 4, "whitespace browses the visible catalog");
         assert_eq!(
             catalog_counts(&index, ["other", "docs", "empty"]).unwrap(),
@@ -1527,7 +1497,7 @@ mod tests {
         )
         .unwrap();
 
-        let page = catalog_page(&index, "docs", false, "", 1, 3).unwrap();
+        let page = catalog_window(&index, "docs", false, "", 1, 3, None).unwrap();
         assert_eq!(page.total, 4);
         assert_eq!(page_ids(&page), ["z", "a", "b"]);
         assert_eq!(page.documents[1].name, None);
@@ -1555,7 +1525,7 @@ mod tests {
         assert_eq!(count.total, 4);
         assert!(count.documents.is_empty());
 
-        let filtered = catalog_page(&index, "docs", false, "not", 0, 10).unwrap();
+        let filtered = catalog_window(&index, "docs", false, "not", 0, 10, None).unwrap();
         assert_eq!(filtered.total, 2);
         assert_eq!(page_ids(&filtered), ["c", "z"]);
         assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [4]);
@@ -1583,7 +1553,7 @@ mod tests {
         write_catalog_batch(&index, &config, rows).unwrap();
 
         for query in ["", "note"] {
-            let last = catalog_page(&index, "docs", false, query, total - 2, 1).unwrap();
+            let last = catalog_window(&index, "docs", false, query, total - 2, 1, None).unwrap();
             assert_eq!(last.total, total);
             assert_eq!(page_ids(&last), ["id09998"]);
             let ids: HashSet<_> = catalog_matching_ids(&index, "docs", false, query)

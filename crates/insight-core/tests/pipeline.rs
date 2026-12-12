@@ -477,7 +477,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     );
 
     state.pipeline.restore_document(ns, id).await.unwrap();
-    let page = search::catalog_page(&state.search, &collection, false, "", 0, 10).unwrap();
+    let page = search::catalog_window(&state.search, &collection, false, "", 0, 10, None).unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(&page.documents[0].id, id);
 

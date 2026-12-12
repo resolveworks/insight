@@ -539,7 +539,8 @@ mod tests {
             .wait_progress(namespace, |p| p.listing_revision > 0)
             .await;
         assert!(metadata.is_active());
-        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        let page =
+            search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.documents[0].id, id);
         assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
@@ -561,7 +562,8 @@ mod tests {
             .wait_progress(namespace, |p| p.listing_revision > idle.listing_revision)
             .await;
         assert!(eviction.is_active());
-        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        let page =
+            search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.total, 0);
 
         test.queue.enqueue(namespace, id).await;
@@ -593,7 +595,8 @@ mod tests {
             }])
             .await
             .unwrap();
-        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        let page =
+            search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.documents[0].partially_indexed, None);
 
         let worker = test.start();
@@ -603,7 +606,8 @@ mod tests {
             .wait_progress(namespace, |p| p.listing_revision > 0)
             .await;
         assert!(coverage.is_active());
-        let page = search::catalog_page(&test.index, &collection, false, "", 0, 10).unwrap();
+        let page =
+            search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.documents[0].partially_indexed, Some(false));
         test.progress.finish_background(&collection).await;
         test.wait_idle(namespace).await;
