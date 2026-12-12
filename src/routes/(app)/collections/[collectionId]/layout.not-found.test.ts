@@ -61,7 +61,7 @@ describe('Collection workspace load for an unknown collection', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
 		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:missing'),
+			expect(invalidate).toHaveBeenCalledWith('app:collection:missing', true),
 		);
 	});
 });

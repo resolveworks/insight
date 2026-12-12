@@ -1,6 +1,5 @@
-import { invalidate } from '$app/navigation';
 import { invoke } from '@tauri-apps/api/core';
-import { dataKeys } from '#lib/invalidation.js';
+import { refreshOcr } from '#lib/invalidation.js';
 import type { OcrPreferences, OcrSettings } from '#lib/types/ocr.js';
 
 /** Read the app-global OCR preferences and available languages. */
@@ -13,5 +12,5 @@ export async function setOcrPreferences(
 	preferences: OcrPreferences,
 ): Promise<void> {
 	await invoke('set_ocr_preferences', { preferences });
-	await invalidate(dataKeys.ocr);
+	await refreshOcr();
 }
