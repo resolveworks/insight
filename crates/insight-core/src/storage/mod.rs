@@ -44,12 +44,14 @@ use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
+use iroh_docs::actor::SyncHandle;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::DocsApi;
 pub use iroh_docs::engine::LiveEvent;
+use iroh_docs::engine::{DefaultAuthorStorage, Engine};
 use iroh_docs::net::ALPN as DOCS_ALPN;
 use iroh_docs::protocol::Docs;
-use iroh_docs::store::{DownloadPolicy, Query};
+use iroh_docs::store::{DownloadPolicy, Query, Store as DocsStore};
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
@@ -135,6 +137,13 @@ pub struct PreparedImport {
     pub duplicate: bool,
     /// Keeps the stored original alive until the extraction is published.
     _original: TempTag,
+}
+
+/// A local blob held until its collection entry has been published.
+struct PendingEntry {
+    key: Vec<u8>,
+    body: TempTag,
+    len: u64,
 }
 
 /// One extraction collection as this build reads it.
@@ -231,6 +240,8 @@ pub struct Storage {
     pub blobs: FsStore,
     /// Docs protocol wrapper containing the Engine.
     docs: Docs,
+    /// Commit the replica store before acknowledging local writes.
+    docs_sync: SyncHandle,
     /// Gossip protocol for pub/sub (used for P2P sync).
     #[allow(dead_code)]
     gossip: Gossip,
@@ -306,7 +317,6 @@ impl Storage {
         let blobs_path = path.join("blobs");
         let docs_path = path.join("docs");
 
-        // Ensure docs directory exists (required by Docs::persistent).
         std::fs::create_dir_all(&docs_path)?;
 
         let mut blobs_options = FsStoreOptions::new(&blobs_path);
@@ -330,10 +340,21 @@ impl Storage {
         let gossip = Gossip::builder().spawn(endpoint.clone());
 
         let blobs_api = (*blobs).clone();
-        let docs = Docs::persistent(docs_path)
-            .spawn(endpoint.clone(), blobs_api.clone(), gossip.clone())
-            .await
-            .context("Failed to spawn docs engine")?;
+        // The protocol builder hides the engine's explicit commit handle.
+        let downloader = blobs.downloader(&endpoint);
+        let engine = Engine::spawn(
+            endpoint.clone(),
+            gossip.clone(),
+            DocsStore::persistent(docs_path.join("docs.redb"))?,
+            blobs_api.clone(),
+            downloader.clone(),
+            DefaultAuthorStorage::Persistent(docs_path.join("default-author")),
+            None,
+        )
+        .await
+        .context("Failed to spawn docs engine")?;
+        let docs_sync = engine.sync.clone();
+        let docs = Docs::new(engine);
 
         let blobs_protocol = BlobsProtocol::new(&blobs_api, None);
 
@@ -344,8 +365,6 @@ impl Storage {
             .accept(DOCS_ALPN, docs.clone())
             .accept(GOSSIP_ALPN, gossip.clone())
             .spawn();
-
-        let downloader = blobs.downloader(&endpoint);
 
         let author_id = docs.author_default().await?;
 
@@ -361,6 +380,7 @@ impl Storage {
         Ok(Self {
             blobs,
             docs,
+            docs_sync,
             gossip,
             router,
             downloader,
@@ -610,11 +630,9 @@ impl Storage {
         doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
             .await?;
 
-        let metadata_bytes = serde_json::to_vec(&metadata)?;
-        self.publish_record(&doc, COLLECTION_KEY.to_vec(), metadata_bytes)
-            .await?;
-
+        let result = self.publish_record(&doc, COLLECTION_KEY, &metadata).await;
         doc.close().await?;
+        result?;
 
         tracing::info!("Created collection '{}' with id {}", name, namespace_id);
 
@@ -693,6 +711,7 @@ impl Storage {
     pub async fn delete_collection(&self, namespace_id: NamespaceId) -> Result<()> {
         let _mutation = self.mutations.lock().await;
         self.docs.api().drop_doc(namespace_id).await?;
+        self.docs_sync.flush_store().await?;
         self.sharing.clear(namespace_id).await;
         self.projections.forget(namespace_id);
         let released = self
@@ -700,6 +719,7 @@ impl Storage {
             .tags()
             .delete_prefix(artifact_prefix(namespace_id))
             .await?;
+        self.blobs.sync_db().await?;
         tracing::info!("Deleted collection {namespace_id} ({released} artifact tags released)");
         Ok(())
     }
@@ -752,6 +772,7 @@ impl Storage {
             .await?;
         let namespace_id = doc.id();
         doc.close().await?;
+        self.docs_sync.flush_store().await?;
 
         Ok(namespace_id)
     }
@@ -1078,7 +1099,7 @@ impl Storage {
             by: self.author_id,
             at: chrono::Utc::now().to_rfc3339(),
         };
-        self.write_document_record(doc, document_id, &record)
+        self.publish_record(doc, doc_key(document_id), &record)
             .await?;
         Ok(true)
     }
@@ -1105,7 +1126,7 @@ impl Storage {
                 "Document {document_id} is not trashed"
             );
             record.membership = Membership::Active;
-            self.write_document_record(&doc, document_id, &record)
+            self.publish_record(&doc, doc_key(document_id), &record)
                 .await?;
             Ok(())
         }
@@ -1326,45 +1347,46 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        let duplicate = Self::has_membership_entry(&doc, &document_id).await?;
-        if !duplicate {
-            let (root_hold, len, mime) = stored
-                .with_context(|| format!("previously observed member {document_id} is absent"))?;
-            let root = root_hold.hash();
-            self.catalog_extraction(&doc, &document_id, root, len)
-                .await?;
-            let record = DocumentRecord {
-                name,
-                imported_by: self.author_id,
-                imported_at: chrono::Utc::now().to_rfc3339(),
-                membership: Membership::Active,
-            };
-            self.write_document_record(&doc, &document_id, &record)
-                .await?;
-            let selection = SelectionRecord {
-                root: root.to_hex(),
-                mime,
-            };
-            self.write_selection_record(&doc, &document_id, &selection)
-                .await?;
+        let result = async {
+            let duplicate = Self::has_membership_entry(&doc, &document_id).await?;
+            if !duplicate {
+                let (root, len, mime) = stored.with_context(|| {
+                    format!("previously observed member {document_id} is absent")
+                })?;
+                let selection = SelectionRecord {
+                    root: root.hash().to_hex(),
+                    mime,
+                };
+                let record = DocumentRecord {
+                    name,
+                    imported_by: self.author_id,
+                    imported_at: chrono::Utc::now().to_rfc3339(),
+                    membership: Membership::Active,
+                };
+                let selected = self
+                    .stage_record(selection_key(&document_id), &selection)
+                    .await?;
+                let member = self.stage_record(doc_key(&document_id), &record).await?;
+                let artifact = self.stage_artifact(&doc, &document_id, root, len).await?;
+                // Membership is the duplicate check. Publish it last so an
+                // interruption before selection cannot block a fresh import.
+                self.publish_entries(&doc, artifact.into_iter().chain([selected, member]))
+                    .await?;
+            }
+
+            let document = self
+                .head_locked(namespace_id, &doc, &document_id)
+                .await?
+                .context("newly written membership entry read back as absent")?;
+            tracing::info!(%document_id, duplicate, "Published import into {namespace_id}");
+            Ok(ImportOutcome {
+                document,
+                duplicate,
+            })
         }
-
-        let document = self
-            .head_locked(namespace_id, &doc, &document_id)
-            .await?
-            .context("newly written membership entry read back as absent")?;
+        .await;
         doc.close().await?;
-
-        tracing::info!(
-            document_id = %document_id,
-            duplicate,
-            "Published import into {namespace_id}"
-        );
-
-        Ok(ImportOutcome {
-            document,
-            duplicate,
-        })
+        result
     }
 
     /// Publish one immutable extraction collection and catalog its root.
@@ -1391,10 +1413,16 @@ impl Storage {
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-        let result = self.catalog_extraction(&doc, document_id, root, len).await;
+        let result = async {
+            let artifact = self
+                .stage_artifact(&doc, document_id, root_hold, len)
+                .await?;
+            self.publish_entries(&doc, artifact).await?;
+            Ok(root.to_hex())
+        }
+        .await;
         doc.close().await?;
-        result?;
-        Ok(root.to_hex())
+        result
     }
 
     /// Store the immutable extraction without publishing any collection entries.
@@ -1486,9 +1514,11 @@ impl Storage {
             root: root.to_hex(),
             mime: artifact.metadata.mime,
         };
-        self.write_selection_record(&doc, document_id, &selection)
-            .await?;
+        let result = self
+            .publish_record(&doc, selection_key(document_id), &selection)
+            .await;
         doc.close().await?;
+        result?;
 
         tracing::info!(document_id = %document_id, root = %root, "Selected extraction");
         Ok(())
@@ -1684,85 +1714,80 @@ impl Storage {
     // Entry writes
     // =========================================================================
 
-    /// Publish and retain one extraction root with the mutation lock held.
-    async fn catalog_extraction(
+    /// Retain the root and prepare its catalog entry unless already present.
+    async fn stage_artifact(
         &self,
         doc: &iroh_docs::api::Doc,
         document_id: &str,
-        root: Hash,
-        root_len: u64,
-    ) -> Result<()> {
+        body: TempTag,
+        len: u64,
+    ) -> Result<Option<PendingEntry>> {
+        let root = body.hash();
         let key = extraction_key(document_id, &root.to_hex());
         let existing = doc
             .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
             .await?;
-        if let Some(entry) = existing {
-            validate_extraction_entry(&entry, document_id, root)?;
+        if let Some(entry) = &existing {
+            validate_extraction_entry(entry, document_id, root)?;
             anyhow::ensure!(
-                entry.content_len() == root_len,
-                "extraction entry {key} is {} bytes, but the root is {root_len} bytes",
+                entry.content_len() == len,
+                "extraction entry {key} is {} bytes, but the root is {len} bytes",
                 entry.content_len()
             );
-        } else {
-            doc.set_hash(self.author_id, key.into_bytes(), root, root_len)
-                .await?;
         }
         self.retain_artifact(doc.id(), root).await?;
-        tracing::info!(
-            document_id = %document_id,
-            root = %root,
-            "Published extraction collection"
-        );
-        Ok(())
+        Ok(existing.is_none().then(|| PendingEntry {
+            key: key.into_bytes(),
+            body,
+            len,
+        }))
     }
 
-    /// Publish one mutable record, its bytes protected until the entry names
-    /// them.
-    ///
-    /// A record body is protected by the entry that names it. Once a newer
-    /// entry for the same key is published the old body is unreferenced and
-    /// eligible for reclamation once garbage collection is enabled.
+    async fn stage_record(
+        &self,
+        key: impl Into<Vec<u8>>,
+        record: &impl serde::Serialize,
+    ) -> Result<PendingEntry> {
+        let bytes = serde_json::to_vec(record)?;
+        let len = bytes.len() as u64;
+        let body = self.blobs.add_bytes(bytes).temp_tag().await?;
+        Ok(PendingEntry {
+            key: key.into(),
+            body,
+            len,
+        })
+    }
+
     async fn publish_record(
         &self,
         doc: &iroh_docs::api::Doc,
-        key: Vec<u8>,
-        bytes: Vec<u8>,
-    ) -> Result<Hash> {
-        let temp = self.blobs.add_slice(&bytes).temp_tag().await?;
-        let hash = temp.hash();
-        doc.set_hash(self.author_id, key, hash, bytes.len() as u64)
-            .await?;
-        Ok(hash)
+        key: impl Into<Vec<u8>>,
+        record: &impl serde::Serialize,
+    ) -> Result<()> {
+        let entry = self.stage_record(key, record).await?;
+        self.publish_entries(doc, [entry]).await
     }
 
-    /// Write a document's membership record and report its content hash.
-    async fn write_document_record(
+    /// Both stores acknowledge writes inside open transactions. Commit all
+    /// bodies and tags before exposing their hashes, then commit the entries
+    /// before returning success. This orders the stores; it isn't atomic.
+    async fn publish_entries(
         &self,
         doc: &iroh_docs::api::Doc,
-        document_id: &str,
-        record: &DocumentRecord,
-    ) -> Result<Hash> {
-        self.publish_record(
-            doc,
-            doc_key(document_id).into_bytes(),
-            serde_json::to_vec(record)?,
-        )
-        .await
-    }
-
-    /// Write a document's selection record and report its content hash.
-    async fn write_selection_record(
-        &self,
-        doc: &iroh_docs::api::Doc,
-        document_id: &str,
-        selection: &SelectionRecord,
-    ) -> Result<Hash> {
-        self.publish_record(
-            doc,
-            selection_key(document_id).into_bytes(),
-            serde_json::to_vec(selection)?,
-        )
-        .await
+        entries: impl IntoIterator<Item = PendingEntry>,
+    ) -> Result<()> {
+        self.blobs
+            .sync_db()
+            .await
+            .context("committing published blobs")?;
+        for entry in entries {
+            doc.set_hash(self.author_id, entry.key, entry.body.hash(), entry.len)
+                .await?;
+        }
+        self.docs_sync
+            .flush_store()
+            .await
+            .context("committing collection entries")
     }
 }
 

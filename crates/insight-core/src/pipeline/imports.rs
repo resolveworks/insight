@@ -280,8 +280,8 @@ impl Pipeline {
                 .await?
             };
             anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
-            // Once publication starts, drain it through catalog, membership and
-            // selection writes even if the operation is subsequently cancelled.
+            // Once publication starts, drain it through catalog, selection and
+            // membership writes even if the operation is subsequently cancelled.
             self.import_storage(cancel)
                 .await?
                 .publish_import(namespace_id, prepared, extraction)
