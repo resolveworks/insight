@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
+	DocumentBatchAction,
+	DocumentBatchPreview,
+	DocumentBatchReport,
 	DocumentExtraction,
 	DocumentPage,
 	DocumentSummary,
@@ -28,6 +31,60 @@ export async function listDocuments(
 		offset,
 		limit,
 	});
+}
+
+/** Read all matching document IDs, without fetching their rows. */
+export function getMatchingDocumentIds(
+	collectionId: string,
+	query: string,
+	includeTrashed: boolean,
+): Promise<string[]> {
+	return invoke('get_matching_document_ids', {
+		collectionId,
+		query,
+		includeTrashed,
+	});
+}
+
+/** Preview which of the selected IDs are currently eligible for an action. */
+export function previewDocumentBatch(
+	collectionId: string,
+	documentIds: string[],
+	action: DocumentBatchAction,
+): Promise<DocumentBatchPreview> {
+	return invoke('preview_document_batch', {
+		collectionId,
+		documentIds,
+		action,
+	});
+}
+
+/** Trash the eligible documents, then re-read the collection and its listing. */
+export async function trashDocuments(
+	collectionId: string,
+	documentIds: string[],
+): Promise<DocumentBatchReport> {
+	const report = await invoke<DocumentBatchReport>('trash_documents', {
+		collectionId,
+		documentIds,
+	});
+	await refreshCollection(collectionId);
+	return report;
+}
+
+/** Re-extract eligible documents with one OCR recipe, then re-read. */
+export async function reextractDocuments(
+	collectionId: string,
+	documentIds: string[],
+	preferences: OcrPreferences,
+): Promise<DocumentBatchReport> {
+	const report = await invoke<DocumentBatchReport>('reextract_documents', {
+		collectionId,
+		documentIds,
+		preferences,
+	});
+	await refreshCollection(collectionId);
+	return report;
 }
 
 /** Read one document's summary. */

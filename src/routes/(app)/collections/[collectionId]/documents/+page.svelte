@@ -5,7 +5,7 @@
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-	import DeletedDocumentRow from '#lib/components/DeletedDocumentRow.svelte';
+	import DocumentBatchControls from '#lib/components/DocumentBatchControls.svelte';
 	import DocumentRow from '#lib/components/DocumentRow.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -17,6 +17,7 @@
 		trashDocument,
 	} from '#lib/api/document.js';
 	import { describeError } from '#lib/api/provider.js';
+	import { createDocumentSelection } from '#lib/document-selection.svelte.js';
 	import { documentName } from '#lib/format.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import type { DocumentSummary } from '#lib/types/documents.js';
@@ -39,13 +40,20 @@
 	let importError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
 	let busyDocumentId = $state<string | null>(null);
-	let trashingDocument = $state<DocumentSummary | null>(null);
+	let trashing = $state.raw<{
+		collectionId: string;
+		document: DocumentSummary;
+	} | null>(null);
 
 	const collection = $derived(data.collection);
 	const collectionId = $derived(data.collection.id);
 	const view = $derived(data.view);
 	const query = $derived(data.query);
 	let draftQuery = $derived(data.query);
+	const selection = $derived(
+		createDocumentSelection(collectionId, view === 'all', query),
+	);
+	const changingQuery = $derived(draftQuery !== query);
 	const searching = $derived(query.trim() !== '');
 	const page = $derived(data.page);
 	const total = $derived(data.total);
@@ -68,6 +76,8 @@
 	);
 
 	function go(nextView: DocumentsView, nextPage: number, nextQuery?: string) {
+		if (nextView !== view || (nextQuery ?? draftQuery) !== query)
+			selection.clear();
 		const params = new URLSearchParams({
 			view: nextView,
 			page: String(nextPage),
@@ -104,14 +114,14 @@
 
 	function requestTrash(document: DocumentSummary) {
 		actionError = null;
-		trashingDocument = document;
+		trashing = { collectionId, document };
 	}
 
 	function confirmTrash() {
-		const document = trashingDocument;
-		if (!document) return;
-		trashingDocument = null;
-		void runAction(document, () => trashDocument(collectionId, document.id));
+		if (!trashing) return;
+		const { document, collectionId: target } = trashing;
+		trashing = null;
+		void runAction(document, () => trashDocument(target, document.id));
 	}
 
 	function restore(document: DocumentSummary) {
@@ -204,6 +214,13 @@
 		{searching || total > 0 ? totalLabel : ''}
 	</p>
 
+	<DocumentBatchControls
+		{selection}
+		collectionName={collection.name ?? collectionId}
+		{total}
+		disabled={changingQuery}
+	/>
+
 	{#if total === 0}
 		{#if searching}
 			<EmptyState
@@ -252,23 +269,16 @@
 		{:else}
 			<List>
 				{#each documents as document (document.id)}
-					{#if document.membership?.state === 'trashed'}
-						<DeletedDocumentRow
-							{document}
-							trashed={document.membership}
-							busy={busyDocumentId === document.id}
-							onRestore={restore}
-						/>
-					{:else}
-						<DocumentRow
-							{document}
-							href={resolve(
-								`collections/${collectionId}/documents/${document.id}`,
-							)}
-							busy={busyDocumentId === document.id}
-							onTrash={requestTrash}
-						/>
-					{/if}
+					<DocumentRow
+						{document}
+						{collectionId}
+						busy={busyDocumentId === document.id}
+						onTrash={requestTrash}
+						onRestore={restore}
+						selected={selection.has(document.id)}
+						selectionDisabled={changingQuery || selection.matching}
+						onSelect={(selected) => selection.set(document.id, selected)}
+					/>
 				{/each}
 			</List>
 		{/if}
@@ -302,12 +312,13 @@
 	{/if}
 </Page>
 
-{#if trashingDocument}
+{#if trashing}
+	{@const { document } = trashing}
 	<ConfirmDialog
 		title="Trash document"
 		confirmLabel="Trash document"
-		message={`Move "${documentName(trashingDocument.id, trashingDocument.name)}" to the trash? Everyone syncing this collection will stop seeing it in the active list and search. You can restore it from All.`}
+		message={`Move "${documentName(document.id, document.name)}" to the trash? Everyone syncing this collection will stop seeing it in the active list and search. You can restore it from All.`}
 		onConfirm={confirmTrash}
-		onCancel={() => (trashingDocument = null)}
+		onCancel={() => (trashing = null)}
 	/>
 {/if}

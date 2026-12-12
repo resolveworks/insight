@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import userEvent from '@testing-library/user-event';
 import {
+	act,
 	render,
 	screen,
 	fireEvent,
@@ -13,6 +15,7 @@ import { page } from '$app/state';
 import { dataKeys } from '#lib/invalidation.js';
 import Page from './+page.svelte';
 import { load } from './+page';
+import type { OcrSettings } from '#lib/types/ocr.js';
 import type { PageProps } from './$types';
 import type {
 	Collection,
@@ -96,13 +99,12 @@ function pageData(
 
 function renderPage(overrides: Partial<PageProps['data']> = {}) {
 	const data = pageData(overrides);
-	render(Page, {
+	return render(Page, {
 		props: {
 			params: { collectionId: data.collection.id },
 			data,
 		},
 	});
-	return data;
 }
 
 function loadPage(
@@ -699,5 +701,265 @@ describe('Collection documents page', () => {
 		);
 
 		expect(await screen.findByText('not writable')).toBeInTheDocument();
+	});
+});
+
+describe('Bulk document actions', () => {
+	const secondPageDocument = summary({ id: 'doc26', name: 'notes.pdf' });
+
+	function checkbox(name: string) {
+		return screen.getByRole('checkbox', { name: `Select ${name}` });
+	}
+
+	it('keeps ID selection through pagination and refreshed rows', async () => {
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'preview_document_batch') return { selected: 2, eligible: 2 };
+		});
+		mockIPC(ipc);
+		const rendered = renderPage({ total: 26 });
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		expect(goto).toHaveBeenLastCalledWith(
+			'/collections/col1/documents?view=active&page=2&q=',
+			undefined,
+		);
+
+		const params = { collectionId: 'col1' };
+		await rendered.rerender({
+			params,
+			data: pageData({ page: 2, total: 26, documents: [secondPageDocument] }),
+		});
+		expect(screen.getByText('1 selected')).toBeVisible();
+		await fireEvent.click(checkbox('notes.pdf'));
+		await rendered.rerender({
+			params,
+			data: pageData({
+				total: 26,
+				documents: [summary({ name: 'renamed.pdf' })],
+			}),
+		});
+		expect(checkbox('renamed.pdf')).toBeChecked();
+		expect(screen.getByText('2 selected')).toBeVisible();
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Trash selected…' }),
+		);
+		expect(await screen.findByRole('dialog')).toHaveTextContent(
+			'2 selected, 2 eligible',
+		);
+		expect(ipc).toHaveBeenCalledWith('preview_document_batch', {
+			collectionId: 'col1',
+			documentIds: ['doc1', 'doc26'],
+			action: 'trash',
+		});
+	});
+
+	it('clears selection on query and view changes without applying a stale Select all response', async () => {
+		const matches = Promise.withResolvers<string[]>();
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'get_matching_document_ids') return matches.promise;
+		});
+		mockIPC(ipc);
+		const rendered = renderPage({ query: ' re ' });
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Select all matching documents' }),
+		);
+		expect(ipc).toHaveBeenCalledWith('get_matching_document_ids', {
+			collectionId: 'col1',
+			query: 're',
+			includeTrashed: false,
+		});
+		await fireEvent.input(screen.getByRole('searchbox'), {
+			target: { value: 'report' },
+		});
+		expect(checkbox('report.pdf')).not.toBeChecked();
+
+		const params = { collectionId: 'col1' };
+		await rendered.rerender({ params, data: pageData({ query: 'report' }) });
+		await act(() => matches.resolve(['doc1', 'doc26']));
+		expect(screen.getByText('0 selected')).toBeVisible();
+		expect(checkbox('report.pdf')).not.toBeChecked();
+		expect(
+			screen.getByRole('button', { name: 'Trash selected…' }),
+		).toBeDisabled();
+
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		await rendered.rerender({
+			params,
+			data: pageData({ query: 'report', view: 'all' }),
+		});
+		expect(checkbox('report.pdf')).not.toBeChecked();
+	});
+
+	it('previews all matches, then trashes the frozen IDs in the original collection despite changed eligibility', async () => {
+		const unnamed = summary({ id: 'unnamed', name: null, membership: null });
+		const ids = ['doc1', 'doc26', 'unnamed'];
+		const eligible = new Set(['doc1', 'doc26']);
+		const preview = Promise.withResolvers<{
+			selected: number;
+			eligible: number;
+		}>();
+		const ipc = vi.fn((cmd, args) => {
+			if (cmd === 'get_matching_document_ids') return ids;
+			if (cmd === 'preview_document_batch') return preview.promise;
+			if (cmd === 'trash_documents') {
+				const documentIds = (args as { documentIds: string[] }).documentIds;
+				const completed = documentIds.filter((id) => eligible.has(id)).length;
+				return {
+					completed,
+					skipped: documentIds.length - completed,
+					failed: 0,
+				};
+			}
+		});
+		mockIPC(ipc);
+		const rendered = renderPage({
+			view: 'all',
+			documents: [summary(), unnamed],
+			total: ids.length,
+		});
+		expect(checkbox('Document unnamed')).toBeDisabled();
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Select all matching documents' }),
+		);
+		expect(await screen.findByText('3 selected')).toBeVisible();
+		expect(ipc).toHaveBeenCalledWith('get_matching_document_ids', {
+			collectionId: 'col1',
+			query: '',
+			includeTrashed: true,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Trash selected…' }),
+		);
+		expect(ipc).toHaveBeenCalledWith('preview_document_batch', {
+			collectionId: 'col1',
+			documentIds: ids,
+			action: 'trash',
+		});
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Clear selection' }),
+		);
+		await fireEvent.click(checkbox('report.pdf'));
+		preview.resolve({ selected: ids.length, eligible: eligible.size });
+		const dialog = await screen.findByRole('dialog', {
+			name: 'Trash selected documents',
+		});
+		expect(dialog).toHaveTextContent('3 selected, 2 eligible');
+
+		eligible.delete('doc26');
+		await rendered.rerender({
+			params: { collectionId: 'col2' },
+			data: pageData({
+				view: 'all',
+				collection: { ...collection, id: 'col2', name: 'Invoices' },
+			}),
+		});
+		expect(checkbox('report.pdf')).not.toBeChecked();
+		expect(dialog).toHaveTextContent('Climate Research');
+		await fireEvent.click(
+			within(dialog).getByRole('button', { name: 'Trash documents' }),
+		);
+		expect(
+			await screen.findByText(/1 completed, 2 skipped, 0 failed/),
+		).toBeVisible();
+		expect(ipc).toHaveBeenCalledWith('trash_documents', {
+			collectionId: 'col1',
+			documentIds: ids,
+		});
+		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'));
+		expect(invalidate).not.toHaveBeenCalledWith(dataKeys.collection('col2'));
+	});
+
+	it('shows zero eligibility without offering to run re-extraction', async () => {
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'preview_document_batch') return { selected: 1, eligible: 0 };
+		});
+		mockIPC(ipc);
+		renderPage({ view: 'all', documents: [trashed] });
+		await fireEvent.click(checkbox('archived.pdf'));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Re-extract selected…' }),
+		);
+		const dialog = await screen.findByRole('dialog', {
+			name: 'Re-extract selected documents',
+		});
+		expect(dialog).toHaveTextContent('1 selected, 0 eligible');
+		expect(
+			within(dialog).getByRole('button', { name: 'Re-extract' }),
+		).toBeDisabled();
+		expect(ipc.mock.calls.map(([command]) => command)).toEqual([
+			'preview_document_batch',
+		]);
+	});
+
+	it('uses one edited OCR snapshot for the entire batch without saving defaults', async () => {
+		const settings: OcrSettings = {
+			preferences: {
+				engine: 'automatic',
+				languages: ['eng'],
+				tessdata: 'fast',
+				paddle_model: null,
+			},
+			tesseract_languages: ['eng', 'deu'],
+			paddle_languages: ['eng'],
+		};
+		const report = Promise.withResolvers<{
+			completed: number;
+			skipped: number;
+			failed: number;
+		}>();
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'preview_document_batch') return { selected: 2, eligible: 2 };
+			if (cmd === 'get_ocr_settings') return settings;
+			if (cmd === 'reextract_documents') return report.promise;
+		});
+		mockIPC(ipc);
+		renderPage({ documents: [summary(), secondPageDocument] });
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(checkbox('notes.pdf'));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Re-extract selected…' }),
+		);
+		const dialog = within(
+			await screen.findByRole('dialog', {
+				name: 'Re-extract selected documents',
+			}),
+		);
+		expect(dialog.getByText(/2 selected, 2 eligible/)).toBeVisible();
+		const engine = dialog.getByLabelText('OCR engine');
+		expect(engine).toHaveDisplayValue('Automatic');
+		await userEvent.selectOptions(engine, 'Tesseract only');
+		await userEvent.selectOptions(
+			dialog.getByLabelText('Add an OCR language'),
+			'German',
+		);
+		await fireEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
+
+		expect(ipc.mock.calls.map(([command]) => command)).toEqual([
+			'preview_document_batch',
+			'get_ocr_settings',
+			'reextract_documents',
+		]);
+		expect(ipc).toHaveBeenCalledWith('reextract_documents', {
+			collectionId: 'col1',
+			documentIds: ['doc1', 'doc26'],
+			preferences: {
+				engine: 'tesseract',
+				languages: ['eng', 'deu'],
+				tessdata: 'fast',
+				paddle_model: null,
+			},
+		});
+		expect(engine).toBeDisabled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+		expect(invalidate).not.toHaveBeenCalled();
+		report.resolve({ completed: 1, skipped: 0, failed: 1 });
+		expect(
+			await screen.findByText(/1 completed, 0 skipped, 1 failed/),
+		).toBeVisible();
+		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'));
 	});
 });
