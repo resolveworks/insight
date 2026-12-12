@@ -689,3 +689,71 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     target.stop().await;
     source.stop().await;
 }
+
+enum Teardown {
+    Quit,
+    Delete,
+}
+
+// Keep the watchdog outside the peer's runtime: dropping a deadlocked iroh
+// replica can itself block while joining the replica thread.
+async fn check_teardown(action: Teardown) {
+    let (done, finished) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        during_insert_burst(action);
+        let _ = done.send(());
+    });
+    tokio::time::timeout(Duration::from_secs(30), finished)
+        .await
+        .expect("timed out testing watcher teardown during an insert burst")
+        .expect("peer thread failed");
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn during_insert_burst(action: Teardown) {
+    let mut peer = Peer::new().await;
+    let ns = peer.collection().await;
+    peer.wait_for_catalog_pass(ns).await;
+    let (writer, author) = {
+        let storage = peer.state.storage.read().await;
+        (
+            storage.docs().open(ns).await.unwrap().unwrap(),
+            storage.author_id(),
+        )
+    };
+    // Local and remote inserts share the same bounded subscription. Queue
+    // more than it can buffer before the watcher gets another turn to read.
+    let body = b"pending";
+    let hash = Hash::new(body);
+    let writes = futures::future::try_join_all((0..512).map(|i| {
+        writer.set_hash(
+            author,
+            doc_key(&format!("{i:064x}")),
+            hash,
+            body.len() as u64,
+        )
+    }));
+    let teardown = async {
+        match action {
+            Teardown::Quit => peer.state.shutdown().await,
+            Teardown::Delete => peer.state.delete_collection(ns).await,
+        }
+    };
+    tokio::try_join!(biased; tokio::task::unconstrained(writes), writer.close(), teardown).unwrap();
+    if let Teardown::Delete = action {
+        let storage = peer.state.storage.read().await;
+        assert!(!storage.collection_exists(ns).await.unwrap());
+        drop(storage);
+        peer.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_releases_the_watcher_during_an_insert_burst() {
+    check_teardown(Teardown::Quit).await;
+}
+
+#[tokio::test]
+async fn deletion_releases_the_watcher_during_an_insert_burst() {
+    check_teardown(Teardown::Delete).await;
+}

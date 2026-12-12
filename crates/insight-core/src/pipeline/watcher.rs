@@ -110,10 +110,14 @@ impl CollectionWatcher {
                     _ => {}
                 }
             }
+            // An unread subscription can block the replica actor on insert,
+            // preventing it from handling our close request.
+            drop(stream);
             stop.cancel();
-            acquire.await?;
-            doc.close().await?;
-            Ok(())
+            let joined = acquire.await;
+            let closed = doc.close().await;
+            joined?;
+            closed
         });
         Ok(Self {
             cancel,
