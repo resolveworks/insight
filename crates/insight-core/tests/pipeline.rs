@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use insight_core::ocr::OcrPreferences;
-use insight_core::pipeline::ImportFailureKind;
+use insight_core::pipeline::PipelineProgress;
 use insight_core::{search, AppEvent, AppState, Config};
 use iroh_docs::NamespaceId;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -66,9 +66,28 @@ async fn wait_for_pending_import(
     .unwrap_or_else(|_| panic!("expected a pending import of {total} paths in {collection}"));
 }
 
+async fn wait_for_idle(
+    events: &mut mpsc::UnboundedReceiver<AppEvent>,
+    collection: &str,
+) -> PipelineProgress {
+    timeout(WAIT, async {
+        loop {
+            if let AppEvent::Progress(progress) =
+                events.recv().await.expect("app event stream closed")
+            {
+                if progress.collection_id == collection && !progress.is_active() {
+                    return progress;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the collection pipeline did not go idle")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit() {
-    let (temp, state, _events) = app().await;
+    let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Local").await;
     let good = temp.path().join("note.txt");
     let broken = temp.path().join("broken.pdf");
@@ -81,14 +100,16 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
         .await;
     assert_eq!(report.failed.len(), 2);
     for path in [broken, missing] {
-        assert!(report.failed.iter().any(|failure| {
-            failure.path == path && matches!(failure.kind, ImportFailureKind::Import)
-        }));
+        assert!(report
+            .failed
+            .iter()
+            .any(|failure| failure.path == path && !failure.message.is_empty()));
     }
     assert_eq!(report.imported.len(), 1);
     assert_eq!(report.imported[0].path, good);
     assert!(!report.imported[0].duplicate);
     let id = &report.imported[0].document_id;
+    let progress = wait_for_idle(&mut events, &ns.to_string()).await;
     let hits = state
         .research()
         .search(ns, "evidence", 10)
@@ -98,17 +119,15 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
     assert_eq!(
         hits.len(),
         1,
-        "the import returns with the document searchable"
+        "the published document is indexed in the background"
     );
     assert_eq!(&hits[0].document_id, id);
 
-    let progress = state.pipeline.get_progress(&ns.to_string()).await.unwrap();
-    assert!(!progress.active);
     assert!(progress.listing_revision > 0);
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (3, 3));
-    assert_eq!((import.failed_to_import, import.failed_to_index), (2, 0));
+    assert_eq!(import.failed_to_import, 2);
     let roots = state
         .storage
         .read()
@@ -200,11 +219,22 @@ async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_re
         .unwrap();
     let unpublished_id = prepared.document_id.clone();
     drop(prepared);
-    state
-        .pipeline
-        .resume_collection(ns, &state.search)
-        .await
-        .unwrap();
+    let config = state.config.clone();
+    state.shutdown().await.unwrap();
+    drop(state);
+    let (state, mut events) = AppState::new(config).await.unwrap();
+    state.restore_configs_from_settings().await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let AppEvent::CollectionInvalidated { namespace } = events.recv().await.unwrap() {
+                if namespace == ns {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("startup catalog acquisition should finish");
     assert!(state
         .storage
         .read()
@@ -297,42 +327,150 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn index_failure_is_reported_without_discarding_the_published_document() {
-    let (temp, state, _events) = app().await;
+async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_blocked() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Blocked search writer").await;
+    let collection = ns.to_string();
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"evidence before indexing").unwrap();
+
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let index = state.search.clone();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _txn = index.write_txn().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.blocking_recv();
+    });
+    timeout(WAIT, locked_rx).await.unwrap().unwrap();
+
+    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
+        .await
+        .expect("the import must not wait for the writer");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 1);
+    assert!(!report.imported[0].duplicate);
+    let id = &report.imported[0].document_id;
+    let stored = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert!(stored.markdown.contains("evidence before indexing"));
+    let progress = state.pipeline.get_progress(&collection).await.unwrap();
+    assert!(progress.active, "index work is still outstanding");
+    assert_eq!(progress.listing_revision, 0, "nothing has committed yet");
+    let import = progress.import.unwrap();
+    assert!(!import.active);
+    assert_eq!((import.done, import.total), (1, 1));
+    assert_eq!(import.failed_to_import, 0);
+
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let idle = wait_for_idle(&mut events, &collection).await;
+    assert!(idle.listing_revision > progress.listing_revision);
+    assert_eq!(idle.import, Some(import));
+    let hits = state
+        .research()
+        .search(ns, "evidence", 10)
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&hits[0].document_id, id);
+    assert_eq!(hits[0].revision, stored.revision);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable_index_writer_does_not_fail_storage_mutations() {
+    let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Unavailable search writer").await;
     let path = temp.path().join("note.txt");
     std::fs::write(&path, b"still readable without search").unwrap();
     state.index_worker.shutdown().await.unwrap();
 
-    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path.clone()]))
+    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
         .await
-        .expect("an index failure must settle the request");
-    assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].path, path);
-    assert!(matches!(report.failed[0].kind, ImportFailureKind::Index));
-    {
-        let storage = state.storage.read().await;
-        let heads = storage.document_heads(ns).await.unwrap();
-        assert_eq!(heads.len(), 1);
-        assert!(heads[0].is_active());
-        let evidence = storage.evidence(ns, &heads[0]).await.unwrap().unwrap();
-        assert!(evidence.text.contains("still readable without search"));
-    }
-
+        .expect("the import should settle even if the index is unavailable");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 1);
+    let id = &report.imported[0].document_id;
+    let stored = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert!(stored.markdown.contains("still readable without search"));
     let collection = ns.to_string();
-    let progress = state.pipeline.get_progress(&collection).await.unwrap();
-    assert!(!progress.active);
-    assert!(progress.listing_revision > 0);
+    let progress = wait_for_idle(&mut events, &collection).await;
+    assert_eq!(progress.listing_revision, 0, "the catalog commit failed");
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (1, 1));
-    assert_eq!((import.failed_to_import, import.failed_to_index), (0, 1));
-    let failures = state.pipeline.get_import_failures(&collection).await;
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].path, path);
-    assert!(matches!(failures[0].kind, ImportFailureKind::Index));
-    assert!(!failures[0].message.is_empty());
-    assert_eq!(failures[0].message, report.failed[0].message);
+    assert_eq!(import.failed_to_import, 0);
+    assert!(state
+        .pipeline
+        .get_import_failures(&collection)
+        .await
+        .is_empty());
+    assert!(search::indexed_document_ids(&state.search, &collection)
+        .unwrap()
+        .is_empty());
+
+    state.pipeline.trash_document(ns, id).await.unwrap();
+    let trashed = state.research().document(ns, id).await.unwrap().unwrap();
+    assert!(!trashed.is_active());
+    let error = state.pipeline.trash_document(ns, id).await.unwrap_err();
+    assert!(
+        error.to_string().contains("not an active member"),
+        "{error}"
+    );
+
+    state.pipeline.restore_document(ns, id).await.unwrap();
+    let restored = state.research().document(ns, id).await.unwrap().unwrap();
+    assert!(restored.is_active());
+    let error = state.pipeline.restore_document(ns, id).await.unwrap_err();
+    assert!(error.to_string().contains("not trashed"), "{error}");
+    let evidence = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(evidence.revision, stored.revision);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Retained evidence").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"retained evidence").unwrap();
+    let report = state.pipeline.import_files(ns, vec![path]).await;
+    let id = &report.imported[0].document_id;
+    let collection = ns.to_string();
+    wait_for_idle(&mut events, &collection).await;
+
+    state.pipeline.trash_document(ns, id).await.unwrap();
+    // Rebuilding lists trashed members but does not index their evidence.
+    state.rebuild_search_index().await.unwrap();
+    let external_id = search::document_external_id(&collection, id);
+    assert!(
+        search::get_indexed_document_by_external_id(&state.search, &external_id)
+            .unwrap()
+            .is_none()
+    );
+
+    state.pipeline.restore_document(ns, id).await.unwrap();
+    let page = search::catalog_page(&state.search, &collection, false, "", 0, 10).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(&page.documents[0].id, id);
+
+    wait_for_idle(&mut events, &collection).await;
+    let result = state.research().search(ns, "evidence", 10).await.unwrap();
+    assert_eq!(result.total_hits, 1);
+    assert_eq!(&result.hits[0].document_id, id);
     state.shutdown().await.unwrap();
 }
 
@@ -348,11 +486,11 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
     let report = state.pipeline.import_files(ns, vec![existing]).await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.imported.len(), 1);
+    let previous = wait_for_idle(&mut events, &collection).await;
     let indexed = search::indexed_document_ids(&state.search, &collection).unwrap();
     assert_eq!(indexed.len(), 1);
     assert!(indexed.contains(&report.imported[0].document_id));
 
-    let previous = state.pipeline.get_progress(&collection).await.unwrap();
     let storage_gate = state.storage.write().await;
     let request = tokio::spawn({
         let pipeline = state.pipeline.clone();
@@ -373,7 +511,7 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
     assert!(report.imported.is_empty());
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, pending);
-    assert!(matches!(report.failed[0].kind, ImportFailureKind::Import));
+    assert!(report.failed[0].message.contains("cancelled"));
     drop(storage_gate);
     timeout(WAIT, deletion)
         .await
@@ -391,5 +529,107 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
     assert!(search::indexed_document_ids(&state.search, &collection)
         .unwrap()
         .is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
+    let (temp, state, _events) = app().await;
+    let ns = collection(&state, "Import during rebuild").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"published during rebuild").unwrap();
+
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let index = state.search.clone();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _txn = index.write_txn().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.blocking_recv();
+    });
+    timeout(WAIT, locked_rx).await.unwrap().unwrap();
+
+    // Start the rebuild while no background index work is queued. It cannot
+    // complete while LMDB's writer is held, but the import can still finish.
+    let rebuild = state.rebuild_search_index();
+    tokio::pin!(rebuild);
+    assert!(futures::poll!(&mut rebuild).is_pending());
+    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
+        .await
+        .expect("an import must be able to publish during a rebuild");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let id = &report.imported[0].document_id;
+    assert!(state.research().extraction(ns, id, None, &[]).await.is_ok());
+
+    let delete = state.delete_collection(ns);
+    tokio::pin!(delete);
+    assert!(futures::poll!(&mut delete).is_pending());
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let (rebuilt, deleted) = timeout(WAIT, async { tokio::join!(rebuild, delete) })
+        .await
+        .expect("the rebuild and deletion must both settle");
+    rebuilt.unwrap();
+    deleted.unwrap();
+    assert!(!state
+        .storage
+        .read()
+        .await
+        .collection_exists(ns)
+        .await
+        .unwrap());
+    assert!(search::indexed_document_ids(&state.search, &ns.to_string())
+        .unwrap()
+        .is_empty());
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_reports_repopulation_failure_without_losing_evidence() {
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Writer failure during rebuild").await;
+    let path = temp.path().join("note.txt");
+    std::fs::write(&path, b"retained evidence").unwrap();
+    let report = state.pipeline.import_files(ns, vec![path]).await;
+    let id = &report.imported[0].document_id;
+    let collection = ns.to_string();
+    wait_for_idle(&mut events, &collection).await;
+    assert!(search::indexed_document_ids(&state.search, &collection)
+        .unwrap()
+        .contains(id));
+
+    // Let clear commit, but block the collection reads for repopulation until
+    // the real index writer has been taken offline.
+    let storage = state.storage.write().await;
+    let rebuild = state.rebuild_search_index();
+    tokio::pin!(rebuild);
+    timeout(WAIT, async {
+        tokio::select! {
+            result = &mut rebuild => panic!("rebuild settled before repopulation: {result:?}"),
+            () = async {
+                while !search::indexed_document_ids(&state.search, &collection).unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("the index clear must commit");
+    state.index_worker.shutdown().await.unwrap();
+    drop(storage);
+
+    let error = timeout(WAIT, rebuild).await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to repopulate search index"),
+        "{error:#}"
+    );
+    let stored = state
+        .research()
+        .extraction(ns, id, None, &[])
+        .await
+        .unwrap();
+    assert!(stored.markdown.contains("retained evidence"));
     state.shutdown().await.unwrap();
 }

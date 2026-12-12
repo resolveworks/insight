@@ -146,7 +146,6 @@ function importing(
 			done: 0,
 			active: true,
 			failed_to_import: 0,
-			failed_to_index: 0,
 			reading: null,
 		},
 	};
@@ -199,7 +198,7 @@ function finished(
 }
 
 describe('Shared collection import activity', () => {
-	it('announces import milestones and briefly shows clean completion', async ({
+	it('announces import completion while background work is still active', async ({
 		onTestFinished,
 	}) => {
 		vi.useFakeTimers();
@@ -219,7 +218,7 @@ describe('Shared collection import activity', () => {
 		await workspace.rerender({
 			data: workspaceData({
 				collection: current,
-				progress: finished(progress),
+				progress: { ...finished(progress), active: true },
 			}),
 		});
 		expect(status).toHaveTextContent('Import complete.');
@@ -231,21 +230,17 @@ describe('Shared collection import activity', () => {
 		expect(status).toHaveTextContent(/^$/);
 	});
 
-	it('summarizes import and indexing failures on Research', () => {
+	it('summarizes import failures on Research', () => {
 		const current = { ...collection, id: 'failures' };
 		const progress = finished(importing(current.id));
 		progress.import.failed_to_import = 1;
-		progress.import.failed_to_index = 2;
 
 		renderWorkspace('research', { collection: current, progress });
 
 		expect(screen.getByRole('status')).toHaveTextContent(
 			'Import finished with errors.',
 		);
-		const summary = screen.getByText(/1 file couldn’t be imported/);
-		expect(summary).toHaveTextContent(
-			'2 files were imported but couldn’t be indexed for search',
-		);
+		expect(screen.getByText('1 file couldn’t be imported')).toBeVisible();
 		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
 	});
 });

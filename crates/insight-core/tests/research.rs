@@ -15,6 +15,7 @@ mod xberg_support;
 use insight_core::research::{
     Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
+use insight_core::search::indexed_document_ids;
 use insight_core::MembershipView;
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
@@ -137,8 +138,6 @@ async fn search_hits_cite_their_own_extractions() {
             text_extraction("evidence evidence evidence evidence evidence fills this document"),
         )
         .await;
-    app.reindex(namespace).await;
-
     let response = app.wait_for_hits(namespace, "evidence", 2).await;
     assert_eq!(response.total_hits, 2);
     assert_eq!(
@@ -250,8 +249,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
             text_extraction(&text),
         )
         .await;
-    app.reindex(namespace).await;
-
     // Early content is indexed and the document is marked partial.
     let response = app.wait_for_hits(namespace, "word", 1).await;
     assert!(
@@ -397,8 +394,7 @@ async fn retained_citations_survive_selection_and_trash() {
 
     assert!(app.search(namespace, "figure", 10).await.hits.is_empty());
 
-    // Rebuilding from storage serves the selected root.
-    app.reindex(namespace).await;
+    // The selection change indexes the replacement evidence.
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
     assert_eq!(
@@ -743,29 +739,47 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
     // replaced by the PDF's real text and the revision would change.
     let known = "known evidence that only storage holds";
     let revision = app.commit_text(namespace, &document_id, known).await;
-    app.reindex(namespace).await;
-    app.wait_for_hits(namespace, "known", 1).await;
+    let other = app.collection("Also rebuilt").await;
+    app.known_document(
+        other,
+        "note.txt",
+        b"original bytes",
+        text_extraction("separate collection evidence"),
+    )
+    .await;
 
-    let removed = app
-        .state
-        .index_worker
-        .delete_collection(namespace.to_string())
-        .await
-        .unwrap();
-    assert!(removed >= 1, "the collection's index records were dropped");
-    assert!(
-        app.search(namespace, "known", 10).await.hits.is_empty(),
-        "the disposable index is gone"
-    );
-
-    // No network, no extraction: only the collection's stored extraction.
+    // A record left over from a deleted collection cannot be discovered by
+    // iterating only the collections currently registered in iroh.
+    let obsolete = app.collection("Removed from storage").await;
+    app.import_ready(obsolete, "obsolete.txt", b"obsolete evidence")
+        .await;
+    app.wait_for_hits(obsolete, "obsolete", 1).await;
     app.state
-        .pipeline
-        .resume_collection(namespace, &app.state.search)
+        .storage
+        .read()
+        .await
+        .delete_collection(obsolete)
         .await
         .unwrap();
+    let orphan = obsolete.to_string();
+    assert!(!indexed_document_ids(&app.state.search, &orphan)
+        .unwrap()
+        .is_empty());
+    let terms = app.state.index_worker.terms_cache();
+    terms
+        .lock()
+        .unwrap()
+        .insert(orphan.clone(), "cached terms".into());
 
-    let rebuilt = app.wait_for_hits(namespace, "known", 1).await;
+    app.state.rebuild_search_index().await.unwrap();
+
+    assert!(indexed_document_ids(&app.state.search, &orphan)
+        .unwrap()
+        .is_empty());
+    assert!(!terms.lock().unwrap().contains_key(&orphan));
+    assert_eq!(app.search(other, "separate", 10).await.hits.len(), 1);
+    let rebuilt = app.search(namespace, "known", 10).await;
+    assert_eq!(rebuilt.hits.len(), 1);
     assert_eq!(
         rebuilt.hits[0].revision, revision,
         "the rebuilt index names the published revision"
@@ -926,8 +940,6 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
             text_extraction(text),
         )
         .await;
-    app.reindex(namespace).await;
-
     for (query, expected) in [
         ("café", "café"),
         ("œuvre", "Œuvre"),
@@ -971,7 +983,6 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
             text_extraction(combining),
         )
         .await;
-    app.reindex(namespace).await;
     let response = app.wait_for_hits(namespace, "café", 2).await;
     let hit = response
         .hits

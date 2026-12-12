@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{AppEvent, FailedFile, ImportFailureKind};
+use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -22,7 +22,7 @@ pub struct PipelineProgress {
     pub collection_id: String,
     /// The order of this snapshot relative to other progress snapshots.
     pub revision: u64,
-    /// Latest local import publication or change to retained failures, ordered across collections.
+    /// Latest background catalog change or change to retained failures, ordered across collections.
     /// Zero until the listing changes.
     pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
@@ -51,8 +51,6 @@ pub struct ImportProgress {
     pub active: bool,
     /// Number of files that could not be imported.
     pub failed_to_import: usize,
-    /// Number of imported files that could not be indexed.
-    pub failed_to_index: usize,
     /// Page counts reported by one in-progress extraction, if available.
     pub reading: Option<ReadingProgress>,
 }
@@ -241,7 +239,6 @@ impl ProgressTracker {
                 done: 0,
                 active: true,
                 failed_to_import: 0,
-                failed_to_index: 0,
                 reading: None,
             });
             collection.failures = Vec::new();
@@ -287,6 +284,13 @@ impl ProgressTracker {
         if collection.refresh_active() {
             self.changed(&mut state, collection_id, true);
         }
+    }
+
+    /// Report a catalog change after a background index commit is acknowledged.
+    pub(super) async fn catalog_changed(&self, collection_id: &str) {
+        let mut state = self.state.lock().await;
+        state.advance_listing(collection_id);
+        self.changed(&mut state, collection_id, false);
     }
 
     fn changed(&self, state: &mut State, collection_id: &str, immediate: bool) {
@@ -380,20 +384,6 @@ pub struct ImportRequest {
 }
 
 impl ImportRequest {
-    /// Record a new publication in the document listing, before waiting for search.
-    pub(super) async fn published(&self) {
-        let mut state = self.tracker.state.lock().await;
-        assert!(
-            state
-                .collection_mut(&self.collection_id)
-                .outstanding
-                .contains_key(&self.id),
-            "publication for a finished import request"
-        );
-        state.advance_listing(&self.collection_id);
-        self.tracker.changed(&mut state, &self.collection_id, false);
-    }
-
     /// Settle one path. Call exactly once per path, after its final outcome.
     pub async fn settle(&self, failure: Option<FailedFile>) {
         let mut state = self.tracker.state.lock().await;
@@ -414,10 +404,7 @@ impl ImportRequest {
         import.done += 1;
         let failed = failure.is_some();
         if let Some(failure) = failure {
-            match failure.kind {
-                ImportFailureKind::Import => import.failed_to_import += 1,
-                ImportFailureKind::Index => import.failed_to_index += 1,
-            }
+            import.failed_to_import += 1;
             collection.failures.push(failure);
         }
         import.active = !collection.outstanding.is_empty();
@@ -535,7 +522,7 @@ mod tests {
         let current = progress.get(COLLECTION).await.unwrap();
         assert_eq!(
             current.listing_revision, 0,
-            "duplicates do not change the listing"
+            "settling a path without failure does not change the listing"
         );
         let import = current.import.unwrap();
         assert_eq!((import.id, import.done, import.total), (id, 1, 2));
@@ -555,16 +542,12 @@ mod tests {
         let (progress, _) = tracker();
         let request = progress.begin_import(COLLECTION, 2).await;
         let mut current = progress.get(COLLECTION).await.unwrap();
-        for (i, kind) in [ImportFailureKind::Import, ImportFailureKind::Index]
-            .into_iter()
-            .enumerate()
-        {
+        for i in 0..2 {
             let path = format!("failed-{i}.pdf");
             request
                 .settle(Some(FailedFile {
                     path: path.clone().into(),
                     message: format!("failed {path}"),
-                    kind,
                 }))
                 .await;
             let next = progress.get(COLLECTION).await.unwrap();
@@ -573,11 +556,10 @@ mod tests {
             assert_eq!(failures.len(), i + 1);
             assert_eq!(failures[i].path.to_str(), Some(path.as_str()));
             assert_eq!(failures[i].message, format!("failed {path}"));
-            assert_eq!(failures[i].kind, kind);
             current = next;
         }
         let import = current.import.unwrap();
-        assert_eq!((import.failed_to_import, import.failed_to_index), (1, 1));
+        assert_eq!(import.failed_to_import, 2);
 
         let _request = progress.begin_import(COLLECTION, 1).await;
         let next = progress.get(COLLECTION).await.unwrap();
@@ -623,12 +605,11 @@ mod tests {
         let started = snapshot(events.try_recv().expect("import started immediately"));
         assert!(started.revision > background.revision);
         assert!(started.import.unwrap().active);
-        request.published().await;
         request.settle(None).await;
 
         let terminal = snapshot(events.try_recv().expect("import finished immediately"));
         assert!(terminal.revision > started.revision);
-        assert!(terminal.listing_revision > started.listing_revision);
+        assert_eq!(terminal.listing_revision, started.listing_revision);
         assert!(terminal.is_active(), "background job is still outstanding");
         assert!(!terminal.import.as_ref().unwrap().active);
         progress.finish_background(COLLECTION).await;
@@ -641,17 +622,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn publications_coalesce_without_delaying_reads_or_settling_paths() {
+    async fn catalog_changes_coalesce_without_delaying_snapshot_reads() {
         let (progress, mut events) = tracker();
-        let request = progress.begin_import(COLLECTION, 2).await;
+        progress.add_background(COLLECTION).await;
         let started = snapshot(events.try_recv().unwrap());
-        request.published().await;
+        progress.catalog_changed(COLLECTION).await;
         let first = progress.get(COLLECTION).await.unwrap();
-        request.published().await;
+        progress.catalog_changed(COLLECTION).await;
         let current = progress.get(COLLECTION).await.unwrap();
         assert!(first.listing_revision > started.listing_revision);
         assert!(current.listing_revision > first.listing_revision);
-        assert_eq!(current.import.as_ref().unwrap().done, 0);
+        assert!(current.is_active());
+        assert!(current.import.is_none());
         assert!(events.try_recv().is_err());
 
         // A milestone can overtake deferred updates, but events remain ordered.
@@ -731,21 +713,21 @@ mod tests {
     async fn rejoining_does_not_reuse_revisions_or_import_ids() {
         let (progress, _) = tracker();
         let request = progress.begin_import(COLLECTION, 1).await;
-        request.published().await;
+        progress.catalog_changed(COLLECTION).await;
         request.settle(None).await;
         let before = progress.get(COLLECTION).await.unwrap();
         progress.forget_collection(COLLECTION).await;
         assert!(progress.get(COLLECTION).await.is_none());
         assert!(progress.get_all_active().await.is_empty());
 
-        let other = progress.begin_import("other", 1).await;
-        other.published().await;
+        progress.add_background("other").await;
+        progress.catalog_changed("other").await;
         let other = progress.get("other").await.unwrap();
         assert!(other.listing_revision > before.listing_revision);
 
-        let request = progress.begin_import(COLLECTION, 1).await;
+        let _request = progress.begin_import(COLLECTION, 1).await;
         assert_eq!(progress.get(COLLECTION).await.unwrap().listing_revision, 0);
-        request.published().await;
+        progress.catalog_changed(COLLECTION).await;
         let rejoined = progress.get(COLLECTION).await.unwrap();
         assert!(rejoined.revision > before.revision);
         assert!(rejoined.listing_revision > other.listing_revision);

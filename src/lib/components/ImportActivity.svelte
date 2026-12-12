@@ -11,8 +11,7 @@
 
 	const complete = $derived(completeUntil !== null && now < completeUntil);
 	const importCount = $derived(activity?.failed_to_import ?? 0);
-	const indexCount = $derived(activity?.failed_to_index ?? 0);
-	const hasFailures = $derived(importCount > 0 || indexCount > 0);
+	const hasFailures = $derived(importCount > 0);
 	const milestone = $derived(
 		activity?.active
 			? 'Importing files.'
@@ -61,18 +60,8 @@
 	{/if}
 	{#if hasFailures}
 		<p class="font-medium">
-			{#if importCount > 0}
-				{importCount.toLocaleString()}
-				{importCount === 1 ? 'file' : 'files'} couldn’t be imported
-			{/if}
-			{#if importCount > 0 && indexCount > 0}
-				·
-			{/if}
-			{#if indexCount > 0}
-				{indexCount.toLocaleString()}
-				{indexCount === 1 ? 'file was' : 'files were'} imported but couldn’t be indexed
-				for search
-			{/if}
+			{importCount.toLocaleString()}
+			{importCount === 1 ? 'file' : 'files'} couldn’t be imported
 		</p>
 	{/if}
 </div>

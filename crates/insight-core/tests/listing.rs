@@ -48,8 +48,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
             );
         }
     }
-    let counts = storage.collection_counts(namespace).await.unwrap();
-    assert_eq!(counts.documents, COUNT);
 
     storage.trash_document(namespace, &id).await.unwrap();
     let page = storage.document_page(namespace, false, 0, 1).await.unwrap();
@@ -57,14 +55,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
     assert_eq!(
         page.heads[0].record.as_ref().unwrap().name,
         "document-00001.txt"
-    );
-    assert_eq!(
-        storage
-            .collection_counts(namespace)
-            .await
-            .unwrap()
-            .documents,
-        COUNT - 1
     );
     assert_eq!(
         storage
@@ -78,10 +68,10 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
     storage.restore_document(namespace, &id).await.unwrap();
     assert_eq!(
         storage
-            .collection_counts(namespace)
+            .document_page(namespace, false, 0, 1)
             .await
             .unwrap()
-            .documents,
+            .total,
         COUNT
     );
 
@@ -92,14 +82,6 @@ async fn large_listings_keep_order_and_current_totals_across_pages_and_changes()
             .await
             .unwrap()
             .total,
-        0
-    );
-    assert_eq!(
-        storage
-            .collection_counts(namespace)
-            .await
-            .unwrap()
-            .documents,
         0
     );
     storage.shutdown().await.unwrap();
@@ -148,14 +130,6 @@ async fn membership_content_arriving_under_an_unchanged_hash_refreshes_the_listi
     let all = storage.document_page(namespace, true, 0, 25).await.unwrap();
     assert_eq!(all.total, 1);
     assert_eq!(all.heads[0].record.as_ref().unwrap().name, "arrived.txt");
-    assert_eq!(
-        storage
-            .collection_counts(namespace)
-            .await
-            .unwrap()
-            .documents,
-        0
-    );
     doc.close().await.unwrap();
     storage.shutdown().await.unwrap();
 }

@@ -34,7 +34,7 @@ use super::records::{
     doc_key, document_id_from_key, selection_key, DocumentHead, DocumentRecord, ResultState,
     SelectionRecord, DOC_PREFIX, SELECTION_PREFIX,
 };
-use super::{CollectionCounts, Storage};
+use super::Storage;
 
 /// One bounded page of a collection's documents, ordered by display name.
 #[derive(Debug, Clone, Default)]
@@ -193,13 +193,6 @@ impl Rows {
         self.documents.values().filter(|row| row.visible()).count()
     }
 
-    /// Visible documents.
-    fn counts(&self) -> CollectionCounts {
-        CollectionCounts {
-            documents: self.total(false),
-        }
-    }
-
     /// One page of the display order, without materializing the order.
     fn page(&self, include_trashed: bool, offset: usize, limit: usize) -> Vec<DocumentHead> {
         let mut heads = Vec::with_capacity(limit.min(self.documents.len()));
@@ -314,28 +307,6 @@ impl Storage {
         Ok(head)
     }
 
-    /// Whether a revision is still selected, active and complete after index reconciliation.
-    ///
-    /// Serialize only this check with local publication, selection, trash and
-    /// collection deletion, not the index transaction. Peer sync bypasses the
-    /// lock, and Iroh cannot query these two exact keys in one bounded snapshot.
-    pub(crate) async fn is_active_revision_complete(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        revision: &str,
-    ) -> Result<bool> {
-        let _mutation = self.mutations.lock().await;
-        let selected = self
-            .document_head(namespace_id, document_id)
-            .await?
-            .is_some_and(|head| {
-                head.is_active()
-                    && matches!(head.result, ResultState::Ready { revision: root, .. } if root == revision)
-            });
-        Ok(selected && self.artifact_complete(revision).await?)
-    }
-
     /// One document's head on an already-open replica.
     ///
     /// The document's current entries are read every time, so a reader can
@@ -413,18 +384,6 @@ impl Storage {
             total: rows.total(include_trashed),
             heads: rows.page(include_trashed, offset, limit),
         })
-    }
-
-    /// What a collection's summary needs: its visible members.
-    ///
-    /// Served from the collection's rows after one verification of its
-    /// entries, so a refreshed summary costs an entry scan rather than a parse
-    /// of every membership and selection record.
-    pub async fn collection_counts(&self, namespace_id: NamespaceId) -> Result<CollectionCounts> {
-        let projection = self.projections.collection(namespace_id);
-        self.verify_collection(namespace_id, &projection).await?;
-        let counts = projection.lock().await.counts();
-        Ok(counts)
     }
 
     /// Bring one collection's rows up to date with its entries.

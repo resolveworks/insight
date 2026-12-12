@@ -270,7 +270,6 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     let revision = app
         .commit_text(namespace, &document_id, "evidence that must survive trash")
         .await;
-    app.reindex(namespace).await;
     app.wait_for_hits(namespace, "survive", 1).await;
 
     app.state

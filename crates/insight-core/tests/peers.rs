@@ -5,7 +5,10 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use insight_core::extraction::ExtractedFigure;
+use insight_core::search::catalog_page;
+use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
 use insight_core::{AppEvent, AppState, Config, Extraction};
+use iroh_blobs::{hashseq::HashSeq, Hash};
 use iroh_docs::{DocTicket, NamespaceId};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -13,7 +16,7 @@ use tokio::sync::mpsc;
 struct Peer {
     temp: TempDir,
     state: AppState,
-    _events: mpsc::UnboundedReceiver<AppEvent>,
+    events: mpsc::UnboundedReceiver<AppEvent>,
 }
 
 impl Peer {
@@ -35,7 +38,7 @@ impl Peer {
         Self {
             temp,
             state,
-            _events: events,
+            events,
         }
     }
 
@@ -117,16 +120,37 @@ impl Peer {
         .len()
     }
 
+    fn page(&self, ns: NamespaceId, query: &str) -> insight_core::DocumentPage {
+        catalog_page(&self.state.search, &ns.to_string(), false, query, 0, 25).unwrap()
+    }
+
+    async fn wait_for_catalog_pass(&mut self, ns: NamespaceId) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let AppEvent::CollectionInvalidated { namespace } =
+                    self.events.recv().await.unwrap()
+                {
+                    if namespace == ns {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("catalog acquisition should finish");
+        eventually("search updates settle", || async {
+            self.state
+                .pipeline
+                .get_progress(&ns.to_string())
+                .await
+                .is_none_or(|progress| !progress.active)
+        })
+        .await;
+    }
+
     async fn stop(self) -> TempDir {
         self.state.shutdown().await.unwrap();
-        let Self {
-            temp,
-            state,
-            _events,
-        } = self;
-        drop(_events);
-        drop(state);
-        temp
+        self.temp
     }
 }
 
@@ -398,14 +422,6 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
             "a root alone is not a finished artifact"
         );
     }
-    target.state.watch_namespace(ns).await.unwrap();
-    target
-        .state
-        .pipeline
-        .resume_collection(ns, &target.state.search)
-        .await
-        .unwrap();
-    assert_eq!(target.hits(ns, "resumed"), 0);
     let target = Peer::open(target.stop().await).await;
     assert_eq!(target.hits(ns, "resumed"), 0);
     target.join(&ticket).await;
@@ -427,4 +443,240 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
     );
     source.stop().await;
     target.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
+    let source = Peer::new().await;
+    let target = Peer::new().await;
+    let ns = source.collection().await;
+    let (id, root) = source
+        .publish(ns, extraction("cached evidence", b"cached asset"))
+        .await;
+    let ticket = source.ticket(ns).await;
+    // All the bytes precede the entries that will name them for this namespace.
+    {
+        let source = source.state.storage.read().await;
+        let target = target.state.storage.read().await;
+        for entry in source.catalog_entries(ns).await.unwrap() {
+            let hash = entry.content_hash().to_hex();
+            let bytes = source.blob(&hash).await.unwrap().unwrap();
+            if hash == root {
+                for child in HashSeq::new(bytes.clone().into()).unwrap() {
+                    let bytes = source.blob(&child.to_hex()).await.unwrap().unwrap();
+                    target.blobs.add_slice(bytes).await.unwrap();
+                }
+            }
+            target.blobs.add_slice(bytes).await.unwrap();
+        }
+        assert!(target.artifact_complete(&root).await.unwrap());
+    }
+    target.join(&ticket).await;
+    eventually(
+        "a remote publication using only cached blobs is indexed",
+        || async { target.hits(ns, "cached") == 1 },
+    )
+    .await;
+    // Drain the publication work before simulating a dropped index row.
+    target.state.pipeline.unwatch(&ns).await.unwrap();
+    assert_eq!(
+        target
+            .state
+            .index_worker
+            .delete_collection(ns.to_string())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(target.hits(ns, "cached"), 0);
+
+    let mut target = Peer::open(target.stop().await).await;
+    target.wait_for_catalog_pass(ns).await;
+    assert_eq!(
+        target.selected(ns, &id).await.as_deref(),
+        Some(root.as_str())
+    );
+    assert_eq!(
+        target.hits(ns, "cached"),
+        0,
+        "startup must not repair search"
+    );
+
+    while target.events.try_recv().is_ok() {}
+    target.join(&ticket).await;
+    target.wait_for_catalog_pass(ns).await;
+    assert_eq!(
+        target.hits(ns, "cached"),
+        0,
+        "rejoining must not repair search"
+    );
+    source.stop().await;
+    target.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_file() {
+    let source = Peer::new().await;
+    let target = Peer::new().await;
+    let ns = source.collection().await;
+    let (id, first) = source
+        .publish(ns, extraction("old evidence", b"old asset"))
+        .await;
+    let second = source
+        .state
+        .storage
+        .read()
+        .await
+        .publish_extraction(ns, &id, extraction("replacement evidence", b"new asset"))
+        .await
+        .unwrap();
+    let ticket = source.ticket(ns).await;
+    target.join(&ticket).await;
+    eventually(
+        "the old selection is indexed and the alternative cached",
+        || async {
+            target.hits(ns, "old") == 1
+                && target
+                    .state
+                    .storage
+                    .read()
+                    .await
+                    .artifact_complete(&second)
+                    .await
+                    .unwrap()
+        },
+    )
+    .await;
+
+    let bytes = serde_json::to_vec(&SelectionRecord {
+        root: second.clone(),
+        mime: "application/octet-stream".into(),
+    })
+    .unwrap();
+    let replacement = Hash::new(&bytes);
+    {
+        // Publish the new selection's entry, withholding its body.
+        let storage = source.state.storage.read().await;
+        let doc = storage.docs().open(ns).await.unwrap().unwrap();
+        doc.set_hash(
+            storage.author_id(),
+            selection_key(&id).into_bytes(),
+            replacement,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+    }
+    eventually(
+        "the unreadable selection hides the old text but remains findable by filename",
+        || async {
+            let named = target.selected(ns, &id).await;
+            named.as_deref() == Some(replacement.to_hex().as_str())
+                && target.hits(ns, "old") == 0
+                && target.page(ns, "original").total == 1
+        },
+    )
+    .await;
+    assert_eq!(target.hits(ns, "replacement"), 0);
+
+    // No new entry is inserted. Acquisition on rejoin makes the selection
+    // usable and indexes the already-cached alternative.
+    source
+        .state
+        .storage
+        .read()
+        .await
+        .blobs
+        .add_slice(bytes)
+        .await
+        .unwrap();
+    target.join(&ticket).await;
+    eventually("the acquired selection is indexed", || async {
+        target.selected(ns, &id).await.as_deref() == Some(second.as_str())
+            && target.hits(ns, "replacement") == 1
+    })
+    .await;
+
+    // Selecting the first revision again names the same body that the peer
+    // acquired initially. The new entry still changes what search should see.
+    source
+        .state
+        .pipeline
+        .select_extraction(ns, &id, &first)
+        .await
+        .unwrap();
+    eventually(
+        "the cached selection changes search on discovery",
+        || async { target.hits(ns, "old") == 1 && target.hits(ns, "replacement") == 0 },
+    )
+    .await;
+    source.stop().await;
+    target.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovered_membership_appears_before_its_filename_and_without_evidence() {
+    let source = Peer::new().await;
+    let target = Peer::new().await;
+    let ns = source.collection().await;
+    let id = Hash::new(b"remote-only original").to_hex();
+    let bytes = {
+        let storage = source.state.storage.read().await;
+        let author = storage.author_id();
+        let record = DocumentRecord {
+            name: "April invoices.pdf".into(),
+            imported_by: author,
+            imported_at: "2026-01-01T00:00:00Z".into(),
+            membership: Membership::Active,
+        };
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let doc = storage.docs().open(ns).await.unwrap().unwrap();
+        doc.set_hash(
+            author,
+            doc_key(&id).into_bytes(),
+            Hash::new(&bytes),
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+        bytes
+    };
+    let ticket = source.ticket(ns).await;
+    target.join(&ticket).await;
+    eventually("entry without its body is browsable", || async {
+        target
+            .page(ns, "")
+            .documents
+            .iter()
+            .any(|row| row.id == id && row.name.is_none() && row.membership.is_none())
+    })
+    .await;
+    assert_eq!(target.page(ns, "invoices").total, 0);
+    // Same iroh entry; only its membership body becomes downloadable on rejoin.
+    source
+        .state
+        .storage
+        .read()
+        .await
+        .blobs
+        .add_slice(bytes)
+        .await
+        .unwrap();
+    target.join(&ticket).await;
+    eventually(
+        "downloaded filename matches without a selected extraction",
+        || async {
+            target.page(ns, "invoices").documents.iter().any(|row| {
+                row.id == id
+                    && row.is_active()
+                    && row.status == insight_core::DocumentStatus::WaitingForContent
+            })
+        },
+    )
+    .await;
+    assert_eq!(target.hits(ns, "invoices"), 0);
+    target.stop().await;
+    source.stop().await;
 }

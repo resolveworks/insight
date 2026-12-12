@@ -115,9 +115,6 @@ pub struct ImportOutcome {
     /// Whether these bytes were already a member (under any name, trashed or
     /// not) and the import therefore changed nothing.
     pub duplicate: bool,
-    /// The extraction root this import published, even if a peer changed the
-    /// selection before `document` was read back. `None` for a duplicate.
-    pub published_revision: Option<String>,
 }
 
 /// A stored original whose extraction has not been published yet.
@@ -253,14 +250,6 @@ pub struct Storage {
     projections: Projections,
     /// Whether the endpoint, protocols and blob store have been shut down.
     closed: tokio::sync::Mutex<bool>,
-}
-
-/// What a collection's summary needs, read without touching any document body.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CollectionCounts {
-    /// Visible members: active documents, and known entries whose membership
-    /// record has not arrived yet.
-    pub documents: usize,
 }
 
 /// Load the endpoint identity from `<path>/endpoint.key`, creating it on
@@ -1256,9 +1245,7 @@ impl Storage {
             .context("Collection not found")?;
 
         let duplicate = Self::has_membership_entry(&doc, &document_id).await?;
-        let published_revision = if duplicate {
-            None
-        } else {
+        if !duplicate {
             let (root_hold, len, mime) = stored
                 .with_context(|| format!("previously observed member {document_id} is absent"))?;
             let root = root_hold.hash();
@@ -1278,8 +1265,7 @@ impl Storage {
             };
             self.write_selection_record(&doc, &document_id, &selection)
                 .await?;
-            Some(selection.root)
-        };
+        }
 
         let document = self
             .head_locked(namespace_id, &doc, &document_id)
@@ -1296,7 +1282,6 @@ impl Storage {
         Ok(ImportOutcome {
             document,
             duplicate,
-            published_revision,
         })
     }
 
@@ -1525,9 +1510,9 @@ impl Storage {
     ///
     /// An extraction entry is a `HashSeq` root and is fetched as a whole
     /// collection; every other entry is a small metadata body. Local
-    /// completeness is checked before any peer is asked, so a peer that already
-    /// holds the content does no network work.
-    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<()> {
+    /// completeness is checked before any peer is asked. Returns `true` if
+    /// the content was incomplete at that check and is now available.
+    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<bool> {
         let key = std::str::from_utf8(entry.key())
             .with_context(|| format!("entry key {:?} is not UTF-8", entry.key()))?;
         if let Some((source, root)) = extraction_key_parts(key) {
@@ -1548,8 +1533,9 @@ impl Storage {
         namespace_id: NamespaceId,
         document_id: &str,
         root: Hash,
-    ) -> Result<()> {
-        if !self.artifact_complete(&root.to_hex()).await? {
+    ) -> Result<bool> {
+        let was_incomplete = !self.artifact_complete(&root.to_hex()).await?;
+        if was_incomplete {
             // Retain before any transfer: a root this collection is acquiring
             // belongs to it even if the download is interrupted.
             self.retain_artifact(namespace_id, root).await?;
@@ -1580,13 +1566,13 @@ impl Storage {
             artifact.metadata.source
         );
         self.retain_artifact(namespace_id, root).await?;
-        Ok(())
+        Ok(was_incomplete)
     }
 
     /// Fetch one raw metadata body from the collection's peers.
-    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<()> {
+    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<bool> {
         if self.raw_complete(hash).await? {
-            return Ok(());
+            return Ok(false);
         }
         let peers = self.content_peers(namespace_id).await?;
         anyhow::ensure!(
@@ -1603,7 +1589,7 @@ impl Storage {
             self.raw_complete(hash).await?,
             "metadata {hash} is still incomplete after download"
         );
-        Ok(())
+        Ok(true)
     }
 
     /// Whether one raw blob is complete locally.
@@ -1926,14 +1912,6 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert_eq!(
-            test.storage
-                .collection_counts(test.namespace)
-                .await
-                .unwrap()
-                .documents,
-            0
-        );
     }
 
     #[tokio::test]
@@ -2142,11 +2120,11 @@ mod tests {
             .await
             .unwrap();
         assert!(!published.duplicate);
-        let root = published.published_revision.expect("first publication");
-        assert!(matches!(
-            published.document.result,
-            ResultState::Ready { revision, .. } if revision == root
-        ));
+        let root = published
+            .document
+            .revision()
+            .expect("first selection")
+            .to_owned();
         test.storage
             .trash_document(test.namespace, &document_id)
             .await
@@ -2175,7 +2153,6 @@ mod tests {
                 .await
                 .unwrap();
             assert!(outcome.duplicate);
-            assert!(outcome.published_revision.is_none());
             let record = outcome
                 .document
                 .record

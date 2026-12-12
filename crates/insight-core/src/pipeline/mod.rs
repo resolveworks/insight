@@ -1,7 +1,7 @@
 //! Local extraction, whole-artifact acquisition, and disposable indexing.
 //!
-//! Only import and explicit extraction creation invoke a parser. Startup and
-//! peer changes acquire finished publications and reconcile the selected root.
+//! Only import and explicit extraction creation invoke a parser. Startup
+//! resumes acquisition; peer changes reconcile search against the catalog.
 
 mod acquisition;
 mod admission;
@@ -12,13 +12,14 @@ mod types;
 mod watcher;
 mod workers;
 
-pub use imports::{FailedFile, ImportFailureKind, ImportReport, ImportedFile};
+pub use imports::{FailedFile, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
 pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
 pub use types::IndexJob;
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use futures::StreamExt;
 use iroh::Watcher;
 use iroh_docs::NamespaceId;
@@ -55,6 +56,9 @@ pub struct Pipeline {
     storage: Arc<RwLock<Storage>>,
     settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
+    index_worker: IndexWorkerHandle,
+    // Serializes observing storage and writing the result, not queue admission.
+    index_lane: Arc<Mutex<()>>,
     watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
     progress: ProgressTracker,
     events: mpsc::UnboundedSender<AppEvent>,
@@ -79,11 +83,13 @@ impl Pipeline {
         let operations = LocalOperations::new(local_cancel.clone());
         let progress = ProgressTracker::new(events.clone(), cancel.child_token());
         let index_queue = IndexQueue::new(progress.clone());
+        let index_lane = Arc::new(Mutex::new(()));
         let relay = spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
         let index = workers::spawn_index_worker(
             index_queue.clone(),
             storage.clone(),
-            index_worker,
+            index_worker.clone(),
+            index_lane.clone(),
             progress.clone(),
             cancel.child_token(),
         );
@@ -92,6 +98,8 @@ impl Pipeline {
                 storage,
                 settings,
                 index_queue,
+                index_worker,
+                index_lane,
                 watchers: RwLock::new(std::collections::HashMap::new()),
                 progress,
                 events,
@@ -174,34 +182,28 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Reconcile local index records and request the ordinary catalog acquisition.
-    /// No startup operation invokes a parser.
-    pub async fn resume_collection(
-        &self,
-        namespace_id: NamespaceId,
-        index: &milli::Index,
-    ) -> anyhow::Result<()> {
-        let _operation = self.operations.enter(namespace_id)?;
-        let heads = self
-            .storage
-            .read()
-            .await
-            .document_heads(namespace_id)
-            .await?;
-        let mut ids: std::collections::HashSet<_> = heads.into_iter().map(|head| head.id).collect();
-        ids.extend(
-            crate::search::indexed_identities(index, &namespace_id.to_string())?.into_keys(),
-        );
-        for id in ids {
-            self.index_queue.enqueue(namespace_id, id).await;
-        }
+    /// Request ordinary catalog acquisition on an already watched collection.
+    pub(crate) async fn acquire_catalog(&self, namespace_id: NamespaceId) {
         if let Some(watcher) = self.watchers.read().await.get(&namespace_id) {
             watcher.acquire_catalog();
         }
-        Ok(())
     }
 
-    /// Hide a retained source and reconcile search.
+    /// Rebuild from local storage, excluding collection deletion and shutdown
+    /// through the caller's collection-admin guard. Producers can still publish
+    /// and queue reconciliation; that work observes storage after this rebuild.
+    pub(crate) async fn rebuild_search_index(&self) -> anyhow::Result<()> {
+        let _lane = self.index_lane.lock().await;
+        self.index_worker
+            .reset_catalog()
+            .await
+            .context("failed to clear search index")?;
+        workers::rebuild_documents(&self.storage, &self.index_worker)
+            .await
+            .context("failed to repopulate search index")
+    }
+
+    /// Hide a retained source and update its catalog row before returning.
     pub async fn trash_document(
         &self,
         namespace_id: NamespaceId,
@@ -213,13 +215,12 @@ impl Pipeline {
             .await
             .trash_document(namespace_id, document_id)
             .await?;
-        self.index_queue
-            .enqueue(namespace_id, document_id.to_string())
+        self.update_membership_catalog(namespace_id, document_id)
             .await;
         Ok(())
     }
 
-    /// Restore a source without invoking a parser.
+    /// Restore a source and update its catalog row without invoking a parser.
     pub async fn restore_document(
         &self,
         namespace_id: NamespaceId,
@@ -231,10 +232,36 @@ impl Pipeline {
             .await
             .restore_document(namespace_id, document_id)
             .await?;
-        self.index_queue
-            .enqueue(namespace_id, document_id.to_string())
+        self.update_membership_catalog(namespace_id, document_id)
             .await;
         Ok(())
+    }
+
+    async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_id: &str) {
+        let result = {
+            // Read the current winner after saving and inside the same lane as
+            // rebuild and background reconciliation. Do not replay our write.
+            let _lane = self.index_lane.lock().await;
+            workers::reconcile_document_catalog(
+                &self.storage,
+                &self.index_worker,
+                namespace_id,
+                document_id,
+            )
+            .await
+        };
+        match result {
+            Ok(true) => {
+                self.index_queue
+                    .enqueue(namespace_id, document_id.to_string())
+                    .await;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::error!(
+                %namespace_id, %document_id, error = %format_args!("{error:#}"),
+                "Catalog reconciliation failed after saving membership"
+            ),
+        }
     }
 
     /// Current collection progress.

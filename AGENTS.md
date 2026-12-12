@@ -36,7 +36,8 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 ## Invariants the code does not state
 
 - Collections are expected to contain tens of thousands of documents; design ingestion, indexing, storage, and sync for that scale.
-- Search indexes one record per collection document, containing the complete canonical extraction. milli covers at most the first 65,536 token positions of a field; a document beyond that is marked `partially_indexed`, and its full extraction remains readable.
+- iroh is authoritative for collection membership, originals, and extractions. milli is a disposable local index. Normal writes and peer sync update it; a background index failure is logged, not reported as a failed storage mutation. Recovery is manual: rebuild from local iroh data without re-extracting. No index repair queues, retries, or migrations.
+- Documents browses and searches filenames in milli: one row per known collection member, independent of evidence availability. Research searches only active rows with indexed evidence for the selected revision. Index the complete canonical extraction; milli covers at most the first 65,536 token positions of a field; a document beyond that is marked `partially_indexed`, and its full extraction remains readable.
 - A document's page count is derived from its canonical extraction's units, never stored.
 - Conversations are local and never sync; collections sync fully, blobs included.
 - There is one stored shape: the one the current build writes. Nothing we persist or emit carries a compatibility contract. We're early stage with no users, so state written by an older build is not the app's problem — it gets re-imported or deleted by hand, not read, detected, or converted.

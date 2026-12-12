@@ -189,19 +189,20 @@ describe('Collection display names', () => {
 });
 
 describe('Document commands', () => {
-	it('lists the active first page by default', async () => {
+	it('browses the active first page with an empty filename query', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
 			if (cmd === 'get_documents') return documentPage;
 		});
 
-		expect(await listDocuments('col1')).toEqual(documentPage);
+		expect(await listDocuments('col1', '')).toEqual(documentPage);
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
 				args: {
 					collectionId: 'col1',
+					query: '',
 					includeTrashed: false,
 					offset: 0,
 					limit: 50,
@@ -211,19 +212,20 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('requests an explicit membership view and bounded page', async () => {
+	it('requests a bounded page of filename matches in the chosen membership view', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
 			if (cmd === 'get_documents') return documentPage;
 		});
 
-		await listDocuments('col1', true, 25, 10);
+		await listDocuments('col1', 'annual report', true, 25, 10);
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
 				args: {
 					collectionId: 'col1',
+					query: 'annual report',
 					includeTrashed: true,
 					offset: 25,
 					limit: 10,
@@ -393,9 +395,7 @@ describe('Document commands', () => {
 
 	it('re-reads the collection and its documents after an import', async () => {
 		const report = {
-			failed: [
-				{ path: '/tmp/bad.xyz', message: 'unsupported input', kind: 'import' },
-			],
+			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
 		};
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
@@ -442,8 +442,7 @@ describe('Document commands', () => {
 					total: 3,
 					done: 3,
 					active: false,
-					failed_to_import: 0,
-					failed_to_index: 1,
+					failed_to_import: 1,
 					reading: null,
 				},
 			},
@@ -460,9 +459,7 @@ describe('Document commands', () => {
 	});
 
 	it('reads the latest failure details by collection', async () => {
-		const failures = [
-			{ path: '/tmp/report.pdf', message: 'index unavailable', kind: 'index' },
-		];
+		const failures = [{ path: '/tmp/report.pdf', message: 'invalid PDF' }];
 		mockIPC((cmd, args) => {
 			if (cmd === 'get_import_failures') {
 				expect(commandArgs(args)).toEqual({ collectionId: 'col1' });

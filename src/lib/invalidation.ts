@@ -12,6 +12,8 @@ interface SharingStatusChanged {
 	namespace: string | null;
 }
 
+const collectionPrefix = 'app:collection:';
+
 /** The data dependencies loads declare and mutations refresh. */
 export const dataKeys = {
 	collections: 'app:collections',
@@ -19,7 +21,7 @@ export const dataKeys = {
 	provider: 'app:provider',
 	ocr: 'app:ocr',
 	collection: (collectionId: string): `app:collection:${string}` =>
-		`app:collection:${collectionId}`,
+		`${collectionPrefix}${collectionId}`,
 	listing: (collectionId: string): `app:listing:${string}` =>
 		`app:listing:${collectionId}`,
 	conversations: (collectionId: string): `app:conversations:${string}` =>
@@ -34,6 +36,15 @@ export async function refreshCollections(): Promise<void> {
 /** Re-read a collection and its document list. */
 export async function refreshDocuments(collectionId: string): Promise<void> {
 	await invalidate(dataKeys.collection(collectionId));
+}
+
+/** Re-read any open collection view after the global index changes. */
+export async function refreshAllDocuments(): Promise<void> {
+	await invalidate(
+		(url) =>
+			url.href === dataKeys.collections ||
+			url.href.startsWith(collectionPrefix),
+	);
 }
 
 /** Re-read a collection and the collection list. */
@@ -90,12 +101,13 @@ export function observePipelineProgress(
 
 	const id = progress.collection_id;
 	if (!progress.active) {
+		// Refresh sidebar counts and open collection views when all work drains.
 		pendingPipelineRefreshes.add(dataKeys.collections);
 		pendingPipelineRefreshes.add(dataKeys.collection(id));
 	} else if (
 		progress.listing_revision !== (change.previous?.listing_revision ?? 0)
 	) {
-		// Publication and failure changes affect Documents, not the whole workspace.
+		// Committed catalog changes and retained failures can show up while busy.
 		pendingPipelineRefreshes.add(dataKeys.listing(id));
 	}
 	if (

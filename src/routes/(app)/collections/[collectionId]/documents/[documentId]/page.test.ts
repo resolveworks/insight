@@ -366,7 +366,7 @@ describe('Extractions', () => {
 						})
 					: extraction(),
 		});
-		const listHref = '/collections/col1/documents?view=all&page=2';
+		const listHref = '/collections/col1/documents?view=all&page=2&q=notes';
 		page.state = {
 			documentListHref: listHref,
 		};

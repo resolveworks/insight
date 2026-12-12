@@ -2,8 +2,6 @@
 
 use iroh_docs::NamespaceId;
 
-use super::index_queue::ImportReply;
-
 /// Reconcile a source's index record with collection selection and availability.
 #[derive(Debug)]
 pub struct IndexJob {
@@ -11,5 +9,4 @@ pub struct IndexJob {
     pub namespace_id: NamespaceId,
     /// Original content hash.
     pub document_id: String,
-    pub(super) imports: Vec<ImportReply>,
 }

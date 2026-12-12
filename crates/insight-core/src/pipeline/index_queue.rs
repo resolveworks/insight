@@ -10,31 +10,13 @@ use tokio_util::sync::CancellationToken;
 use super::progress::ProgressTracker;
 use super::types::IndexJob;
 
-/// The search outcome for one published import revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ImportIndexOutcome {
-    /// A committed search record covers this active, available revision.
-    Searchable,
-    /// This revision is no longer the active, available selection.
-    Superseded,
-    /// Search reconciliation failed; the publication remains in storage.
-    Failed(String),
-}
-
-/// A publication waiting for its own revision's outcome.
-#[derive(Debug)]
-pub(super) struct ImportReply {
-    pub(super) revision: String,
-    pub(super) tx: oneshot::Sender<ImportIndexOutcome>,
-}
-
 type Key = (NamespaceId, String);
 
 #[derive(Default)]
 struct QueueState {
-    // Each pending key has one FIFO slot, regardless of attached replies.
+    // Each pending key has one FIFO slot.
     ready: VecDeque<Key>,
-    pending: HashMap<Key, Vec<ImportReply>>,
+    pending: HashSet<Key>,
     closed: HashSet<NamespaceId>,
     // The single consumer resolves these barriers between batches, after it
     // has finished all running work and accounted for the purged jobs.
@@ -57,13 +39,12 @@ impl QueueState {
         )
     }
 
-    fn take_job(pending: &mut HashMap<Key, Vec<ImportReply>>, key: Key) -> IndexJob {
-        let imports = pending.remove(&key).expect("queued job has no entry");
+    fn take_job(pending: &mut HashSet<Key>, key: Key) -> IndexJob {
+        assert!(pending.remove(&key), "queued job has no entry");
         let (namespace_id, document_id) = key;
         IndexJob {
             namespace_id,
             document_id,
-            imports,
         }
     }
 }
@@ -87,55 +68,21 @@ impl IndexQueue {
     }
 
     /// Queue a document for reconciliation unless one is already waiting.
+    /// Running work may have observed older state, so it gets a follow-up.
     pub async fn enqueue(&self, namespace_id: NamespaceId, document_id: String) {
-        self.push(namespace_id, document_id, None).await;
-    }
-
-    /// Attach a revision-specific reply to pending work, or queue a new job.
-    /// An already running job may have observed older state, so it never
-    /// takes new replies. The receiver closes without an outcome on shutdown.
-    pub(super) async fn enqueue_import(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: String,
-        revision: String,
-    ) -> oneshot::Receiver<ImportIndexOutcome> {
-        let (tx, rx) = oneshot::channel();
-        self.push(
-            namespace_id,
-            document_id,
-            Some(ImportReply { revision, tx }),
-        )
-        .await;
-        rx
-    }
-
-    async fn push(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: String,
-        reply: Option<ImportReply>,
-    ) {
         let mut state = self.state.lock().await;
-        if state.stopping {
-            return;
-        }
-        if state.closed.contains(&namespace_id) {
-            if let Some(reply) = reply {
-                let _ = reply.tx.send(ImportIndexOutcome::Superseded);
-            }
+        if state.stopping || state.closed.contains(&namespace_id) {
             return;
         }
         let key = (namespace_id, document_id);
-        if let Some(imports) = state.pending.get_mut(&key) {
-            imports.extend(reply);
+        if state.pending.contains(&key) {
             return;
         }
         self.progress
             .add_background(&namespace_id.to_string())
             .await;
-        state.ready.push_back(key.clone());
-        state.pending.insert(key, reply.into_iter().collect());
+        state.pending.insert(key.clone());
+        state.ready.push_back(key);
         self.ready.notify_one();
     }
 
@@ -219,9 +166,6 @@ impl IndexQueue {
         for key in purged {
             let job = QueueState::take_job(&mut state.pending, key);
             self.discard_pending(&job).await;
-            for reply in job.imports {
-                let _ = reply.tx.send(ImportIndexOutcome::Superseded);
-            }
         }
         Self::release_closures(state);
     }
@@ -237,33 +181,12 @@ impl IndexQueue {
         }
     }
 
-    /// Deliver settled work. Closing the collection takes precedence over a
-    /// running job reporting its revision as searchable.
-    pub(super) async fn reply(&self, job: IndexJob, outcome: impl Fn(&str) -> ImportIndexOutcome) {
-        if job.imports.is_empty() {
-            return;
-        }
-        let state = self.state.lock().await;
-        if state.stopping {
-            return;
-        }
-        for reply in job.imports {
-            let result = if state.closed.contains(&job.namespace_id) {
-                ImportIndexOutcome::Superseded
-            } else {
-                outcome(&reply.revision)
-            };
-            let _ = reply.tx.send(result);
-        }
-    }
-
     /// Reject new work while the worker waits for any submitted transaction.
     pub(super) async fn stop_admission(&self) {
         self.state.lock().await.stopping = true;
     }
 
-    /// Drop all remaining replies and settle progress, after writer work
-    /// started by the reconciliation worker has acknowledged completion.
+    /// Discard pending jobs and settle progress after running writes finish.
     pub(super) async fn shutdown(&self) {
         let mut state = self.state.lock().await;
         state.stopping = true;
@@ -273,54 +196,5 @@ impl IndexQueue {
         }
         state.stopped = true;
         Self::release_closures(&mut state);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use tokio::{sync::mpsc, time::timeout};
-
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn import_replies_do_not_change_fifo_order() {
-        let cancel = CancellationToken::new();
-        let (events, _) = mpsc::unbounded_channel();
-        let progress = ProgressTracker::new(events, cancel.child_token());
-        let queue = IndexQueue::new(progress.clone());
-        let namespace = NamespaceId::from([1; 32]);
-        let collection = namespace.to_string();
-
-        queue.enqueue(namespace, "first".into()).await;
-        let mut second = queue
-            .enqueue_import(namespace, "second".into(), "current".into())
-            .await;
-        queue.enqueue(namespace, "third".into()).await;
-        let mut first = queue
-            .enqueue_import(namespace, "first".into(), "old".into())
-            .await;
-
-        let jobs = timeout(Duration::from_secs(1), queue.recv_batch(3, &cancel))
-            .await
-            .expect("a batch is ready")
-            .unwrap();
-        let ids: Vec<_> = jobs.iter().map(|job| job.document_id.as_str()).collect();
-        assert_eq!(ids, ["first", "second", "third"]);
-        for job in jobs {
-            progress.finish_background(&collection).await;
-            queue
-                .reply(job, |revision| match revision {
-                    "current" => ImportIndexOutcome::Searchable,
-                    _ => ImportIndexOutcome::Superseded,
-                })
-                .await;
-        }
-        assert_eq!(first.try_recv().unwrap(), ImportIndexOutcome::Superseded);
-        assert_eq!(second.try_recv().unwrap(), ImportIndexOutcome::Searchable);
-        queue.shutdown().await;
-        cancel.cancel();
-        progress.shutdown().await.unwrap();
     }
 }

@@ -1179,17 +1179,38 @@ mod tests {
         let empty = terms_sent(&state, &collection_id, id).await;
         assert_eq!(empty, "The collection has no indexed terms yet.");
 
-        let document = |document_id: &str, content: &str| crate::search::DocumentToIndex {
-            id: crate::search::document_external_id(&collection_id, document_id),
+        use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+        use crate::search::{CatalogDocument, DocumentBody};
+
+        let catalog = |document_id: &str, membership: MembershipView| CatalogDocument {
+            collection_id: collection_id.clone(),
+            selected_revision: Some(format!("{document_id}-revision")),
+            summary: DocumentSummary {
+                id: document_id.to_string(),
+                name: Some(format!("{document_id}.pdf")),
+                membership: Some(membership),
+                imported_by: None,
+                imported_at: None,
+                status: DocumentStatus::Ready {
+                    mime: "text/plain".into(),
+                },
+                partially_indexed: None,
+            },
+        };
+        let body = |document_id: &str, content: &str| DocumentBody {
             document_id: document_id.to_string(),
-            document_name: format!("{document_id}.pdf"),
             content: content.to_string(),
             result_revision: format!("{document_id}-revision"),
             collection_id: collection_id.clone(),
         };
         state
             .index_worker
-            .index_documents(vec![document("doc1", "climate")])
+            .write_catalog(vec![catalog("doc1", MembershipView::Active)])
+            .await
+            .unwrap();
+        state
+            .index_worker
+            .index_bodies(vec![body("doc1", "climate")])
             .await
             .unwrap();
         let initial = terms_sent(&state, &collection_id, id).await;
@@ -1204,7 +1225,12 @@ mod tests {
 
         state
             .index_worker
-            .index_documents(vec![document("doc2", "climate budget")])
+            .write_catalog(vec![catalog("doc2", MembershipView::Active)])
+            .await
+            .unwrap();
+        state
+            .index_worker
+            .index_bodies(vec![body("doc2", "climate budget")])
             .await
             .unwrap();
         let refreshed = terms_sent(&state, &collection_id, id).await;
@@ -1219,6 +1245,23 @@ mod tests {
         assert!(
             climate.starts_with("2: ") && budget.starts_with("1: "),
             "indexing invalidates the previous snapshot: {refreshed}"
+        );
+
+        state
+            .index_worker
+            .write_catalog(vec![catalog(
+                "doc2",
+                MembershipView::Trashed {
+                    by: "author".into(),
+                    at: "time".into(),
+                },
+            )])
+            .await
+            .unwrap();
+        let trashed = terms_sent(&state, &collection_id, id).await;
+        assert_eq!(
+            trashed, initial,
+            "trashing invalidates the cached terms even without an evidence write"
         );
     }
 

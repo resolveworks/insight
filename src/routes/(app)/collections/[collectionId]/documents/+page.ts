@@ -28,18 +28,20 @@ function requestedPage(raw: string | null): number {
 	return parsed;
 }
 
-/** Read one bounded listing page and the collection's latest import failures. */
-export const load: PageLoad = async ({ params, url, depends }) => {
+/** Read one bounded page of filename matches and the latest import failures. */
+export const load = (async ({ params, url, depends }) => {
 	depends(dataKeys.collection(params.collectionId));
 	depends(dataKeys.listing(params.collectionId));
 
 	const view: DocumentsView =
 		url.searchParams.get('view') === 'all' ? 'all' : 'active';
+	const query = url.searchParams.get('q') ?? '';
 	const page = requestedPage(url.searchParams.get('page'));
 	const offset = (page - 1) * DOCUMENTS_PAGE_SIZE;
 	const [listing, capabilities, failures] = await Promise.all([
 		listDocuments(
 			params.collectionId,
+			query.trim(),
 			view === 'all',
 			offset,
 			DOCUMENTS_PAGE_SIZE,
@@ -50,6 +52,7 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 
 	return {
 		view,
+		query,
 		page,
 		pageSize: DOCUMENTS_PAGE_SIZE,
 		total: listing.total,
@@ -57,4 +60,4 @@ export const load: PageLoad = async ({ params, url, depends }) => {
 		capabilities,
 		failures,
 	};
-};
+}) satisfies PageLoad;

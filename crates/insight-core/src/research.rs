@@ -177,7 +177,7 @@ pub struct DocumentSummary {
     /// What is known about the document's extraction.
     pub status: DocumentStatus,
     /// Whether the document is indexed with only partial search coverage.
-    /// `None` while it has no index record.
+    /// `None` when the selected extraction is not searchable.
     pub partially_indexed: Option<bool>,
 }
 
@@ -394,10 +394,12 @@ impl Research {
                 .await?
         };
 
-        let indexed = search::partially_indexed_documents(
+        let indexed = search::extractions_index_coverage(
             &self.index,
             &collection_id,
-            heads.iter().map(|head| head.id.as_str()),
+            heads
+                .iter()
+                .filter_map(|head| Some((head.id.as_str(), searchable_revision(head)?))),
         )?;
 
         let mut documents = Vec::with_capacity(heads.len());
@@ -413,7 +415,11 @@ impl Research {
                 documents.push(summary_of(
                     &head,
                     evidence_available,
-                    indexed.get(&head.id).copied(),
+                    if evidence_available {
+                        indexed.get(&head.id).copied()
+                    } else {
+                        None
+                    },
                 ));
             }
         }
@@ -443,8 +449,12 @@ impl Research {
                 ResultState::Pending | ResultState::Unknown { .. } => false,
             }
         };
-        let partially_indexed =
-            search::is_partially_indexed(&self.index, &collection_id, &head.id)?;
+        let partially_indexed = match searchable_revision(&head) {
+            Some(revision) if evidence_available => {
+                search::extraction_index_coverage(&self.index, &collection_id, &head.id, revision)?
+            }
+            _ => None,
+        };
         Ok(Some(summary_of(
             &head,
             evidence_available,
@@ -663,7 +673,7 @@ impl Research {
             ResultState::Ready { revision, .. } => Some(revision.clone()),
             ResultState::Pending | ResultState::Unknown { .. } => None,
         };
-        let partially_indexed = if head.is_active() {
+        let partially_indexed = if searchable_revision(&head) == Some(revision.as_str()) {
             search::extraction_index_coverage(
                 &self.index,
                 &collection.to_string(),
@@ -910,13 +920,20 @@ fn figure_handles(figures: &[FigureRef]) -> Vec<FigureHandle> {
         .collect()
 }
 
+/// The revision that can qualify for Research, subject to local availability.
+fn searchable_revision(head: &DocumentHead) -> Option<&str> {
+    match &head.result {
+        ResultState::Ready { revision, .. } if head.is_active() => Some(revision),
+        _ => None,
+    }
+}
+
 /// Build one document's listing summary.
 ///
 /// `evidence_available` is whether the selected extraction's whole artifact is
-/// complete locally and `partially_indexed` is whether the document has an
-/// index record with partial coverage (`None` when it has no index record). No
+/// complete locally and `partially_indexed` is the current Research coverage. No
 /// evidence text and no image bytes are read to build it.
-fn summary_of(
+pub(crate) fn summary_of(
     head: &DocumentHead,
     evidence_available: bool,
     partially_indexed: Option<bool>,

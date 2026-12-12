@@ -36,7 +36,6 @@ function activeImport(
 			done: 0,
 			active: true,
 			failed_to_import: 0,
-			failed_to_index: 0,
 			reading: null,
 		},
 	};
@@ -44,7 +43,7 @@ function activeImport(
 
 beforeAll(async () => {
 	await startInvalidationListeners();
-	flushPipelineRefreshes();
+	await flushPipelineRefreshes();
 });
 
 describe('Backend invalidation signals', () => {
@@ -55,20 +54,69 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1');
 	});
 
-	it('refreshes Documents when the listing changes, not for progress ticks or duplicate reads', () => {
+	it('refreshes Documents after commits, not on import completion while indexing is outstanding', () => {
 		const progress = activeImport('col2');
 		observePipelineProgress(progress);
-		observePipelineProgress({
+		const finishedImport = {
 			...progress,
 			revision: 2,
-			import: { ...progress.import, done: 1 },
-		});
+			import: {
+				...progress.import,
+				done: progress.import.total,
+				active: false,
+			},
+		};
+		emit('pipeline-progress', finishedImport);
 		expect(invalidate).not.toHaveBeenCalled();
 
-		const published = { ...progress, revision: 3, listing_revision: 3 };
-		emit('pipeline-progress', published);
-		observePipelineProgress(published);
+		const committed = { ...finishedImport, revision: 3, listing_revision: 3 };
+		emit('pipeline-progress', committed);
+		observePipelineProgress(committed);
 		expect(invalidate).toHaveBeenCalledExactlyOnceWith('app:listing:col2');
+	});
+
+	it('shows retained failures during an ongoing import', () => {
+		const progress = activeImport('col-failures');
+		emit('pipeline-progress', progress);
+		emit('pipeline-progress', {
+			...progress,
+			revision: 2,
+			listing_revision: 2,
+			import: { ...progress.import, done: 1, failed_to_import: 1 },
+		});
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+			'app:listing:col-failures',
+		);
+	});
+
+	it('coalesces sync commits during a listing read, then refreshes counts on idle', async () => {
+		const progress = { ...activeImport('col-sync'), import: null };
+		let releaseRead!: () => void;
+		vi.mocked(invalidate).mockImplementationOnce(
+			() => new Promise<void>((resolve) => (releaseRead = resolve)),
+		);
+		emit('pipeline-progress', progress);
+		for (const revision of [2, 3, 4]) {
+			emit('pipeline-progress', {
+				...progress,
+				revision,
+				listing_revision: revision,
+			});
+		}
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith('app:listing:col-sync');
+		releaseRead();
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+		expect(invalidate).toHaveBeenNthCalledWith(2, 'app:listing:col-sync');
+
+		emit('pipeline-progress', {
+			...progress,
+			revision: 5,
+			listing_revision: 4,
+			active: false,
+		});
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
+		expect(invalidate).toHaveBeenCalledWith('app:collections');
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync');
 	});
 
 	it('waits for navigation to commit before refreshing and ignores stale idle events', () => {

@@ -1,5 +1,5 @@
 //! Bounded local imports. A request drives its own paths, using shared admission
-//! for Iroh adds, extraction/publication and outstanding index acknowledgements.
+//! for Iroh adds and extraction/publication.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use anyhow::Context;
 use futures::{stream, StreamExt};
 use iroh_docs::NamespaceId;
-use serde::Serialize;
 use tokio::sync::{Mutex, RwLockReadGuard, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +16,6 @@ use crate::ocr::OcrPreferences;
 use crate::storage::Storage;
 
 use super::admission::LocalOperation;
-use super::index_queue::ImportIndexOutcome;
 use super::progress::ImportRequest;
 use super::Pipeline;
 
@@ -27,10 +25,9 @@ use super::Pipeline;
 const STORE_LANES: usize = 2;
 const EXTRACTION_LANES: usize = 2;
 const EXTRACTION_BYTES: u32 = 128 * 1024 * 1024;
-const INDEX_OUTSTANDING: usize = 8;
 // One request can feed every stage, but cannot line up its whole path list
 // ahead of another request on the fair Tokio semaphores.
-const LOOK_AHEAD: usize = INDEX_OUTSTANDING + STORE_LANES;
+const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
 
 /// One imported file or existing collection member.
 #[derive(Debug, Clone)]
@@ -43,31 +40,19 @@ pub struct ImportedFile {
     pub duplicate: bool,
 }
 
-/// Whether a file failed before or after being published.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImportFailureKind {
-    /// The file could not be imported.
-    Import,
-    /// The file was imported but could not be indexed for search.
-    Index,
-}
-
-/// One failed import or search preparation.
+/// One file that could not be imported.
 #[derive(Debug, Clone)]
 pub struct FailedFile {
     /// Failed path.
     pub path: PathBuf,
     /// Failure explanation.
     pub message: String,
-    /// Whether the document was published.
-    pub kind: ImportFailureKind,
 }
 
 /// Per-file completed import outcomes.
 #[derive(Debug, Clone, Default)]
 pub struct ImportReport {
-    /// Publications and existing members, including index failures.
+    /// Publications and existing members.
     pub imported: Vec<ImportedFile>,
     /// Failures attributable to this request only.
     pub failed: Vec<FailedFile>,
@@ -80,7 +65,6 @@ pub(super) struct ImportAdmission {
     store: Semaphore,
     extract: Semaphore,
     bytes: Semaphore,
-    index: Semaphore,
     candidates: Candidates,
 }
 
@@ -90,7 +74,6 @@ impl Default for ImportAdmission {
             store: Semaphore::new(STORE_LANES),
             extract: Semaphore::new(EXTRACTION_LANES),
             bytes: Semaphore::new(EXTRACTION_BYTES as usize),
-            index: Semaphore::new(INDEX_OUTSTANDING),
             candidates: Candidates::default(),
         }
     }
@@ -160,8 +143,8 @@ async fn acquire<'a>(
 }
 
 impl Pipeline {
-    /// Import the paths and wait until each new publication's search outcome is
-    /// known. The request keeps running if its caller stops awaiting the report.
+    /// Import paths into storage and queue new publications for background indexing.
+    /// The request keeps running if its caller stops awaiting the report.
     pub async fn import_files(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
@@ -184,7 +167,6 @@ impl Pipeline {
                         .map(|path| FailedFile {
                             path,
                             message: format!("{error:#}"),
-                            kind: ImportFailureKind::Import,
                         })
                         .collect(),
                 }
@@ -226,28 +208,17 @@ impl Pipeline {
         tokio::pin!(files);
         while let Some((path, result)) = files.next().await {
             let failure = match result {
-                Ok((document_id, index)) => {
+                Ok((document_id, duplicate)) => {
                     report.imported.push(ImportedFile {
-                        path: path.clone(),
+                        path,
                         document_id,
-                        duplicate: index.is_none(),
+                        duplicate,
                     });
-                    match index {
-                        Some(ImportIndexOutcome::Failed(message)) => Some(FailedFile {
-                            path,
-                            message,
-                            kind: ImportFailureKind::Index,
-                        }),
-                        None
-                        | Some(ImportIndexOutcome::Searchable | ImportIndexOutcome::Superseded) => {
-                            None
-                        }
-                    }
+                    None
                 }
                 Err(error) => Some(FailedFile {
                     path,
                     message: error.to_string(),
-                    kind: ImportFailureKind::Import,
                 }),
             };
             if let Some(failure) = &failure {
@@ -265,7 +236,7 @@ impl Pipeline {
         request: &ImportRequest,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, Option<ImportIndexOutcome>)> {
+    ) -> anyhow::Result<(String, bool)> {
         let prepared = {
             let _slot = acquire(&self.imports.store, 1, cancel).await?;
             self.import_storage(cancel)
@@ -275,7 +246,7 @@ impl Pipeline {
         };
         let document_id = prepared.document_id.clone();
         if prepared.duplicate {
-            return Ok((document_id, None));
+            return Ok((document_id, true));
         }
 
         let candidate = self.imports.candidate(namespace_id, &document_id);
@@ -290,12 +261,11 @@ impl Pipeline {
             .has_document_member(namespace_id, &document_id)
             .await?
         {
-            return Ok((document_id, None));
+            return Ok((document_id, true));
         }
-        // Reserve index capacity before reading any body. Extraction and bulk
-        // publication share the same lane; no parsed artifacts wait in a queue.
-        let _index = acquire(&self.imports.index, 1, cancel).await?;
-        let publication = {
+        // Extraction and bulk publication share the same lane; no parsed
+        // artifacts wait in a queue.
+        let duplicate = {
             let _extraction = self.imports.extraction(prepared.size, cancel).await?;
             let extraction = {
                 let reading = request.reading(prepared.name.clone()).await;
@@ -316,27 +286,17 @@ impl Pipeline {
                 .await?
                 .publish_import(namespace_id, prepared, extraction)
                 .await?
+                .duplicate
         };
         drop(key);
         drop(candidate);
-        let Some(revision) = publication.published_revision else {
-            return Ok((document_id, None));
-        };
-        drop(publication.document);
-        request.published().await;
-        let reply = self
-            .index_queue
-            .enqueue_import(namespace_id, document_id.clone(), revision)
+        if duplicate {
+            return Ok((document_id, true));
+        }
+        self.index_queue
+            .enqueue(namespace_id, document_id.clone())
             .await;
-        // Collection deletion settles the queue before removing records. On
-        // global shutdown, release the caller and permit without dropping the
-        // index worker's own obligation to join any already submitted write.
-        let outcome = tokio::select! {
-            biased;
-            _ = self.local_cancel.cancelled() => ImportIndexOutcome::Superseded,
-            reply = reply => reply.unwrap_or_else(|_| ImportIndexOutcome::Failed("index reconciliation ended without an outcome".to_owned())),
-        };
-        Ok((document_id, Some(outcome)))
+        Ok((document_id, false))
     }
 
     // Waiting for access may be cancelled; a started Iroh operation is
