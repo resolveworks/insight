@@ -40,6 +40,7 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 - Documents browses and searches filenames in milli: one row per known collection member, independent of evidence availability. Research searches only active rows with indexed evidence for the selected revision. Index the complete canonical extraction; milli covers at most the first 65,536 token positions of a field; a document beyond that is marked `partially_indexed`, and its full extraction remains readable.
 - A document's page count is derived from its canonical extraction's units, never stored.
 - Conversations are local and never sync; collections sync fully, blobs included.
+- The sharer and the person joining must be online together for the first sync. If it fails, reuse the invitation. Leave peer discovery and reconnection to iroh; don’t persist invitations or build a separate peer registry or retry loop.
 - There is one stored shape: the one the current build writes. Nothing we persist or emit carries a compatibility contract. We're early stage with no users, so state written by an older build is not the app's problem — it gets re-imported or deleted by hand, not read, detected, or converted.
 - A dependency's stored or wire format and stream semantics stop at the Rust boundary; the UI and its DTOs are app-owned.
 
@@ -48,6 +49,7 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 - Rust: stdlib first, `tokio` (iroh requires it), `thiserror` error types (never `String` errors), doc comments on public items.
 - Frontend: Svelte 5 runes, TypeScript. Tailwind 4 utilities; no `theme()` in component styles.
 - No back-compat shims, fallbacks or defensive guards. Invalid state throws with a clear error.
+- **Prefer upstream ownership.** Implement only what’s specific to Insight. Don’t duplicate a library’s state, lifecycle, scheduling, persistence, sync or recovery. Investigate upstream defects at the dependency boundary before adding workarounds in Insight.
 - Do not add a dependency for what the stdlib or the framework already does.
 - rig: work from the local checkout at `~/Projects/rig` (tag `v0.46.0`, matching the crates.io dependency), its `AGENTS.md` and `examples/`. For other Rust dependencies prefer `cargo doc`, `cargo tree` and `~/.cargo/registry/src` over the web. Local references: `~/Projects/tauri`, `~/Projects/tauri-docs`, `~/Projects/kit`, `~/Projects/svelte`.
 - Commit messages: conventional prefix (`refactor(chat): …`, `fix(ui): …`); integration merges are `merge: <topic>`.
