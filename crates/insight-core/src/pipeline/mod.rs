@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod admission;
+mod batches;
 mod imports;
 mod index_queue;
 mod progress;
@@ -12,6 +13,7 @@ mod types;
 mod watcher;
 mod workers;
 
+pub use batches::{BatchAction, BatchPreview, BatchReport};
 pub use imports::{FailedFile, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
 pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
@@ -215,7 +217,7 @@ impl Pipeline {
             .await
             .trash_document(namespace_id, document_id)
             .await?;
-        self.update_membership_catalog(namespace_id, document_id)
+        self.update_membership_catalog(namespace_id, &[document_id])
             .await;
         Ok(())
     }
@@ -232,33 +234,35 @@ impl Pipeline {
             .await
             .restore_document(namespace_id, document_id)
             .await?;
-        self.update_membership_catalog(namespace_id, document_id)
+        self.update_membership_catalog(namespace_id, &[document_id])
             .await;
         Ok(())
     }
 
-    async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_id: &str) {
+    async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_ids: &[&str]) {
+        if document_ids.is_empty() {
+            return;
+        }
         let result = {
-            // Read the current winner after saving and inside the same lane as
-            // rebuild and background reconciliation. Do not replay our write.
+            // Read current winners after saving and inside the same lane as
+            // rebuild and background reconciliation. Do not replay our writes.
             let _lane = self.index_lane.lock().await;
-            workers::reconcile_document_catalog(
+            workers::reconcile_document_catalogs(
                 &self.storage,
                 &self.index_worker,
                 namespace_id,
-                document_id,
+                document_ids,
             )
             .await
         };
         match result {
-            Ok(true) => {
-                self.index_queue
-                    .enqueue(namespace_id, document_id.to_string())
-                    .await;
+            Ok(ids) => {
+                for id in ids {
+                    self.index_queue.enqueue(namespace_id, id.to_owned()).await;
+                }
             }
-            Ok(false) => {}
             Err(error) => tracing::error!(
-                %namespace_id, %document_id, error = %format_args!("{error:#}"),
+                %namespace_id, error = %format_args!("{error:#}"),
                 "Catalog reconciliation failed after saving membership"
             ),
         }

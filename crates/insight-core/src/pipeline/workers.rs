@@ -155,40 +155,58 @@ pub(super) async fn rebuild_documents(
     Ok(())
 }
 
-/// Refresh one row after a local membership write, returning whether it needs
-/// evidence indexing. The caller holds the lane through the catalog commit.
-pub(super) async fn reconcile_document_catalog(
+/// Refresh changed rows after local membership writes. Return the IDs that
+/// still need evidence indexing. The caller holds the lane through the commit.
+pub(super) async fn reconcile_document_catalogs<'a>(
     storage: &RwLock<Storage>,
     index_worker: &IndexWorkerHandle,
     namespace: NamespaceId,
-    document_id: &str,
-) -> anyhow::Result<bool> {
-    let (catalog, artifact_error) = {
+    document_ids: &[&'a str],
+) -> anyhow::Result<Vec<&'a str>> {
+    let mut catalog = Vec::with_capacity(document_ids.len());
+    let mut members = Vec::with_capacity(document_ids.len());
+    let mut absent = Vec::new();
+    {
         let storage = storage.read().await;
-        let head = storage
-            .document_head(namespace, document_id)
-            .await
-            .context("read winning document head")?;
-        match head {
-            Some(head) => catalog_document(&storage, namespace, &head).await,
-            None => {
-                drop(storage);
-                index_worker
-                    .delete_document(namespace.to_string(), document_id.to_string())
-                    .await
-                    .context("evict absent member")?;
-                return Ok(false);
+        let heads = storage.document_heads_for(namespace, document_ids).await?;
+        for (&id, head) in document_ids.iter().zip(heads) {
+            match head {
+                Ok(Some(head)) => {
+                    let (document, artifact_error) =
+                        catalog_document(&storage, namespace, &head).await;
+                    if let Some(error) = artifact_error {
+                        tracing::error!(error = %format_args!("{error:#}"), "Catalog reconciliation failed");
+                    }
+                    catalog.push(document);
+                    members.push(id);
+                }
+                Ok(None) => absent.push(id.to_owned()),
+                Err(error) => tracing::error!(
+                    %namespace, %id, error = %format_args!("{error:#}"), "Reading winning head failed"
+                ),
             }
         }
-    };
-    if let Some(error) = artifact_error {
-        tracing::error!(error = %format_args!("{error:#}"), "Catalog reconciliation failed");
+    }
+    if !absent.is_empty() {
+        if let Err(error) = index_worker
+            .delete_documents(namespace.to_string(), absent)
+            .await
+        {
+            tracing::error!(%namespace, error = %format_args!("{error:#}"), "Evicting absent catalog members failed");
+        }
+    }
+    if catalog.is_empty() {
+        return Ok(Vec::new());
     }
     let commit = index_worker
-        .write_catalog(vec![catalog])
+        .write_catalog(catalog)
         .await
         .context("commit catalog metadata")?;
-    Ok(commit.needs_body[0])
+    Ok(members
+        .into_iter()
+        .zip(commit.needs_body)
+        .filter_map(|(id, needed)| needed.then_some(id))
+        .collect())
 }
 
 /// Project the winning head without reading evidence bodies. A failed

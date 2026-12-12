@@ -438,6 +438,20 @@ async fn unavailable_index_writer_does_not_fail_storage_mutations() {
         .await
         .unwrap();
     assert_eq!(evidence.revision, stored.revision);
+
+    let report = state
+        .pipeline
+        .trash_documents(ns, vec![id.clone()])
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.skipped, report.failed), (1, 0, 0));
+    assert!(!state
+        .research()
+        .document(ns, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_active());
     state.shutdown().await.unwrap();
 }
 

@@ -307,6 +307,23 @@ impl Storage {
         Ok(head)
     }
 
+    /// Re-read the specified winning heads using a shared replica handle.
+    pub(crate) async fn document_heads_for(
+        &self,
+        namespace: NamespaceId,
+        document_ids: &[&str],
+    ) -> Result<Vec<Result<Option<DocumentHead>>>> {
+        let Some(doc) = self.open_collection(namespace).await? else {
+            return Ok(document_ids.iter().map(|_| Ok(None)).collect());
+        };
+        let mut heads = Vec::with_capacity(document_ids.len());
+        for id in document_ids {
+            heads.push(self.head_locked(namespace, &doc, id).await);
+        }
+        doc.close().await?;
+        Ok(heads)
+    }
+
     /// One document's head on an already-open replica.
     ///
     /// The document's current entries are read every time, so a reader can

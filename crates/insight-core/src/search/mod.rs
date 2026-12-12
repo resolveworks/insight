@@ -548,6 +548,73 @@ fn catalog_keywords(query: &str) -> Option<String> {
     (!keywords.is_empty()).then_some(keywords)
 }
 
+// Use the bitmap exposed by milli's codec, without a separate roaring dependency.
+type CatalogCandidates = <milli::RoaringBitmapCodec as milli::heed::BytesDecode<'static>>::DItem;
+
+fn catalog_candidates(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    fields: &milli::FieldsIdsMap,
+    collection_id: &str,
+    include_trashed: bool,
+    query: &str,
+) -> Result<CatalogCandidates> {
+    let query = query.trim();
+    let filter = catalog_filter(collection_id, include_trashed, !query.is_empty());
+    if query.is_empty() {
+        return Ok(filter.evaluate(rtxn, index, fields)?);
+    }
+    let Some(keywords) = catalog_keywords(query) else {
+        return Ok(CatalogCandidates::new());
+    };
+    let attributes = ["document_name".to_string()];
+    let progress = Progress::quiet();
+    let mut search = milli::Search::new(
+        rtxn,
+        index,
+        fields,
+        "insight",
+        OffsetDateTime::now_utc(),
+        &progress,
+    );
+    search
+        .query(keywords)
+        .searchable_attributes(&attributes)
+        .terms_matching_strategy(TermsMatchingStrategy::All)
+        .words_limit(MAX_CATALOG_QUERY_TERMS)
+        .filter(Some(filter))
+        .limit(0);
+    Ok(search.execute_for_candidates(false)?)
+}
+
+/// All matching source IDs in the same view as [`catalog_page`], in unspecified
+/// order. Only the ID field is decoded, not summaries or evidence bodies.
+pub fn catalog_matching_ids(
+    index: &Index,
+    collection_id: &str,
+    include_trashed: bool,
+    query: &str,
+) -> Result<Vec<String>> {
+    let rtxn = index.read_txn()?;
+    let fields = index.fields_ids_map(&rtxn)?;
+    let candidates =
+        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id = fields
+        .id("document_id")
+        .context("catalog has no document ID field")?;
+    let rows = index.iter_documents(&rtxn, candidates)?;
+    rows.map(|row| {
+        let (_, row) = row?;
+        Ok(serde_json::from_slice(
+            row.get(id).context("catalog row has no document ID")?,
+        )?)
+    })
+    .collect()
+}
+
 /// One alphabetic window of catalog metadata and its exact matching total.
 ///
 /// Blank input browses the selected view, with unnamed members last. Nonblank
@@ -562,43 +629,10 @@ pub fn catalog_page(
     offset: usize,
     limit: usize,
 ) -> Result<DocumentPage> {
-    let query = query.trim();
-    let keywords = if query.is_empty() {
-        None
-    } else {
-        let Some(keywords) = catalog_keywords(query) else {
-            return Ok(DocumentPage {
-                total: 0,
-                documents: Vec::new(),
-            });
-        };
-        Some(keywords)
-    };
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
-    let filter = catalog_filter(collection_id, include_trashed, keywords.is_some());
-    let candidates = if let Some(keywords) = keywords {
-        let attributes = ["document_name".to_string()];
-        let progress = Progress::quiet();
-        let mut search = milli::Search::new(
-            &rtxn,
-            index,
-            &fields,
-            "insight",
-            OffsetDateTime::now_utc(),
-            &progress,
-        );
-        search
-            .query(keywords)
-            .searchable_attributes(&attributes)
-            .terms_matching_strategy(TermsMatchingStrategy::All)
-            .words_limit(MAX_CATALOG_QUERY_TERMS)
-            .filter(Some(filter))
-            .limit(0);
-        search.execute_for_candidates(false)?
-    } else {
-        filter.evaluate(&rtxn, index, &fields)?
-    };
+    let candidates =
+        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
 
     let total = candidates.len() as usize;
     if offset >= total || limit == 0 {
@@ -1458,6 +1492,11 @@ mod tests {
             let last = catalog_page(&index, "docs", false, query, total - 2, 1).unwrap();
             assert_eq!(last.total, total);
             assert_eq!(page_ids(&last), ["id09998"]);
+            let ids: HashSet<_> = catalog_matching_ids(&index, "docs", false, query)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(ids, (0..total).map(|i| format!("id{i:05}")).collect());
         }
         for (offset, limit) in [(0, 0), (usize::MAX, 10)] {
             let empty = catalog_page(&index, "docs", false, "note", offset, limit).unwrap();

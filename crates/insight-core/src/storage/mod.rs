@@ -32,7 +32,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use futures::Stream;
+use futures::{stream, Stream, StreamExt, TryStreamExt};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
@@ -1038,17 +1038,49 @@ impl Storage {
     /// Only the membership record changes; the original and every extraction
     /// root stay in the collection. Trash is reversible, not secure erasure.
     pub async fn trash_document(&self, namespace_id: NamespaceId, document_id: &str) -> Result<()> {
-        self.set_membership(namespace_id, document_id, |record| {
-            anyhow::ensure!(
-                record.is_active(),
-                "Document {document_id} is not an active member"
-            );
-            Ok(Membership::Trashed {
-                by: self.author_id,
-                at: chrono::Utc::now().to_rfc3339(),
-            })
-        })
-        .await
+        let outcomes = self.trash_members(namespace_id, &[document_id]).await?;
+        anyhow::ensure!(
+            outcomes.into_iter().next().expect("one trash outcome")?,
+            "Document {document_id} is not an active member"
+        );
+        Ok(())
+    }
+
+    /// Check and trash members on one replica handle, without consulting the
+    /// catalog. The caller limits the batch size to yield between lock holds.
+    pub(crate) async fn trash_members(
+        &self,
+        namespace_id: NamespaceId,
+        document_ids: &[&str],
+    ) -> Result<Vec<Result<bool>>> {
+        let _mutation = self.mutations.lock().await;
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let mut outcomes = Vec::with_capacity(document_ids.len());
+        for &id in document_ids {
+            // Read the winning record immediately before writing. The lock
+            // excludes other local mutations, but not remote inserts.
+            outcomes.push(self.trash_member(&doc, id).await);
+        }
+        if let Err(error) = doc.close().await {
+            tracing::error!(%namespace_id, %error, "Closing collection after trashing members failed");
+        }
+        Ok(outcomes)
+    }
+
+    async fn trash_member(&self, doc: &iroh_docs::api::Doc, document_id: &str) -> Result<bool> {
+        let Some(mut record) = self.active_member(doc, document_id).await? else {
+            return Ok(false);
+        };
+        record.membership = Membership::Trashed {
+            by: self.author_id,
+            at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.write_document_record(doc, document_id, &record)
+            .await?;
+        Ok(true)
     }
 
     /// Restore a trashed document: its selected extraction is exposed again
@@ -1058,53 +1090,103 @@ impl Storage {
         namespace_id: NamespaceId,
         document_id: &str,
     ) -> Result<()> {
-        self.set_membership(namespace_id, document_id, |record| {
+        let _mutation = self.mutations.lock().await;
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let result = async {
+            let mut record = self
+                .member_record(&doc, document_id)
+                .await?
+                .with_context(|| format!("Document {document_id} has no readable membership"))?;
             anyhow::ensure!(
                 matches!(record.membership, Membership::Trashed { .. }),
                 "Document {document_id} is not trashed"
             );
-            Ok(Membership::Active)
-        })
-        .await
+            record.membership = Membership::Active;
+            self.write_document_record(&doc, document_id, &record)
+                .await?;
+            Ok(())
+        }
+        .await;
+        let closed = doc.close().await;
+        result?;
+        closed
     }
 
-    /// Rewrite a document's membership with `change` applied to its record.
-    async fn set_membership(
+    async fn member_record(
+        &self,
+        doc: &iroh_docs::api::Doc,
+        document_id: &str,
+    ) -> Result<Option<DocumentRecord>> {
+        let entry = doc
+            .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
+            .await?;
+        match entry {
+            Some(entry) => self.read_document_record(entry.content_hash()).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn active_member(
+        &self,
+        doc: &iroh_docs::api::Doc,
+        document_id: &str,
+    ) -> Result<Option<DocumentRecord>> {
+        Ok(self
+            .member_record(doc, document_id)
+            .await?
+            .filter(DocumentRecord::is_active))
+    }
+
+    /// Count active memberships, optionally requiring complete original bytes.
+    /// A preview does not authorize or reserve any of these members.
+    pub(crate) async fn count_eligible_members(
+        &self,
+        namespace_id: NamespaceId,
+        document_ids: HashSet<String>,
+        require_original: bool,
+    ) -> Result<usize> {
+        const READ_AHEAD: usize = 8;
+        let doc = self
+            .open_collection(namespace_id)
+            .await?
+            .context("Collection not found")?;
+        let count: Result<usize> = stream::iter(document_ids)
+            .map(|id: String| {
+                let doc = &doc;
+                async move {
+                    Ok(self.active_member(doc, &id).await?.is_some()
+                        && (!require_original || self.original_size(&id).await?.is_some()))
+                }
+            })
+            .buffer_unordered(READ_AHEAD)
+            .try_fold(0, |count, eligible| async move {
+                Ok(count + usize::from(eligible))
+            })
+            .await;
+        let closed = doc.close().await;
+        let count = count?;
+        closed?;
+        Ok(count)
+    }
+
+    /// Read active membership without reading the selection or any extraction.
+    pub(crate) async fn active_document(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
-        change: impl FnOnce(&DocumentRecord) -> Result<Membership>,
-    ) -> Result<()> {
-        let _mutation = self.mutations.lock().await;
-
+    ) -> Result<Option<DocumentRecord>> {
         let doc = self
-            .docs
-            .api()
-            .open(namespace_id)
+            .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-
-        let doc_entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
-            .await?;
-        let entry = doc_entry
-            .with_context(|| format!("Document {document_id} has no readable membership"))?;
-        let record: DocumentRecord = self
-            .read_document_record(entry.content_hash())
-            .await?
-            .with_context(|| format!("Document {document_id} has no readable membership"))?;
-
-        let membership = change(&record)?;
-        let updated = DocumentRecord {
-            membership,
-            ..record
-        };
-        self.write_document_record(&doc, document_id, &updated)
-            .await?;
-        doc.close().await?;
-
-        tracing::info!(document_id = %document_id, "Updated membership in {namespace_id}");
-        Ok(())
+        let record = self.active_member(&doc, document_id).await;
+        let closed = doc.close().await;
+        let record = record?;
+        closed?;
+        Ok(record)
     }
 
     // =========================================================================
