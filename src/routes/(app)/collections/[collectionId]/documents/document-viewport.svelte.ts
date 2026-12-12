@@ -28,6 +28,13 @@ type Position =
 	| { scope: string; id: string | null; rank: number; withinRow: number };
 
 type Range = { start: number; end: number };
+type Destination = { offset: number } | { position: Position };
+
+interface ReadIntent {
+	offset?: number;
+	/** The scroll position to preserve while resolving an anchor or committing a window. */
+	scrollTop?: number;
+}
 
 /** One route seed and one replaceable viewport window; never stitch catalog versions. */
 export function createDocumentViewport(
@@ -41,8 +48,12 @@ export function createDocumentViewport(
 	let range = $state.raw<Range>({ start: 0, end: 1 });
 	let loading = $state(false);
 	let error = $state<string | null>(null);
-	let request: { offset: number } | undefined;
-	let restoring: symbol | undefined;
+	let indicatorTop = $state(0);
+	let measuredTop = 0;
+	let intent: ReadIntent | undefined;
+	let lastOffset: number | undefined;
+	// If scrolling overtakes an anchor read, even a covered range still needs the new version.
+	let needsRefresh = false;
 	let retryPosition: Position | undefined;
 
 	const start = $derived(Math.max(listing.offset, range.start - OVERSCAN));
@@ -66,8 +77,11 @@ export function createDocumentViewport(
 
 	function measure(total: number): Range {
 		const { scroll, region } = getElements();
+		measuredTop = scroll?.scrollTop ?? 0;
+		const relative =
+			scroll && region ? measuredTop - listTop(scroll, region) : 0;
+		indicatorTop = Math.max(0, relative);
 		if (!scroll || !region || !total) return { start: 0, end: 1 };
-		const relative = scroll.scrollTop - listTop(scroll, region);
 		const start = Math.max(
 			0,
 			Math.min(total - 1, Math.floor(relative / DOCUMENT_ROW_PITCH)),
@@ -84,36 +98,47 @@ export function createDocumentViewport(
 		};
 	}
 
-	function capture(): Position {
+	function positionAtScroll(): Position {
 		const scope = route?.scope ?? getRoute().scope;
 		const { scroll, region } = getElements();
 		const scrollTop = scroll?.scrollTop ?? 0;
-		if (restoring && retryPosition) return retryPosition;
 		if (!scroll || !region || !listing.total) return { scope, scrollTop };
 		const relative = scrollTop - listTop(scroll, region);
 		if (relative < 0) return { scope, scrollTop };
-		const rank = Math.min(
-			listing.total - 1,
-			Math.floor(relative / DOCUMENT_ROW_PITCH),
-		);
+		const rank = Math.floor(relative / DOCUMENT_ROW_PITCH);
 		return {
 			scope,
 			id: listing.documents[rank - listing.offset]?.id ?? null,
-			rank,
-			withinRow:
-				relative -
-				Math.floor(relative / DOCUMENT_ROW_PITCH) * DOCUMENT_ROW_PITCH,
+			rank: Math.min(listing.total - 1, rank),
+			withinRow: relative - rank * DOCUMENT_ROW_PITCH,
 		};
 	}
 
-	function clearRequest() {
-		request = undefined;
+	function scrolledFrom(top: number) {
+		const { scroll } = getElements();
+		if (!scroll || scroll.scrollTop === top) return false;
+		// Clamping due to layout is not a newer scroll position to preserve.
+		return (
+			scroll.scrollTop !==
+			Math.min(top, scroll.scrollHeight - scroll.clientHeight)
+		);
+	}
+
+	function capture(): Position {
+		return retryPosition &&
+			intent?.scrollTop !== undefined &&
+			!scrolledFrom(intent.scrollTop)
+			? retryPosition
+			: positionAtScroll();
+	}
+
+	function clearIntent() {
+		intent = undefined;
 		loading = false;
 	}
 
 	function cancel() {
-		clearRequest();
-		restoring = undefined;
+		clearIntent();
 		retryPosition = undefined;
 		error = null;
 	}
@@ -135,17 +160,22 @@ export function createDocumentViewport(
 	}
 
 	function update(prefetch = true) {
-		if (restoring) return;
+		if (intent?.scrollTop !== undefined) return;
 		range = measure(listing.total);
-		if (!route || paused() || !listing.total || error) return;
+		if (!route || paused() || !listing.total || error) {
+			clearIntent();
+			return;
+		}
 		const buffer = prefetch ? OVERSCAN : 0;
 		const wantedStart = Math.max(0, range.start - buffer);
 		const wantedEnd = Math.min(listing.total, range.end + buffer);
 		if (
+			!needsRefresh &&
 			listing.offset <= wantedStart &&
 			listing.offset + listing.documents.length >= wantedEnd
 		) {
-			clearRequest();
+			// Remeasuring doesn't cancel an in-flight prefetch for the same view.
+			if (prefetch || !intent) clearIntent();
 			return;
 		}
 		// Align nearby requests so thumb dragging and small scrolls can share an in-flight read.
@@ -156,87 +186,115 @@ export function createDocumentViewport(
 				Math.floor((range.start - WINDOW_STEP) / WINDOW_STEP) * WINDOW_STEP,
 			),
 		);
-		if (request?.offset === offset) return;
-		const pending = (request = { offset });
-		const target = route;
-		loading = true;
-		void read(target, offset).then(
-			(result) => {
-				if (request !== pending || !isCurrent(target) || paused()) return;
-				// Even when the version changed, publish only a complete window from this read.
-				current = result;
-				range = measure(result.total);
-				clearRequest();
-			},
-			(problem) => {
-				if (request !== pending || !isCurrent(target) || paused()) return;
-				clearRequest();
-				error = describeError(problem);
-			},
-		);
+		if (intent?.offset === offset) return;
+		if (!needsRefresh && lastOffset === offset) {
+			clearIntent();
+			return;
+		}
+		void move(route, { offset });
 	}
 
-	async function restore(position: Position) {
+	async function move(target: RouteListing, destination: Destination) {
+		let offset = 'offset' in destination ? destination.offset : undefined;
+		let position = 'position' in destination ? destination.position : undefined;
+		const numeric = offset !== undefined;
+		const pending: ReadIntent = (intent = { offset });
+		const active = () =>
+			intent === pending && isCurrent(target) && (!numeric || !paused());
+		try {
+			let result = needsRefresh ? target.listing : listing;
+			if (offset !== undefined) {
+				loading = true;
+				result = await read(target, offset);
+				if (!active()) return;
+				if (result.version !== listing.version) {
+					const top = positionAtScroll();
+					// A deep jump with no loaded top row keeps its numeric position.
+					if ('rank' in top && top.id !== null) {
+						position = top;
+						needsRefresh = true;
+					}
+				}
+			}
+
+			pending.scrollTop = getElements().scroll?.scrollTop ?? 0;
+			let rank = 0;
+			if (position && 'rank' in position && result.total > 0) {
+				const { id: documentId } = position;
+				const index =
+					documentId === null
+						? position.rank - result.offset
+						: result.documents.findIndex(({ id }) => id === documentId);
+				if (index >= 0 && index < result.documents.length) {
+					rank = result.offset + index;
+				} else {
+					loading = true;
+					result = await read(target, position.rank, position.id);
+					// The scrollbar can move before its scroll event is delivered.
+					if (!active() || updateIfScrolled()) return;
+					rank = result.offset;
+					offset = undefined;
+				}
+			}
+
+			current = result;
+			needsRefresh = false;
+			lastOffset = offset;
+			// Let the DOM apply the new height before setting scrollTop or reading its clamp.
+			await tick();
+			if (!active()) return;
+			const { scroll, region } = getElements();
+			if (scroll && region && position) {
+				if ('scrollTop' in position) scroll.scrollTop = position.scrollTop;
+				else {
+					scroll.scrollTop =
+						result.total > 0
+							? listTop(scroll, region) +
+								rank * DOCUMENT_ROW_PITCH +
+								position.withinRow
+							: 0;
+				}
+			}
+			intent = undefined;
+			retryPosition = undefined;
+			update(false);
+		} catch (problem) {
+			if (!active()) return;
+			clearIntent();
+			error = describeError(problem);
+		}
+	}
+
+	function restore(position: Position) {
 		const target = route;
 		if (!target || target.scope !== position.scope) return;
 		cancel();
-		const move = (restoring = Symbol());
-		const active = () => restoring === move && isCurrent(target);
 		retryPosition = position;
-		let rank = 0;
-		if ('rank' in position && listing.total > 0) {
-			const index =
-				position.id === null
-					? -1
-					: listing.documents.findIndex(({ id }) => id === position.id);
-			if (index >= 0) rank = listing.offset + index;
-			else {
-				loading = true;
-				try {
-					const result = await read(target, position.rank, position.id);
-					if (!active()) return;
-					current = result;
-					rank = result.offset;
-				} catch (problem) {
-					if (!active()) return;
-					error = describeError(problem);
-				}
-				loading = false;
-			}
-		}
+		return move(target, { position });
+	}
 
-		// Commit the new list height and controls before setting scrollTop (which clamps).
-		await tick();
-		if (!active()) return;
-		const { scroll, region } = getElements();
-		if (scroll && region) {
-			if ('scrollTop' in position) scroll.scrollTop = position.scrollTop;
-			else if (!error) {
-				scroll.scrollTop =
-					listing.total > 0
-						? listTop(scroll, region) +
-							rank * DOCUMENT_ROW_PITCH +
-							position.withinRow
-						: 0;
-			}
-		}
-		restoring = undefined;
-		if (!error) retryPosition = undefined;
-		update(false);
+	function updateIfScrolled() {
+		if (intent?.scrollTop !== undefined) {
+			if (!scrolledFrom(intent.scrollTop)) return false;
+			cancel();
+		} else if ((getElements().scroll?.scrollTop ?? 0) === measuredTop)
+			return false;
+		update();
+		return true;
 	}
 
 	$effect.pre(() => {
 		const next = getRoute();
 		untrack(() => {
 			if (route?.listing === next.listing && route.scope === next.scope) return;
-			// Take the anchor against the previous window and geometry, before the DOM changes.
+			const sameScope = route?.scope === next.scope;
+			// Capture against the old geometry; don't replace a deep window with the seed.
 			const position =
-				route &&
-				(route.scope === next.scope
-					? capture()
-					: { scope: next.scope, scrollTop: 0 });
+				route && (sameScope ? capture() : { scope: next.scope, scrollTop: 0 });
+			needsRefresh = sameScope && listing.version !== next.listing.version;
 			route = next;
-			current = next.listing;
+			lastOffset = undefined;
+			if (!sameScope) current = next.listing;
 			if (position) void restore(position);
 		});
 	});
@@ -244,21 +302,19 @@ export function createDocumentViewport(
 	$effect(() => {
 		const { scroll, region, controls } = getElements();
 		if (!scroll || !region || !controls) return;
-		const onscroll = () => update();
-		const observer = new ResizeObserver(onscroll);
+		const observer = new ResizeObserver(() => update(false));
 		observer.observe(scroll);
 		observer.observe(controls);
-		scroll.addEventListener('scroll', onscroll, { passive: true });
+		scroll.addEventListener('scroll', updateIfScrolled, { passive: true });
 		untrack(() => update(false));
 		return () => {
 			observer.disconnect();
-			scroll.removeEventListener('scroll', onscroll);
+			scroll.removeEventListener('scroll', updateIfScrolled);
 		};
 	});
 
 	$effect(() => () => {
-		request = undefined;
-		restoring = undefined;
+		intent = undefined;
 	});
 
 	// A focused row can be evicted by mouse/keyboard scrolling or a new window.
@@ -323,7 +379,7 @@ export function createDocumentViewport(
 		}
 		event.preventDefault();
 		scroll.scrollTop = Math.max(0, top);
-		update();
+		updateIfScrolled();
 	}
 
 	return {
@@ -345,6 +401,9 @@ export function createDocumentViewport(
 				range.end > listing.offset
 			);
 		},
+		get indicatorTop() {
+			return indicatorTop;
+		},
 		get loading() {
 			return loading;
 		},
@@ -362,6 +421,7 @@ export function createDocumentViewport(
 		},
 		retry() {
 			error = null;
+			lastOffset = undefined;
 			if (retryPosition) void restore(retryPosition);
 			else update();
 		},

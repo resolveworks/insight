@@ -73,6 +73,8 @@ const trashed = summary({
 	status: { status: 'waiting_for_content' },
 });
 
+let notifyResize: () => void;
+
 beforeEach(() => {
 	vi.mocked(open).mockReset();
 	// jsdom does not lay out or resize the scroll region.
@@ -80,6 +82,9 @@ beforeEach(() => {
 	vi.stubGlobal(
 		'ResizeObserver',
 		class {
+			constructor(callback: () => void) {
+				notifyResize = callback;
+			}
 			observe() {}
 			disconnect() {}
 		},
@@ -675,14 +680,19 @@ interface CatalogRead {
 
 function catalogWindow(
 	{ offset, limit, anchorDocumentId }: CatalogRead,
-	{ shift = 0, version = 'v1', missingAnchor = false } = {},
+	{
+		shift = 0,
+		version = 'v1',
+		missingAnchor = false,
+		total = catalogTotal,
+	} = {},
 ) {
 	const rank =
 		anchorDocumentId && !missingAnchor
 			? Number(anchorDocumentId.replace('catalog-', '')) + shift
-			: Math.min(offset, catalogTotal - 1);
+			: Math.min(offset, total - 1);
 	const documents = Array.from(
-		{ length: Math.min(limit, catalogTotal - rank) },
+		{ length: Math.min(limit, total - rank) },
 		(_, index) => {
 			const original = rank + index - shift;
 			return summary({
@@ -691,7 +701,7 @@ function catalogWindow(
 			});
 		},
 	);
-	return documentWindow(documents, catalogTotal, rank, version);
+	return documentWindow(documents, total, rank, version);
 }
 
 function serveCatalog(
@@ -714,20 +724,31 @@ function layout() {
 	const region = screen.getByRole('region', { name: 'Document results' });
 	const list = screen.getByRole('list', { name: 'Documents' });
 	const scroll = region.closest<HTMLElement>('.overflow-y-auto')!;
-	const pitch = Number.parseFloat(list.style.height) / catalogTotal;
+	const height = () => Number.parseFloat(list.style.height);
+	const pitch = height() / catalogTotal;
 	const listTop = () =>
 		screen.queryByRole('list', { name: 'Import failures' }) ? 486 : 310;
+	let top = scroll.scrollTop;
+	Object.defineProperties(scroll, {
+		scrollHeight: {
+			get: () => Math.max(scroll.clientHeight, listTop() + height() + 24),
+		},
+		scrollTop: {
+			get: () =>
+				(top = Math.min(top, scroll.scrollHeight - scroll.clientHeight)),
+			set: (value: number) => {
+				top = Math.max(
+					0,
+					Math.min(value, scroll.scrollHeight - scroll.clientHeight),
+				);
+			},
+		},
+	});
 	vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(
 		() => new DOMRect(10, 78, 960, 576),
 	);
 	vi.spyOn(region, 'getBoundingClientRect').mockImplementation(
-		() =>
-			new DOMRect(
-				34,
-				78 + listTop() - scroll.scrollTop,
-				912,
-				Number.parseFloat(list.style.height),
-			),
+		() => new DOMRect(34, 78 + listTop() - scroll.scrollTop, 912, height()),
 	);
 	const position = (rank: number, within = 0) =>
 		listTop() + rank * pitch + within;
@@ -833,7 +854,13 @@ describe('Virtual document results', () => {
 		const rendered = renderPage(await loadPage());
 		const viewport = layout();
 		await viewport.jump(5000);
-		await viewport.jump(10_000);
+		await viewport.jump(10_000, 65);
+		const indicator = screen.getByText('Loading documents…');
+		expect(indicator).toBeVisible();
+		// The loading notice starts at the scrollport, not above it at the row boundary.
+		expect(indicator.parentElement).toHaveStyle({
+			top: `${viewport.position(10_000, 65) - viewport.position(0)}px`,
+		});
 		const [older, newer] = pending;
 		await act(() =>
 			newer.resolve(catalogWindow(newer.args, { version: 'v2' })),
@@ -846,6 +873,9 @@ describe('Virtual document results', () => {
 			await new Promise((resolve) => setTimeout(resolve, 0));
 		});
 		expect(screen.getByRole('link', catalogLink('v2', 10_000))).toBeVisible();
+		expect(indicator).not.toBeInTheDocument();
+		expect(viewport.scroll.scrollTop).toBe(viewport.position(10_000, 65));
+		expect(pending).toHaveLength(2);
 
 		await viewport.jump(18_000);
 		const oldQuery = pending[2];
@@ -872,13 +902,16 @@ describe('Virtual document results', () => {
 		'restores a deep anchor after invalidation (missing: %s)',
 		async (missingAnchor) => {
 			let version = 'v1';
+			const anchor = Promise.withResolvers<void>();
 			const ipc = serveCatalog(
-				(args) =>
-					catalogWindow(args, {
+				async (args) => {
+					if (args.anchorDocumentId) await anchor.promise;
+					return catalogWindow(args, {
 						version,
 						shift: version === 'v1' ? 0 : 13,
 						missingAnchor,
-					}),
+					});
+				},
 				() => (version === 'v1' ? [] : failures),
 			);
 			const rendered = renderPage(await loadPage());
@@ -889,6 +922,11 @@ describe('Virtual document results', () => {
 			version = 'v2';
 			ipc.mockClear();
 			await rendered.rerender({ params, data: pageData(await loadPage()) });
+			await act(notifyResize);
+			await fireEvent.scroll(viewport.scroll); // A notice without movement doesn't overtake the anchor.
+			expect(screen.getByRole('link', catalogLink('v1', 8200))).toBeVisible();
+			expect(viewport.list).toHaveAttribute('aria-busy', 'true');
+			await act(() => anchor.resolve());
 			const restoredRank = missingAnchor ? 8200 : 8213;
 			const link = await screen.findByRole(
 				'link',
@@ -915,8 +953,136 @@ describe('Virtual document results', () => {
 			expect(
 				within(viewport.list).queryByRole('link', { name: /^v1-/ }),
 			).not.toBeInTheDocument();
+			await act(notifyResize);
+			await fireEvent.scroll(viewport.scroll);
+			expect(
+				ipc.mock.calls.filter(([cmd]) => cmd === 'get_documents'),
+			).toHaveLength(2);
 		},
 	);
+
+	it.each(['keyboard', 'thumb'])(
+		'lets newer %s scrolling overtake an anchored refresh',
+		async (method) => {
+			let version = 'v1';
+			const anchor = Promise.withResolvers<void>();
+			const ipc = serveCatalog(async (args) => {
+				if (args.anchorDocumentId === 'catalog-8200') await anchor.promise;
+				return catalogWindow(args, {
+					version,
+					shift: version === 'v1' ? 0 : 13,
+				});
+			});
+			const rendered = renderPage(await loadPage());
+			const viewport = layout();
+			await viewport.jump(8200, 24);
+			await screen.findByRole('link', catalogLink('v1', 8200));
+
+			version = 'v2';
+			await rendered.rerender({ params, data: pageData(await loadPage()) });
+			expect(ipc).toHaveBeenCalledWith(
+				'get_documents',
+				expect.objectContaining({ anchorDocumentId: 'catalog-8200' }),
+			);
+			let expectedTop: number;
+			let expectedLink: ReturnType<typeof catalogLink>;
+			if (method === 'keyboard') {
+				// This scroll stayed in the old window: keep the new top ID, not its old rank.
+				viewport.entry.focus();
+				await userEvent.keyboard('{ArrowDown}');
+				expectedTop = viewport.position(8214, 24);
+				expectedLink = catalogLink('v2', 8201);
+			} else {
+				expectedTop = viewport.position(12_000, 65);
+				expectedLink = catalogLink('v2', 11_987);
+				// Simulate the read completing before the thumb movement's scroll event.
+				viewport.scroll.scrollTop = expectedTop;
+				anchor.resolve();
+			}
+			await screen.findByRole('link', expectedLink);
+			if (method === 'keyboard') {
+				await act(async () => {
+					anchor.resolve();
+					await new Promise((resolve) => setTimeout(resolve, 0));
+				});
+			}
+			expect(viewport.scroll.scrollTop).toBe(expectedTop);
+			expect(screen.getByRole('link', expectedLink)).toBeVisible();
+		},
+	);
+
+	it.each([13, 100])(
+		'preserves the latest loaded top row across a numeric version change (shift: %s)',
+		async (shift) => {
+			const numeric = Promise.withResolvers<void>();
+			const anchor = Promise.withResolvers<void>();
+			const ipc = serveCatalog(async (args) => {
+				if (args.offset === 0) return catalogWindow(args);
+				await (args.anchorDocumentId ? anchor.promise : numeric.promise);
+				return catalogWindow(args, { version: 'v2', shift });
+			});
+			renderPage(await loadPage());
+			const viewport = layout();
+			await viewport.jump(70, 21);
+			await viewport.jump(73, 35); // Still inside the old window and sharing the numeric read.
+			await act(() => numeric.resolve());
+			if (shift === 100) {
+				await waitFor(() =>
+					expect(ipc).toHaveBeenCalledWith(
+						'get_documents',
+						expect.objectContaining({
+							anchorDocumentId: 'catalog-73',
+							offset: 73,
+						}),
+					),
+				);
+				expect(screen.getByRole('link', catalogLink('v1', 73))).toBeVisible();
+				await act(() => anchor.resolve());
+			}
+			const link = await screen.findByRole('link', catalogLink('v2', 73));
+			expect(link.closest('li')).toHaveAttribute(
+				'aria-posinset',
+				String(74 + shift),
+			);
+			expect(viewport.scroll.scrollTop).toBe(viewport.position(73 + shift, 35));
+			expect(
+				ipc.mock.calls.filter(([cmd]) => cmd === 'get_documents'),
+			).toHaveLength(shift === 100 ? 3 : 2);
+		},
+	);
+
+	it('fills the incomplete tail exposed when a deep numeric read shrinks the list', async () => {
+		const deep = Promise.withResolvers<void>();
+		const tail = Promise.withResolvers<void>();
+		const ipc = serveCatalog(async (args) => {
+			if (args.offset === 0) return catalogWindow(args);
+			await (args.offset > 100 ? deep.promise : tail.promise);
+			return catalogWindow(args, { version: 'v2', total: 100 });
+		});
+		renderPage(await loadPage());
+		const viewport = layout();
+		await viewport.jump(10_000, 65);
+		await act(() => deep.resolve());
+		await waitFor(() =>
+			expect(ipc).toHaveBeenCalledWith(
+				'get_documents',
+				expect.objectContaining({ offset: 20 }),
+			),
+		);
+		expect(viewport.scroll.scrollTop).toBe(viewport.position(92, 24));
+		expect(viewport.list).toHaveAttribute('aria-busy', 'true');
+		await act(notifyResize);
+		await fireEvent.scroll(viewport.scroll);
+		await act(() => tail.resolve());
+		const first = await screen.findByRole('link', catalogLink('v2', 92));
+		expect(first.closest('li')).toHaveAttribute('aria-setsize', '100');
+		expect(screen.getByRole('link', catalogLink('v2', 99))).toBeVisible();
+		expect(viewport.list).toHaveAttribute('aria-busy', 'false');
+		await act(notifyResize);
+		expect(
+			ipc.mock.calls.filter(([cmd]) => cmd === 'get_documents'),
+		).toHaveLength(3);
+	});
 
 	it.each(['history', 'detail back'])(
 		'restores the document and intra-row position on %s',

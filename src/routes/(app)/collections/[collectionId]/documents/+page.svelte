@@ -334,7 +334,7 @@
 			{#if viewport.error || (viewport.loading && !viewport.hasVisibleRows)}
 				<div
 					class="absolute inset-x-0 z-10"
-					style:top={`${viewport.visible.start * DOCUMENT_ROW_PITCH}px`}
+					style:top={`${viewport.indicatorTop}px`}
 				>
 					{#if viewport.error}
 						<Alert>
