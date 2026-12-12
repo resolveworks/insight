@@ -20,6 +20,10 @@
 		selected: boolean;
 		selectionDisabled: boolean;
 		onSelect: (selected: boolean) => void;
+		rank: number;
+		total: number;
+		style: string;
+		inert: boolean;
 	}
 
 	let {
@@ -31,6 +35,10 @@
 		selected,
 		selectionDisabled,
 		onSelect,
+		rank,
+		total,
+		style,
+		inert,
 	}: Props = $props();
 
 	const name = $derived(displayName(document.id, document.name));
@@ -44,6 +52,11 @@
 </script>
 
 <ListRow
+	{style}
+	{inert}
+	data-document-id={document.id}
+	aria-posinset={rank + 1}
+	aria-setsize={total}
 	href={active ? href : undefined}
 	onlinkclick={(event) => followFromDocumentList(event, href)}
 >
@@ -58,18 +71,19 @@
 		/>
 	{/snippet}
 	{#if document.membership?.state === 'trashed'}
-		<p class="text-sm text-neutral-800">{name}</p>
-		<p class="mt-1 text-xs text-neutral-500">
+		<p class="truncate text-sm text-neutral-800" title={name}>{name}</p>
+		<p class="mt-1 truncate text-xs text-neutral-500">
 			Deleted by {shortenId(document.membership.by)} · {formatTimestamp(
 				document.membership.at,
 			)}
 		</p>
 	{:else}
-		<div class="flex flex-wrap items-center gap-2">
-			<span class="text-sm text-neutral-800">{name}</span>
+		<div class="flex items-center gap-2">
+			<span class="truncate text-sm text-neutral-800" title={name}>{name}</span>
 			{#if document.partially_indexed === true}
 				<span
-					class="rounded-sm bg-neutral-100 px-2 py-0.5 text-xs text-neutral-700"
+					class="max-w-1/2 shrink-0 truncate rounded-sm bg-neutral-100 px-2 py-0.5 text-xs text-neutral-700"
+					title="Partial search coverage"
 				>
 					Partial search coverage
 				</span>

@@ -65,7 +65,12 @@ const documentSummary = {
 	partially_indexed: false,
 };
 
-const documentPage = { total: 1, documents: [documentSummary] };
+const documentWindow = {
+	offset: 0,
+	total: 1,
+	documents: [documentSummary],
+	version: 'catalog-1',
+};
 
 const extraction = {
 	document_id: 'doc1',
@@ -189,14 +194,14 @@ describe('Collection display names', () => {
 });
 
 describe('Document commands', () => {
-	it('browses the active first page with an empty filename query', async () => {
+	it('browses the active first window with an empty filename query', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentPage;
+			if (cmd === 'get_documents') return documentWindow;
 		});
 
-		expect(await listDocuments('col1', '')).toEqual(documentPage);
+		expect(await listDocuments('col1', '')).toEqual(documentWindow);
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
@@ -212,14 +217,14 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('requests a bounded page of filename matches in the chosen membership view', async () => {
+	it('requests a bounded anchored window in the chosen membership view', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentPage;
+			if (cmd === 'get_documents') return documentWindow;
 		});
 
-		await listDocuments('col1', 'annual report', true, 25, 10);
+		await listDocuments('col1', 'annual report', true, 25, 10, 'doc1');
 		expect(invoked).toEqual([
 			{
 				cmd: 'get_documents',
@@ -229,6 +234,7 @@ describe('Document commands', () => {
 					includeTrashed: true,
 					offset: 25,
 					limit: 10,
+					anchorDocumentId: 'doc1',
 				},
 			},
 		]);
