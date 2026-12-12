@@ -6,6 +6,7 @@
 		title: string;
 		message: string;
 		confirmLabel?: string;
+		confirmDisabled?: boolean;
 		onConfirm: () => void;
 		onCancel: () => void;
 	}
@@ -14,6 +15,7 @@
 		title,
 		message,
 		confirmLabel = 'Delete',
+		confirmDisabled = false,
 		onConfirm,
 		onCancel,
 	}: Props = $props();
@@ -23,6 +25,8 @@
 	<p class="text-sm text-neutral-500">{message}</p>
 	{#snippet footer()}
 		<Button variant="outline" onclick={onCancel} autofocus>Cancel</Button>
-		<Button variant="solid" onclick={onConfirm}>{confirmLabel}</Button>
+		<Button variant="solid" disabled={confirmDisabled} onclick={onConfirm}>
+			{confirmLabel}
+		</Button>
 	{/snippet}
 </Modal>

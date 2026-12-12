@@ -9,6 +9,7 @@
 		onlinkclick?: (event: MouseEvent) => void;
 		/** Renders the row as a button. */
 		onclick?: () => void;
+		leading?: Snippet;
 		actions?: Snippet;
 		children: Snippet;
 	}
@@ -19,6 +20,7 @@
 		href,
 		onlinkclick,
 		onclick,
+		leading,
 		actions,
 		children,
 	}: Props = $props();
@@ -44,6 +46,9 @@
 			? 'transition-colors hover:border-neutral-400 hover:shadow-sm'
 			: ''}"
 >
+	{#if leading}
+		{@render leading()}
+	{/if}
 	{#if href}
 		<!-- Callers pass already-resolved paths. -->
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->

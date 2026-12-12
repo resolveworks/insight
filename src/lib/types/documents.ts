@@ -75,6 +75,22 @@ export interface DocumentPage {
 	documents: DocumentSummary[];
 }
 
+/** Actions available for a set of selected document IDs. */
+export type DocumentBatchAction = 'trash' | 'reextract';
+
+/** Eligibility at preview time, before the action rechecks the selection. */
+export interface DocumentBatchPreview {
+	selected: number;
+	eligible: number;
+}
+
+/** Final outcome for the selected IDs. */
+export interface DocumentBatchReport {
+	completed: number;
+	skipped: number;
+	failed: number;
+}
+
 /** A half-open range of UTF-8 bytes in the stored canonical Markdown. */
 export interface SourceRange {
 	start_byte: number;
