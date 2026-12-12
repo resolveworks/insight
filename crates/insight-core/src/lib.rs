@@ -389,9 +389,8 @@ impl AppState {
     /// 1. stops admitting collection administration and chat runs, cancels
     ///    active chat runs, then waits for both to finish before tearing down
     ///    the pipeline and stores,
-    /// 2. stops the pipeline — collection watchers close their replicas, content
-    ///    recovery stops, and the extract, index and relay tasks are joined, so
-    ///    no extraction or index write can publish after storage closes,
+    /// 2. settles in-flight publications, stops collection watchers and
+    ///    acquisition, then drains all accepted indexing work,
     /// 3. stops the search index writer and waits for its thread, releasing the
     ///    index directory,
     /// 4. shuts storage down: the docs engine, gossip, the blob store and the
@@ -423,9 +422,12 @@ impl AppState {
         // be held while the pipeline is cancelled and drained.
         self.collection_admin.drain().await;
 
-        self.pipeline.shutdown_and_join().await?;
-        self.index_worker.shutdown().await?;
-        self.storage.read().await.shutdown().await?;
+        // Each stage joins its tasks even on error. Keep this order and let
+        // the stores flush before returning the first teardown failure.
+        let pipeline = self.pipeline.shutdown_and_join().await;
+        let writer = self.index_worker.shutdown().await;
+        let storage = self.storage.read().await.shutdown().await;
+        pipeline.and(writer).and(storage)?;
 
         shutdown.completed = true;
         tracing::info!("App shut down");

@@ -139,6 +139,9 @@ impl IndexQueue {
                 if let Some(jobs) = state.take_batch(limit) {
                     return Some(jobs);
                 }
+                if state.stopping {
+                    return None;
+                }
             }
             tokio::select! {
                 biased;
@@ -181,12 +184,13 @@ impl IndexQueue {
         }
     }
 
-    /// Reject new work while the worker waits for any submitted transaction.
-    pub(super) async fn stop_admission(&self) {
+    /// End the stream after the last accepted job. Wake an idle consumer too.
+    pub(super) async fn close(&self) {
         self.state.lock().await.stopping = true;
+        self.ready.notify_one();
     }
 
-    /// Discard pending jobs and settle progress after running writes finish.
+    /// Finish the worker. Only abrupt cancellation can leave jobs to discard.
     pub(super) async fn shutdown(&self) {
         let mut state = self.state.lock().await;
         state.stopping = true;

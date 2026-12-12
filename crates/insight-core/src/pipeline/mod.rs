@@ -22,7 +22,7 @@ pub use types::IndexJob;
 use std::sync::Arc;
 
 use anyhow::Context;
-use futures::StreamExt;
+use futures::{future::join_all, StreamExt};
 use iroh::Watcher;
 use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -68,8 +68,8 @@ pub struct Pipeline {
     imports: ImportAdmission,
     local_cancel: CancellationToken,
     cancel: CancellationToken,
-    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
-    shutdown: Mutex<bool>,
+    // Held across joins so concurrent shutdowns all wait for the drain.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Pipeline {
@@ -86,7 +86,8 @@ impl Pipeline {
         let progress = ProgressTracker::new(events.clone(), cancel.child_token());
         let index_queue = IndexQueue::new(progress.clone());
         let index_lane = Arc::new(Mutex::new(()));
-        let relay = spawn_relay_watcher(storage.clone(), events.clone(), cancel.child_token());
+        let relay =
+            spawn_relay_watcher(storage.clone(), events.clone(), local_cancel.child_token());
         let index = workers::spawn_index_worker(
             index_queue.clone(),
             storage.clone(),
@@ -109,8 +110,7 @@ impl Pipeline {
                 imports: ImportAdmission::default(),
                 local_cancel,
                 cancel,
-                tasks: std::sync::Mutex::new(vec![relay, index]),
-                shutdown: Mutex::new(false),
+                tasks: Mutex::new(vec![relay, index]),
             },
             events_rx,
         )
@@ -288,25 +288,28 @@ impl Pipeline {
         self.local_cancel.cancel();
     }
 
-    /// Cancel operations and join everything that can access storage.
+    /// Stop producers, then drain accepted indexing while storage is still open.
     pub async fn shutdown_and_join(&self) -> anyhow::Result<()> {
-        let mut done = self.shutdown.lock().await;
-        if *done {
+        let mut tasks = self.tasks.lock().await;
+        if tasks.is_empty() {
             return Ok(());
         }
-        self.cancel.cancel();
+        // A publication already in progress is allowed to enqueue its result.
+        self.stop_local_operations();
         self.operations.drain().await;
         let watchers = std::mem::take(&mut *self.watchers.write().await);
-        for (_, watcher) in watchers {
-            watcher.shutdown().await?;
+        let stopped = join_all(watchers.into_values().map(CollectionWatcher::shutdown)).await;
+
+        // Closing the queue ends the worker only when empty. Cancelling the
+        // pipeline here would interrupt even a partially committed batch.
+        self.index_queue.close().await;
+        let mut result = stopped.into_iter().collect::<anyhow::Result<()>>();
+        while let Some(task) = tasks.last_mut() {
+            result = result.and(task.await.map_err(Into::into));
+            tasks.pop();
         }
-        let tasks = std::mem::take(&mut *self.tasks.lock().expect("pipeline task lock poisoned"));
-        for task in tasks {
-            task.await?;
-        }
-        self.progress.shutdown().await?;
-        *done = true;
-        Ok(())
+        self.cancel.cancel();
+        result.and(self.progress.shutdown().await)
     }
 }
 

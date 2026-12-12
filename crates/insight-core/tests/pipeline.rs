@@ -1,5 +1,6 @@
 //! Local publication and automatic indexing through the application boundary.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use insight_core::ocr::OcrPreferences;
@@ -7,6 +8,7 @@ use insight_core::pipeline::PipelineProgress;
 use insight_core::{search, AppEvent, AppState, Config};
 use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -38,6 +40,38 @@ async fn collection(state: &AppState, name: &str) -> NamespaceId {
         .await
         .unwrap()
         .0
+}
+
+struct BlockedWriter {
+    release: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl BlockedWriter {
+    async fn hold(state: &AppState) -> Self {
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let index = state.search.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _txn = index.write_txn().unwrap();
+            locked_tx.send(()).unwrap();
+            // Dropping the sender also releases the writer if the test unwinds.
+            let _ = release_rx.blocking_recv();
+        });
+        timeout(WAIT, locked_rx)
+            .await
+            .expect("the test must acquire the index writer")
+            .unwrap();
+        Self { release, task }
+    }
+
+    async fn release(self) {
+        self.release.send(()).unwrap();
+        timeout(WAIT, self.task)
+            .await
+            .expect("the blocker must let go of the index writer")
+            .unwrap();
+    }
 }
 
 async fn wait_for_pending_import(
@@ -334,16 +368,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     let path = temp.path().join("note.txt");
     std::fs::write(&path, b"evidence before indexing").unwrap();
 
-    let (locked_tx, locked_rx) = oneshot::channel();
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let index = state.search.clone();
-    let blocker = tokio::task::spawn_blocking(move || {
-        let _txn = index.write_txn().unwrap();
-        locked_tx.send(()).unwrap();
-        let _ = release_rx.blocking_recv();
-    });
-    timeout(WAIT, locked_rx).await.unwrap().unwrap();
-
+    let blocker = BlockedWriter::hold(&state).await;
     let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
         .await
         .expect("the import must not wait for the writer");
@@ -365,8 +390,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     assert_eq!((import.done, import.total), (1, 1));
     assert_eq!(import.failed_to_import, 0);
 
-    release_tx.send(()).unwrap();
-    blocker.await.unwrap();
+    blocker.release().await;
     let idle = wait_for_idle(&mut events, &collection).await;
     assert!(idle.listing_revision > progress.listing_revision);
     assert_eq!(idle.import, Some(import));
@@ -380,6 +404,71 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     assert_eq!(&hits[0].document_id, id);
     assert_eq!(hits[0].revision, stored.revision);
     state.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
+    const COUNT: usize = 25;
+    let (temp, state, mut events) = app().await;
+    let ns = collection(&state, "Import before shutdown").await;
+    let collection = ns.to_string();
+    let paths = (0..COUNT)
+        .map(|i| {
+            let path = temp.path().join(format!("note-{i}.txt"));
+            std::fs::write(&path, format!("published evidence for note {i}")).unwrap();
+            path
+        })
+        .collect();
+
+    let blocker = BlockedWriter::hold(&state).await;
+    let report = timeout(WAIT, state.pipeline.import_files(ns, paths))
+        .await
+        .expect("the import batch must be acknowledged while the writer is blocked");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), COUNT);
+    assert!(report.imported.iter().all(|file| !file.duplicate));
+
+    let config = state.config.clone();
+    timeout(WAIT, async {
+        let shutdown = state.shutdown();
+        tokio::pin!(shutdown);
+        // Start shutdown before unlocking LMDB; do not let the pipeline go idle first.
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        blocker.release().await;
+        shutdown.await
+    })
+    .await
+    .expect("graceful shutdown must finish once the writer is released")
+    .unwrap();
+    drop(state);
+    wait_for_idle(&mut events, &collection).await;
+
+    // Read the persisted index directly on reopen, before starting watchers.
+    let (state, _events) = AppState::new(config).await.unwrap();
+    let catalog =
+        search::catalog_window(&state.search, &collection, false, "", 0, COUNT, None).unwrap();
+    // This term is present in every body and in none of the filenames.
+    let result = state
+        .research()
+        .search(ns, "evidence", COUNT)
+        .await
+        .unwrap();
+    state.shutdown().await.unwrap();
+
+    assert_eq!(
+        (catalog.total, result.total_hits),
+        (COUNT, COUNT),
+        "reopened catalog rows and body search hits must cover every acknowledged import"
+    );
+    let ids: BTreeSet<_> = report
+        .imported
+        .into_iter()
+        .map(|file| file.document_id)
+        .collect();
+    let catalog_ids: BTreeSet<_> = catalog.documents.into_iter().map(|row| row.id).collect();
+    let hit_ids: BTreeSet<_> = result.hits.into_iter().map(|hit| hit.document_id).collect();
+    assert_eq!(catalog_ids, ids);
+    assert_eq!(hit_ids, ids);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -553,15 +642,7 @@ async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
     let path = temp.path().join("note.txt");
     std::fs::write(&path, b"published during rebuild").unwrap();
 
-    let (locked_tx, locked_rx) = oneshot::channel();
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let index = state.search.clone();
-    let blocker = tokio::task::spawn_blocking(move || {
-        let _txn = index.write_txn().unwrap();
-        locked_tx.send(()).unwrap();
-        let _ = release_rx.blocking_recv();
-    });
-    timeout(WAIT, locked_rx).await.unwrap().unwrap();
+    let blocker = BlockedWriter::hold(&state).await;
 
     // Start the rebuild while no background index work is queued. It cannot
     // complete while LMDB's writer is held, but the import can still finish.
@@ -578,8 +659,7 @@ async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
     let delete = state.delete_collection(ns);
     tokio::pin!(delete);
     assert!(futures::poll!(&mut delete).is_pending());
-    release_tx.send(()).unwrap();
-    blocker.await.unwrap();
+    blocker.release().await;
     let (rebuilt, deleted) = timeout(WAIT, async { tokio::join!(rebuild, delete) })
         .await
         .expect("the rebuild and deletion must both settle");

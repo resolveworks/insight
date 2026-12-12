@@ -14,7 +14,7 @@ mod xberg_support;
 use insight_core::research::ResearchError;
 use insight_core::storage::{Membership, ResultState};
 use insight_core::MembershipView;
-use xberg_support::{App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF};
+use xberg_support::{text_extraction, App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF, WAIT};
 
 /// A trashed document is still recorded, so a duplicate import of its bytes
 /// reports the existing member without renaming it or restoring it.
@@ -419,6 +419,45 @@ async fn a_shutdown_can_be_repeated_and_the_directory_reopens() {
         .collection_exists(namespace)
         .await
         .unwrap());
+    reopened.stop().await;
+}
+
+/// A selection already in flight can hand off its indexing job after quit starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = App::at(temp.path()).await;
+    let ns = app.collection("Selections").await;
+    let id = app.import_file(ns, "note.txt", NOTE_TXT).await;
+    app.wait_for_hits(ns, "first", 1).await;
+    let revision = app
+        .state
+        .storage
+        .read()
+        .await
+        .publish_extraction(ns, &id, text_extraction("replacement evidence"))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(WAIT, async {
+        let gate = app.state.storage.write().await;
+        let select = app.state.pipeline.select_extraction(ns, &id, &revision);
+        let shutdown = app.state.shutdown();
+        tokio::pin!(select, shutdown);
+        assert!(futures::poll!(&mut select).is_pending());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        drop(gate);
+        tokio::try_join!(select, shutdown)
+    })
+    .await
+    .expect("selection and shutdown must settle")
+    .unwrap();
+    drop(app);
+
+    let reopened = App::at(temp.path()).await;
+    let results = reopened.search(ns, "replacement", 1).await;
+    assert_eq!(results.hits.len(), 1);
+    assert_eq!(results.hits[0].revision, revision);
     reopened.stop().await;
 }
 

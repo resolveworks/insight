@@ -33,24 +33,10 @@ pub fn spawn_index_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            let batch = async {
-                // Wait without holding storage. Work queued during a rebuild
-                // must read current heads, not write a pre-rebuild snapshot.
-                let _lane = index_lane.lock().await;
-                reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs).await;
-            };
-            tokio::pin!(batch);
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    queue.stop_admission().await;
-                    // A request sent to the writer may still commit. Keep its
-                    // acknowledgement alive and join it before draining the queue.
-                    batch.await;
-                    break;
-                }
-                () = &mut batch => {}
-            }
+            // Work queued during a rebuild must read current heads, not write
+            // a pre-rebuild snapshot. Always await submitted writer requests.
+            let _lane = index_lane.lock().await;
+            reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs).await;
         }
         queue.shutdown().await;
     })
@@ -853,7 +839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_discards_pending_jobs_and_balances_progress() {
+    async fn abrupt_cancellation_discards_pending_jobs_and_balances_progress() {
         let test = Fixture::new().await;
         let (id, _) = test.publish(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
