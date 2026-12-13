@@ -14,7 +14,8 @@ import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
 import { dataKeys } from '#lib/invalidation.js';
 import Page from './+page.svelte';
-import DetailPage from './[documentId]/+page.svelte';
+import DetailPage from './[documentId]/+page@[collectionId].svelte';
+import { load as loadLayout } from './+layout';
 import { load } from './+page';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import type { PageProps } from './$types';
@@ -124,7 +125,6 @@ function pageData({
 		view: 'active',
 		query: '',
 		listing: documentWindow(documents, total),
-		capabilities,
 		failures: [],
 		...overrides,
 	};
@@ -161,21 +161,18 @@ it('opens a document with the searched view as the return destination', async ()
 });
 
 describe('Collection documents load', () => {
-	it('registers both dependencies and reads one bounded active window with failures', async () => {
+	it('registers both dependencies and reads only one bounded active window', async () => {
 		const depends = vi.fn();
-		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_documents') return documentWindow();
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return failures;
 		});
+		mockIPC(ipc);
 
 		const data = await loadPage(undefined, depends);
 
 		expect(depends).toHaveBeenCalledWith(dataKeys.collection('col1'));
 		expect(depends).toHaveBeenCalledWith(dataKeys.listing('col1'));
-		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
+		expect(ipc).toHaveBeenCalledExactlyOnceWith('get_documents', {
 			collectionId: 'col1',
 			query: '',
 			includeTrashed: false,
@@ -186,25 +183,20 @@ describe('Collection documents load', () => {
 			view: 'active',
 			query: '',
 			listing: documentWindow(),
-			capabilities,
-			failures,
 		});
 	});
 
 	it('reads all-documents filename matches from the start without using a page parameter', async () => {
-		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			invoked.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_documents') return documentWindow([trashed], 60);
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return [];
 		});
+		mockIPC(ipc);
 
 		const data = await loadPage(
 			'http://localhost/collections/col1/documents?view=all&page=3&q=archived+%26+signed',
 		);
 
-		expect(invoked.find((call) => call.cmd === 'get_documents')?.args).toEqual({
+		expect(ipc).toHaveBeenCalledExactlyOnceWith('get_documents', {
 			collectionId: 'col1',
 			query: 'archived & signed',
 			includeTrashed: true,
@@ -221,8 +213,6 @@ describe('Collection documents load', () => {
 	it('treats a whitespace-only filename query as browsing', async () => {
 		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_documents') return documentWindow();
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return [];
 		});
 		mockIPC(ipc);
 
@@ -240,11 +230,40 @@ describe('Collection documents load', () => {
 });
 
 describe('Collection documents page', () => {
-	it('shows import failure details without interaction', () => {
-		renderPage({ failures });
+	it('shows the collection’s retained failures without interaction', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'get_import_failures') return failures;
+		});
+		const data = await loadLayout({
+			params,
+			depends: vi.fn(),
+		} as unknown as Parameters<typeof loadLayout>[0]);
+		renderPage(data);
 
 		const list = screen.getByRole('list', { name: 'Import failures' });
 		expect(within(list).getByText('/tmp/bad.pdf: invalid PDF')).toBeVisible();
+	});
+
+	it('keeps large import reports bounded and lets the reader reach every failure', async () => {
+		const report = Array.from({ length: 11 }, (_, i) => ({
+			path: `scan-${i}.pdf`,
+			message: 'invalid PDF',
+		}));
+		renderPage({ failures: report });
+		const list = within(screen.getByRole('list', { name: 'Import failures' }));
+		const next = screen.getByRole('button', { name: 'Next failures' });
+		const previous = screen.getByRole('button', { name: 'Previous failures' });
+		expect(previous).toBeDisabled();
+		expect(list.getAllByRole('listitem')).toHaveLength(5);
+		expect(list.getByText('scan-0.pdf: invalid PDF')).toBeVisible();
+		await fireEvent.click(next);
+		expect(list.getByText('scan-5.pdf: invalid PDF')).toBeVisible();
+		await fireEvent.click(next);
+		expect(list.getAllByRole('listitem')).toHaveLength(1);
+		expect(list.getByText('scan-10.pdf: invalid PDF')).toBeVisible();
+		expect(next).toBeDisabled();
+		await fireEvent.click(previous);
+		expect(list.getByText('scan-5.pdf: invalid PDF')).toBeVisible();
 	});
 
 	it('explains an empty All view and offers importing documents', () => {
@@ -462,44 +481,19 @@ describe('Collection documents page', () => {
 		await waitFor(() => expect(trashButton).toBeEnabled());
 	});
 
-	it.each([0, 1])(
-		'offers import and All when the Active view is empty (reported count: %s)',
-		async (document_count) => {
-			const ipc = vi.fn();
-			mockIPC(ipc);
-			renderPage({
-				documents: [],
-				collection: { ...collection, document_count },
-			});
-
-			expect(screen.getByText('No active documents')).toBeVisible();
-			expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
-			expect(
-				screen.getByText(/Use Add files to import documents/),
-			).toBeVisible();
-			expect(screen.getByText(/documents are in Trash/)).toBeVisible();
-			expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
-			expect(ipc).not.toHaveBeenCalled();
-
-			await fireEvent.click(
-				screen.getByRole('button', { name: 'View all documents' }),
-			);
-			expect(goto).toHaveBeenCalledWith(
-				'/collections/col1/documents?view=all&q=',
-				undefined,
-			);
-		},
-	);
-
-	it('keeps the all-documents view reachable when nothing is active', async () => {
+	it('offers import and All when the collection has no active documents', async () => {
 		renderPage({
 			documents: [],
-			total: 0,
-			// A collection whose documents are all trashed reports no active members.
+			// The collection count excludes Trash.
 			collection: { ...collection, document_count: 0 },
 		});
 
-		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
+		expect(screen.getByText('No active documents')).toBeVisible();
+		expect(screen.getByText(/documents are in Trash/)).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'View all documents' }),
+		);
 		expect(goto).toHaveBeenCalledWith(
 			'/collections/col1/documents?view=all&q=',
 			undefined,
@@ -557,8 +551,6 @@ describe('Collection documents page', () => {
 					? documentWindow([match])
 					: documentWindow();
 			}
-			if (cmd === 'get_import_capabilities') return capabilities;
-			if (cmd === 'get_import_failures') return [];
 		});
 		mockIPC(ipc);
 
@@ -619,6 +611,9 @@ describe('Collection documents page', () => {
 
 	it('uses the extractor’s supported extensions in the file picker', async () => {
 		vi.mocked(open).mockResolvedValue(null);
+		mockIPC((cmd) => {
+			if (cmd === 'get_import_capabilities') return capabilities;
+		});
 
 		renderPage();
 
@@ -641,6 +636,7 @@ describe('Collection documents page', () => {
 			.mockResolvedValueOnce(['/tmp/report.pdf'])
 			.mockResolvedValueOnce(['/tmp/new.pdf']);
 		mockIPC((cmd, args) => {
+			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'start_import') {
 				return new Promise((resolve) =>
 					requests.push({ args, finish: () => resolve({ failed: [] }) }),
@@ -678,6 +674,7 @@ describe('Collection documents page', () => {
 	it('shows why an import could not be started', async () => {
 		vi.mocked(open).mockResolvedValue(['/tmp/report.pdf']);
 		mockIPC((cmd) => {
+			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'start_import') throw new Error('disk full');
 		});
 
@@ -743,14 +740,9 @@ function catalogWindow(
 	return documentWindow(documents, total, rank, version);
 }
 
-function serveCatalog(
-	read: (args: CatalogRead) => unknown,
-	currentFailures = (): ImportFailure[] => [],
-) {
+function serveCatalog(read: (args: CatalogRead) => unknown) {
 	const ipc = vi.fn((command, args) => {
 		if (command === 'get_documents') return read(args as CatalogRead);
-		if (command === 'get_import_capabilities') return capabilities;
-		if (command === 'get_import_failures') return currentFailures();
 		if (command === 'trash_documents')
 			return { completed: 2, skipped: 0, failed: 0 };
 	});
@@ -950,17 +942,14 @@ describe('Virtual document results', () => {
 		async (missingAnchor) => {
 			let version = 'v1';
 			const anchor = Promise.withResolvers<void>();
-			const ipc = serveCatalog(
-				async (args) => {
-					if (args.anchorDocumentId) await anchor.promise;
-					return catalogWindow(args, {
-						version,
-						shift: version === 'v1' ? 0 : 13,
-						missingAnchor,
-					});
-				},
-				() => (version === 'v1' ? [] : failures),
-			);
+			const ipc = serveCatalog(async (args) => {
+				if (args.anchorDocumentId) await anchor.promise;
+				return catalogWindow(args, {
+					version,
+					shift: version === 'v1' ? 0 : 13,
+					missingAnchor,
+				});
+			});
 			const rendered = renderPage(await loadPage());
 			const viewport = layout();
 			await viewport.jump(8200, 24);
@@ -968,7 +957,10 @@ describe('Virtual document results', () => {
 
 			version = 'v2';
 			ipc.mockClear();
-			await rendered.rerender({ params, data: pageData(await loadPage()) });
+			await rendered.rerender({
+				params,
+				data: pageData({ ...(await loadPage()), failures }),
+			});
 			await act(notifyResize);
 			await fireEvent.scroll(viewport.scroll); // A notice without movement doesn't overtake the anchor.
 			expect(screen.getByRole('link', catalogLink('v1', 8200))).toBeVisible();

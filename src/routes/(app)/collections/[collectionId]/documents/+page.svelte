@@ -11,7 +11,9 @@
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import ImportFailures from './ImportFailures.svelte';
 	import {
+		getImportCapabilities,
 		restoreDocument,
 		startImport,
 		trashDocument,
@@ -115,12 +117,13 @@
 		importError = null;
 		actionError = null;
 		try {
+			const { extensions } = await getImportCapabilities();
 			const files = await open({
 				multiple: true,
 				filters: [
 					{
 						name: 'Supported documents',
-						extensions: data.capabilities.extensions,
+						extensions,
 					},
 				],
 			});
@@ -169,21 +172,9 @@
 <Page bind:scrollElement>
 	<div bind:this={controls} class="flex flex-col gap-6">
 		{#if data.failures.length > 0}
-			<section
-				class="rounded-lg border border-neutral-300 bg-neutral-100 p-4 text-sm text-neutral-800"
-			>
-				<h2 id="import-failures" class="font-medium">Import failures</h2>
-				<ul
-					aria-labelledby="import-failures"
-					class="mt-2 list-disc space-y-1 ps-4 break-words"
-				>
-					{#each data.failures as failure, index (index)}
-						<li>
-							{failure.path}: {failure.message}
-						</li>
-					{/each}
-				</ul>
-			</section>
+			{#key `${collectionId}:${pipelineProgressFor(collectionId)?.import?.id}`}
+				<ImportFailures failures={data.failures} />
+			{/key}
 		{/if}
 
 		{#if importError}
