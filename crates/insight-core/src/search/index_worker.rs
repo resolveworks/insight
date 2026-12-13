@@ -105,7 +105,7 @@ impl IndexWorkerHandle {
             .await
             .context("index worker join task failed")?
             .map_err(|_| anyhow::anyhow!("index worker thread panicked"))?;
-        tracing::info!("Index worker shut down");
+        log::info!("Index worker shut down");
         Ok(())
     }
 
@@ -227,7 +227,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
     let join = thread::Builder::new()
         .name("index-worker".into())
         .spawn(move || {
-            tracing::info!("Index worker started");
+            log::info!("Index worker started");
 
             // Process requests until the channel closes or a shutdown is
             // queued behind every write accepted before it.
@@ -243,7 +243,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
                 }
             }
 
-            tracing::info!("Index worker stopped");
+            log::info!("Index worker stopped");
         })
         .expect("Failed to spawn index worker thread");
 
@@ -301,21 +301,9 @@ fn process_request(
             document_ids,
             response_tx,
         } => {
-            tracing::debug!(
-                collection_id = %collection_id,
-                document_count = document_ids.len(),
-                "Processing delete documents request"
-            );
-
             let result = delete_documents(index, indexer_config, &collection_id, &document_ids);
 
-            if let Err(ref e) = result {
-                tracing::error!(
-                    collection_id = %collection_id,
-                    error = %e,
-                    "Failed to delete documents"
-                );
-            } else if let Ok(true) = result {
+            if let Ok(true) = result {
                 terms_cache
                     .lock()
                     .expect("terms cache lock poisoned")
@@ -344,18 +332,13 @@ fn process_request(
             collection_id,
             response_tx,
         } => {
-            tracing::debug!(collection_id = %collection_id, "Deleting collection document index records");
-
             let result = delete_documents_by_collection(index, indexer_config, &collection_id);
 
-            if let Err(ref e) = result {
-                tracing::error!(collection_id = %collection_id, error = %e, "Failed to delete collection document index records");
-            } else if let Ok(count) = result {
+            if result.is_ok() {
                 terms_cache
                     .lock()
                     .expect("terms cache lock poisoned")
                     .remove(&collection_id);
-                tracing::debug!(collection_id = %collection_id, deleted = count, "Deleted collection document index records");
             }
 
             let _ = response_tx.send(result);

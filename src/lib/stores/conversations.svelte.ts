@@ -14,6 +14,7 @@ import {
 	loadConversation,
 	startChat,
 } from '#lib/api/conversation.js';
+import { describeError } from '#lib/api/provider.js';
 import type {
 	ChatEvent,
 	ConversationSummary,
@@ -150,9 +151,8 @@ async function loadById(
 		return true;
 	} catch (e) {
 		if (!opts.silent) {
-			error = `Failed to load conversation: ${e}`;
+			error = `Failed to load conversation: ${describeError(e)}`;
 		}
-		console.error('Failed to load conversation:', e);
 		return false;
 	}
 }
@@ -172,8 +172,7 @@ async function createNew(): Promise<boolean> {
 		persistActiveId();
 		return true;
 	} catch (e) {
-		error = `Failed to start chat: ${e}`;
-		console.error('Failed to start chat:', e);
+		error = `Failed to start chat: ${describeError(e)}`;
 		return false;
 	}
 }
@@ -257,8 +256,7 @@ export async function deleteConversation(
 	try {
 		await deleteConversationCommand(collectionId, id);
 	} catch (e) {
-		error = `Failed to delete conversation: ${e}`;
-		console.error('Failed to delete conversation:', e);
+		error = `Failed to delete conversation: ${describeError(e)}`;
 		return false;
 	}
 
@@ -311,8 +309,7 @@ export async function sendMessage(text: string): Promise<void> {
 			onEvent: channel,
 		});
 	} catch (e) {
-		error = `Failed to send message: ${e}`;
-		console.error('Failed to send message:', e);
+		error = `Failed to send message: ${describeError(e)}`;
 		isGenerating = false;
 	}
 }

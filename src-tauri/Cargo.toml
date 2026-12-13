@@ -38,9 +38,7 @@ anyhow = "1"
 
 # Utilities
 tokio-util = "0.7"
-# `log` forwards every tracing event in the app (insight-core, milli, iroh)
-# to tauri-plugin-log, which is a `log` logger.
-tracing = { version = "0.1", features = ["log"] }
+log = "0.4"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

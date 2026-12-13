@@ -29,14 +29,20 @@ pub struct BatchReport {
 }
 
 impl BatchReport {
-    fn record(&mut self, namespace_id: NamespaceId, id: &str, result: anyhow::Result<bool>) {
+    fn log_outcome(&self, action: &str) {
+        log::info!(
+            "Batch {action} finished: completed={}, skipped={}, failed={}",
+            self.completed,
+            self.skipped,
+            self.failed
+        );
+    }
+
+    fn record(&mut self, result: anyhow::Result<bool>) {
         match result {
             Ok(true) => self.completed += 1,
             Ok(false) => self.skipped += 1,
-            Err(error) => {
-                self.failed += 1;
-                tracing::error!(%namespace_id, document_id = id, error = %format_args!("{error:#}"), "Document batch item failed");
-            }
+            Err(_) => self.failed += 1,
         }
     }
 }
@@ -86,16 +92,14 @@ impl Pipeline {
                         if matches!(result, Ok(true)) {
                             changed.push(id);
                         }
-                        report.record(namespace_id, id, result);
+                        report.record(result);
                     }
                     self.update_membership_catalog(namespace_id, &changed).await;
                 }
-                Err(error) => {
-                    report.failed += chunk.len();
-                    tracing::error!(%namespace_id, error = %format_args!("{error:#}"), "Opening collection for batch trash failed");
-                }
+                Err(_) => report.failed += chunk.len(),
             }
         }
+        report.log_outcome("trash");
         report
     }
 
@@ -123,17 +127,17 @@ impl Pipeline {
                     let (pipeline, preferences, cancel) =
                         (&pipeline, &preferences, operation.cancel());
                     async move {
-                        let result = pipeline
+                        pipeline
                             .create_extraction_inner(namespace_id, &id, preferences, cancel)
-                            .await;
-                        (id, result)
+                            .await
                     }
                 })
                 .buffer_unordered(LOOK_AHEAD);
             tokio::pin!(work);
-            while let Some((id, result)) = work.next().await {
-                report.record(namespace_id, &id, result);
+            while let Some(result) = work.next().await {
+                report.record(result);
             }
+            report.log_outcome("re-extraction");
             pipeline.progress.finish_background(&collection).await;
             report
         })

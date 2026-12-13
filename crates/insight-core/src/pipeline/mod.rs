@@ -261,9 +261,9 @@ impl Pipeline {
                     self.index_queue.enqueue(namespace_id, id.to_owned()).await;
                 }
             }
-            Err(error) => tracing::error!(
-                %namespace_id, error = %format_args!("{error:#}"),
-                "Catalog reconciliation failed after saving membership"
+            Err(_) => log::error!(
+                "Catalog reconciliation failed after saving membership for {} documents",
+                document_ids.len()
             ),
         }
     }

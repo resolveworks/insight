@@ -4874,6 +4874,7 @@ dependencies = [
  "anyhow",
  "insight-core",
  "iroh-docs",
+ "log",
  "serde",
  "serde_json",
  "tauri",
@@ -4884,7 +4885,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
  "uuid",
 ]
 
@@ -4903,6 +4903,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-docs",
  "iroh-gossip",
+ "log",
  "memmap2",
  "milli",
  "rig",
@@ -4917,7 +4918,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
- "tracing",
  "xberg",
 ]
 

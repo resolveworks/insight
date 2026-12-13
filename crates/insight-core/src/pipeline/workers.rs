@@ -51,7 +51,6 @@ async fn reconcile_batch(
 ) {
     let mut members = Vec::new();
     let mut evictions: HashMap<String, Vec<String>> = HashMap::new();
-    let mut errors = Vec::new();
     for job in &jobs {
         if cancel.is_cancelled() {
             break;
@@ -67,14 +66,16 @@ async fn reconcile_batch(
                 .entry(job.namespace_id.to_string())
                 .or_default()
                 .push(job.document_id.clone()),
-            Err(error) => errors.push(error.context(format!(
-                "read head for {}/{}",
-                job.namespace_id, job.document_id
-            ))),
+            Err(_) => log::error!("Reading winning head failed"),
         }
     }
 
-    errors.extend(reconcile_members(storage, index_worker, Some(progress), cancel, members).await);
+    // Rebuild callers receive detailed errors. Background logs must not include
+    // the evidence or identifiers that may be present in their error chains.
+    let errors = reconcile_members(storage, index_worker, Some(progress), cancel, members).await;
+    if !errors.is_empty() {
+        log::error!("Index reconciliation failed: {} errors", errors.len());
+    }
     for (collection, ids) in evictions {
         if cancel.is_cancelled() {
             break;
@@ -82,13 +83,8 @@ async fn reconcile_batch(
         match index_worker.delete_documents(collection.clone(), ids).await {
             Ok(true) => progress.catalog_changed(&collection).await,
             Ok(false) => {}
-            Err(error) => {
-                errors.push(error.context(format!("evict absent members of {collection}")))
-            }
+            Err(_) => log::error!("Evicting absent catalog members failed"),
         }
-    }
-    for error in errors {
-        tracing::error!(error = %format_args!("{error:#}"), "Index reconciliation failed");
     }
     for job in jobs {
         progress
@@ -160,26 +156,24 @@ pub(super) async fn reconcile_document_catalogs<'a>(
                 Ok(Some(head)) => {
                     let (document, artifact_error) =
                         catalog_document(&storage, namespace, &head).await;
-                    if let Some(error) = artifact_error {
-                        tracing::error!(error = %format_args!("{error:#}"), "Catalog reconciliation failed");
+                    if artifact_error.is_some() {
+                        log::error!("Checking selected artifact for catalog failed");
                     }
                     catalog.push(document);
                     members.push(id);
                 }
                 Ok(None) => absent.push(id.to_owned()),
-                Err(error) => tracing::error!(
-                    %namespace, %id, error = %format_args!("{error:#}"), "Reading winning head failed"
-                ),
+                Err(_) => log::error!("Reading winning head failed"),
             }
         }
     }
-    if !absent.is_empty() {
-        if let Err(error) = index_worker
+    if !absent.is_empty()
+        && index_worker
             .delete_documents(namespace.to_string(), absent)
             .await
-        {
-            tracing::error!(%namespace, error = %format_args!("{error:#}"), "Evicting absent catalog members failed");
-        }
+            .is_err()
+    {
+        log::error!("Evicting absent catalog members failed");
     }
     if catalog.is_empty() {
         return Ok(Vec::new());

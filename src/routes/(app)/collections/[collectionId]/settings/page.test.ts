@@ -268,6 +268,40 @@ describe('Collection settings actions', () => {
 		).toHaveTextContent('Remove "Shared collection col1" from Insight?');
 	});
 
+	it('shows why removal failed and clears the alert when retried', async () => {
+		const retry = Promise.withResolvers<void>();
+		let attempts = 0;
+		mockIPC((cmd) => {
+			if (cmd === 'remove_collection') {
+				if (attempts++ === 0)
+					throw { code: 'storage_error', message: 'Disk is read-only' };
+				return retry.promise;
+			}
+		});
+
+		renderPage();
+		async function confirmRemoval() {
+			await fireEvent.click(
+				screen.getByRole('button', { name: 'Remove collection' }),
+			);
+			const dialog = screen.getByRole('dialog', { name: 'Remove collection' });
+			await fireEvent.click(
+				within(dialog).getByRole('button', { name: 'Remove collection' }),
+			);
+		}
+
+		await confirmRemoval();
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Failed to remove collection: Disk is read-only',
+		);
+		expect(goto).not.toHaveBeenCalled();
+
+		await confirmRemoval();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		retry.resolve();
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/collections'));
+	});
+
 	it('explains what removal affects and returns to the collection list', async () => {
 		const removed: unknown[] = [];
 		mockIPC((cmd, payload) => {

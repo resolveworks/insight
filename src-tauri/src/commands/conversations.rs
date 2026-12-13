@@ -111,7 +111,6 @@ pub async fn start_chat(
         .await
         .storage_err()?;
 
-    tracing::info!("Started new chat conversation: {}/{}", collection_id, id);
     conversation_view(&state, &collection_id, &id, meta.title).await
 }
 
@@ -123,12 +122,6 @@ pub async fn delete_conversation(
     conversation_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    tracing::info!(
-        "Deleting conversation {}/{}",
-        collection_id.namespace(),
-        conversation_id
-    );
-
     if let Some(run) = state.cancel_chat_run(&conversation_id) {
         // The run can still be writing this conversation's transcript; wait
         // for it before deleting the files it would otherwise recreate.
@@ -159,49 +152,33 @@ pub async fn send_message(
     on_event: Channel<ChatEvent>,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    tracing::info!(
-        "Sending message to conversation {}/{}: {}",
-        collection_id.namespace(),
-        conversation_id,
-        message
-    );
-
     let state_owned = state.inner().clone();
     let collection_id = collection_id.namespace().to_string();
     let conv_id = conversation_id.clone();
     let error_channel = on_event.clone();
 
     state
-        .start_chat_run(&conversation_id, move |cancel| {
-            let state = state_owned;
-            let collection_id = collection_id;
-            let conv_id = conv_id.clone();
-            async move {
-                if let Err(e) = runtime::send_message(
-                    &state,
-                    &collection_id,
-                    &conv_id,
-                    message,
-                    move |value| {
-                        let _ = on_event.send(value);
-                    },
-                    cancel,
-                )
-                .await
-                {
-                    tracing::error!(
-                        conversation_id = %conv_id,
-                        error = %e,
-                        error_chain = ?e,
-                        "Agent run error"
-                    );
-                    // The run failed before or outside the stream: the frontend
-                    // is waiting on the channel, so surface the failure there
-                    // instead of leaving the chat stuck in its generating state.
-                    let _ = error_channel.send(ChatEvent::RunFailed {
-                        message: format!("Agent run failed: {e}"),
-                    });
-                }
+        .start_chat_run(&conversation_id, move |cancel| async move {
+            if let Err(e) = runtime::send_message(
+                &state_owned,
+                &collection_id,
+                &conv_id,
+                message,
+                move |value| {
+                    let _ = on_event.send(value);
+                },
+                cancel,
+            )
+            .await
+            {
+                // Provider failures can echo the request. Keep details on the chat channel.
+                log::error!("Research run failed");
+                // The run failed before or outside the stream: the frontend
+                // is waiting on the channel, so surface the failure there
+                // instead of leaving the chat stuck in its generating state.
+                let _ = error_channel.send(ChatEvent::RunFailed {
+                    message: format!("Agent run failed: {e}"),
+                });
             }
         })
         .map_err(|error| {
@@ -218,6 +195,5 @@ pub async fn cancel_generation(
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     state.cancel_chat_run(&conversation_id);
-    tracing::info!("Cancelled generation for conversation {}", conversation_id);
     Ok(())
 }

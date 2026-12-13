@@ -200,6 +200,37 @@ describe('Collections landing page', () => {
 });
 
 describe('Collection creation', () => {
+	it('shows why creation failed and clears the alert when retried', async () => {
+		const retry = Promise.withResolvers<Collection>();
+		let attempts = 0;
+		mockIPC((cmd) => {
+			if (cmd === 'create_collection') {
+				if (attempts++ === 0)
+					throw { code: 'storage_error', message: 'Disk is full' };
+				return retry.promise;
+			}
+		});
+
+		renderPage();
+		const field = screen.getByPlaceholderText('New collection...');
+		const form = field.closest('form')!;
+		async function submit() {
+			await fireEvent.input(field, { target: { value: 'New research' } });
+			await fireEvent.submit(form);
+		}
+
+		await submit();
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Failed to create collection: Disk is full',
+		);
+		expect(goto).not.toHaveBeenCalled();
+
+		await submit();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		retry.resolve({ id: 'new1', name: 'New research', document_count: 0 });
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/collections/new1'));
+	});
+
 	it('creates one collection when the form is submitted twice', async () => {
 		const created: string[] = [];
 		mockIPC((cmd, args) => {

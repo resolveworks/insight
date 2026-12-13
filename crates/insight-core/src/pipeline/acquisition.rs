@@ -80,8 +80,8 @@ pub(super) async fn run(
             if work.scan {
                 match storage.read().await.catalog_entries(namespace).await {
                     Ok(entries) => scanned = entries,
-                    Err(error) => {
-                        tracing::warn!(%namespace, %error, "Catalog acquisition scan failed")
+                    Err(_) => {
+                        log::warn!("Catalog acquisition scan failed")
                     }
                 }
                 // A scan can supply the same entry but cannot replace the
@@ -123,8 +123,8 @@ async fn acquire(
 ) {
     let key = match std::str::from_utf8(entry.key()) {
         Ok(key) => key.to_string(),
-        Err(error) => {
-            tracing::error!(%namespace, %error, "Invalid catalog key");
+        Err(_) => {
+            log::error!("Invalid catalog key");
             return;
         }
     };
@@ -132,8 +132,8 @@ async fn acquire(
         Ok(acquired) if acquired || remote => {}
         // Passive scans acquire missing bytes, not missing index rows.
         Ok(_) => return,
-        Err(error) => {
-            tracing::warn!(%namespace, %key, %error, "Published content acquisition failed");
+        Err(_) => {
+            log::warn!("Published content acquisition failed");
             return;
         }
     }
@@ -147,7 +147,7 @@ async fn acquire(
                 index.enqueue(namespace, id.to_string()).await;
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(%namespace, %id, %error, "Cannot read shared selection"),
+            Err(_) => log::warn!("Cannot read shared selection"),
         }
     }
 }
