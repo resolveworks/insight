@@ -14,7 +14,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::StreamExt;
 use iroh_docs::NamespaceId;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
-use rig::completion::{CompletionRequest, Document, Message};
+use rig::completion::{Document, Message};
 use rig_core::{operation::Completion, DynModel};
 use tokio_util::sync::CancellationToken;
 
@@ -37,9 +37,6 @@ Tell a clear, concise story at the level of detail the question warrants. It sho
 Search for relevant documents and read further when you need more context. Say when a document is only partially indexed or its extraction failed. Note gaps or contradictions worth pursuing.
 
 Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search hit or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
-
-/// Prompt used to summarize a conversation into a short title.
-const TITLE_PROMPT: &str = "Summarize this conversation in a short title of at most 50 characters. Output ONLY the title, nothing else.";
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
@@ -106,10 +103,10 @@ fn format_collection_terms(terms: &[TermFrequency]) -> String {
 /// The run emits the user's item, then [`ChatEvent`]s as the agent produces
 /// them, and ends with [`ChatEvent::RunFinished`] carrying the items this run
 /// appended. That event is the commit: the turn's messages, its `updated`
-/// time, and its generated title are all persisted before it is sent. A stream
-/// error ends the run and is returned as `Err`, so the caller owns the single
-/// failure event on the channel. Cancelling `cancel` aborts the run (dropping
-/// the stream and any title generation), records nothing, and returns `Ok(())`
+/// time, and the title from the first committed user message are all persisted
+/// before it is sent. A stream error ends the run and is returned as `Err`, so
+/// the caller owns the single failure event on the channel. Cancelling `cancel`
+/// while streaming drops the stream, records nothing, and returns `Ok(())`
 /// after an empty [`ChatEvent::RunFinished`].
 pub async fn send_message(
     state: &AppState,
@@ -202,7 +199,6 @@ async fn send_message_with_model(
         model,
         native_images,
     } = build_model(state)?;
-    let needs_title = meta.title.is_empty();
     let initial_history = load_history(state, collection_id, conversation_id).await?;
     let base = initial_history.len();
     on_event(ChatEvent::ItemUpserted {
@@ -214,7 +210,7 @@ async fn send_message_with_model(
         collection_id,
         conversation_id,
         meta.system_prompt,
-        model.clone(),
+        model,
         native_images,
         base,
     )?;
@@ -225,7 +221,7 @@ async fn send_message_with_model(
     };
     let terms_document = collection_terms_document(state, collection_id)?;
     let mut stream = agent
-        .prompt(message)
+        .prompt(message.as_str())
         .documents([scope_document, terms_document])
         .stream();
     let mut transcript = RunTranscript::new(&initial_history);
@@ -265,36 +261,12 @@ async fn send_message_with_model(
 
     // Everything this turn persisted is durable before the commit event: the
     // client re-reads the conversation list when it arrives.
+    let first_message = initial_history.is_empty().then_some(message.as_str());
     state
         .memory
-        .touch(collection_id, conversation_id)
+        .record_completed_turn(collection_id, conversation_id, first_message)
         .await
-        .map_err(|e| anyhow!("failed to touch conversation: {e}"))?;
-
-    // First real turn: replace the empty title with a generated one. Cancelling
-    // here leaves the title empty, which the next turn generates.
-    if needs_title {
-        let history = initial_history
-            .into_iter()
-            .chain(final_messages)
-            .collect::<Vec<_>>();
-        if history.len() >= 2 {
-            let generated = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                result = generate_title_with(
-                    state,
-                    collection_id,
-                    conversation_id,
-                    &history,
-                    &model,
-                ) => Some(result),
-            };
-            if let Some(Err(e)) = generated {
-                tracing::warn!(conversation_id, error = %e, "title generation failed");
-            }
-        }
-    }
+        .context("failed to update conversation metadata")?;
 
     on_event(ChatEvent::RunFinished { items });
 
@@ -329,54 +301,6 @@ async fn load_history(
         .map_err(|e| anyhow!("failed to load conversation history: {e}"))
 }
 
-/// Title generation over an explicit model, so the agent run can reuse its
-/// handle and tests can inject a mock.
-async fn generate_title_with(
-    state: &AppState,
-    collection_id: &str,
-    conversation_id: &str,
-    history: &[Message],
-    model: &DynModel<Completion>,
-) -> Result<()> {
-    let generated = model
-        .call(CompletionRequest::new(Message::user(TITLE_PROMPT)).messages(history.iter().cloned()))
-        .await
-        .ok()
-        .map(|response| response.text())
-        .filter(|t| !t.trim().is_empty());
-
-    let title = match generated {
-        Some(t) => rig_memory::title_of(&t),
-        None => first_user_text(history)
-            .map(|t| rig_memory::title_of(&t))
-            .unwrap_or_default(),
-    };
-    if title.is_empty() {
-        return Ok(());
-    }
-    state
-        .memory
-        .set_title(collection_id, conversation_id, &title)
-        .await
-        .map_err(|e| anyhow!("failed to set conversation title: {e}"))
-}
-
-/// Concatenated text of the first user message in `history`.
-fn first_user_text(history: &[Message]) -> Option<String> {
-    history.iter().find_map(|m| match m {
-        Message::User { content } => Some(
-            content
-                .iter()
-                .filter_map(|c| match c {
-                    rig::message::UserContent::Text(t) => Some(t.text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
-        ),
-        _ => None,
-    })
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,21 +517,10 @@ mod tests {
         );
         assert!(matches!(history.first(), Some(Message::User { .. })));
         assert!(matches!(history.last(), Some(Message::Assistant(_))));
-
-        // Meta was touched and the empty title replaced (fallback: the first
-        // user message).
-        let meta = state
-            .memory
-            .load_meta(&collection_id, id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!meta.title.is_empty());
-        assert!(meta.title.starts_with("What do the reports say?"));
     }
 
     /// The commit event is what the client re-reads the conversation list on:
-    /// by then the generated title must already be what the list reports.
+    /// by then the title from the first user message must be in the list.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_conversation_list_shows_the_new_title_when_the_run_commits() {
         let (_tmp, state) = test_state().await;
@@ -628,7 +541,7 @@ mod tests {
             &state,
             &collection_id,
             id,
-            "What do the reports say?".into(),
+            "  What do the reports say\nabout the proposed harbor expansion and its costs? ".into(),
             model,
             move |event| {
                 if matches!(event, ChatEvent::RunFinished { .. }) {
@@ -646,8 +559,8 @@ mod tests {
 
         let listed = at_commit.lock().unwrap().clone().expect("run committed");
         assert_eq!(listed.len(), 1);
-        assert_ne!(
-            listed[0].title, DEFAULT_TITLE,
+        assert_eq!(
+            listed[0].title, "What do the reports say about the proposed harbor expansion…",
             "the title must be durable before the commit event"
         );
     }
@@ -961,7 +874,6 @@ mod tests {
         let saved_prompt =
             "  Compare the reports by publication date.\nFlag ‘preliminary’ findings.\n";
         let collection_id = setup_conversation(&state, id, "Climate Reports", saved_prompt).await;
-        let title_prompt = Message::user(TITLE_PROMPT);
 
         for (question, stored_count) in [("Which report came first?", 2), ("What did it find?", 4)]
         {
@@ -979,15 +891,8 @@ mod tests {
             .unwrap();
 
             let requests = probe.requests();
-            let chat_requests: Vec<_> = requests
-                .iter()
-                .filter(|request| {
-                    request.chat_history.last().map(AsRef::as_ref) != Some(&title_prompt)
-                })
-                .collect();
-            let [request] = chat_requests.as_slice() else {
-                panic!("expected one chat request for {question:?}");
-            };
+            assert_eq!(requests.len(), 1, "model requests for {question:?}");
+            let request = &requests[0];
             let system_messages: Vec<_> = request
                 .chat_history
                 .iter()
@@ -1079,6 +984,8 @@ mod tests {
         combined.extend(run_finished.iter().cloned());
         assert_eq!(combined, all_items);
         assert_eq!(&all_items[..prior_items.len()], prior_items.as_slice());
+        let listed = state.memory.list_summaries(&collection_id).await.unwrap();
+        assert_eq!(listed[0].title, "First question");
 
         assert_eq!(run_finished.first().unwrap().key, format!("{base}-0"));
         assert!(run_finished.iter().all(|item| {
@@ -1133,6 +1040,70 @@ mod tests {
         ));
         let history = load_history(&state, &collection_id, id).await.unwrap();
         assert!(history.is_empty(), "cancelled run must not record messages");
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_does_not_supply_the_title() {
+        let (_tmp, state) = test_state().await;
+        let id = "conv-cancelled-title";
+        let collection_id =
+            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
+
+        let cancel = CancellationToken::new();
+        let cancel_on_reply = cancel.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let probe = MockCompletionModel::from_stream_turns([
+            text_stream_turn("Partial reply"),
+            text_stream_turn("Completed reply"),
+        ]);
+
+        send_message_with_model(
+            &state,
+            &collection_id,
+            id,
+            "Cancelled question".into(),
+            mock_model(probe.clone()),
+            move |event| {
+                if matches!(
+                    &event,
+                    ChatEvent::ItemUpserted { item }
+                        if item.kind == TranscriptKind::AssistantText && !item.text.is_empty()
+                ) {
+                    cancel_on_reply.cancel();
+                }
+                sink.lock().unwrap().push(event);
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(ChatEvent::RunFinished { items }) if items.is_empty()
+        ));
+        let history = state.memory.load(&collection_id, id).await.unwrap();
+        assert!(history.is_empty(), "cancelled run must not record messages");
+        let listed = state.memory.list_summaries(&collection_id).await.unwrap();
+        assert_eq!(listed[0].title, DEFAULT_TITLE);
+        assert_eq!(probe.request_count(), 1);
+
+        send_message_with_model(
+            &state,
+            &collection_id,
+            id,
+            "First completed question".into(),
+            mock_model(probe.clone()),
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let listed = state.memory.list_summaries(&collection_id).await.unwrap();
+        assert_eq!(listed[0].title, "First completed question");
+        assert_eq!(probe.request_count(), 2);
     }
 
     #[tokio::test]
@@ -1478,29 +1449,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn title_generation_uses_model_output() {
-        let (_tmp, state) = test_state().await;
-        let id = "conv-title";
-        let collection_id =
-            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
-
-        let history = vec![Message::user("What is the total carbon budget?")];
-        let model = MockCompletionModel::text("Carbon Budget Question").erase();
-
-        generate_title_with(&state, &collection_id, id, &history, &model)
-            .await
-            .unwrap();
-
-        let meta = state
-            .memory
-            .load_meta(&collection_id, id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(meta.title, "Carbon Budget Question");
-    }
-
     /// A conversation has at most one registered run. A second start fails
     /// without replacing the first, and the completed run removes only its own
     /// registration so the next run can start.
@@ -1638,35 +1586,5 @@ mod tests {
         let (reopened, _events) = AppState::new(config).await.unwrap();
         reopened.shutdown().await.unwrap();
         drop(temp);
-    }
-
-    #[tokio::test]
-    async fn title_generation_falls_back_to_first_user_message() {
-        let (_tmp, state) = test_state().await;
-        let id = "conv-title-fallback";
-        let collection_id =
-            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
-
-        let long_question = "Why did the agency reject the permit application for the coastal "
-            .to_string()
-            + "development project in the northern sector despite the environmental ";
-        let history = vec![Message::user(long_question.clone())];
-        // A mock with no scripted turn makes the completion fail → fallback.
-        let model = MockCompletionModel::from_turns([]).erase();
-
-        generate_title_with(&state, &collection_id, id, &history, &model)
-            .await
-            .unwrap();
-
-        let meta = state
-            .memory
-            .load_meta(&collection_id, id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!meta.title.is_empty());
-        assert_eq!(meta.title.chars().count(), 60);
-        assert!(meta.title.ends_with('…'));
-        assert!(long_question.starts_with(meta.title.trim_end_matches('…')));
     }
 }

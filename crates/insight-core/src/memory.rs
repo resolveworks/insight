@@ -16,9 +16,8 @@
 //! Collection ids are canonical [`iroh_docs::NamespaceId`] strings, so the
 //! directory names cannot escape the root. [`ConversationMeta`] keeps the
 //! title, last update time, and original system prompt beside the rig log.
-//! An empty title means no title has been generated yet; the display
-//! fallback ([`DEFAULT_TITLE`]) is applied when building summaries, never
-//! persisted.
+//! The title comes from the first committed user message. Before any completed
+//! turn, summaries show [`DEFAULT_TITLE`] in place of the empty stored title.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -31,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 const META: &str = "meta.json";
 
-/// The title a conversation is shown with until one is generated.
+/// The title shown for a conversation with no title from a completed turn.
 pub const DEFAULT_TITLE: &str = "New conversation";
 
 /// Errors produced by [`FileConversationMemory`].
@@ -73,7 +72,7 @@ pub enum MemoryStoreError {
 /// Insight-owned metadata stored beside a conversation's message history.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationMeta {
-    /// Empty until a title is generated.
+    /// Derived from the first committed user message; empty before any completed turn.
     pub title: String,
     /// When the conversation last changed, in milliseconds since the Unix epoch.
     pub updated: u64,
@@ -183,32 +182,22 @@ impl FileConversationMemory {
         self.read_meta(&store)
     }
 
-    /// Replace the title without changing `updated`. Fails if the
-    /// conversation does not exist.
-    pub async fn set_title(
+    /// Update the metadata after a turn is committed. Pass the user message
+    /// for the first turn to set the title, or `None` for later turns.
+    /// Fails if the conversation does not exist.
+    pub(crate) async fn record_completed_turn(
         &self,
         collection_id: &str,
         conversation_id: &str,
-        title: &str,
+        first_message: Option<&str>,
     ) -> Result<(), MemoryStoreError> {
         let (_, store) = self.open(collection_id, conversation_id)?;
         let mut meta = self.read_meta(&store)?.ok_or_else(|| {
             MemoryStoreError::NotFound(format!("{collection_id}/{conversation_id}"))
         })?;
-        meta.title = title.to_owned();
-        self.write_meta(&store, &meta)
-    }
-
-    /// Set `updated` to now. Fails if the conversation does not exist.
-    pub async fn touch(
-        &self,
-        collection_id: &str,
-        conversation_id: &str,
-    ) -> Result<(), MemoryStoreError> {
-        let (_, store) = self.open(collection_id, conversation_id)?;
-        let mut meta = self.read_meta(&store)?.ok_or_else(|| {
-            MemoryStoreError::NotFound(format!("{collection_id}/{conversation_id}"))
-        })?;
+        if let Some(message) = first_message {
+            meta.title = rig_memory::title_of(message);
+        }
         meta.updated = now_ms();
         self.write_meta(&store, &meta)
     }
@@ -397,7 +386,10 @@ mod tests {
 
         store.create(&first, "conv", PROMPT).await.unwrap();
         store.create(&second, "conv", PROMPT).await.unwrap();
-        store.set_title(&first, "conv", "First").await.unwrap();
+        store
+            .record_completed_turn(&first, "conv", Some("First"))
+            .await
+            .unwrap();
 
         assert_eq!(
             store
@@ -438,44 +430,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_title_preserves_updated_and_prompt_and_requires_existence() {
+    async fn completed_turns_advance_updated_and_preserve_the_saved_prompt() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
-        store
-            .set_title(&collection, "conv", "A Title")
-            .await
-            .unwrap();
+        let mut meta = store.create(&collection, "conv", PROMPT).await.unwrap();
+        for first_message in [Some("First question"), None] {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            store
+                .record_completed_turn(&collection, "conv", first_message)
+                .await
+                .unwrap();
 
-        let meta = store.load_meta(&collection, "conv").await.unwrap().unwrap();
-        assert_eq!(meta.title, "A Title");
-        assert_eq!(meta.updated, created.updated);
-        assert_eq!(meta.system_prompt, PROMPT);
+            let updated = store.load_meta(&collection, "conv").await.unwrap().unwrap();
+            assert!(updated.updated > meta.updated);
+            assert_eq!(updated.title, "First question");
+            assert_eq!(updated.system_prompt, PROMPT);
+            meta = updated;
+        }
 
         assert!(matches!(
-            store.set_title(&collection, "missing", "x").await,
+            store
+                .record_completed_turn(&collection, "missing", None)
+                .await,
             Err(MemoryStoreError::NotFound(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn touch_bumps_updated_and_preserves_title_and_prompt() {
-        let (_dir, store) = temp_store();
-        let collection = collection_id(1);
-
-        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
-        store
-            .set_title(&collection, "conv", "A Title")
-            .await
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        store.touch(&collection, "conv").await.unwrap();
-
-        let meta = store.load_meta(&collection, "conv").await.unwrap().unwrap();
-        assert!(meta.updated > created.updated);
-        assert_eq!(meta.title, "A Title");
-        assert_eq!(meta.system_prompt, PROMPT);
     }
 
     #[tokio::test]
@@ -486,7 +465,7 @@ mod tests {
 
         store.create(&first, "older", PROMPT).await.unwrap();
         store
-            .set_title(&first, "older", "Older title")
+            .record_completed_turn(&first, "older", Some("Older title"))
             .await
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
