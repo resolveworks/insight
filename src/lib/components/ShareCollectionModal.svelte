@@ -34,7 +34,6 @@
 			},
 			(e) => {
 				if (cancelled) return;
-				console.error('Failed to create invitation:', e);
 				error = `Failed to create invitation: ${describeError(e)}`;
 			},
 		);
@@ -51,8 +50,7 @@
 			copyError = null;
 			copied = true;
 			setTimeout(() => (copied = false), 2000);
-		} catch (e) {
-			console.error('Failed to copy invitation:', e);
+		} catch {
 			copyError =
 				"Couldn't copy the invitation. Select it and copy it manually.";
 		}

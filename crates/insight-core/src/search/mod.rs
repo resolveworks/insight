@@ -90,10 +90,10 @@ pub fn open_index(path: &Path) -> Result<Index> {
         let mut wtxn = index.write_txn()?;
         configure_catalog(&mut wtxn, &index, &indexer_config)?;
         wtxn.commit()?;
-        tracing::info!("Configured searchable and filterable attributes");
+        log::info!("Configured searchable and filterable attributes");
     }
 
-    tracing::info!("Search index opened at {:?}", path);
+    log::info!("Search index opened");
 
     Ok(index)
 }
@@ -1180,11 +1180,6 @@ pub fn delete_documents_by_collection(
 
     let count = external_ids.len();
     delete_documents_by_id(index, indexer_config, &external_ids)?;
-    tracing::info!(
-        "Deleted {} documents from index for collection {}",
-        count,
-        collection_id
-    );
 
     Ok(count)
 }
@@ -1303,8 +1298,6 @@ fn delete_documents_by_id(
         .map_err(|e| anyhow::anyhow!("Thread pool error: {}", e))??;
 
     wtxn.commit()?;
-
-    tracing::debug!("Deleted {} documents from index", external_ids.len());
 
     Ok(true)
 }

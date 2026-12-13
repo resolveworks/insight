@@ -361,14 +361,7 @@ impl Storage {
 
         let author_id = docs.author_default().await?;
 
-        let addr = endpoint.addr();
-        tracing::info!(
-            "Storage opened at {:?}, author: {}, node_id: {}, addrs: {:?}",
-            path,
-            author_id.fmt_short(),
-            addr.id.fmt_short(),
-            addr.addrs
-        );
+        log::info!("Storage opened");
 
         Ok(Self {
             blobs,
@@ -411,7 +404,7 @@ impl Storage {
             .await
             .context("Failed to shut down the iroh router")?;
         *closed = true;
-        tracing::info!("Storage shut down");
+        log::info!("Storage shut down");
         Ok(())
     }
 
@@ -593,7 +586,7 @@ impl Storage {
         if let Some(doc) = self.open_collection(namespace_id).await? {
             for bytes in doc.get_sync_peers().await?.unwrap_or_default() {
                 let Ok(peer) = EndpointId::from_bytes(&bytes) else {
-                    tracing::warn!("Ignoring a stored sync peer whose id is not a key");
+                    log::warn!("Ignoring a stored sync peer whose id is not a key");
                     continue;
                 };
                 if !peers.contains(&peer) {
@@ -626,7 +619,7 @@ impl Storage {
         doc.close().await?;
         result?;
 
-        tracing::info!("Created collection '{}' with id {}", name, namespace_id);
+        log::info!("Created collection");
 
         Ok((namespace_id, metadata))
     }
@@ -711,7 +704,7 @@ impl Storage {
             .delete_prefix(artifact_prefix(namespace_id))
             .await?;
         self.blobs.sync_db().await?;
-        tracing::info!("Removed collection {namespace_id} ({released} artifact tags released)");
+        log::info!("Removed collection: {released} artifact tags released");
         Ok(())
     }
 
@@ -730,7 +723,7 @@ impl Storage {
 
         doc.close().await?;
 
-        tracing::info!("Created invitation for collection {}", namespace_id);
+        log::info!("Created collection invitation");
 
         Ok(ticket.to_string())
     }
@@ -748,12 +741,6 @@ impl Storage {
 
     /// Register the local replica for an invitation without starting sync.
     pub async fn register_collection(&self, ticket: &DocTicket) -> Result<NamespaceId> {
-        tracing::info!(
-            "Registering collection {} from an invitation with {} peer(s)",
-            ticket.capability.id(),
-            ticket.nodes.len()
-        );
-
         let doc = self
             .docs
             .api()
@@ -783,8 +770,6 @@ impl Storage {
         doc.start_sync(ticket.nodes.clone()).await?;
         doc.close().await?;
 
-        tracing::info!("Started sync for collection {}", namespace_id);
-
         Ok(())
     }
 
@@ -800,8 +785,6 @@ impl Storage {
             .await?;
         doc.start_sync(Vec::new()).await?;
         doc.close().await?;
-
-        tracing::info!("Resumed sync for collection {}", namespace_id);
 
         Ok(())
     }
@@ -1070,8 +1053,8 @@ impl Storage {
             // excludes other local mutations, but not remote inserts.
             outcomes.push(self.trash_member(&doc, id).await);
         }
-        if let Err(error) = doc.close().await {
-            tracing::error!(%namespace_id, %error, "Closing collection after trashing members failed");
+        if doc.close().await.is_err() {
+            log::error!("Closing collection after trashing members failed");
         }
         Ok(outcomes)
     }
@@ -1328,7 +1311,6 @@ impl Storage {
                 .head_on(&doc, &document_id)
                 .await?
                 .context("newly written membership entry read back as absent")?;
-            tracing::info!(%document_id, duplicate, "Published import into {namespace_id}");
             Ok(ImportOutcome {
                 document,
                 duplicate,
@@ -1470,7 +1452,6 @@ impl Storage {
         doc.close().await?;
         result?;
 
-        tracing::info!(document_id = %document_id, root = %root, "Selected extraction");
         Ok(())
     }
 
@@ -1558,7 +1539,7 @@ impl Storage {
             let key = std::str::from_utf8(entry.key())
                 .with_context(|| format!("extraction key {:?} is not UTF-8", entry.key()))?;
             let Some((source, root)) = extraction_key_parts(key) else {
-                tracing::warn!(key, "Ignoring an extraction key that is not source/root");
+                log::warn!("Ignoring an extraction key that is not source/root");
                 continue;
             };
             let root_hash = validate_extraction_entry(&entry, source, parse_blob_hash(root)?)?;

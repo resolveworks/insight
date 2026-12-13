@@ -39,7 +39,6 @@
 			onJoined(collectionId);
 		} catch (e) {
 			if (cancelled) return;
-			console.error('Failed to join collection:', e);
 			error = `Failed to join collection: ${describeError(e)}`;
 		} finally {
 			if (!cancelled) joining = false;

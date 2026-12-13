@@ -51,8 +51,8 @@ impl CollectionWatcher {
                 };
                 let event = match event {
                     Ok(event) => event,
-                    Err(error) => {
-                        tracing::warn!(%namespace, %error, "Collection event failed");
+                    Err(_) => {
+                        log::warn!("Collection event failed");
                         continue;
                     }
                 };

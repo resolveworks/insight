@@ -409,7 +409,7 @@ impl AppState {
             return Ok(());
         }
 
-        tracing::info!("Shutting the app down");
+        log::info!("Shutting the app down");
 
         self.collection_admin.stop_admission();
         self.pipeline.stop_local_operations();
@@ -430,7 +430,7 @@ impl AppState {
         pipeline.and(writer).and(storage)?;
 
         shutdown.completed = true;
-        tracing::info!("App shut down");
+        log::info!("App shut down");
         Ok(())
     }
 
@@ -451,14 +451,8 @@ impl AppState {
         let settings = self.settings.load().context("failed to load settings")?;
         if let Some(ref provider) = settings.provider {
             match providers::build_model(provider) {
-                Ok(_) => tracing::info!(
-                    family = %provider.family,
-                    model = %provider.model,
-                    "Chat provider configured"
-                ),
-                Err(e) => tracing::warn!(
-                    family = %provider.family,
-                    error = %e,
+                Ok(_) => log::info!("Chat provider configured"),
+                Err(_) => log::warn!(
                     "Configured chat provider failed validation; chat will be unavailable until it is reconfigured"
                 ),
             }
@@ -473,8 +467,8 @@ impl AppState {
             let storage = self.storage.read().await;
             match storage.list_collections().await {
                 Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("Failed to list collections for watching: {}", e);
+                Err(_) => {
+                    log::warn!("Failed to list collections for watching");
                     return;
                 }
             }
@@ -483,26 +477,25 @@ impl AppState {
         for (namespace_id, _) in &collections {
             // Subscribe before sync starts so startup neighbor and sync events
             // reach the watcher rather than landing before it listens.
-            if let Err(e) = self.pipeline.watch(*namespace_id).await {
-                tracing::error!(
-                    namespace = %namespace_id,
-                    error = %e,
-                    "Failed to watch collection at startup"
-                );
+            if self.pipeline.watch(*namespace_id).await.is_err() {
+                log::error!("Failed to watch collection at startup");
                 continue;
             }
 
-            if let Err(e) = self.storage.read().await.resume_sync(*namespace_id).await {
-                tracing::warn!(
-                    namespace = %namespace_id,
-                    error = %e,
-                    "Failed to resume collection sync at startup"
-                );
+            if self
+                .storage
+                .read()
+                .await
+                .resume_sync(*namespace_id)
+                .await
+                .is_err()
+            {
+                log::warn!("Failed to resume collection sync at startup");
             }
         }
 
-        tracing::info!(
-            "Started watching {} existing collections",
+        log::info!(
+            "Finished startup sync setup for {} collections",
             collections.len()
         );
     }
@@ -547,7 +540,7 @@ impl AppState {
         // An existing watcher may already have scanned before this rejoin.
         self.pipeline.acquire_catalog(namespace_id).await;
 
-        tracing::info!("Joined collection {}", namespace_id);
+        log::info!("Joined collection");
 
         Ok(namespace_id)
     }
@@ -570,7 +563,6 @@ impl AppState {
     ) -> anyhow::Result<()> {
         let _admin = self.collection_admin.enter().await?;
         let collection_id = namespace_id.to_string();
-        tracing::info!("Removing collection {}", collection_id);
 
         let summaries = self.memory.list_summaries(&collection_id).await?;
         for summary in summaries {
@@ -598,10 +590,10 @@ impl AppState {
         );
         match index {
             Ok(deleted_count) => {
-                tracing::info!(deleted_count, collection = %collection_id, "Deleted search records");
+                log::info!("Deleted {deleted_count} search records");
             }
-            Err(error) => {
-                tracing::error!(%error, collection = %collection_id, "Failed to delete disposable search records");
+            Err(_) => {
+                log::error!("Failed to delete disposable search records");
             }
         }
         memory?;

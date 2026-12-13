@@ -166,7 +166,6 @@ impl Tool for Search {
         args: SearchArgs,
     ) -> Result<SearchOutput, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
-        tracing::info!(query = %args.query, "Executing keyword search");
 
         let response = self
             .state
@@ -175,11 +174,7 @@ impl Tool for Search {
             .await
             .map_err(research_error)?;
 
-        tracing::info!(
-            query = %args.query,
-            hits = response.hits.len(),
-            "Search completed"
-        );
+        log::info!("Search completed: hits={}", response.hits.len());
         Ok(SearchOutput {
             total_hits: response.total_hits,
             hits: response

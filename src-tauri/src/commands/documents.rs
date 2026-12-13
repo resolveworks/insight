@@ -190,13 +190,6 @@ pub async fn get_document_figure(
             occurrence,
         )
         .await?;
-    tracing::debug!(
-        document_id = %document_id,
-        occurrence,
-        mime = %figure.mime,
-        bytes = figure.bytes.len(),
-        "Serving figure"
-    );
     Ok(Response::new(figure.bytes))
 }
 
@@ -225,22 +218,12 @@ pub async fn open_document_original<R: tauri::Runtime>(
     let (name, len, mut original) = (original.name, original.len, original.reader);
 
     let path = stage_original(&app, &document_id, &name).await?;
-    match stream_original(&mut original, &path, len).await {
-        Ok(written) => tracing::debug!(
-            document_id = %document_id,
-            bytes = written,
-            expected = len,
-            path = %path.display(),
-            "Staged original"
-        ),
-        Err(error) => {
-            // A partially written copy is useless; drop it rather than leave
-            // the OS opener a truncated file to find later.
-            remove_staged(&path);
-            return Err(CommandError::external(format!(
-                "failed to stage the original: {error}"
-            )));
-        }
+    if let Err(error) = stream_original(&mut original, &path, len).await {
+        // Never hand the OS opener a truncated file.
+        remove_staged(&path);
+        return Err(CommandError::external(format!(
+            "failed to stage the original: {error}"
+        )));
     }
 
     app.opener()
@@ -259,7 +242,7 @@ async fn stream_original<R: tokio::io::AsyncRead + Unpin>(
     original: &mut R,
     path: &Path,
     expected: u64,
-) -> std::io::Result<u64> {
+) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let mut file = tokio::fs::File::create_new(path).await?;
@@ -269,8 +252,7 @@ async fn stream_original<R: tokio::io::AsyncRead + Unpin>(
             "read {written} bytes, expected {expected}"
         )));
     }
-    file.flush().await?;
-    Ok(written)
+    file.flush().await
 }
 
 /// Remove a staged copy whose bytes could not be written completely.
@@ -411,11 +393,7 @@ fn prune_staged(root: &Path) {
             .is_some_and(|age| age > STAGED_ORIGINAL_TTL);
         if expired {
             if let Err(error) = std::fs::remove_dir_all(&path) {
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %error,
-                    "Failed to prune a staged original"
-                );
+                log::warn!("Failed to prune a staged original: {:?}", error.kind());
             }
         }
     }
@@ -460,21 +438,13 @@ pub async fn start_import(
     state: State<'_, AppState>,
 ) -> CommandResult<ImportReport> {
     let namespace_id = collection_id.namespace();
-    tracing::info!(
-        "Importing {} file(s) into collection {}",
-        paths.len(),
-        namespace_id
-    );
-
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let report = state.pipeline.import_files(namespace_id, paths).await;
-    for failure in &report.failed {
-        tracing::error!(
-            path = %failure.path.display(),
-            error = %failure.message,
-            "Import failed"
-        );
-    }
+    log::info!(
+        "Import finished: imported={}, failed={}",
+        report.imported.len(),
+        report.failed.len()
+    );
 
     Ok(ImportReport {
         failed: report.failed.into_iter().map(FailedImport::from).collect(),
@@ -535,7 +505,6 @@ pub async fn create_extraction(
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Creating extraction of {document_id} in {namespace_id}");
     state
         .pipeline
         .create_extraction(namespace_id, &document_id, preferences)
@@ -603,7 +572,6 @@ pub async fn trash_document(
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Trashing document {document_id} in {namespace_id}");
     state
         .pipeline
         .trash_document(namespace_id, &document_id)
@@ -620,7 +588,6 @@ pub async fn restore_document(
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Restoring document {document_id} in {namespace_id}");
     state
         .pipeline
         .restore_document(namespace_id, &document_id)

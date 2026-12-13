@@ -53,7 +53,7 @@ schemars = "1"
 # Utilities
 anyhow = "1"
 thiserror = "2"
-tracing = "0.1"
+log = "0.4"
 dirs = "7"
 tokio-util = "0.7"
 

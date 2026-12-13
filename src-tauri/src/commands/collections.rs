@@ -64,8 +64,6 @@ pub async fn create_collection(
     name: String,
     state: State<'_, AppState>,
 ) -> CommandResult<CollectionInfo> {
-    tracing::info!("Creating collection: {}", name);
-
     let (namespace_id, metadata) = {
         let storage = state.storage.read().await;
         storage.create_collection(&name).await.storage_err()?
@@ -114,7 +112,6 @@ pub async fn share_collection(
     state: State<'_, AppState>,
 ) -> CommandResult<String> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Creating invitation for collection {}", namespace_id);
 
     let storage = state.storage.read().await;
 
@@ -128,8 +125,6 @@ pub async fn join_collection(
     invitation: String,
     state: State<'_, AppState>,
 ) -> CommandResult<String> {
-    tracing::info!("Joining collection from invitation");
-
     let namespace_id = state.join_collection(&invitation).await.storage_err()?;
 
     Ok(namespace_id.to_string())

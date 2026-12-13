@@ -31,8 +31,6 @@ pub async fn configure_provider(
     model: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    tracing::info!(family = %family, model = %model, "Configuring chat provider");
-
     let provider = ProviderSettings {
         family,
         model,
@@ -47,14 +45,14 @@ pub async fn configure_provider(
         .update(|settings| settings.provider = Some(provider))
         .storage_err()?;
 
-    tracing::info!("Chat provider configured");
+    log::info!("Chat provider configured");
     Ok(())
 }
 
 /// Disable the chat provider: persist `provider = None`.
 #[tauri::command]
 pub async fn disable_provider(state: State<'_, AppState>) -> CommandResult<()> {
-    tracing::info!("Disabling chat provider");
+    log::info!("Disabling chat provider");
     state
         .settings
         .update(|settings| settings.provider = None)

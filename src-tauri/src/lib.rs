@@ -4,8 +4,8 @@ pub mod error;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use log::LevelFilter;
 use tauri::Manager;
-use tauri_plugin_log::{log::LevelFilter, Target, TargetKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::collections::SharingStatusChanged;
@@ -61,8 +61,8 @@ impl EventForwarder {
     async fn stop(&self) {
         self.cancel.cancel();
         if let Some(task) = self.task.lock().await.take() {
-            if let Err(error) = task.await {
-                tracing::warn!(error = %error, "Pipeline event forwarder did not stop cleanly");
+            if task.await.is_err() {
+                log::warn!("Pipeline event forwarder did not stop cleanly");
             }
         }
     }
@@ -117,35 +117,31 @@ async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R
         shutdown
     };
     match stopping.await {
-        Ok(()) => tracing::info!("Stopped background work; exiting"),
-        Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), "Failed to stop background work; exiting")
-        }
+        Ok(()) => log::info!("Stopped background work; exiting"),
+        Err(_) => log::error!("Failed to stop background work; exiting"),
     }
+}
+
+// Dependency events can contain input paths, document text and provider
+// responses. Only forward Insight's operational events to stdout and disk.
+fn desktop_log() -> tauri_plugin_log::Builder {
+    tauri_plugin_log::Builder::new()
+        .max_file_size(10 * 1024 * 1024)
+        .level(LevelFilter::Off)
+        .level_for("insight_lib", LevelFilter::Info)
+        .level_for("insight_core", LevelFilter::Info)
 }
 
 /// Start the desktop app with its generated Tauri context.
 pub fn run(context: tauri::Context<tauri::Wry>) {
     tauri::Builder::default()
-        .plugin(
-            tauri_plugin_log::Builder::new()
-                .targets([
-                    Target::new(TargetKind::Stdout),
-                    Target::new(TargetKind::LogDir { file_name: None }),
-                ])
-                .max_file_size(10 * 1024 * 1024)
-                .level(LevelFilter::Info)
-                .level_for("insight_lib", LevelFilter::Debug)
-                .level_for("insight_core", LevelFilter::Debug)
-                .level_for("milli", LevelFilter::Debug)
-                .build(),
-        )
+        .plugin(desktop_log().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // The log plugin installs its logger while plugins are set up, so
             // this is the earliest line that reaches a target.
-            tracing::info!("Starting Insight");
+            log::info!("Starting Insight");
 
             // Load config
             let config = Config::load_or_default();
@@ -164,11 +160,8 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             let state_clone = state.inner().clone();
 
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = state_clone.restore_configs_from_settings().await {
-                    tracing::error!(
-                        error = %e,
-                        "Failed to restore provider configuration from settings"
-                    );
+                if state_clone.restore_configs_from_settings().await.is_err() {
+                    log::error!("Failed to restore provider configuration from settings");
                 }
             });
 
@@ -244,15 +237,88 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
                     let stopped = tauri::async_runtime::spawn(async move {
                         stop_background_work(&stopping).await;
                     });
-                    if let Err(error) = stopped.await {
-                        tracing::error!(
-                            error = %error,
-                            "Stopping background work panicked; exiting anyway"
-                        );
+                    if stopped.await.is_err() {
+                        log::error!("Stopping background work panicked; exiting anyway");
                     }
                     SHUTDOWN_DONE.store(true, Ordering::SeqCst);
                     app_handle.exit(code);
                 });
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri_plugin_log::{Target, TargetKind};
+
+    #[tokio::test]
+    async fn desktop_log_keeps_operational_outcomes_without_research_content() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        let config = Config {
+            data_dir: root.to_owned(),
+            iroh_dir: root.join("iroh"),
+            search_dir: root.join("search"),
+            conversations_dir: root.join("conversations"),
+            settings_file: root.join("settings.json"),
+        };
+        config.ensure_dirs().unwrap();
+        let log = desktop_log().targets([Target::new(TargetKind::Folder {
+            path: root.to_owned(),
+            file_name: Some("Insight".into()),
+        })]);
+        let app = mock_builder()
+            .plugin(log.build())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let (state, _events) = AppState::new(config).await.unwrap();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let collection =
+            commands::collections::create_collection("private-collection".into(), state.clone())
+                .await
+                .unwrap();
+        let id = serde_json::from_value(serde_json::json!(collection.id)).unwrap();
+        let file = root.join("private-source.txt");
+        std::fs::write(&file, "private-text").unwrap();
+        let paths = [file, root.join("private-missing.txt")].map(|p| p.display().to_string());
+        let report = commands::documents::start_import(paths.to_vec(), id, state.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, paths[1]);
+
+        // The missing conversation's identifier is in the error returned on the channel.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let channel = tauri::ipc::Channel::new(move |body| {
+            tx.send(body.deserialize::<serde_json::Value>()?).unwrap();
+            Ok(())
+        });
+        commands::conversations::send_message(
+            id,
+            "private-conversation".into(),
+            "private-question".into(),
+            channel,
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        let event = rx.recv().await.unwrap();
+        assert!(event["message"]
+            .as_str()
+            .unwrap()
+            .contains("private-conversation"));
+        state.shutdown().await.unwrap();
+        log::error!(target: "rig_core", "private-provider-response");
+        log::logger().flush();
+        let output = std::fs::read_to_string(root.join("Insight.log")).unwrap();
+        assert!(output.contains("Created collection"));
+        assert!(output.contains("imported=1") && output.contains("failed=1"));
+        assert!(output.contains("Research run failed"));
+        assert!(!output.contains("private-"));
+        assert!(!output.contains(&collection.id));
+        assert!(!output.contains(&root.display().to_string()));
+    }
 }
