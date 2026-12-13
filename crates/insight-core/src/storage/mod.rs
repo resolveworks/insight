@@ -26,7 +26,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use futures::{stream, Stream, StreamExt, TryStreamExt};
+use futures::Stream;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
@@ -1141,37 +1141,6 @@ impl Storage {
             .member_record(doc, document_id)
             .await?
             .filter(DocumentRecord::is_active))
-    }
-
-    /// Count active memberships, optionally requiring complete original bytes.
-    /// A preview does not authorize or reserve any of these members.
-    pub(crate) async fn count_eligible_members(
-        &self,
-        namespace_id: NamespaceId,
-        document_ids: HashSet<String>,
-        require_original: bool,
-    ) -> Result<usize> {
-        let doc = self
-            .open_collection(namespace_id)
-            .await?
-            .context("Collection not found")?;
-        let count: Result<usize> = stream::iter(document_ids)
-            .map(|id: String| {
-                let doc = &doc;
-                async move {
-                    Ok(self.active_member(doc, &id).await?.is_some()
-                        && (!require_original || self.original_size(&id).await?.is_some()))
-                }
-            })
-            .buffer_unordered(READ_AHEAD)
-            .try_fold(0, |count, eligible| async move {
-                Ok(count + usize::from(eligible))
-            })
-            .await;
-        let closed = doc.close().await;
-        let count = count?;
-        closed?;
-        Ok(count)
     }
 
     /// Read active membership without reading the selection or any extraction.

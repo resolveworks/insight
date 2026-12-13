@@ -1,8 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
-	DocumentBatchAction,
-	DocumentBatchPreview,
 	DocumentBatchReport,
 	DocumentExtraction,
 	DocumentWindow,
@@ -48,20 +46,7 @@ export function getMatchingDocumentIds(
 	});
 }
 
-/** Preview which of the selected IDs are currently eligible for an action. */
-export function previewDocumentBatch(
-	collectionId: string,
-	documentIds: string[],
-	action: DocumentBatchAction,
-): Promise<DocumentBatchPreview> {
-	return invoke('preview_document_batch', {
-		collectionId,
-		documentIds,
-		action,
-	});
-}
-
-/** Trash the eligible documents, then re-read the collection and its listing. */
+/** Trash selected documents, then re-read the collection and its listing. */
 export async function trashDocuments(
 	collectionId: string,
 	documentIds: string[],
@@ -74,7 +59,7 @@ export async function trashDocuments(
 	return report;
 }
 
-/** Re-extract eligible documents with one OCR recipe, then re-read. */
+/** Re-extract selected documents with one OCR recipe, then re-read. */
 export async function reextractDocuments(
 	collectionId: string,
 	documentIds: string[],

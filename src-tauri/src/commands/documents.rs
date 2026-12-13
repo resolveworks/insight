@@ -17,7 +17,7 @@ use iroh_docs::NamespaceId;
 use super::CollectionId;
 use crate::core::extraction::supported_extensions;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
-use crate::core::pipeline::{BatchAction, BatchPreview, BatchReport, FailedFile};
+use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
@@ -541,22 +541,6 @@ pub async fn create_extraction(
         .create_extraction(namespace_id, &document_id, preferences)
         .await
         .map_err(extraction_command_error)
-}
-
-/// Preview the number of distinct selected IDs currently eligible for an action.
-#[tauri::command]
-pub async fn preview_document_batch(
-    collection_id: CollectionId,
-    document_ids: Vec<String>,
-    action: BatchAction,
-    state: State<'_, AppState>,
-) -> CommandResult<BatchPreview> {
-    let namespace = require_collection(&state, collection_id).await?;
-    state
-        .pipeline
-        .preview_document_batch(namespace, document_ids, action)
-        .await
-        .storage_err()
 }
 
 /// Trash distinct selected members that are still active in the collection.

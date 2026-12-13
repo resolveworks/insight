@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { describeError } from '#lib/api/provider.js';
 	import type { OcrPreferences, OcrSettings } from '#lib/types/ocr.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
@@ -8,7 +9,7 @@
 
 	interface Props {
 		title: string;
-		settings: OcrSettings;
+		settings: OcrSettings | Promise<OcrSettings>;
 		pending: boolean;
 		error: string | null;
 		onEdit: () => void;
@@ -28,39 +29,47 @@
 		children,
 	}: Props = $props();
 	let draft = $state.raw<OcrPreferences>();
-	const preferences = $derived(draft ?? settings.preferences);
 </script>
 
 <Modal {title} {onClose}>
 	{@render children?.()}
-	<p class="text-sm text-neutral-600" role="status">
-		{#if pending}
-			You can close this dialog while re-extraction runs.
-		{:else}
-			These settings start with your saved OCR defaults. Changes apply only to
-			this run. Re-extraction won’t replace any main extraction.
-		{/if}
-	</p>
-	<OcrPreferenceFields
-		{settings}
-		{preferences}
-		disabled={pending}
-		onEdit={(edited) => {
-			draft = edited;
-			onEdit();
-		}}
-	/>
-	{#if error}<Alert>{error}</Alert>{/if}
+	{#await settings}
+		<p class="text-sm text-neutral-600" role="status">Loading OCR settings…</p>
+	{:then loaded}
+		<p class="text-sm text-neutral-600" role="status">
+			{#if pending}
+				You can close this dialog while re-extraction runs.
+			{:else}
+				Changes apply only to this run. Main extractions won’t change.
+			{/if}
+		</p>
+		<OcrPreferenceFields
+			settings={loaded}
+			preferences={draft ?? loaded.preferences}
+			disabled={pending}
+			onEdit={(edited) => {
+				draft = edited;
+				onEdit();
+			}}
+		/>
+		{#if error}<Alert>{error}</Alert>{/if}
+	{:catch reason}
+		<Alert>Couldn’t load OCR settings: {describeError(reason)}</Alert>
+	{/await}
 	{#snippet footer()}
 		<Button variant="outline" onclick={onClose} autofocus>
 			{pending ? 'Close' : 'Cancel'}
 		</Button>
-		<Button
-			variant="solid"
-			disabled={pending}
-			onclick={() => onConfirm($state.snapshot(preferences))}
-		>
-			{pending ? 'Re-extracting…' : 'Re-extract'}
-		</Button>
+		{#await settings then loaded}
+			<Button
+				variant="solid"
+				disabled={pending}
+				onclick={() => onConfirm($state.snapshot(draft ?? loaded.preferences))}
+			>
+				{pending ? 'Re-extracting…' : 'Re-extract'}
+			</Button>
+		{:catch}
+			<!-- Loading errors are shown above. -->
+		{/await}
 	{/snippet}
 </Modal>

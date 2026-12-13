@@ -712,8 +712,8 @@ function serveCatalog(
 		if (command === 'get_documents') return read(args as CatalogRead);
 		if (command === 'get_import_capabilities') return capabilities;
 		if (command === 'get_import_failures') return currentFailures();
-		if (command === 'preview_document_batch')
-			return { selected: 2, eligible: 2 };
+		if (command === 'trash_documents')
+			return { completed: 2, skipped: 0, failed: 0 };
 	});
 	mockIPC(ipc);
 	return ipc;
@@ -803,14 +803,22 @@ describe('Virtual document results', () => {
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Trash selected…' }),
 		);
-		expect(await screen.findByRole('dialog')).toHaveTextContent(
-			'2 selected, 2 eligible',
+		const dialog = screen.getByRole('dialog', {
+			name: 'Trash selected documents',
+		});
+		expect(dialog).toHaveTextContent(
+			'Trash 2 selected documents in “Climate Research”?',
 		);
-		expect(ipc).toHaveBeenCalledWith('preview_document_batch', {
+		await fireEvent.click(
+			within(dialog).getByRole('button', { name: 'Trash documents' }),
+		);
+		expect(ipc).toHaveBeenCalledWith('trash_documents', {
 			collectionId: 'col1',
 			documentIds: ['catalog-0', 'catalog-12345'],
-			action: 'trash',
 		});
+		expect(
+			await screen.findByText(/Trash in “Climate Research”: 2 completed/),
+		).toBeVisible();
 	});
 
 	it('keeps native Tab and row actions while the list entry and rows can scroll by keyboard', async () => {
@@ -1200,26 +1208,13 @@ describe('Bulk document actions', () => {
 		expect(checkbox('report.pdf')).not.toBeChecked();
 	});
 
-	it('previews all matches, then trashes the frozen IDs in the original collection despite changed eligibility', async () => {
+	it('trashes all selected matches in the original collection and reports skipped documents', async () => {
 		const unnamed = summary({ id: 'unnamed', name: null, membership: null });
 		const ids = ['doc1', 'doc26', 'unnamed'];
-		const eligible = new Set(['doc1', 'doc26']);
-		const preview = Promise.withResolvers<{
-			selected: number;
-			eligible: number;
-		}>();
-		const ipc = vi.fn((cmd, args) => {
+		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_matching_document_ids') return ids;
-			if (cmd === 'preview_document_batch') return preview.promise;
-			if (cmd === 'trash_documents') {
-				const documentIds = (args as { documentIds: string[] }).documentIds;
-				const completed = documentIds.filter((id) => eligible.has(id)).length;
-				return {
-					completed,
-					skipped: documentIds.length - completed,
-					failed: 0,
-				};
-			}
+			if (cmd === 'trash_documents')
+				return { completed: 1, skipped: 2, failed: 0 };
 		});
 		mockIPC(ipc);
 		const rendered = renderPage({
@@ -1237,42 +1232,37 @@ describe('Bulk document actions', () => {
 			query: '',
 			includeTrashed: true,
 		});
+		ipc.mockClear();
 
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Trash selected…' }),
 		);
-		expect(ipc).toHaveBeenCalledWith('preview_document_batch', {
-			collectionId: 'col1',
-			documentIds: ids,
-			action: 'trash',
-		});
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Clear selection' }),
-		);
-		await fireEvent.click(checkbox('report.pdf'));
-		preview.resolve({ selected: ids.length, eligible: eligible.size });
-		const dialog = await screen.findByRole('dialog', {
+		const dialog = screen.getByRole('dialog', {
 			name: 'Trash selected documents',
 		});
-		expect(dialog).toHaveTextContent('3 selected, 2 eligible');
+		expect(ipc).not.toHaveBeenCalled();
 
-		eligible.delete('doc26');
 		await rendered.rerender({
 			params: { collectionId: 'col2' },
 			data: pageData({
-				view: 'all',
+				view: 'active',
 				collection: { ...collection, id: 'col2', name: 'Invoices' },
 			}),
 		});
 		expect(checkbox('report.pdf')).not.toBeChecked();
-		expect(dialog).toHaveTextContent('Climate Research');
+		expect(dialog).toHaveTextContent(
+			'Trash 3 selected documents in “Climate Research”?',
+		);
+		expect(dialog).toHaveTextContent('View: All.');
 		await fireEvent.click(
 			within(dialog).getByRole('button', { name: 'Trash documents' }),
 		);
 		expect(
-			await screen.findByText(/1 completed, 2 skipped, 0 failed/),
+			await screen.findByText(
+				/Trash in “Climate Research”: 1 completed, 2 skipped, 0 failed/,
+			),
 		).toBeVisible();
-		expect(ipc).toHaveBeenCalledWith('trash_documents', {
+		expect(ipc).toHaveBeenCalledExactlyOnceWith('trash_documents', {
 			collectionId: 'col1',
 			documentIds: ids,
 		});
@@ -1281,28 +1271,6 @@ describe('Bulk document actions', () => {
 			dataKeys.collection('col2'),
 			true,
 		);
-	});
-
-	it('shows zero eligibility without offering to run re-extraction', async () => {
-		const ipc = vi.fn((cmd) => {
-			if (cmd === 'preview_document_batch') return { selected: 1, eligible: 0 };
-		});
-		mockIPC(ipc);
-		renderPage({ view: 'all', documents: [trashed] });
-		await fireEvent.click(checkbox('archived.pdf'));
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Re-extract selected…' }),
-		);
-		const dialog = await screen.findByRole('dialog', {
-			name: 'Re-extract selected documents',
-		});
-		expect(dialog).toHaveTextContent('1 selected, 0 eligible');
-		expect(
-			within(dialog).getByRole('button', { name: 'Re-extract' }),
-		).toBeDisabled();
-		expect(ipc.mock.calls.map(([command]) => command)).toEqual([
-			'preview_document_batch',
-		]);
 	});
 
 	it('uses one edited OCR snapshot for the entire batch without saving defaults', async () => {
@@ -1322,14 +1290,13 @@ describe('Bulk document actions', () => {
 			failed: number;
 		}>();
 		const ipc = vi.fn((cmd) => {
-			if (cmd === 'preview_document_batch') return { selected: 2, eligible: 2 };
 			if (cmd === 'get_ocr_settings') return settings;
 			if (cmd === 'reextract_documents') return report.promise;
 		});
 		mockIPC(ipc);
-		renderPage({ documents: [summary(), secondPageDocument] });
+		renderPage({ view: 'all', documents: [summary(), trashed] });
 		await fireEvent.click(checkbox('report.pdf'));
-		await fireEvent.click(checkbox('notes.pdf'));
+		await fireEvent.click(checkbox('archived.pdf'));
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Re-extract selected…' }),
 		);
@@ -1338,7 +1305,9 @@ describe('Bulk document actions', () => {
 				name: 'Re-extract selected documents',
 			}),
 		);
-		expect(dialog.getByText(/2 selected, 2 eligible/)).toBeVisible();
+		expect(
+			dialog.getByText(/Re-extract 2 selected documents in “Climate Research”/),
+		).toBeVisible();
 		const engine = dialog.getByLabelText('OCR engine');
 		expect(engine).toHaveDisplayValue('Automatic');
 		await userEvent.selectOptions(engine, 'Tesseract only');
@@ -1348,14 +1317,10 @@ describe('Bulk document actions', () => {
 		);
 		await fireEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
 
-		expect(ipc.mock.calls.map(([command]) => command)).toEqual([
-			'preview_document_batch',
-			'get_ocr_settings',
-			'reextract_documents',
-		]);
+		expect(ipc).toHaveBeenCalledTimes(2);
 		expect(ipc).toHaveBeenCalledWith('reextract_documents', {
 			collectionId: 'col1',
-			documentIds: ['doc1', 'doc26'],
+			documentIds: ['doc1', 'doc2'],
 			preferences: {
 				engine: 'tesseract',
 				languages: ['eng', 'deu'],
@@ -1366,9 +1331,9 @@ describe('Bulk document actions', () => {
 		expect(engine).toBeDisabled();
 		await fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
 		expect(invalidate).not.toHaveBeenCalled();
-		report.resolve({ completed: 1, skipped: 0, failed: 1 });
+		report.resolve({ completed: 1, skipped: 1, failed: 0 });
 		expect(
-			await screen.findByText(/1 completed, 0 skipped, 1 failed/),
+			await screen.findByText(/1 completed, 1 skipped, 0 failed/),
 		).toBeVisible();
 		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
 	});

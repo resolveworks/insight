@@ -59,7 +59,6 @@ impl Boundary {
                 commands::collections::remove_collection,
                 commands::documents::get_documents,
                 commands::documents::get_matching_document_ids,
-                commands::documents::preview_document_batch,
                 commands::documents::trash_documents,
                 commands::documents::reextract_documents,
                 commands::documents::get_document,
@@ -1022,7 +1021,7 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
 }
 
 #[test]
-fn document_batch_trash_rechecks_membership_after_preview() {
+fn document_batch_trash_uses_current_membership_not_the_catalog() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Trash selection");
     let note = boundary.write_file("Note.txt", b"Retained evidence.");
@@ -1044,17 +1043,6 @@ fn document_batch_trash_rechecks_membership_after_preview() {
     boundary.add_unknown_member(&collection, &unreadable, "Missing membership.txt");
 
     let ids = json!([id, id, remote, no_original, unreadable, missing]);
-    assert_eq!(
-        boundary
-            .call(
-                "preview_document_batch",
-                json!({
-                    "collectionId": collection, "documentIds": ids, "action": "trash",
-                })
-            )
-            .unwrap(),
-        json!({"selected": 5, "eligible": 3})
-    );
 
     let stamp = "2025-01-01T00:00:00Z";
     boundary.write_membership(
@@ -1148,17 +1136,6 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
         unavailable,
         &pending.document_id
     ]);
-    assert_eq!(
-        boundary
-            .call(
-                "preview_document_batch",
-                json!({
-                    "collectionId": collection, "documentIds": ids, "action": "reextract",
-                })
-            )
-            .unwrap(),
-        json!({"selected": 5, "eligible": 4})
-    );
     boundary.write_membership(
         &collection,
         &remote.document_id,
@@ -1340,10 +1317,6 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
         (
             "get_matching_document_ids",
             json!({"collectionId": collection, "includeTrashed": true, "query": ""}),
-        ),
-        (
-            "preview_document_batch",
-            json!({"collectionId": collection, "documentIds": [], "action": "trash"}),
         ),
         (
             "trash_documents",

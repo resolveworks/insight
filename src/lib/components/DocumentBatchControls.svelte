@@ -1,11 +1,17 @@
 <script module lang="ts">
 	import { SvelteMap } from 'svelte/reactivity';
-	import type {
-		DocumentBatchAction,
-		DocumentBatchReport,
-	} from '#lib/types/documents.js';
+	import type { DocumentSelection } from '#lib/document-selection.svelte.js';
+	import type { DocumentBatchReport } from '#lib/types/documents.js';
+	import type { OcrSettings } from '#lib/types/ocr.js';
 
-	type BatchRun = { action: DocumentBatchAction; collectionName: string } & (
+	type Batch = ReturnType<DocumentSelection['snapshot']> & {
+		collectionName: string;
+	} & (
+			| { action: 'trash' }
+			| { action: 'reextract'; settings: Promise<OcrSettings> }
+		);
+
+	type BatchRun = { action: Batch['action']; collectionName: string } & (
 		| { status: 'running' }
 		| { status: 'finished'; report: DocumentBatchReport }
 		| { status: 'failed'; error: string }
@@ -16,17 +22,9 @@
 </script>
 
 <script lang="ts">
-	import { onDestroy } from 'svelte';
-	import {
-		previewDocumentBatch,
-		reextractDocuments,
-		trashDocuments,
-	} from '#lib/api/document.js';
+	import { reextractDocuments, trashDocuments } from '#lib/api/document.js';
 	import { getOcrSettings } from '#lib/api/ocr.js';
 	import { describeError } from '#lib/api/provider.js';
-	import type { DocumentSelection } from '#lib/document-selection.svelte.js';
-	import type { DocumentBatchPreview } from '#lib/types/documents.js';
-	import type { OcrSettings } from '#lib/types/ocr.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
@@ -39,19 +37,8 @@
 		disabled: boolean;
 	}
 
-	type Batch = ReturnType<DocumentSelection['snapshot']> & {
-		collectionName: string;
-		action: DocumentBatchAction;
-	};
-
 	let { selection, collectionName, total, disabled }: Props = $props();
-	let confirmation = $state.raw<{
-		batch: Batch;
-		preview: DocumentBatchPreview;
-		settings: OcrSettings | null;
-	} | null>(null);
-	let preparing = $state.raw<{ source: DocumentSelection } | null>(null);
-	let previewError = $state<string | null>(null);
+	let confirmation = $state.raw<Batch | null>(null);
 	let submitted = $state.raw<{ from: string; target: string }>();
 
 	const collectionId = $derived(selection.scope.collectionId);
@@ -70,49 +57,19 @@
 		disabled ||
 			selection.count === 0 ||
 			selection.matching ||
-			preparing !== null ||
 			confirmation !== null ||
 			collectionRun?.status === 'running',
 	);
 
-	$effect(() => {
-		if (preparing && (disabled || selection !== preparing.source)) {
-			preparing = null;
-		}
-	});
-	onDestroy(() => {
-		preparing = null;
-	});
-
-	async function prepare(action: DocumentBatchAction) {
+	function openConfirmation(action: Batch['action']) {
 		if (actionDisabled) return;
-		const request = { source: selection };
-		const batch = { ...selection.snapshot(), collectionName, action };
-		const isCurrent = () =>
-			preparing === request && selection === request.source && !disabled;
-		preparing = request;
-		previewError = null;
+		const batch = { ...selection.snapshot(), collectionName };
 		submitted = undefined;
 		runs.delete(batch.collectionId);
-		try {
-			const preview = await previewDocumentBatch(
-				batch.collectionId,
-				batch.documentIds,
-				action,
-			);
-			if (!isCurrent()) return;
-			const settings =
-				action === 'reextract' && preview.eligible > 0
-					? await getOcrSettings()
-					: null;
-			if (!isCurrent()) return;
-			// Once open, the dialog keeps the original scope and IDs.
-			confirmation = { batch, preview, settings };
-		} catch (e) {
-			if (isCurrent()) previewError = describeError(e);
-		} finally {
-			if (preparing === request) preparing = null;
-		}
+		confirmation =
+			action === 'trash'
+				? { ...batch, action }
+				: { ...batch, action, settings: getOcrSettings() };
 	}
 
 	function dismissRunError(batch: Batch) {
@@ -122,7 +79,7 @@
 	}
 
 	function close() {
-		if (confirmation) dismissRunError(confirmation.batch);
+		if (confirmation) dismissRunError(confirmation);
 		confirmation = null;
 	}
 
@@ -144,7 +101,7 @@
 		try {
 			const report = await action();
 			runs.set(batch.collectionId, { ...label, status: 'finished', report });
-			if (confirmation?.batch === batch) close();
+			if (confirmation === batch) close();
 		} catch (e) {
 			runs.set(batch.collectionId, {
 				...label,
@@ -155,7 +112,7 @@
 	}
 </script>
 
-{#if total > 0 || selection.count > 0 || selection.matching || preparing || running}
+{#if total > 0 || selection.count > 0 || selection.matching || running}
 	<section
 		aria-label="Document selection"
 		class="flex flex-wrap items-center gap-2"
@@ -182,7 +139,7 @@
 			variant="outline"
 			size="sm"
 			disabled={actionDisabled}
-			onclick={() => prepare('trash')}
+			onclick={() => openConfirmation('trash')}
 		>
 			Trash selected…
 		</Button>
@@ -190,14 +147,12 @@
 			variant="outline"
 			size="sm"
 			disabled={actionDisabled}
-			onclick={() => prepare('reextract')}
+			onclick={() => openConfirmation('reextract')}
 		>
 			Re-extract selected…
 		</Button>
 		<p aria-live="polite" class="text-xs text-neutral-500">
-			{selection.count} selected{preparing
-				? ' · Checking eligibility…'
-				: ''}{#if running && feedback}
+			{selection.count} selected{#if running && feedback}
 				· {running === 'trash' ? 'Trashing' : 'Re-extracting'} in “{feedback.collectionName}”…
 			{/if}
 		</p>
@@ -207,7 +162,6 @@
 {#if selection.error}<Alert>
 		Couldn’t select matches: {selection.error}
 	</Alert>{/if}
-{#if previewError}<Alert>{previewError}</Alert>{/if}
 {#if feedback?.status === 'failed' && !confirmation}<Alert>
 		{feedback.error}
 	</Alert>{/if}
@@ -220,14 +174,24 @@
 {/if}
 
 {#if confirmation}
-	{@const { batch, preview, settings } = confirmation}
+	{@const batch = confirmation}
 	{@const runState = runs.get(batch.collectionId)}
-	{@const scope = `“${batch.collectionName}” · ${batch.includeTrashed ? 'All documents' : 'Active documents'} · ${batch.query ? `Filename search: “${batch.query}”` : 'No filename filter'}.`}
-	{@const counts = `${scope} ${preview.selected} selected, ${preview.eligible} eligible now; this count may change.`}
-	{#if settings !== null}
+	{@const count = batch.documentIds.length}
+	{@const target = `${count} selected ${count === 1 ? 'document' : 'documents'} in “${batch.collectionName}”`}
+	{@const scope = `View: ${batch.includeTrashed ? 'All' : 'Active'}${batch.query ? ` · Filename search: “${batch.query}”` : ''}.`}
+	{#if batch.action === 'trash'}
+		<ConfirmDialog
+			title="Trash selected documents"
+			message={`Trash ${target}? Trashed documents disappear from the active list and search for everyone. You can restore them from All. ${scope}`}
+			confirmLabel="Trash documents"
+			confirmDisabled={runState?.status === 'running'}
+			onConfirm={() => confirmTrash(batch)}
+			onCancel={close}
+		/>
+	{:else}
 		<ReextractDialog
 			title="Re-extract selected documents"
-			{settings}
+			settings={batch.settings}
 			pending={runState?.status === 'running'}
 			error={runState?.status === 'failed' ? runState.error : null}
 			onEdit={() => dismissRunError(batch)}
@@ -242,20 +206,8 @@
 			onClose={close}
 		>
 			<p class="text-sm text-neutral-600">
-				{counts} Eligibility is checked again when re-extraction starts.
+				Re-extract {target}? {scope}
 			</p>
 		</ReextractDialog>
-	{:else}
-		{@const trash = batch.action === 'trash'}
-		<ConfirmDialog
-			title={trash
-				? 'Trash selected documents'
-				: 'Re-extract selected documents'}
-			message={`${counts} ${preview.eligible === 0 ? 'None of the selected documents can be acted on right now.' : 'Eligibility is checked again when trashing starts. Trashed documents disappear from the active list and search for everyone syncing this collection. You can restore them from All.'}`}
-			confirmLabel={trash ? 'Trash documents' : 'Re-extract'}
-			confirmDisabled={preview.eligible === 0 || runState?.status === 'running'}
-			onConfirm={trash ? () => confirmTrash(batch) : close}
-			onCancel={close}
-		/>
 	{/if}
 {/if}

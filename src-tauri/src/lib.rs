@@ -183,7 +183,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::collections::remove_collection,
             commands::documents::get_documents,
             commands::documents::get_matching_document_ids,
-            commands::documents::preview_document_batch,
             commands::documents::trash_documents,
             commands::documents::reextract_documents,
             commands::documents::get_document,

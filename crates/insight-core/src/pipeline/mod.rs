@@ -13,7 +13,7 @@ mod types;
 mod watcher;
 mod workers;
 
-pub use batches::{BatchAction, BatchPreview, BatchReport};
+pub use batches::BatchReport;
 pub use imports::{FailedFile, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
 pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};

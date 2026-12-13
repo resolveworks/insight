@@ -1,12 +1,12 @@
-//! Request-scoped document actions. Preview counts are advisory; execution
-//! checks the current iroh records and reports one outcome per distinct ID.
+//! Request-scoped document actions check current iroh records and report one
+//! outcome per distinct ID.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::{stream, StreamExt};
 use iroh_docs::NamespaceId;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::ocr::OcrPreferences;
@@ -16,25 +16,6 @@ use super::{imports::LOOK_AHEAD, Pipeline};
 // A batch uses one replica handle and one catalog commit per chunk. Keep both
 // the storage mutation lock and the index lane available between chunks.
 const TRASH_CHUNK: usize = 128;
-
-/// The action whose eligibility is being previewed.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BatchAction {
-    /// Hide active members.
-    Trash,
-    /// Extract complete local originals of active members.
-    Reextract,
-}
-
-/// Current eligibility, without committing to any action.
-#[derive(Debug, Serialize)]
-pub struct BatchPreview {
-    /// Distinct requested IDs, including those not currently eligible.
-    pub selected: usize,
-    /// IDs whose current storage state allows the action.
-    pub eligible: usize,
-}
 
 /// Outcomes for the distinct requested IDs, after execution settles.
 #[derive(Debug, Default, Serialize)]
@@ -61,25 +42,6 @@ impl BatchReport {
 }
 
 impl Pipeline {
-    /// Count eligible documents using iroh membership and original status, not
-    /// the disposable catalog or the selected extraction.
-    pub async fn preview_document_batch(
-        &self,
-        namespace_id: NamespaceId,
-        document_ids: Vec<String>,
-        action: BatchAction,
-    ) -> anyhow::Result<BatchPreview> {
-        let ids: HashSet<_> = document_ids.into_iter().collect();
-        let selected = ids.len();
-        let eligible = self
-            .storage
-            .read()
-            .await
-            .count_eligible_members(namespace_id, ids, matches!(action, BatchAction::Reextract))
-            .await?;
-        Ok(BatchPreview { selected, eligible })
-    }
-
     /// Trash currently active members and refresh their catalog rows before
     /// returning. Lost catalog writes do not undo a membership change.
     pub async fn trash_documents(

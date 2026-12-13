@@ -78,15 +78,6 @@ export interface DocumentWindow {
 	version: string;
 }
 
-/** Actions available for a set of selected document IDs. */
-export type DocumentBatchAction = 'trash' | 'reextract';
-
-/** Eligibility at preview time, before the action rechecks the selection. */
-export interface DocumentBatchPreview {
-	selected: number;
-	eligible: number;
-}
-
 /** Final outcome for the selected IDs. */
 export interface DocumentBatchReport {
 	completed: number;
