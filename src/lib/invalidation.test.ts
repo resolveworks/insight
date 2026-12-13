@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { mockIPC } from '@tauri-apps/api/mocks';
+import { trashDocument } from './api/document';
 import { invalidate } from '$app/navigation';
 import { navigating } from '$app/state';
 import {
@@ -126,7 +128,7 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync', true);
 	});
 
-	it('waits for navigation to commit before refreshing and ignores stale idle events', () => {
+	it('waits for navigation to commit before refreshing and ignores stale idle events', async () => {
 		const progress = {
 			collection_id: 'col4',
 			listing_revision: 0,
@@ -138,15 +140,47 @@ describe('Backend invalidation signals', () => {
 		emit('pipeline-progress', { ...progress, revision: 1, active: false });
 		expect(invalidate).not.toHaveBeenCalled();
 
-		navigating.type = 'link';
+		const navigation = Promise.withResolvers<void>();
+		navigating.complete = navigation.promise;
 		emit('pipeline-progress', { ...progress, revision: 3, active: false });
 		expect(invalidate).not.toHaveBeenCalled();
-		// Kit calls afterNavigate before it clears navigating.type.
-		flushPipelineRefreshes();
-		navigating.type = null;
+		navigating.complete = null;
+		navigation.resolve();
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col4', true);
-		expect(invalidate).toHaveBeenCalledTimes(2);
+	});
+
+	it('refreshes peer changes on the destination instead of the departing page', async () => {
+		const navigation = Promise.withResolvers<void>();
+		navigating.complete = navigation.promise;
+		emit('collection-invalidated', { collection_id: 'col5' });
+		expect(invalidate).not.toHaveBeenCalled();
+		navigating.complete = null;
+		navigation.resolve();
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collection:col5', true),
+		);
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+	});
+
+	it('waits for the final filename navigation after a local change', async () => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		navigating.complete = first.promise;
+		mockIPC(() => null);
+		const changed = trashDocument('col6', 'doc1');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(invalidate).not.toHaveBeenCalled();
+		navigating.complete = second.promise;
+		first.reject(new Error('navigation aborted'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(invalidate).not.toHaveBeenCalled();
+		navigating.complete = null;
+		second.resolve();
+		await changed;
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col6', true);
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
 	it.each(['col1', null])(

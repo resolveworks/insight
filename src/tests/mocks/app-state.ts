@@ -1,5 +1,7 @@
 // Mock for $app/state
-export const navigating: { type: 'link' | null } = { type: null };
+export const navigating: { complete: Promise<void> | null } = {
+	complete: null,
+};
 interface MockPage {
 	url: URL;
 	params: Record<string, string>;
