@@ -247,8 +247,9 @@ describe('Collection documents page', () => {
 		expect(within(list).getByText('/tmp/bad.pdf: invalid PDF')).toBeVisible();
 	});
 
-	it('explains the empty collection and offers importing documents', () => {
+	it('explains an empty All view and offers importing documents', () => {
 		renderPage({
+			view: 'all',
 			documents: [],
 			total: 0,
 			collection: { ...collection, document_count: 0 },
@@ -272,7 +273,7 @@ describe('Collection documents page', () => {
 		renderPage({ query: 'missing.pdf', documents: [], total: 0 });
 
 		expect(screen.getByText('No matching documents')).toBeVisible();
-		expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
+		expect(screen.queryByText('No active documents')).not.toBeInTheDocument();
 	});
 
 	it('waits for a pending collection’s data without offering local import', () => {
@@ -429,34 +430,72 @@ describe('Collection documents page', () => {
 		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc2' }]);
 	});
 
-	it('explains that nothing is active and offers the all-documents view', async () => {
-		renderPage({
-			documents: [],
-			total: 0,
-			collection: { ...collection, document_count: 1 },
+	it('keeps each row action disabled until its own request finishes', async () => {
+		const trash = Promise.withResolvers<null>();
+		const restore = Promise.withResolvers<null>();
+		mockIPC((cmd) => {
+			if (cmd === 'trash_document') return trash.promise;
+			if (cmd === 'restore_document') return restore.promise;
 		});
 
-		expect(screen.getByText('No active documents')).toBeInTheDocument();
-		expect(
-			screen.getByText(
-				'Nothing is active in this collection right now. Documents in Trash appear under All.',
-			),
-		).toBeInTheDocument();
-
+		renderPage({ view: 'all', documents: [summary(), trashed] });
+		const trashButton = screen.getByRole('button', { name: 'Trash document' });
+		const restoreButton = screen.getByRole('button', { name: 'Restore' });
+		await fireEvent.click(trashButton);
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'View all documents' }),
+			within(screen.getByRole('dialog')).getByRole('button', {
+				name: 'Trash document',
+			}),
 		);
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&q=',
-			undefined,
-		);
+		expect(trashButton).toBeDisabled();
+		expect(restoreButton).toBeEnabled();
+
+		await fireEvent.click(restoreButton);
+		expect(trashButton).toBeDisabled();
+		expect(restoreButton).toBeDisabled();
+
+		await act(() => restore.resolve(null));
+		await waitFor(() => expect(restoreButton).toBeEnabled());
+		expect(trashButton).toBeDisabled();
+
+		await act(() => trash.resolve(null));
+		await waitFor(() => expect(trashButton).toBeEnabled());
 	});
+
+	it.each([0, 1])(
+		'offers import and All when the Active view is empty (reported count: %s)',
+		async (document_count) => {
+			const ipc = vi.fn();
+			mockIPC(ipc);
+			renderPage({
+				documents: [],
+				collection: { ...collection, document_count },
+			});
+
+			expect(screen.getByText('No active documents')).toBeVisible();
+			expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
+			expect(
+				screen.getByText(/Use Add files to import documents/),
+			).toBeVisible();
+			expect(screen.getByText(/documents are in Trash/)).toBeVisible();
+			expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
+			expect(ipc).not.toHaveBeenCalled();
+
+			await fireEvent.click(
+				screen.getByRole('button', { name: 'View all documents' }),
+			);
+			expect(goto).toHaveBeenCalledWith(
+				'/collections/col1/documents?view=all&q=',
+				undefined,
+			);
+		},
+	);
 
 	it('keeps the all-documents view reachable when nothing is active', async () => {
 		renderPage({
 			documents: [],
 			total: 0,
-			// A collection whose documents are all trashed reports no visible members.
+			// A collection whose documents are all trashed reports no active members.
 			collection: { ...collection, document_count: 0 },
 		});
 
