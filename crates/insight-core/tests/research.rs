@@ -2,9 +2,9 @@
 //! citations, figure access, pagination and the waiting states a peer's
 //! partial download produces.
 //!
-//! Every assertion is about what a caller observes through [`Research`] and
-//! [`Storage`]: the ranked hits, the exact bytes a citation resolves to, the
-//! figures an extraction carries, and the errors for stale, out-of-range or
+//! Assertions use the public research, storage and catalog operations: ranked
+//! hits, the exact bytes a citation resolves to, figures carried by an
+//! extraction, document summaries, and errors for stale, out-of-range or
 //! unauthorised requests. The extractor is the real Xberg profile on real
 //! fixtures; a known extraction is published through the public
 //! `Storage::publish_extraction` operation when a test needs exact bytes or text
@@ -262,7 +262,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         Some(true),
         "the reader is told coverage is partial"
     );
-    let listing = app.documents(namespace, false, 0, 10).await;
+    let listing = app.documents(namespace, false, 0, 10);
     assert_eq!(listing.documents[0].partially_indexed, Some(true));
 
     // The indexed coverage really does end before the tail.
@@ -580,7 +580,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
             .await,
         Err(ResearchError::NotFound { .. })
     ));
-    assert_eq!(app.documents(namespace, false, 0, 10).await.total, 0);
+    assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
 
     app.state
         .pipeline
@@ -802,8 +802,7 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
     app.stop().await;
 }
 
-/// The document listing is paginated over its stored summaries and keeps a
-/// stable order.
+/// Blank-query catalog windows keep a stable order and clamp past-end offsets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documents_pagination_is_bounded_and_ordered() {
     let app = App::new().await;
@@ -821,19 +820,20 @@ async fn documents_pagination_is_bounded_and_ordered() {
         let bytes = format!("document number {index} in the paging test");
         ids.push(app.import_ready(namespace, name, bytes.as_bytes()).await);
     }
+    app.wait_for_pipeline_idle(namespace).await;
     app.state
         .pipeline
         .trash_document(namespace, &ids[2])
         .await
         .unwrap();
 
-    let first = app.documents(namespace, false, 0, 2).await;
+    let first = app.documents(namespace, false, 0, 2);
     assert_eq!(first.total, 4, "the trashed document is not listed");
     assert_eq!(first.documents.len(), 2);
     assert_eq!(first.documents[0].name.as_deref(), Some("alpha.txt"));
     assert_eq!(first.documents[1].name.as_deref(), Some("bravo.txt"));
 
-    let second = app.documents(namespace, false, 2, 2).await;
+    let second = app.documents(namespace, false, 2, 2);
     assert_eq!(second.total, 4);
     assert_eq!(
         second
@@ -845,14 +845,16 @@ async fn documents_pagination_is_bounded_and_ordered() {
         "the next page continues the order"
     );
 
-    let empty = app.documents(namespace, false, 4, 2).await;
-    assert_eq!(empty.total, 4);
-    assert!(empty.documents.is_empty());
-    let zero_limit = app.documents(namespace, false, 0, 0).await;
+    let last = app.documents(namespace, false, 4, 2);
+    assert_eq!(last.total, 4);
+    assert_eq!(last.offset, 3, "a past-end offset starts at the last row");
+    assert_eq!(last.documents.len(), 1);
+    assert_eq!(last.documents[0].name.as_deref(), Some("echo.txt"));
+    let zero_limit = app.documents(namespace, false, 0, 0);
     assert_eq!(zero_limit.total, 4);
     assert!(zero_limit.documents.is_empty());
 
-    let all = app.documents(namespace, true, 0, 10).await;
+    let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 5);
     assert_eq!(
         all.documents
@@ -882,15 +884,26 @@ async fn waiting_states_describe_missing_content() {
     let unknown_membership = app
         .membership_without_content(namespace, "unreadable.pdf")
         .await;
-    let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 1);
-    let summary = &all.documents[0];
+    let summary = app
+        .research()
+        .document(namespace, &unknown_membership)
+        .await
+        .unwrap()
+        .expect("the membership key is known to storage");
     assert_eq!(summary.id, unknown_membership);
     assert_eq!(summary.name, None, "no name is invented");
     assert_eq!(summary.membership, None);
     assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
+    assert_eq!(summary.partially_indexed, None);
+
+    // The test wrote the membership directly to iroh, without queueing it.
+    // Rebuild explicitly to see that the catalog includes even unnamed members.
+    app.state.rebuild_search_index().await.unwrap();
+    let all = app.documents(namespace, true, 0, 10);
+    assert_eq!(all.total, 1);
+    assert_eq!(all.documents, [summary]);
     assert_eq!(
-        app.documents(namespace, false, 0, 10).await.total,
+        app.documents(namespace, false, 0, 10).total,
         1,
         "a known entry whose membership is still arriving is visible, not hidden as missing"
     );

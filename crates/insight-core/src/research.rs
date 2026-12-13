@@ -17,8 +17,7 @@ use tokio::sync::RwLock;
 use crate::extraction::Diagnostics;
 use crate::search::{self, SearchParams};
 use crate::storage::{
-    DocumentHead, DocumentHeadPage, DocumentRecord, Evidence, FigureRef, Membership, ResultState,
-    Storage,
+    DocumentHead, DocumentRecord, Evidence, FigureRef, Membership, ResultState, Storage,
 };
 
 /// The collection, document, revision and byte range one passage came from.
@@ -188,12 +187,12 @@ impl DocumentSummary {
     }
 }
 
-/// One page of a collection's document listing.
+/// A preview of the visible documents in the local catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentPage {
-    /// Documents matching the listing's filter, before pagination.
+    /// Count in the catalog snapshot, before the preview limit and storage checks.
     pub total: usize,
-    /// The requested page.
+    /// Preview rows still visible in storage.
     pub documents: Vec<DocumentSummary>,
 }
 
@@ -367,33 +366,31 @@ impl Research {
     // Listing
     // =====================================================================
 
-    /// One page of a collection's documents, sorted by name.
-    ///
-    /// The page is built from the collection's lightweight entries: membership
-    /// records for ordering and the selected extraction per listed document.
-    /// No evidence text and no image bytes are read; a ready document's whole
-    /// artifact is probed for completeness, and index coverage is read for the
-    /// returned page in one transaction.
-    ///
-    /// A document whose membership record, extraction or evidence has not
-    /// synced yet is listed as waiting for content or evidence: its entry is
-    /// durable, so the collection knows the document, and hiding it would make
-    /// a known document disappear.
+    /// Preview the same catalog as Documents. Only recheck the first `limit`
+    /// candidates against iroh: a stale row must not disclose a trashed name
+    /// or report coverage for a selection that has since changed.
     pub async fn documents(
         &self,
         collection: NamespaceId,
-        include_trashed: bool,
-        offset: usize,
         limit: usize,
     ) -> Result<DocumentPage, ResearchError> {
         let collection_id = collection.to_string();
-        let DocumentHeadPage { total, heads } = {
-            let storage = self.storage.read().await;
-            storage
-                .document_page(collection, include_trashed, offset, limit)
-                .await?
-        };
-
+        let catalog =
+            search::catalog_window(&self.index, &collection_id, false, "", 0, limit, None)?;
+        let ids: Vec<_> = catalog
+            .documents
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        let storage = self.storage.read().await;
+        let mut heads = Vec::with_capacity(ids.len());
+        for head in storage.document_heads_for(collection, &ids).await? {
+            let Some(head) = head? else { continue };
+            // A membership entry whose body is still arriving stays visible.
+            if head.record.as_ref().is_none_or(DocumentRecord::is_active) {
+                heads.push(head);
+            }
+        }
         let indexed = search::extractions_index_coverage(
             &self.index,
             &collection_id,
@@ -401,30 +398,15 @@ impl Research {
                 .iter()
                 .filter_map(|head| Some((head.id.as_str(), searchable_revision(head)?))),
         )?;
-
         let mut documents = Vec::with_capacity(heads.len());
-        {
-            let storage = self.storage.read().await;
-            for head in heads {
-                let evidence_available = match &head.result {
-                    ResultState::Ready { revision, .. } => {
-                        storage.artifact_complete(revision).await?
-                    }
-                    ResultState::Pending | ResultState::Unknown { .. } => false,
-                };
-                documents.push(summary_of(
-                    &head,
-                    evidence_available,
-                    if evidence_available {
-                        indexed.get(&head.id).copied()
-                    } else {
-                        None
-                    },
-                ));
-            }
+        for head in heads {
+            let available = evidence_available(&storage, &head).await?;
+            documents.push(summary_of(&head, available, indexed.get(&head.id).copied()));
         }
-
-        Ok(DocumentPage { total, documents })
+        Ok(DocumentPage {
+            total: catalog.total,
+            documents,
+        })
     }
 
     /// One document's summary, or `None` when the collection does not record it.
@@ -433,22 +415,12 @@ impl Research {
         collection: NamespaceId,
         document_id: &str,
     ) -> Result<Option<DocumentSummary>, ResearchError> {
-        let head = {
-            let storage = self.storage.read().await;
-            storage.document_head(collection, document_id).await?
-        };
-        let Some(head) = head else {
+        let storage = self.storage.read().await;
+        let Some(head) = storage.document_head(collection, document_id).await? else {
             return Ok(None);
         };
-
         let collection_id = collection.to_string();
-        let evidence_available = {
-            let storage = self.storage.read().await;
-            match &head.result {
-                ResultState::Ready { revision, .. } => storage.artifact_complete(revision).await?,
-                ResultState::Pending | ResultState::Unknown { .. } => false,
-            }
-        };
+        let evidence_available = evidence_available(&storage, &head).await?;
         let partially_indexed = match searchable_revision(&head) {
             Some(revision) if evidence_available => {
                 search::extraction_index_coverage(&self.index, &collection_id, &head.id, revision)?
@@ -928,6 +900,15 @@ fn searchable_revision(head: &DocumentHead) -> Option<&str> {
     }
 }
 
+async fn evidence_available(storage: &Storage, head: &DocumentHead) -> Result<bool> {
+    match &head.result {
+        ResultState::Ready { revision, .. } if head.record.is_some() => {
+            storage.artifact_complete(revision).await
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Build one document's listing summary.
 ///
 /// `evidence_available` is whether the selected extraction's whole artifact is
@@ -972,7 +953,11 @@ pub(crate) fn summary_of(
             .as_ref()
             .map(|record| record.imported_at.clone()),
         status,
-        partially_indexed,
+        partially_indexed: if evidence_available {
+            partially_indexed
+        } else {
+            None
+        },
     }
 }
 
@@ -1130,94 +1115,6 @@ mod tests {
         (temp, research, namespace, document_id)
     }
 
-    /// The listing pages without reading evidence bodies, counts every match,
-    /// and shows a known document that is still waiting for its content.
-    #[tokio::test]
-    async fn listing_pages_counts_and_shows_waiting_documents() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = Arc::new(RwLock::new(
-            Storage::open(&temp.path().join("iroh")).await.unwrap(),
-        ));
-        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let (namespace, _) = storage
-            .write()
-            .await
-            .create_collection("Listing")
-            .await
-            .unwrap();
-
-        for (name, text) in [("b.txt", "b"), ("a.txt", "a"), ("c.txt", "c")] {
-            let path = temp.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            let prepared = storage
-                .write()
-                .await
-                .prepare_import(namespace, &path)
-                .await
-                .unwrap();
-            storage
-                .write()
-                .await
-                .publish_import(
-                    namespace,
-                    prepared,
-                    Extraction {
-                        parser: Default::default(),
-                        mime: "text/plain".into(),
-                        text: text.to_string(),
-                        figures: Vec::new(),
-                        diagnostics: Diagnostics::default(),
-                    },
-                )
-                .await
-                .unwrap();
-        }
-
-        // A peer's membership entry whose record content has not arrived.
-        let missing_record = iroh_blobs::Hash::new(b"arriving record");
-        let waiting_id = iroh_blobs::Hash::new(b"arriving document").to_hex();
-        {
-            let storage = storage.write().await;
-            let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-            doc.set_hash(
-                storage.author_id(),
-                crate::storage::doc_key(&waiting_id).into_bytes(),
-                missing_record,
-                32,
-            )
-            .await
-            .unwrap();
-            doc.close().await.unwrap();
-        }
-
-        let research = Research::new(index, storage);
-        let first = research.documents(namespace, false, 0, 2).await.unwrap();
-        assert_eq!(first.total, 4, "the waiting document is a member");
-        assert_eq!(
-            first
-                .documents
-                .iter()
-                .map(|document| document.name.clone())
-                .collect::<Vec<_>>(),
-            vec![Some("a.txt".to_string()), Some("b.txt".to_string())],
-            "named documents lead; a document with no name yet sorts after them"
-        );
-
-        let all = research.documents(namespace, false, 0, 10).await.unwrap();
-        let waiting = all
-            .documents
-            .iter()
-            .find(|document| document.id == waiting_id)
-            .expect("a known document is never hidden while it waits");
-        assert_eq!(waiting.status, DocumentStatus::WaitingForContent);
-        assert!(waiting.name.is_none());
-        assert!(!waiting.is_active());
-
-        let page = research.documents(namespace, false, 2, 2).await.unwrap();
-        assert_eq!(page.total, 4);
-        assert_eq!(page.documents.len(), 2);
-    }
-
     /// A document whose membership record has not arrived is waiting for
     /// content, not missing: nothing has said it is trashed.
     #[tokio::test]
@@ -1267,9 +1164,12 @@ mod tests {
             "{error}"
         );
 
-        let page = research.documents(namespace, false, 0, 10).await.unwrap();
-        assert_eq!(page.total, 1);
-        assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
+        let summary = research
+            .document(namespace, &document_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, DocumentStatus::WaitingForContent);
         assert!(research
             .search(namespace, "anything", 10)
             .await
@@ -1280,7 +1180,7 @@ mod tests {
 
     /// A trashed document is not served by scoped tool reads.
     #[tokio::test]
-    async fn trashed_documents_are_not_listed_or_read() {
+    async fn trashed_documents_are_not_read() {
         let (_temp, research, namespace, document_id) =
             research_with_document("some searchable text").await;
         let revision = research
@@ -1296,22 +1196,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            research
-                .documents(namespace, false, 0, 10)
-                .await
-                .unwrap()
-                .total,
-            0
-        );
-        assert_eq!(
-            research
-                .documents(namespace, true, 0, 10)
-                .await
-                .unwrap()
-                .total,
-            1
-        );
         assert!(matches!(
             research
                 .read(namespace, &document_id, None, 0, 100)

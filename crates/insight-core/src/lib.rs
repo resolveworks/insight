@@ -49,7 +49,7 @@ pub struct CollectionInfo {
     /// Visible members: active documents, plus known entries whose membership
     /// record has not arrived yet.
     ///
-    /// [`Storage::collection_counts`] reads these without touching evidence.
+    /// [`search::catalog_counts`] reads these without touching evidence.
     #[serde(default)]
     pub document_count: usize,
     /// When the collection was created (ISO 8601).

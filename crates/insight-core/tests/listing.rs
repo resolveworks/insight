@@ -1,98 +1,84 @@
-//! Listings use only current membership entries, even after the parsed records
-//! have been reused across pages or content arrives behind the same hash.
+//! The agent previews the Documents catalog but does not trust stale rows.
 
-use insight_core::storage::{doc_key, DocumentRecord, Membership};
-use insight_core::Storage;
+mod xberg_support;
+
+use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
+use insight_core::tools::{ListDocuments, ListDocumentsArgs, ToolState};
+use insight_core::{DocumentPage, DocumentStatus};
 use iroh_blobs::Hash;
+use iroh_docs::NamespaceId;
+use rig::tool::{Tool, ToolContext};
+use xberg_support::{text_extraction, App};
 
-#[tokio::test]
-async fn large_listings_keep_order_and_current_totals_across_pages_and_changes() {
-    let temp = tempfile::tempdir().unwrap();
-    let storage = Storage::open(temp.path()).await.unwrap();
-    let (namespace, _) = storage.create_collection("Large collection").await.unwrap();
-    let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-    let author = storage.author_id();
-    // More rows than the old whole-cache eviction threshold. No evidence or
-    // original bodies are needed for listing these public collection records.
-    const COUNT: usize = 8200;
-    for number in (0..COUNT).rev() {
-        let id = Hash::new(number.to_string().as_bytes()).to_hex();
-        let record = DocumentRecord {
-            name: format!("document-{number:05}.txt"),
-            imported_by: author,
-            imported_at: "2026-01-01T00:00:00Z".to_string(),
-            membership: Membership::Active,
-        };
-        doc.set_bytes(
-            author,
-            doc_key(&id).into_bytes(),
-            serde_json::to_vec(&record).unwrap(),
-        )
+async fn list_documents(app: &App, namespace: NamespaceId) -> DocumentPage {
+    let state = ToolState::new(&app.state, namespace.to_string(), false, 0);
+    ListDocuments::new(state)
+        .call(&mut ToolContext::new(), ListDocumentsArgs {})
         .await
-        .unwrap();
-    }
-    let id = Hash::new(b"0").to_hex();
-    doc.close().await.unwrap();
-
-    for offset in [0, 25, COUNT - 25, 0] {
-        let page = storage
-            .document_page(namespace, false, offset, 25)
-            .await
-            .unwrap();
-        assert_eq!(page.total, COUNT);
-        assert_eq!(page.heads.len(), 25);
-        for (number, head) in (offset..offset + 25).zip(page.heads) {
-            assert_eq!(
-                head.record.unwrap().name,
-                format!("document-{number:05}.txt")
-            );
-        }
-    }
-
-    storage.trash_document(namespace, &id).await.unwrap();
-    let page = storage.document_page(namespace, false, 0, 1).await.unwrap();
-    assert_eq!(page.total, COUNT - 1);
-    assert_eq!(
-        page.heads[0].record.as_ref().unwrap().name,
-        "document-00001.txt"
-    );
-    assert_eq!(
-        storage
-            .document_page(namespace, true, 0, 1)
-            .await
-            .unwrap()
-            .total,
-        COUNT
-    );
-
-    storage.restore_document(namespace, &id).await.unwrap();
-    assert_eq!(
-        storage
-            .document_page(namespace, false, 0, 1)
-            .await
-            .unwrap()
-            .total,
-        COUNT
-    );
-
-    storage.delete_collection(namespace).await.unwrap();
-    assert_eq!(
-        storage
-            .document_page(namespace, true, 0, 25)
-            .await
-            .unwrap()
-            .total,
-        0
-    );
-    storage.shutdown().await.unwrap();
+        .unwrap()
 }
 
 #[tokio::test]
-async fn membership_content_arriving_under_an_unchanged_hash_refreshes_the_listing() {
-    let temp = tempfile::tempdir().unwrap();
-    let storage = Storage::open(temp.path()).await.unwrap();
-    let (namespace, _) = storage.create_collection("Waiting").await.unwrap();
+async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total() {
+    let app = App::new().await;
+    let ns = app.collection("Catalog").await;
+    {
+        let storage = app.state.storage.read().await;
+        let doc = storage.docs().open(ns).await.unwrap().unwrap();
+        let author = storage.author_id();
+        for number in (0..27).rev() {
+            let id = Hash::new(number.to_string().as_bytes()).to_hex();
+            let record = DocumentRecord {
+                name: format!("document-{number:02}.txt"),
+                imported_by: author,
+                imported_at: "2026-01-01T00:00:00Z".to_string(),
+                membership: Membership::Active,
+            };
+            doc.set_bytes(author, doc_key(&id), serde_json::to_vec(&record).unwrap())
+                .await
+                .unwrap();
+        }
+        doc.close().await.unwrap();
+        storage
+            .trash_document(ns, &Hash::new(b"0").to_hex())
+            .await
+            .unwrap();
+    }
+    app.state.rebuild_search_index().await.unwrap();
+    // This member is already known to iroh, but not yet to Documents.
+    app.membership_without_content(ns, "new.txt").await;
+    let preview = list_documents(&app, ns).await;
+    assert_eq!(preview.total, 26);
+    assert_eq!(preview.documents.len(), 25);
+    assert_eq!(preview.documents, app.documents(ns, false, 0, 25).documents);
+    assert_eq!(
+        preview.documents[0].name.as_deref(),
+        Some("document-01.txt")
+    );
+    // Hide a named row in iroh, leaving the same 25 candidates in milli.
+    app.state
+        .storage
+        .read()
+        .await
+        .trash_document(ns, &preview.documents[0].id)
+        .await
+        .unwrap();
+    let stale = list_documents(&app, ns).await;
+    assert_eq!(stale.total, 26);
+    assert_eq!(
+        stale.documents,
+        &preview.documents[1..],
+        "no stale name or backfill"
+    );
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_hash() {
+    let app = App::new().await;
+    let ns = app.collection("Waiting").await;
     let id = Hash::new(b"missing original").to_hex();
+    let storage = app.state.storage.read().await;
     let author = storage.author_id();
     let record = DocumentRecord {
         name: "arrived.txt".to_string(),
@@ -104,32 +90,92 @@ async fn membership_content_arriving_under_an_unchanged_hash_refreshes_the_listi
         },
     };
     let bytes = serde_json::to_vec(&record).unwrap();
-    let hash = Hash::new(&bytes);
-    let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-    doc.set_hash(author, doc_key(&id).into_bytes(), hash, bytes.len() as u64)
+    let doc = storage.docs().open(ns).await.unwrap().unwrap();
+    doc.set_hash(author, doc_key(&id), Hash::new(&bytes), bytes.len() as u64)
         .await
         .unwrap();
-
-    let waiting = storage
-        .document_page(namespace, false, 0, 25)
-        .await
-        .unwrap();
-    assert_eq!(waiting.total, 1);
-    assert!(waiting.heads[0].record.is_none());
-
-    // Complete just the blob, without a new entry or notification to storage.
-    let _held = storage.blobs.add_slice(&bytes).temp_tag().await.unwrap();
-    assert_eq!(
-        storage
-            .document_page(namespace, false, 0, 25)
-            .await
-            .unwrap()
-            .total,
-        0
-    );
-    let all = storage.document_page(namespace, true, 0, 25).await.unwrap();
-    assert_eq!(all.total, 1);
-    assert_eq!(all.heads[0].record.as_ref().unwrap().name, "arrived.txt");
     doc.close().await.unwrap();
-    storage.shutdown().await.unwrap();
+    drop(storage);
+    app.state.rebuild_search_index().await.unwrap();
+
+    let waiting = list_documents(&app, ns).await;
+    assert_eq!(waiting.total, 1);
+    assert_eq!(waiting.documents[0].id, id);
+    assert!(waiting.documents[0].name.is_none());
+    assert_eq!(
+        waiting.documents[0].status,
+        DocumentStatus::WaitingForContent
+    );
+
+    // Complete just the blob, without a new entry or catalog reconciliation.
+    app.state
+        .storage
+        .read()
+        .await
+        .blobs
+        .add_slice(bytes)
+        .await
+        .unwrap();
+    assert_eq!(app.head(ns, &id).await.record, Some(record));
+    let preview = list_documents(&app, ns).await;
+    assert_eq!(preview.total, 1, "the total is the local catalog count");
+    assert!(
+        preview.documents.is_empty(),
+        "a stale row must not expose trash"
+    );
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn list_documents_reports_coverage_only_for_the_selected_revision() {
+    let app = App::new().await;
+    let ns = app.collection("Selections").await;
+    let id = app
+        .known_document(
+            ns,
+            "long.txt",
+            b"original",
+            text_extraction(&"word ".repeat(66_000)),
+        )
+        .await;
+    app.wait_for_hits(ns, "word", 1).await;
+    let page = list_documents(&app, ns).await;
+    assert_eq!(page.documents[0].partially_indexed, Some(true));
+
+    // Select a readable replacement without indexing it.
+    {
+        let storage = app.state.storage.read().await;
+        let root = storage
+            .publish_extraction(ns, &id, text_extraction("Replacement evidence"))
+            .await
+            .unwrap();
+        storage.select_extraction(ns, &id, &root).await.unwrap();
+    }
+    let page = list_documents(&app, ns).await;
+    let document = &page.documents[0];
+    assert_eq!(document.id, id);
+    assert!(matches!(document.status, DocumentStatus::Ready { .. }));
+    assert_eq!(document.partially_indexed, None);
+
+    // A peer's selection can arrive before the artifact it names.
+    {
+        let storage = app.state.storage.read().await;
+        let doc = storage.docs().open(ns).await.unwrap().unwrap();
+        let selection = SelectionRecord {
+            root: Hash::new(b"still downloading").to_hex(),
+            mime: "text/plain".into(),
+        };
+        doc.set_bytes(
+            storage.author_id(),
+            selection_key(&id),
+            serde_json::to_vec(&selection).unwrap(),
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+    }
+    let page = list_documents(&app, ns).await;
+    assert_eq!(page.documents[0].status, DocumentStatus::WaitingForEvidence);
+    assert_eq!(page.documents[0].partially_indexed, None);
+    app.stop().await;
 }

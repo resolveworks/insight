@@ -400,7 +400,7 @@ impl Tool for ListDocuments {
 
     fn description(&self) -> String {
         format!(
-            "List the collection's documents by name with their extraction status (ready, waiting for content or waiting for evidence). At most {MAX_DOCUMENTS_TO_SHOW} are shown; `total` says how many the collection has. Use search to find documents beyond that."
+            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync. Use search to find indexed evidence beyond this preview."
         )
     }
 
@@ -417,7 +417,7 @@ impl Tool for ListDocuments {
         let page = self
             .state
             .research()
-            .documents(namespace, false, 0, MAX_DOCUMENTS_TO_SHOW)
+            .documents(namespace, MAX_DOCUMENTS_TO_SHOW)
             .await
             .map_err(research_error)?;
         Ok(page)
@@ -430,7 +430,7 @@ mod tests {
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
-    use crate::research::Citation;
+    use crate::research::{Citation, DocumentStatus};
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const RESOURCE_PDF: &[u8] = include_bytes!("../../tests/fixtures/resource.pdf");
@@ -787,29 +787,25 @@ mod tests {
         assert_eq!(err.kind(), ToolErrorKind::NotFound);
     }
 
-    /// `list_documents` reports the collection without reading any evidence.
     #[tokio::test(flavor = "multi_thread")]
     async fn list_documents_reports_status_and_totals() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
-        let state = scope(&app, namespace, false);
 
-        let page = ListDocuments::new(state)
+        let page = ListDocuments::new(scope(&app, namespace, false))
             .call(&mut ToolContext::new(), ListDocumentsArgs {})
             .await
             .unwrap();
         assert_eq!(page.total, 1);
-        assert_eq!(page.documents[0].id, document_id);
-        assert!(
-            matches!(
-                page.documents[0].status,
-                crate::research::DocumentStatus::Ready { .. }
-            ),
-            "{:?}",
-            page.documents[0].status
-        );
+        let [document] = page.documents.as_slice() else {
+            panic!("expected one listed document: {page:?}");
+        };
+        assert_eq!(document.id, document_id);
+        assert_eq!(document.name.as_deref(), Some("text.pdf"));
+        assert!(matches!(document.status, DocumentStatus::Ready { .. }));
+        assert_eq!(document.partially_indexed, Some(false));
     }
 
     /// Tool schemas name their required arguments.

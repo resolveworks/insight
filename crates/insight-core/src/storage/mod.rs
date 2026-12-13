@@ -15,14 +15,8 @@
 //! deleting a collection releases exactly its own tags. Garbage collection is
 //! disabled until a compatible iroh-blobs release fixes HashSeq retention, so
 //! unreferenced bytes currently remain in the store.
-//!
-//! Listing a collection is a read of its lightweight entries: membership and
-//! selection records are small, and the per-collection projection keeps the
-//! parsed records keyed by the content hash that produced them, so an unchanged
-//! entry of a large collection costs one entry scan rather than one record
-//! read.
 
-mod listing;
+mod heads;
 mod records;
 mod sharing;
 
@@ -55,7 +49,6 @@ use iroh_docs::store::{DownloadPolicy, Query, Store as DocsStore};
 use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
-pub use listing::DocumentHeadPage;
 pub use records::{
     doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
     ArtifactMetadata, CollectionMetadata, DocumentHead, DocumentRecord, Evidence,
@@ -68,7 +61,10 @@ pub use sharing::{
 
 use crate::extraction::Extraction;
 
-use listing::Projections;
+use heads::entry_hash;
+
+// Bound concurrent membership and selection reads from the local stores.
+const READ_AHEAD: usize = 8;
 
 // =============================================================================
 // Artifact layout and retention
@@ -256,9 +252,6 @@ pub struct Storage {
     mutations: tokio::sync::Mutex<()>,
     /// Live sharing state fed by the collection watcher.
     sharing: SharingTracker,
-    /// Each collection's lightweight rows, keyed by the entry hashes they were
-    /// read from.
-    projections: Projections,
     /// Whether the endpoint, protocols and blob store have been shut down.
     closed: tokio::sync::Mutex<bool>,
 }
@@ -387,7 +380,6 @@ impl Storage {
             author_id,
             mutations: tokio::sync::Mutex::new(()),
             sharing: SharingTracker::new(),
-            projections: Projections::default(),
             closed: tokio::sync::Mutex::new(false),
         })
     }
@@ -713,7 +705,6 @@ impl Storage {
         self.docs.api().drop_doc(namespace_id).await?;
         self.docs_sync.flush_store().await?;
         self.sharing.clear(namespace_id).await;
-        self.projections.forget(namespace_id);
         let released = self
             .blobs
             .tags()
@@ -864,9 +855,6 @@ impl Storage {
     }
 
     /// A document's membership record body, or `None` when it has not synced.
-    ///
-    /// The content hash is the identity of exactly these bytes, so a row built
-    /// from this hash can be served again without reading them.
     async fn read_document_record(&self, hash: Hash) -> Result<Option<DocumentRecord>> {
         let Some(bytes) = self.blob_by_hash(hash).await? else {
             return Ok(None);
@@ -1048,10 +1036,7 @@ impl Storage {
     }
 
     async fn has_membership_entry(doc: &iroh_docs::api::Doc, document_id: &str) -> Result<bool> {
-        Ok(doc
-            .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
-            .await?
-            .is_some())
+        Ok(entry_hash(doc, doc_key(document_id)).await?.is_some())
     }
 
     /// Trash a document: hide it from listings, search and research tools.
@@ -1141,11 +1126,8 @@ impl Storage {
         doc: &iroh_docs::api::Doc,
         document_id: &str,
     ) -> Result<Option<DocumentRecord>> {
-        let entry = doc
-            .get_one(Query::single_latest_per_key().key_exact(doc_key(document_id).as_bytes()))
-            .await?;
-        match entry {
-            Some(entry) => self.read_document_record(entry.content_hash()).await,
+        match entry_hash(doc, doc_key(document_id)).await? {
+            Some(hash) => self.read_document_record(hash).await,
             None => Ok(None),
         }
     }
@@ -1169,7 +1151,6 @@ impl Storage {
         document_ids: HashSet<String>,
         require_original: bool,
     ) -> Result<usize> {
-        const READ_AHEAD: usize = 8;
         let doc = self
             .open_collection(namespace_id)
             .await?
@@ -1375,7 +1356,7 @@ impl Storage {
             }
 
             let document = self
-                .head_locked(namespace_id, &doc, &document_id)
+                .head_on(&doc, &document_id)
                 .await?
                 .context("newly written membership entry read back as absent")?;
             tracing::info!(%document_id, duplicate, "Published import into {namespace_id}");
@@ -1543,7 +1524,7 @@ impl Storage {
             .await?
             .context("Collection not found")?;
         let head = self
-            .head_locked(namespace_id, &doc, document_id)
+            .head_on(&doc, document_id)
             .await?
             .context("Document not found")?;
         let prefix = format!("{EXTRACTION_PREFIX}{document_id}/");
@@ -2127,14 +2108,6 @@ mod tests {
             .unwrap();
         assert!(!head.is_active(), "late extraction must not restore");
         assert_eq!(head.revision(), Some(root.as_str()));
-        assert_eq!(
-            test.storage
-                .document_page(test.namespace, false, 0, 10)
-                .await
-                .unwrap()
-                .total,
-            0
-        );
     }
 
     /// Two runs with the same source, parser and output are still separate

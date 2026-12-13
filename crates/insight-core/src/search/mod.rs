@@ -1186,17 +1186,6 @@ pub fn delete_documents(
     delete_documents_by_id(index, indexer_config, &external_ids)
 }
 
-/// Delete one document's index record in one collection.
-pub fn delete_document(
-    index: &Index,
-    indexer_config: &IndexerConfig,
-    collection_id: &str,
-    document_id: &str,
-) -> Result<bool> {
-    let external_id = document_external_id(collection_id, document_id);
-    delete_documents_by_id(index, indexer_config, &[external_id])
-}
-
 /// Delete every document index record in one collection.
 pub fn delete_documents_by_collection(
     index: &Index,
@@ -1999,7 +1988,7 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        assert!(delete_document(&index, &config, "col1", "doc1").unwrap());
+        assert!(delete_documents(&index, &config, "col1", &["doc1".into()]).unwrap());
 
         let results = search(&index, "col1", "document");
         assert_eq!(results.hits.len(), 1);
@@ -2018,7 +2007,7 @@ mod tests {
         ];
         index_documents_batch(&index, &config, documents).unwrap();
 
-        delete_document(&index, &config, "col1", "doc1").unwrap();
+        delete_documents(&index, &config, "col1", &["doc1".into()]).unwrap();
         assert!(search(&index, "col1", "alpha").hits.is_empty());
         assert_eq!(search(&index, "col2", "beta").hits.len(), 1);
     }

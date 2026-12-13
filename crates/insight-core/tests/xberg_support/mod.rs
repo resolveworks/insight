@@ -1,8 +1,8 @@
 //! A whole app over one temporary data directory, shared by the local Xberg
 //! document and research tests.
 //!
-//! Everything here goes through public operations: [`AppState`], [`Storage`]
-//! and [`Research`]. The record helpers write entries through public iroh
+//! Everything here goes through public operations: the app, storage, research
+//! and the search catalog. The record helpers write entries through public iroh
 //! interfaces to construct states a peer would deliver (a membership whose
 //! content has not arrived); they are not test-only production APIs, and
 //! nothing here mocks app code.
@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use insight_core::extraction::Extraction;
-use insight_core::research::{DocumentExtraction, DocumentPage, Research, SearchResponse};
+use insight_core::research::{DocumentExtraction, Research, SearchResponse};
+use insight_core::search::{catalog_window, CatalogWindow};
 use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership, ResultState};
 use insight_core::{AppState, Config, ImportReport};
 use iroh_blobs::Hash;
@@ -205,18 +206,46 @@ impl App {
             .unwrap()
     }
 
-    /// One page of a collection's listing.
-    pub async fn documents(
+    /// One blank-query window of the desktop document catalog.
+    pub fn documents(
         &self,
         namespace: NamespaceId,
         include_trashed: bool,
         offset: usize,
         limit: usize,
-    ) -> DocumentPage {
-        self.research()
-            .documents(namespace, include_trashed, offset, limit)
-            .await
-            .unwrap()
+    ) -> CatalogWindow {
+        catalog_window(
+            &self.state.search,
+            &namespace.to_string(),
+            include_trashed,
+            "",
+            offset,
+            limit,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Wait for already-issued work to settle without rebuilding the catalog.
+    pub async fn wait_for_pipeline_idle(&self, namespace: NamespaceId) {
+        let collection = namespace.to_string();
+        tokio::time::timeout(WAIT, async {
+            let mut poll = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                poll.tick().await;
+                if self
+                    .state
+                    .pipeline
+                    .get_progress(&collection)
+                    .await
+                    .is_none_or(|progress| !progress.is_active())
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("pipeline did not go idle for {collection}"));
     }
 
     /// Import files through the pipeline and return the per-file report.

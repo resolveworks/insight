@@ -16,8 +16,8 @@ use milli::Index;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    delete_document, delete_documents, delete_documents_by_collection, index_bodies_batch,
-    write_catalog_batch, CatalogCommit, CatalogDocument, DocumentBody,
+    delete_documents, delete_documents_by_collection, index_bodies_batch, write_catalog_batch,
+    CatalogCommit, CatalogDocument, DocumentBody,
 };
 
 /// Rendered collection-term context, cleared when a collection's documents change.
@@ -36,12 +36,6 @@ enum IndexRequest {
     IndexBodies {
         documents: Vec<DocumentBody>,
         response_tx: oneshot::Sender<anyhow::Result<HashSet<String>>>,
-    },
-    /// Delete a document's index record in one collection.
-    DeleteDocument {
-        collection_id: String,
-        document_id: String,
-        response_tx: oneshot::Sender<anyhow::Result<bool>>,
     },
     /// Delete several documents' index records from one collection.
     DeleteDocuments {
@@ -149,29 +143,6 @@ impl IndexWorkerHandle {
             .tx
             .send(IndexRequest::IndexBodies {
                 documents,
-                response_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
-    }
-
-    /// Delete a document's index record in one collection.
-    ///
-    /// Returns whether a record was deleted.
-    pub async fn delete_document(
-        &self,
-        collection_id: String,
-        document_id: String,
-    ) -> anyhow::Result<bool> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.worker
-            .tx
-            .send(IndexRequest::DeleteDocument {
-                collection_id,
-                document_id,
                 response_tx,
             })
             .await
@@ -319,42 +290,6 @@ fn process_request(
                 invalidate_terms(terms_cache, &collections);
                 collections
             });
-            let _ = response_tx.send(result);
-        }
-
-        IndexRequest::DeleteDocument {
-            collection_id,
-            document_id,
-            response_tx,
-        } => {
-            tracing::debug!(
-                collection_id = %collection_id,
-                document_id = %document_id,
-                "Processing delete document request"
-            );
-
-            let result = delete_document(index, indexer_config, &collection_id, &document_id);
-
-            if let Err(ref e) = result {
-                tracing::error!(
-                    collection_id = %collection_id,
-                    document_id = %document_id,
-                    error = %e,
-                    "Failed to delete document"
-                );
-            } else if let Ok(deleted) = result {
-                terms_cache
-                    .lock()
-                    .expect("terms cache lock poisoned")
-                    .remove(&collection_id);
-                tracing::debug!(
-                    collection_id = %collection_id,
-                    document_id = %document_id,
-                    deleted,
-                    "Deleted document"
-                );
-            }
-
             let _ = response_tx.send(result);
         }
 
@@ -536,7 +471,7 @@ mod tests {
             .unwrap();
 
         let deleted = handle
-            .delete_document("col1".to_string(), "doc1".to_string())
+            .delete_documents("col1".to_string(), vec!["doc1".to_string()])
             .await
             .unwrap();
         assert!(deleted);

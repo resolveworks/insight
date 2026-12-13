@@ -240,11 +240,6 @@ pub enum ResultState {
 pub struct DocumentHead {
     /// The original's blob hash, as a hex string.
     pub id: String,
-    /// Content hash of this document's membership entry.
-    ///
-    /// The entry is durable whether or not its content has arrived, so this is
-    /// the hash to wait for to make an unreadable document readable.
-    pub membership_revision: Option<String>,
     /// Name, import author and membership, once the record's content is local.
     pub record: Option<DocumentRecord>,
     /// The document's selected extraction.

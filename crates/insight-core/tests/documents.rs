@@ -2,12 +2,11 @@
 //! restore, and what a reader is told about blank, partial and unreadable
 //! documents.
 //!
-//! Everything here goes through the app's public operations — [`AppState`],
-//! [`Storage`] and [`Research`] — and asserts what a caller observes: the
-//! per-file import outcomes, the bytes of the original, the evidence a citation
-//! resolves to, and the statuses a listing reports. The fixtures are real Xberg
-//! inputs, so the expectations are what the pinned extractor produces rather
-//! than a mocked answer.
+//! Everything here goes through public app, storage, research and catalog
+//! operations and asserts what a caller observes: per-file import outcomes,
+//! original bytes, evidence a citation resolves to, and listing statuses.
+//! The fixtures are real Xberg inputs, so the expectations are what the pinned
+//! extractor produces rather than a mocked answer.
 
 mod xberg_support;
 
@@ -48,7 +47,8 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     );
     assert_eq!(report.imported[0].document_id, document_id);
 
-    let page = app.documents(namespace, false, 0, 10).await;
+    app.wait_for_pipeline_idle(namespace).await;
+    let page = app.documents(namespace, false, 0, 10);
     assert_eq!(page.total, 1);
     assert_eq!(page.documents[0].name.as_deref(), Some("first-name.pdf"));
     assert!(page.documents[0].is_active());
@@ -76,7 +76,7 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     assert_eq!(record.name, "first-name.pdf", "and does not rename it");
     assert!(matches!(record.membership, Membership::Trashed { .. }));
 
-    let all = app.documents(namespace, true, 0, 10).await;
+    let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 1);
     assert_eq!(all.documents[0].name.as_deref(), Some("first-name.pdf"));
     assert!(matches!(
@@ -129,7 +129,8 @@ async fn same_original_in_two_collections_is_independent() {
 
     let expected = "This is a test document with enough characters to count as digital\n";
     for namespace in [left, right] {
-        let page = app.documents(namespace, false, 0, 10).await;
+        app.wait_for_pipeline_idle(namespace).await;
+        let page = app.documents(namespace, false, 0, 10);
         assert_eq!(page.total, 1);
         assert_eq!(page.documents[0].id, document_id);
         let passage = app
@@ -146,8 +147,8 @@ async fn same_original_in_two_collections_is_independent() {
         .await
         .unwrap();
 
-    assert_eq!(app.documents(left, false, 0, 10).await.total, 0);
-    assert_eq!(app.documents(right, false, 0, 10).await.total, 1);
+    assert_eq!(app.documents(left, false, 0, 10).total, 0);
+    assert_eq!(app.documents(right, false, 0, 10).total, 1);
     assert!(app.original(left, &document_id).await.is_none());
     assert_eq!(
         app.original(right, &document_id).await,
@@ -171,7 +172,7 @@ async fn same_original_in_two_collections_is_independent() {
         .restore_document(left, &document_id)
         .await
         .unwrap();
-    assert_eq!(app.documents(left, false, 0, 10).await.total, 1);
+    assert_eq!(app.documents(left, false, 0, 10).total, 1);
     app.stop().await;
 }
 
@@ -207,9 +208,16 @@ async fn an_unreadable_file_is_not_imported() {
         .await;
     assert!(report.imported.is_empty(), "{:?}", report.imported);
     assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
-    assert_eq!(
-        app.documents(namespace, true, 0, 10).await.total,
-        0,
+    let heads = app
+        .state
+        .storage
+        .read()
+        .await
+        .document_heads(namespace)
+        .await
+        .unwrap();
+    assert!(
+        heads.is_empty(),
         "a failed import leaves no membership behind"
     );
     assert!(app.search(namespace, "document", 10).await.hits.is_empty());
@@ -278,8 +286,8 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
         .await
         .unwrap();
 
-    assert_eq!(app.documents(namespace, false, 0, 10).await.total, 0);
-    let all = app.documents(namespace, true, 0, 10).await;
+    assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
+    let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 1);
     assert!(matches!(
         all.documents[0].membership,
@@ -330,17 +338,18 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
     let trashed = app
         .import_ready(namespace, "trashed.txt", b"another note to be trashed")
         .await;
+    app.wait_for_pipeline_idle(namespace).await;
     app.state
         .pipeline
         .trash_document(namespace, &trashed)
         .await
         .unwrap();
 
-    let active_only = app.documents(namespace, false, 0, 10).await;
+    let active_only = app.documents(namespace, false, 0, 10);
     assert_eq!(active_only.total, 1);
     assert_eq!(active_only.documents[0].id, active);
 
-    let all = app.documents(namespace, true, 0, 10).await;
+    let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 2, "all members, active and trashed");
     let ids: Vec<&str> = all
         .documents
@@ -383,10 +392,23 @@ async fn a_missing_file_does_not_discard_the_batch() {
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, missing);
 
-    let document_id = report.imported[0].document_id.clone();
-    app.wait_for_ready(namespace, &document_id).await;
-    let all = app.documents(namespace, true, 0, 10).await;
-    assert_eq!(all.total, 1, "the missing file never became a member");
+    let document_id = &report.imported[0].document_id;
+    app.wait_for_ready(namespace, document_id).await;
+    let heads = app
+        .state
+        .storage
+        .read()
+        .await
+        .document_heads(namespace)
+        .await
+        .unwrap();
+    assert!(
+        matches!(heads.as_slice(), [head] if head.id == *document_id),
+        "only the good file became a member: {heads:?}"
+    );
+    app.wait_for_pipeline_idle(namespace).await;
+    let all = app.documents(namespace, true, 0, 10);
+    assert_eq!(all.total, 1);
     assert_eq!(all.documents[0].name.as_deref(), Some("good.txt"));
     app.stop().await;
 }
