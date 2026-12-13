@@ -936,24 +936,6 @@ fn execute_search(
     Ok(search.execute()?)
 }
 
-/// The largest char boundary at or below `index`.
-fn floor_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-/// The smallest char boundary at or above `index`.
-fn ceil_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
-
 /// The end of the match milli reported at `start`.
 ///
 /// `start` is a byte offset of this text — the first byte of the first matched
@@ -982,26 +964,22 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
     let start_byte = first.start;
     // A match longer than one excerpt is quoted up to the excerpt's reach: the
     // passage stays bounded and the quote stays bytes of this text.
-    let end_byte = match_end(text, start_byte, first.length)?.min(floor_boundary(
-        text,
-        start_byte.saturating_add(EXCERPT_BYTES),
-    ));
+    let end_byte = match_end(text, start_byte, first.length)?
+        .min(text.floor_char_boundary(start_byte.saturating_add(EXCERPT_BYTES)));
     let quote = SearchQuote {
         text: text[start_byte..end_byte].to_string(),
         start_byte,
         end_byte,
     };
 
-    let mut start = floor_boundary(
-        text,
-        quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE),
-    );
-    let mut end = ceil_boundary(text, (start + EXCERPT_BYTES).min(text.len()));
+    let mut start =
+        text.floor_char_boundary(quote.start_byte.saturating_sub(EXCERPT_CONTEXT_BEFORE));
+    let mut end = text.ceil_char_boundary(start + EXCERPT_BYTES);
     // The quote is always inside its own excerpt, even when the context before
     // it already fills the excerpt.
     end = end.max(quote.end_byte);
     if end - start < EXCERPT_BYTES && text.len() >= EXCERPT_BYTES {
-        start = floor_boundary(text, end.saturating_sub(EXCERPT_BYTES));
+        start = text.floor_char_boundary(end.saturating_sub(EXCERPT_BYTES));
     }
     end = end.max(start);
 

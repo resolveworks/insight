@@ -205,6 +205,40 @@ async fn filename_only_hit_has_no_body_quote() {
     app.stop().await;
 }
 
+/// A filename-only hit still returns a readable prefix when its byte budget
+/// falls inside a UTF-8 character.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filename_only_passage_ends_at_a_utf8_boundary() {
+    let app = App::new().await;
+    let namespace = app.collection("Name with Unicode body").await;
+    // The two bytes of `é` straddle the passage limit.
+    let text = format!("{}xé and more", "x ".repeat(MAX_PASSAGE_BYTES / 2 - 1));
+    assert!(!text.is_char_boundary(MAX_PASSAGE_BYTES));
+    let document_id = app
+        .known_document(
+            namespace,
+            "apricot.txt",
+            b"original for the UTF-8 passage test",
+            text_extraction(&text),
+        )
+        .await;
+
+    let response = app.wait_for_hits(namespace, "apricot", 1).await;
+    let hit = &response.hits[0];
+    assert_eq!(hit.document_id, document_id);
+    assert!(hit.quote.is_none());
+    let passage = &hit.passage;
+    assert!(passage.segments.iter().all(|segment| !segment.highlight));
+    assert_eq!(passage.citation.start_byte, 0);
+    assert_eq!(passage.citation.end_byte, MAX_PASSAGE_BYTES - 1);
+    assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
+    assert!(passage.has_more_after);
+    let opened = open_quote(&app, namespace, &passage.citation).await;
+    assert_eq!(opened.markdown, text);
+
+    app.stop().await;
+}
+
 /// Repeated passages have distinct citations into the stored Markdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_passages_keep_distinct_utf8_citations() {

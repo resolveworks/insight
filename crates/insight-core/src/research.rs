@@ -489,7 +489,11 @@ impl Research {
                     excerpt.end_byte,
                     Some(excerpt.quote.start_byte..excerpt.quote.end_byte),
                 ),
-                None => (0, MAX_PASSAGE_BYTES.min(evidence.text.len()), None),
+                None => (
+                    0,
+                    evidence.text.floor_char_boundary(MAX_PASSAGE_BYTES),
+                    None,
+                ),
             };
 
             let passage = window(
@@ -558,7 +562,9 @@ impl Research {
             .to_string();
 
         let max_bytes = max_bytes.clamp(1, MAX_PASSAGE_BYTES);
-        let end = floor_boundary(&evidence.text, start_byte.saturating_add(max_bytes));
+        let end = evidence
+            .text
+            .floor_char_boundary(start_byte.saturating_add(max_bytes));
 
         window(
             &evidence,
@@ -992,8 +998,8 @@ fn window(
         let highlight_start = range.start.clamp(start, end);
         let highlight_end = range.end.clamp(highlight_start, end);
         (
-            floor_boundary(text, highlight_start),
-            ceil_boundary(text, highlight_end),
+            text.floor_char_boundary(highlight_start),
+            text.ceil_char_boundary(highlight_end),
         )
     });
 
@@ -1038,24 +1044,6 @@ fn window(
         has_more_after: end < text.len(),
         figures: figure_handles(&evidence.figures),
     })
-}
-
-/// The largest char boundary at or below `index`.
-fn floor_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-/// The smallest char boundary at or above `index`.
-fn ceil_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
 }
 
 #[cfg(test)]
