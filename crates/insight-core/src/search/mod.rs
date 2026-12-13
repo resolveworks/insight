@@ -51,8 +51,8 @@ const FILTERABLE_FIELDS: [&str; 5] = [
 ];
 const SORTABLE_FIELDS: [&str; 2] = ["document_name", "document_id"];
 
-/// Default map size for the LMDB environment (10 GB).
-const DEFAULT_MAP_SIZE: usize = 10 * 1024 * 1024 * 1024;
+/// Virtual address space for the shared index. LMDB grows the file as needed.
+const DEFAULT_MAP_SIZE: usize = 100 * 1024 * 1024 * 1024;
 
 /// An equality condition on an indexed field.
 fn indexed_field_equals(field: &str, value: &str) -> IndexFilterCondition {
