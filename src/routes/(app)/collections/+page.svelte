@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import Alert from '#lib/components/Alert.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
@@ -11,6 +12,7 @@
 	import CardGrid from '#lib/components/CardGrid.svelte';
 	import CollectionCard from '#lib/components/CollectionCard.svelte';
 	import { createCollection } from '#lib/api/collection.js';
+	import { describeError } from '#lib/api/provider.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -20,13 +22,15 @@
 	let invitation = $state('');
 
 	const collectionList = $derived(data.collections);
+	let createError = $state<string | null>(null);
 
 	async function handleCreateCollection(name: string) {
+		createError = null;
 		try {
 			const collection = await createCollection(name);
 			goto(resolve(`collections/${collection.id}`));
 		} catch (e) {
-			console.error('Failed to create collection:', e);
+			createError = `Failed to create collection: ${describeError(e)}`;
 		}
 	}
 </script>
@@ -48,6 +52,10 @@
 			Join collection
 		</Button>
 	</div>
+
+	{#if createError}
+		<Alert>{createError}</Alert>
+	{/if}
 
 	<!-- Collections grid -->
 	{#if collectionList.length === 0}

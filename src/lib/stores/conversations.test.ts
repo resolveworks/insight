@@ -144,6 +144,25 @@ describe('conversations store', () => {
 		]);
 	});
 
+	it('reports a load failure on selection but not during initialization', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'load_conversation')
+				throw {
+					code: 'conversation_not_found',
+					message: 'Conversation not found',
+				};
+		});
+
+		const store = await importStore();
+		await store.initialize('col1', [summary('conv1')]);
+		expect(store.getError()).toBeNull();
+
+		await store.selectConversation('conv1');
+		expect(store.getError()).toBe(
+			'Failed to load conversation: Conversation not found',
+		);
+	});
+
 	it('applies a run’s streamed events to the transcript in place', async () => {
 		mockIPC((cmd, args) => {
 			if (cmd === 'load_conversation')
@@ -483,6 +502,40 @@ describe('conversations store', () => {
 		expect(store.getIsGenerating()).toBe(true);
 	});
 
+	it('reports why a draft chat could not be started', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'start_chat')
+				throw { code: 'storage_error', message: 'Disk is read-only' };
+		});
+
+		const store = await importStore();
+		await store.initialize('col1', []);
+		await store.sendMessage('hello');
+
+		expect(store.getError()).toBe('Failed to start chat: Disk is read-only');
+		expect(store.getIsGenerating()).toBe(false);
+	});
+
+	it('reports why a message could not be sent', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'load_conversation') return conversationView('conv1', 'col1');
+			if (cmd === 'send_message')
+				throw {
+					code: 'internal_error',
+					message: 'Conversation already has an active chat run',
+				};
+		});
+
+		const store = await importStore();
+		await store.initialize('col1', [summary('conv1')]);
+		await store.sendMessage('hello');
+
+		expect(store.getError()).toBe(
+			'Failed to send message: Conversation already has an active chat run',
+		);
+		expect(store.getIsGenerating()).toBe(false);
+	});
+
 	it('remembers the active conversation per collection', async () => {
 		localStorage.setItem('insight:activeConversationId:col2', 'b1');
 
@@ -536,6 +589,22 @@ describe('conversations store', () => {
 		// No auto-create: the user lands in the draft state.
 		expect(store.getActiveId()).toBeNull();
 		expect(store.getItems()).toEqual([]);
+	});
+
+	it('reports why a conversation could not be deleted', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'load_conversation') return conversationView('conv1', 'col1');
+			if (cmd === 'delete_conversation')
+				throw { code: 'storage_error', message: 'Disk is read-only' };
+		});
+
+		const store = await importStore();
+		await store.initialize('col1', [summary('conv1')]);
+
+		expect(await store.deleteConversation('conv1', [])).toBe(false);
+		expect(store.getError()).toBe(
+			'Failed to delete conversation: Disk is read-only',
+		);
 	});
 
 	describe('draft (lazy) conversations', () => {

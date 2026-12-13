@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import CardSection from '#lib/components/CardSection.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -11,6 +12,7 @@
 		collectionDisplayName,
 		removeCollection,
 	} from '#lib/api/collection.js';
+	import { describeError } from '#lib/api/provider.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -24,14 +26,16 @@
 
 	// Remove confirmation state
 	let confirmingRemoval = $state(false);
+	let removeError = $state<string | null>(null);
 
 	async function handleRemoveCollection() {
 		confirmingRemoval = false;
+		removeError = null;
 		try {
 			await removeCollection(collection.id);
 			await goto(resolve('collections'));
 		} catch (e) {
-			console.error('Failed to remove collection:', e);
+			removeError = `Failed to remove collection: ${describeError(e)}`;
 		}
 	}
 </script>
@@ -53,6 +57,9 @@
 		title="Remove collection"
 		description="Remove this collection from Insight on this device. Stored document data remains on disk."
 	>
+		{#if removeError}
+			<Alert>{removeError}</Alert>
+		{/if}
 		{#snippet footer()}
 			<Button variant="outline" onclick={() => (confirmingRemoval = true)}>
 				Remove collection
