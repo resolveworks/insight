@@ -5,10 +5,10 @@ import type { OcrPreferences } from '#lib/types/ocr.js';
 import {
 	collectionDisplayName,
 	createCollection,
-	deleteCollection,
 	getCollectionSharingStatus,
-	importCollection,
+	joinCollection,
 	listCollections,
+	removeCollection,
 	shareCollection,
 } from './collection';
 import {
@@ -115,30 +115,28 @@ describe('Collection commands', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
-	it('deletes a collection and re-reads the collection list', async () => {
-		mockIPC((cmd, args) => {
-			if (
-				cmd === 'delete_collection' &&
-				commandArgs(args).collectionId === 'col1'
-			)
-				return null;
-		});
+	it('removes a collection and re-reads the collection list', async () => {
+		const command = vi.fn(() => null);
+		mockIPC(command);
 
-		await deleteCollection('col1');
+		await removeCollection('col1');
+		expect(command).toHaveBeenCalledWith('remove_collection', {
+			collectionId: 'col1',
+		});
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
-	it('creates a collaboration ticket without re-reading the collection list', async () => {
+	it('creates an invitation without re-reading the collection list', async () => {
 		mockIPC((cmd, args) => {
 			if (
 				cmd === 'share_collection' &&
 				commandArgs(args).collectionId === 'col1' &&
 				!('writable' in commandArgs(args))
 			)
-				return 'ticket-123';
+				return 'invitation-123';
 		});
 
-		expect(await shareCollection('col1')).toBe('ticket-123');
+		expect(await shareCollection('col1')).toBe('invitation-123');
 		expect(invalidate).toHaveBeenCalledWith('app:sharing', true);
 		expect(
 			vi.mocked(invalidate).mock.calls.map(([resource]) => resource),
@@ -158,16 +156,14 @@ describe('Collection commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('imports a trimmed ticket and re-reads the collection list', async () => {
-		mockIPC((cmd, args) => {
-			if (
-				cmd === 'import_collection' &&
-				commandArgs(args).ticket === 'ticket-123'
-			)
-				return collection.id;
-		});
+	it('joins a collection with a trimmed invitation and re-reads the collection list', async () => {
+		const command = vi.fn(() => collection.id);
+		mockIPC(command);
 
-		expect(await importCollection('  ticket-123  ')).toBe('col1');
+		expect(await joinCollection('  invitation-123  ')).toBe('col1');
+		expect(command).toHaveBeenCalledWith('join_collection', {
+			invitation: 'invitation-123',
+		});
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 

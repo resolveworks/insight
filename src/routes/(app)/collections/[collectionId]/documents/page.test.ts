@@ -285,7 +285,7 @@ describe('Collection documents page', () => {
 		expect(screen.getByText('Waiting for collection data')).toBeInTheDocument();
 		expect(
 			screen.getByText(
-				'Documents will appear here after a peer syncs this collection.',
+				'If the first sync fails, join again with the same invitation while you’re both online.',
 			),
 		).toBeInTheDocument();
 		expect(
@@ -412,7 +412,7 @@ describe('Collection documents page', () => {
 		renderPage({ view: 'all', documents: [trashed], total: 1 });
 
 		expect(screen.getByText('archived.pdf')).toBeInTheDocument();
-		expect(screen.getByText(/Deleted by a1b2c3d4…/)).toHaveTextContent(
+		expect(screen.getByText(/Trashed by a1b2c3d4…/)).toHaveTextContent(
 			new Intl.DateTimeFormat(undefined, {
 				dateStyle: 'medium',
 				timeStyle: 'short',
@@ -439,7 +439,7 @@ describe('Collection documents page', () => {
 		expect(screen.getByText('No active documents')).toBeInTheDocument();
 		expect(
 			screen.getByText(
-				'Nothing is active in this collection right now. Documents in the trash appear under All.',
+				'Nothing is active in this collection right now. Documents in Trash appear under All.',
 			),
 		).toBeInTheDocument();
 

@@ -84,7 +84,7 @@
 			? `${total} matching ${total === 1 ? 'document' : 'documents'}`
 			: view === 'active'
 				? `${total} active ${total === 1 ? 'document' : 'documents'}`
-				: `${total} ${total === 1 ? 'document' : 'documents'} in this collection, including deleted`,
+				: `${total} ${total === 1 ? 'document' : 'documents'}, including those in Trash`,
 	);
 
 	let navigation: symbol | undefined;
@@ -276,7 +276,7 @@
 			{:else if collection.name === null && !processing}
 				<EmptyState
 					title="Waiting for collection data"
-					description="Documents will appear here after a peer syncs this collection."
+					description="If the first sync fails, join again with the same invitation while you’re both online."
 				/>
 			{:else if processing}
 				<EmptyState
@@ -286,7 +286,7 @@
 			{:else if view === 'active' && collectionHasDocuments}
 				<EmptyState
 					title="No active documents"
-					description="Nothing is active in this collection right now. Documents in the trash appear under All."
+					description="Nothing is active in this collection right now. Documents in Trash appear under All."
 				>
 					{#snippet action()}
 						<Button variant="outline" onclick={() => go('all')}>

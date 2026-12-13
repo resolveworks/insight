@@ -15,17 +15,17 @@ export async function createCollection(name: string): Promise<Collection> {
 	return collection;
 }
 
-/** Delete a collection and re-read the collection list. */
-export async function deleteCollection(collectionId: string): Promise<void> {
-	await invoke('delete_collection', { collectionId });
+/** Remove a collection from this device and re-read the collection list. */
+export async function removeCollection(collectionId: string): Promise<void> {
+	await invoke('remove_collection', { collectionId });
 	await refreshCollections();
 }
 
-/** Create a collaboration ticket that grants write access to a collection. */
+/** Create an invitation that grants read and write access to a collection. */
 export async function shareCollection(collectionId: string): Promise<string> {
-	const ticket = await invoke<string>('share_collection', { collectionId });
+	const invitation = await invoke<string>('share_collection', { collectionId });
 	await refreshSharing();
-	return ticket;
+	return invitation;
 }
 
 /** Read a collection's current sharing status. */
@@ -37,10 +37,10 @@ export async function getCollectionSharingStatus(
 	});
 }
 
-/** Import a shared collection and re-read the collection list. */
-export async function importCollection(ticket: string): Promise<string> {
-	const collectionId = await invoke<string>('import_collection', {
-		ticket: ticket.trim(),
+/** Join a shared collection and re-read the collection list. */
+export async function joinCollection(invitation: string): Promise<string> {
+	const collectionId = await invoke<string>('join_collection', {
+		invitation: invitation.trim(),
 	});
 	await refreshCollections();
 	return collectionId;

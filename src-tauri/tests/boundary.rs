@@ -54,7 +54,9 @@ impl Boundary {
             .invoke_handler(tauri::generate_handler![
                 commands::collections::get_collections,
                 commands::collections::create_collection,
-                commands::collections::delete_collection,
+                commands::collections::share_collection,
+                commands::collections::join_collection,
+                commands::collections::remove_collection,
                 commands::documents::get_documents,
                 commands::documents::get_matching_document_ids,
                 commands::documents::preview_document_batch,
@@ -589,6 +591,30 @@ fn import_capabilities_report_normalized_extensions() {
         "extensions carry no dot: {extensions:?}"
     );
     assert_eq!(capabilities, json!({ "extensions": extensions }));
+}
+
+#[test]
+fn removing_a_joined_collection_only_affects_this_device() {
+    let sharer = Boundary::new();
+    let joining = Boundary::new();
+    let collection = sharer.create_collection("Shared research");
+    let invitation = sharer
+        .call("share_collection", json!({ "collectionId": collection }))
+        .unwrap();
+    let joined = joining
+        .call("join_collection", json!({ "invitation": invitation }))
+        .unwrap();
+    assert_eq!(joined, collection);
+    assert_eq!(joining.collection_summary(&collection)["id"], collection);
+
+    joining
+        .call("remove_collection", json!({ "collectionId": joined }))
+        .unwrap();
+    assert_eq!(joining.collections(), json!([]));
+    assert_eq!(
+        sharer.collection_summary(&collection)["name"],
+        "Shared research"
+    );
 }
 
 #[test]
@@ -1278,10 +1304,10 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
 }
 
 #[test]
-fn orphaned_catalog_rows_do_not_expose_a_deleted_collection() {
+fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     let boundary = Boundary::new();
-    let collection = boundary.create_collection("Deleted");
-    let path = boundary.write_file("note.txt", b"Stored before deletion.");
+    let collection = boundary.create_collection("Removed");
+    let path = boundary.write_file("note.txt", b"Stored before removal.");
     assert_eq!(
         boundary.import(&collection, &[path]),
         json!({ "failed": [] })
@@ -1297,7 +1323,7 @@ fn orphaned_catalog_rows_do_not_expose_a_deleted_collection() {
             .storage
             .read()
             .await
-            .delete_collection(namespace)
+            .remove_collection(namespace)
             .await
             .unwrap();
     });

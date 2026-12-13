@@ -6,7 +6,7 @@
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ButtonLink from '#lib/components/ButtonLink.svelte';
-	import ImportCollectionModal from '#lib/components/ImportCollectionModal.svelte';
+	import JoinCollectionModal from '#lib/components/JoinCollectionModal.svelte';
 	import NewCollectionForm from '#lib/components/NewCollectionForm.svelte';
 	import CardGrid from '#lib/components/CardGrid.svelte';
 	import CollectionCard from '#lib/components/CollectionCard.svelte';
@@ -15,9 +15,9 @@
 
 	let { data }: PageProps = $props();
 
-	// Import modal state
-	let showImportModal = $state(false);
-	let importTicket = $state('');
+	// Join modal state
+	let showJoinModal = $state(false);
+	let invitation = $state('');
 
 	const collectionList = $derived(data.collections);
 
@@ -44,9 +44,9 @@
 
 	<div class="flex flex-wrap items-center gap-2">
 		<NewCollectionForm onCreate={handleCreateCollection} />
-		<Button variant="outline" onclick={() => (showImportModal = true)}
-			>Import</Button
-		>
+		<Button variant="outline" onclick={() => (showJoinModal = true)}>
+			Join collection
+		</Button>
 	</div>
 
 	<!-- Collections grid -->
@@ -67,13 +67,13 @@
 	{/if}
 </Page>
 
-<!-- Import shared collection modal -->
-{#if showImportModal}
-	<ImportCollectionModal
-		bind:ticket={importTicket}
-		onClose={() => (showImportModal = false)}
-		onImported={(collectionId) => {
-			showImportModal = false;
+<!-- Join collection modal -->
+{#if showJoinModal}
+	<JoinCollectionModal
+		bind:invitation
+		onClose={() => (showJoinModal = false)}
+		onJoined={(collectionId) => {
+			showJoinModal = false;
 			goto(resolve(`collections/${collectionId}/documents`));
 		}}
 	/>

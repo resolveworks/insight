@@ -9,7 +9,7 @@
 	import SharingStatus from '#lib/components/SharingStatus.svelte';
 	import {
 		collectionDisplayName,
-		deleteCollection,
+		removeCollection,
 	} from '#lib/api/collection.js';
 	import type { PageProps } from './$types';
 
@@ -22,16 +22,16 @@
 	// Share modal state
 	let showShareModal = $state(false);
 
-	// Delete confirmation state
-	let confirmingDelete = $state(false);
+	// Remove confirmation state
+	let confirmingRemoval = $state(false);
 
-	async function handleDelete() {
-		confirmingDelete = false;
+	async function handleRemoveCollection() {
+		confirmingRemoval = false;
 		try {
-			await deleteCollection(collection.id);
+			await removeCollection(collection.id);
 			await goto(resolve('collections'));
 		} catch (e) {
-			console.error('Failed to delete collection:', e);
+			console.error('Failed to remove collection:', e);
 		}
 	}
 </script>
@@ -39,24 +39,24 @@
 <Page measure="prose">
 	<CardSection
 		title="Share"
-		description="Anyone with a collaboration ticket can add, change, and delete documents in this collection. They sync with this collection, documents included, while this peer is available. Access cannot be revoked."
+		description="Share this collection and its documents with others. Collaborators can’t see your conversations."
 	>
 		<SharingStatus {sharing} />
 		{#snippet footer()}
-			<Button variant="outline" onclick={() => (showShareModal = true)}
-				>Create collaboration ticket</Button
-			>
+			<Button variant="outline" onclick={() => (showShareModal = true)}>
+				Create invitation
+			</Button>
 		{/snippet}
 	</CardSection>
 
 	<CardSection
-		title="Delete collection"
-		description="This deletes the collection, its documents, and its local conversations. This cannot be undone."
+		title="Remove collection"
+		description="Remove this collection from Insight on this device. Stored document data remains on disk."
 	>
 		{#snippet footer()}
-			<Button variant="outline" onclick={() => (confirmingDelete = true)}
-				>Delete collection</Button
-			>
+			<Button variant="outline" onclick={() => (confirmingRemoval = true)}>
+				Remove collection
+			</Button>
 		{/snippet}
 	</CardSection>
 </Page>
@@ -69,13 +69,13 @@
 	/>
 {/if}
 
-<!-- Delete collection confirmation -->
-{#if confirmingDelete}
+<!-- Remove collection confirmation -->
+{#if confirmingRemoval}
 	<ConfirmDialog
-		title="Delete collection"
-		confirmLabel="Delete collection"
-		message="Delete &quot;{collectionName}&quot;? This deletes the collection, its documents, and its local conversations. This cannot be undone."
-		onConfirm={handleDelete}
-		onCancel={() => (confirmingDelete = false)}
+		title="Remove collection"
+		confirmLabel="Remove collection"
+		message="Remove &quot;{collectionName}&quot; from Insight? This permanently deletes your local conversations in this collection. Other people’s copies are unaffected."
+		onConfirm={handleRemoveCollection}
+		onCancel={() => (confirmingRemoval = false)}
 	/>
 {/if}

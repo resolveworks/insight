@@ -275,7 +275,10 @@ impl FileConversationMemory {
     }
 
     /// Delete a collection's entire conversation directory. Idempotent.
-    pub async fn delete_collection(&self, collection_id: &str) -> Result<(), MemoryStoreError> {
+    pub async fn delete_collection_conversations(
+        &self,
+        collection_id: &str,
+    ) -> Result<(), MemoryStoreError> {
         let dir = self.collection_dir(collection_id)?;
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
@@ -613,7 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_collection_removes_only_that_collection() {
+    async fn delete_collection_conversations_is_scoped_to_one_collection() {
         let (_dir, store) = temp_store();
         let first = collection_id(1);
         let second = collection_id(2);
@@ -621,12 +624,12 @@ mod tests {
         store.create(&first, "conv", PROMPT).await.unwrap();
         store.create(&second, "conv", PROMPT).await.unwrap();
 
-        store.delete_collection(&first).await.unwrap();
+        store.delete_collection_conversations(&first).await.unwrap();
         assert!(store.list_summaries(&first).await.unwrap().is_empty());
         assert_eq!(store.list_summaries(&second).await.unwrap().len(), 1);
 
         // Idempotent.
-        store.delete_collection(&first).await.unwrap();
+        store.delete_collection_conversations(&first).await.unwrap();
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Collection commands: listing, creation, deletion, sharing and import.
+//! Collection commands: list, create, share, join and remove.
 //!
 //! Collection identity and metadata come from iroh; the sidebar's visible
 //! document counts come from the local search catalog.
@@ -82,14 +82,14 @@ pub async fn create_collection(
     })
 }
 
-/// Delete a collection, its conversations and its search index entries.
+/// Remove a collection from this device and delete its local conversations and index entries.
 #[tauri::command]
-pub async fn delete_collection(
+pub async fn remove_collection(
     collection_id: CollectionId,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    state.delete_collection(namespace_id).await.storage_err()
+    state.remove_collection(namespace_id).await.storage_err()
 }
 
 /// Read a collection's current sharing status.
@@ -107,36 +107,30 @@ pub async fn get_collection_sharing_status(
         .storage_err()
 }
 
-/// Create a collaboration ticket for a collection.
-///
-/// The ticket grants write access; the recipient can import the collection
-/// with `import_collection` and then add, change and trash its documents.
+/// Create an invitation granting read and write access to this collection.
 #[tauri::command]
 pub async fn share_collection(
     collection_id: CollectionId,
     state: State<'_, AppState>,
 ) -> CommandResult<String> {
     let namespace_id = collection_id.namespace();
-    tracing::info!("Sharing collection {} for collaboration", namespace_id);
+    tracing::info!("Creating invitation for collection {}", namespace_id);
 
     let storage = state.storage.read().await;
 
     storage.share_collection(namespace_id).await.storage_err()
 }
 
-/// Import a collection from a share ticket.
-///
-/// The ticket is obtained from someone who called `share_collection`. The
-/// collection is registered and syncing starts immediately; its metadata and
-/// documents arrive as peers become reachable.
+/// Join a collection using an invitation from [`share_collection`].
+/// Returns the collection ID when sync starts, before all documents arrive.
 #[tauri::command]
-pub async fn import_collection(
-    ticket: String,
+pub async fn join_collection(
+    invitation: String,
     state: State<'_, AppState>,
 ) -> CommandResult<String> {
-    tracing::info!("Importing collection from ticket");
+    tracing::info!("Joining collection from invitation");
 
-    let namespace_id = state.import_collection(&ticket).await.storage_err()?;
+    let namespace_id = state.join_collection(&invitation).await.storage_err()?;
 
     Ok(namespace_id.to_string())
 }

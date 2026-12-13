@@ -578,9 +578,9 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_records() {
+async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_records() {
     let (temp, state, mut events) = app().await;
-    let ns = collection(&state, "Delete during import").await;
+    let ns = collection(&state, "Remove during import").await;
     let collection = ns.to_string();
     let existing = temp.path().join("existing.txt");
     let pending = temp.path().join("pending.txt");
@@ -601,24 +601,24 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
         async move { pipeline.import_files(ns, vec![pending]).await }
     });
     wait_for_pending_import(&mut events, &collection, 1, previous.revision).await;
-    let deletion = tokio::spawn({
+    let removal = tokio::spawn({
         let state = state.clone();
-        async move { state.delete_collection(ns).await }
+        async move { state.remove_collection(ns).await }
     });
-    // Deletion can only remove the collection after the gate is released.
+    // The collection can only be removed after the gate is released.
     // The request must settle by cancellation, not by reading missing storage.
     let report = timeout(WAIT, request)
         .await
-        .expect("deletion must cancel the pending import")
+        .expect("removal must cancel the pending import")
         .unwrap();
     assert!(report.imported.is_empty());
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].path, pending);
     assert!(report.failed[0].message.contains("cancelled"));
     drop(storage_gate);
-    timeout(WAIT, deletion)
+    timeout(WAIT, removal)
         .await
-        .expect("deletion must finish after cancellation")
+        .expect("removal must finish after cancellation")
         .unwrap()
         .unwrap();
 
@@ -636,7 +636,7 @@ async fn deleting_a_collection_cancels_the_pending_import_and_removes_search_rec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
+async fn rebuild_allows_imports_and_settles_before_collection_removal() {
     let (temp, state, _events) = app().await;
     let ns = collection(&state, "Import during rebuild").await;
     let path = temp.path().join("note.txt");
@@ -656,15 +656,15 @@ async fn rebuild_allows_imports_and_settles_before_collection_deletion() {
     let id = &report.imported[0].document_id;
     assert!(state.research().extraction(ns, id, None, &[]).await.is_ok());
 
-    let delete = state.delete_collection(ns);
-    tokio::pin!(delete);
-    assert!(futures::poll!(&mut delete).is_pending());
+    let remove = state.remove_collection(ns);
+    tokio::pin!(remove);
+    assert!(futures::poll!(&mut remove).is_pending());
     blocker.release().await;
-    let (rebuilt, deleted) = timeout(WAIT, async { tokio::join!(rebuild, delete) })
+    let (rebuilt, removed) = timeout(WAIT, async { tokio::join!(rebuild, remove) })
         .await
-        .expect("the rebuild and deletion must both settle");
+        .expect("the rebuild and removal must both settle");
     rebuilt.unwrap();
-    deleted.unwrap();
+    removed.unwrap();
     assert!(!state
         .storage
         .read()

@@ -197,7 +197,7 @@ function finished(
 	};
 }
 
-describe('Shared collection import activity', () => {
+describe('Document import activity across collection pages', () => {
 	it('announces import completion while background work is still active', async ({
 		onTestFinished,
 	}) => {

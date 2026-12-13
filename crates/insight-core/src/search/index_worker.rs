@@ -48,7 +48,7 @@ enum IndexRequest {
         response_tx: oneshot::Sender<anyhow::Result<()>>,
     },
     /// Delete every document index record in a collection.
-    DeleteCollection {
+    DeleteCollectionDocuments {
         collection_id: String,
         response_tx: oneshot::Sender<anyhow::Result<usize>>,
     },
@@ -191,11 +191,14 @@ impl IndexWorkerHandle {
     /// Delete every document index record in a collection.
     ///
     /// Returns the number of records deleted.
-    pub async fn delete_collection(&self, collection_id: String) -> anyhow::Result<usize> {
+    pub async fn delete_collection_documents(
+        &self,
+        collection_id: String,
+    ) -> anyhow::Result<usize> {
         let (response_tx, response_rx) = oneshot::channel();
         self.worker
             .tx
-            .send(IndexRequest::DeleteCollection {
+            .send(IndexRequest::DeleteCollectionDocuments {
                 collection_id,
                 response_tx,
             })
@@ -337,22 +340,22 @@ fn process_request(
             let _ = response_tx.send(result);
         }
 
-        IndexRequest::DeleteCollection {
+        IndexRequest::DeleteCollectionDocuments {
             collection_id,
             response_tx,
         } => {
-            tracing::debug!(collection_id = %collection_id, "Processing delete collection request");
+            tracing::debug!(collection_id = %collection_id, "Deleting collection document index records");
 
             let result = delete_documents_by_collection(index, indexer_config, &collection_id);
 
             if let Err(ref e) = result {
-                tracing::error!(collection_id = %collection_id, error = %e, "Failed to delete collection documents");
+                tracing::error!(collection_id = %collection_id, error = %e, "Failed to delete collection document index records");
             } else if let Ok(count) = result {
                 terms_cache
                     .lock()
                     .expect("terms cache lock poisoned")
                     .remove(&collection_id);
-                tracing::debug!(collection_id = %collection_id, deleted = count, "Deleted collection documents");
+                tracing::debug!(collection_id = %collection_id, deleted = count, "Deleted collection document index records");
             }
 
             let _ = response_tx.send(result);

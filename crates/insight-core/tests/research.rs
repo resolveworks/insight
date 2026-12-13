@@ -782,7 +782,7 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
     )
     .await;
 
-    // A record left over from a deleted collection cannot be discovered by
+    // A record left over from a removed collection cannot be discovered by
     // iterating only the collections currently registered in iroh.
     let obsolete = app.collection("Removed from storage").await;
     app.import_ready(obsolete, "obsolete.txt", b"obsolete evidence")
@@ -792,7 +792,7 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
         .storage
         .read()
         .await
-        .delete_collection(obsolete)
+        .remove_collection(obsolete)
         .await
         .unwrap();
     let orphan = obsolete.to_string();

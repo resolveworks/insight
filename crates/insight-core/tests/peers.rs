@@ -56,29 +56,25 @@ impl Peer {
         ns
     }
 
-    async fn ticket(&self, ns: NamespaceId) -> DocTicket {
-        let mut ticket: DocTicket = self
+    async fn invitation(&self, ns: NamespaceId) -> String {
+        let invitation = self
             .state
             .storage
             .read()
             .await
             .share_collection(ns)
             .await
-            .unwrap()
-            .parse()
             .unwrap();
+        let mut ticket: DocTicket = invitation.parse().unwrap();
         for node in &mut ticket.nodes {
             node.addrs.retain(|addr| !addr.is_relay());
         }
         assert!(ticket.nodes.iter().any(|node| !node.addrs.is_empty()));
-        ticket
+        ticket.to_string()
     }
 
-    async fn join(&self, ticket: &DocTicket) {
-        self.state
-            .import_collection(&ticket.to_string())
-            .await
-            .unwrap();
+    async fn join(&self, invitation: &str) {
+        self.state.join_collection(invitation).await.unwrap();
     }
 
     async fn publish(&self, ns: NamespaceId, extraction: Extraction) -> (String, String) {
@@ -208,8 +204,8 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
         source.selected(ns, &id).await.as_deref(),
         Some(first.as_str())
     );
-    let ticket = source.ticket(ns).await;
-    target.join(&ticket).await;
+    let invitation = source.invitation(ns).await;
+    target.join(&invitation).await;
     eventually("all artifacts, including the unselected asset", || async {
         let storage = target.state.storage.read().await;
         storage.artifact_complete(&first).await.unwrap()
@@ -318,8 +314,8 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
         .publish_extraction(ns, &id, extraction("third extraction", b"asset three"))
         .await
         .unwrap();
-    let ticket = left.ticket(ns).await;
-    right.join(&ticket).await;
+    let invitation = left.invitation(ns).await;
+    right.join(&invitation).await;
     eventually("all alternatives before disconnect", || async {
         right
             .state
@@ -349,8 +345,8 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
         .select_extraction(ns, &id, &third)
         .await
         .unwrap();
-    left.join(&right.ticket(ns).await).await;
-    right.join(&ticket).await;
+    left.join(&right.invitation(ns).await).await;
+    right.join(&invitation).await;
     eventually("both peers index the same explicit choice", || async {
         let choice = left.selected(ns, &id).await;
         let query = match choice.as_deref() {
@@ -396,12 +392,13 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
     let (id, root) = source
         .publish(ns, extraction("resumed evidence", b"resumed asset"))
         .await;
-    let ticket = source.ticket(ns).await;
+    let invitation = source.invitation(ns).await;
     // Catalog and root have arrived, but none of the root's children have.
     // No sync/provider is started before shutdown.
     {
         let storage = target.state.storage.read().await;
-        storage.register_collection_import(&ticket).await.unwrap();
+        let ticket: DocTicket = invitation.parse().unwrap();
+        storage.register_collection(&ticket).await.unwrap();
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         let source_storage = source.state.storage.read().await;
         for entry in source_storage.catalog_entries(ns).await.unwrap() {
@@ -433,7 +430,7 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
     }
     let target = Peer::open(target.stop().await).await;
     assert_eq!(target.hits(ns, "resumed"), 0);
-    target.join(&ticket).await;
+    target.join(&invitation).await;
     eventually("reopened acquisition and automatic indexing", || async {
         target
             .state
@@ -462,7 +459,7 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
     let (id, root) = source
         .publish(ns, extraction("cached evidence", b"cached asset"))
         .await;
-    let ticket = source.ticket(ns).await;
+    let invitation = source.invitation(ns).await;
     // All the bytes precede the entries that will name them for this namespace.
     {
         let source = source.state.storage.read().await;
@@ -480,7 +477,7 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
         }
         assert!(target.artifact_complete(&root).await.unwrap());
     }
-    target.join(&ticket).await;
+    target.join(&invitation).await;
     eventually(
         "a remote publication using only cached blobs is indexed",
         || async { target.hits(ns, "cached") == 1 },
@@ -492,7 +489,7 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
         target
             .state
             .index_worker
-            .delete_collection(ns.to_string())
+            .delete_collection_documents(ns.to_string())
             .await
             .unwrap(),
         1
@@ -512,7 +509,7 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
     );
 
     while target.events.try_recv().is_ok() {}
-    target.join(&ticket).await;
+    target.join(&invitation).await;
     target.wait_for_catalog_pass(ns).await;
     assert_eq!(
         target.hits(ns, "cached"),
@@ -539,8 +536,8 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
         .publish_extraction(ns, &id, extraction("replacement evidence", b"new asset"))
         .await
         .unwrap();
-    let ticket = source.ticket(ns).await;
-    target.join(&ticket).await;
+    let invitation = source.invitation(ns).await;
+    target.join(&invitation).await;
     eventually(
         "the old selection is indexed and the alternative cached",
         || async {
@@ -600,7 +597,7 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
         .add_slice(bytes)
         .await
         .unwrap();
-    target.join(&ticket).await;
+    target.join(&invitation).await;
     eventually("the acquired selection is indexed", || async {
         target.selected(ns, &id).await.as_deref() == Some(second.as_str())
             && target.hits(ns, "replacement") == 1
@@ -652,8 +649,8 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
         doc.close().await.unwrap();
         bytes
     };
-    let ticket = source.ticket(ns).await;
-    target.join(&ticket).await;
+    let invitation = source.invitation(ns).await;
+    target.join(&invitation).await;
     eventually("entry without its body is browsable", || async {
         target
             .page(ns, "")
@@ -673,7 +670,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
         .add_slice(bytes)
         .await
         .unwrap();
-    target.join(&ticket).await;
+    target.join(&invitation).await;
     eventually(
         "downloaded filename matches without a selected extraction",
         || async {
@@ -692,7 +689,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
 
 enum Teardown {
     Quit,
-    Delete,
+    Remove,
 }
 
 // Keep the watchdog outside the peer's runtime: dropping a deadlocked iroh
@@ -736,11 +733,11 @@ async fn during_insert_burst(action: Teardown) {
     let teardown = async {
         match action {
             Teardown::Quit => peer.state.shutdown().await,
-            Teardown::Delete => peer.state.delete_collection(ns).await,
+            Teardown::Remove => peer.state.remove_collection(ns).await,
         }
     };
     tokio::try_join!(biased; tokio::task::unconstrained(writes), writer.close(), teardown).unwrap();
-    if let Teardown::Delete = action {
+    if let Teardown::Remove = action {
         let storage = peer.state.storage.read().await;
         assert!(!storage.collection_exists(ns).await.unwrap());
         drop(storage);
@@ -754,6 +751,6 @@ async fn shutdown_releases_the_watcher_during_an_insert_burst() {
 }
 
 #[tokio::test]
-async fn deletion_releases_the_watcher_during_an_insert_burst() {
-    check_teardown(Teardown::Delete).await;
+async fn collection_removal_releases_the_watcher_during_an_insert_burst() {
+    check_teardown(Teardown::Remove).await;
 }

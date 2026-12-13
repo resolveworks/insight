@@ -51,30 +51,38 @@ describe('Collections loading', () => {
 	});
 });
 
-describe('Collection import', () => {
-	async function openImportDialog(ticket: string) {
-		await fireEvent.click(screen.getByRole('button', { name: 'Import' }));
-		await fireEvent.input(screen.getByPlaceholderText('Paste ticket here...'), {
-			target: { value: ticket },
-		});
+describe('Joining a collection', () => {
+	async function openJoinDialog(invitation: string) {
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Join collection' }),
+		);
+		const dialog = screen.getByRole('dialog', { name: 'Join collection' });
+		await fireEvent.input(
+			within(dialog).getByPlaceholderText('Paste invitation here...'),
+			{
+				target: { value: invitation },
+			},
+		);
+		return dialog;
 	}
 
-	function clickConfirmImport() {
+	function clickJoin(dialog: HTMLElement) {
 		return fireEvent.click(
-			within(screen.getByRole('dialog')).getByRole('button', {
-				name: 'Import',
-			}),
+			within(dialog).getByRole('button', { name: 'Join collection' }),
 		);
 	}
 
-	it('navigates to the imported collection’s documents', async () => {
+	it('explains first sync and navigates to the joined collection’s documents', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'import_collection') return collection.id;
+			if (cmd === 'join_collection') return collection.id;
 		});
 
 		renderPage();
-		await openImportDialog('ticket-123');
-		await clickConfirmImport();
+		const dialog = await openJoinDialog('invitation-123');
+		expect(dialog).toHaveTextContent(
+			'Both of you must be online for the first sync. If it fails, use the same invitation again.',
+		);
+		await clickJoin(dialog);
 
 		await waitFor(() =>
 			expect(goto).toHaveBeenCalledWith('/collections/col1/documents'),
@@ -82,51 +90,50 @@ describe('Collection import', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
-	it('does not navigate or clear the reopened modal when a pending import completes after close', async () => {
-		let resolveImport: ((value: unknown) => void) | undefined;
+	it('does not navigate or clear the reopened modal when a pending join completes after close', async () => {
+		let resolveJoin: ((collectionId: string) => void) | undefined;
 		mockIPC((cmd) => {
-			if (cmd === 'import_collection')
-				return new Promise((resolve) => {
-					resolveImport = resolve;
+			if (cmd === 'join_collection')
+				return new Promise<string>((resolve) => {
+					resolveJoin = resolve;
 				});
 		});
 
 		renderPage();
-		await openImportDialog('ticket-123');
-		await clickConfirmImport();
+		const dialog = await openJoinDialog('invitation-123');
+		await clickJoin(dialog);
 		expect(
-			screen.getByRole('button', { name: 'Importing...' }),
-		).toBeInTheDocument();
+			within(dialog).getByRole('button', { name: 'Joining...' }),
+		).toBeDisabled();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Join collection' }),
+		);
 
-		resolveImport!(collection.id);
+		resolveJoin!(collection.id);
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		expect(goto).not.toHaveBeenCalled();
+		const reopened = screen.getByRole('dialog', { name: 'Join collection' });
 		expect(
-			screen.getByRole('dialog', { name: 'Import shared collection' }),
+			within(reopened).getByDisplayValue('invitation-123'),
 		).toBeInTheDocument();
-		expect(screen.getByDisplayValue('ticket-123')).toBeInTheDocument();
 	});
 
-	it('shows why a ticket could not be imported', async () => {
+	it('shows why the collection could not be joined', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'import_collection')
-				throw { code: 'sharing', message: 'bad ticket signature' };
+			if (cmd === 'join_collection')
+				throw { code: 'storage_error', message: 'Invalid invitation' };
 		});
 
 		renderPage();
-		await openImportDialog('ticket-123');
-		await clickConfirmImport();
+		const dialog = await openJoinDialog('invitation-123');
+		await clickJoin(dialog);
 
-		expect(await screen.findByRole('alert')).toHaveTextContent(
-			'Failed to import collection: bad ticket signature',
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+			'Failed to join collection: Invalid invitation',
 		);
-		expect(
-			screen.getByRole('dialog', { name: 'Import shared collection' }),
-		).toBeInTheDocument();
 	});
 });
 

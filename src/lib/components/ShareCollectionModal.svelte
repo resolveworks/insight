@@ -1,6 +1,6 @@
 <script lang="ts">
 	import Modal from './Modal.svelte';
-	import ShareTicket from './ShareTicket.svelte';
+	import CollectionInvitation from './CollectionInvitation.svelte';
 	import { shareCollection } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
 
@@ -11,16 +11,16 @@
 
 	let { collectionId, onClose }: Props = $props();
 
-	let ticket = $state<string | null>(null);
+	let invitation = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let copied = $state(false);
 	let copyError = $state<string | null>(null);
 
-	const shareState = $derived(
+	const invitationState = $derived(
 		error
 			? { status: 'error' as const, message: error }
-			: ticket
-				? { status: 'ready' as const, ticket }
+			: invitation
+				? { status: 'ready' as const, invitation }
 				: { status: 'loading' as const },
 	);
 
@@ -30,12 +30,12 @@
 
 		shareCollection(collectionId).then(
 			(result) => {
-				if (!cancelled) ticket = result;
+				if (!cancelled) invitation = result;
 			},
 			(e) => {
 				if (cancelled) return;
-				console.error('Failed to share collection:', e);
-				error = `Failed to generate share ticket: ${describeError(e)}`;
+				console.error('Failed to create invitation:', e);
+				error = `Failed to create invitation: ${describeError(e)}`;
 			},
 		);
 
@@ -44,20 +44,26 @@
 		};
 	});
 
-	async function copyTicket() {
-		if (!ticket) return;
+	async function copyInvitation() {
+		if (!invitation) return;
 		try {
-			await navigator.clipboard.writeText(ticket);
+			await navigator.clipboard.writeText(invitation);
 			copyError = null;
 			copied = true;
 			setTimeout(() => (copied = false), 2000);
 		} catch (e) {
-			console.error('Failed to copy ticket:', e);
-			copyError = "Couldn't copy the ticket. Select it and copy it manually.";
+			console.error('Failed to copy invitation:', e);
+			copyError =
+				"Couldn't copy the invitation. Select it and copy it manually.";
 		}
 	}
 </script>
 
 <Modal title="Share collection" {onClose}>
-	<ShareTicket state={shareState} {copied} {copyError} onCopy={copyTicket} />
+	<CollectionInvitation
+		state={invitationState}
+		{copied}
+		{copyError}
+		onCopy={copyInvitation}
+	/>
 </Modal>

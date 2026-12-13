@@ -413,7 +413,7 @@ impl AppState {
 
         self.collection_admin.stop_admission();
         self.pipeline.stop_local_operations();
-        // An admitted deletion can be waiting for a chat run to finish too.
+        // An admitted collection removal can be waiting for a chat run to finish too.
         let runs = self.chat_runs.stop_admission();
         for run in runs {
             run.wait().await;
@@ -516,25 +516,25 @@ impl AppState {
         self.pipeline.watch(namespace_id).await
     }
 
-    /// Import a collection from a share ticket.
+    /// Join a collection from an invitation.
     ///
     /// Registers the collection locally and starts syncing it. The namespace
     /// exists from this point on; its metadata and documents arrive as peers
-    /// become reachable, so importing the same ticket again is idempotent.
+    /// become reachable, so rejoining with the same invitation is idempotent.
     ///
     /// The watcher is attached before sync starts so the initial neighbor and
     /// sync events are observed.
-    pub async fn import_collection(
+    pub async fn join_collection(
         &self,
-        ticket_str: &str,
+        invitation: &str,
     ) -> anyhow::Result<iroh_docs::NamespaceId> {
-        let ticket: iroh_docs::DocTicket = ticket_str.parse().context("Invalid share ticket")?;
+        let ticket: iroh_docs::DocTicket = invitation.parse().context("Invalid invitation")?;
         let namespace_id = ticket.capability.id();
         let _admin = self.collection_admin.enter().await?;
 
         {
             let storage = self.storage.read().await;
-            storage.register_collection_import(&ticket).await?;
+            storage.register_collection(&ticket).await?;
         }
 
         self.pipeline.watch(namespace_id).await?;
@@ -544,10 +544,10 @@ impl AppState {
             storage.start_collection_sync(&ticket).await?;
         }
 
-        // An existing watcher may already have scanned before re-import.
+        // An existing watcher may already have scanned before this rejoin.
         self.pipeline.acquire_catalog(namespace_id).await;
 
-        tracing::info!("Imported collection {}", namespace_id);
+        tracing::info!("Joined collection {}", namespace_id);
 
         Ok(namespace_id)
     }
@@ -560,17 +560,17 @@ impl AppState {
         self.pipeline.rebuild_search_index().await
     }
 
-    /// Delete a collection, its conversations and its search index entries.
+    /// Remove a collection and delete its conversations and search index entries.
     ///
     /// Cancels in-flight conversations and drains the collection's pipeline
     /// before removing the namespace. A rejoin cannot race that removal.
-    pub async fn delete_collection(
+    pub async fn remove_collection(
         &self,
         namespace_id: iroh_docs::NamespaceId,
     ) -> anyhow::Result<()> {
         let _admin = self.collection_admin.enter().await?;
         let collection_id = namespace_id.to_string();
-        tracing::info!("Deleting collection {}", collection_id);
+        tracing::info!("Removing collection {}", collection_id);
 
         let summaries = self.memory.list_summaries(&collection_id).await?;
         for summary in summaries {
@@ -586,21 +586,22 @@ impl AppState {
 
         {
             let storage = self.storage.read().await;
-            storage.delete_collection(namespace_id).await?;
+            storage.remove_collection(namespace_id).await?;
         }
 
-        // The namespace is gone. Always remove its private conversations, even
+        // The namespace is gone. Always delete its private conversations, even
         // if the disposable index is unavailable.
         let (index, memory) = tokio::join!(
-            self.index_worker.delete_collection(collection_id.clone()),
-            self.memory.delete_collection(&collection_id),
+            self.index_worker
+                .delete_collection_documents(collection_id.clone()),
+            self.memory.delete_collection_conversations(&collection_id),
         );
         match index {
             Ok(deleted_count) => {
-                tracing::info!(deleted_count, collection = %collection_id, "Removed search records");
+                tracing::info!(deleted_count, collection = %collection_id, "Deleted search records");
             }
             Err(error) => {
-                tracing::error!(%error, collection = %collection_id, "Failed to remove disposable search records");
+                tracing::error!(%error, collection = %collection_id, "Failed to delete disposable search records");
             }
         }
         memory?;
@@ -664,7 +665,7 @@ mod tests {
         let shutdown = tokio::spawn(async move { shutting_down.shutdown().await });
         cancelling.await.unwrap();
         let error =
-            tokio::time::timeout(Duration::from_secs(5), state.delete_collection(namespace))
+            tokio::time::timeout(Duration::from_secs(5), state.remove_collection(namespace))
                 .await
                 .expect("new admin calls must not wait for shutdown")
                 .unwrap_err();
@@ -699,7 +700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_a_collection_clears_conversations_even_if_search_is_unavailable() {
+    async fn removing_a_collection_deletes_conversations_even_if_search_is_unavailable() {
         let (_dir, state) = test_state().await;
         let (namespace, _) = state
             .storage
@@ -716,7 +717,7 @@ mod tests {
             .unwrap();
         state.index_worker.shutdown().await.unwrap();
 
-        state.delete_collection(namespace).await.unwrap();
+        state.remove_collection(namespace).await.unwrap();
 
         assert!(state
             .memory
@@ -735,28 +736,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreachable_peer_import_succeeds_and_is_listed_pending() {
+    async fn join_rejects_an_invalid_invitation() {
+        let (_dir, state) = test_state().await;
+        let error = state
+            .join_collection("not an invitation")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid invitation");
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn join_with_an_unreachable_peer_is_listed_pending() {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
             .write()
             .await
-            .create_collection("Gone before import")
+            .create_collection("Gone before join")
             .await
             .unwrap();
-        let ticket = share(&source, collection).await;
+        let invitation = share(&source, collection).await;
 
         source
             .storage
             .read()
             .await
-            .delete_collection(collection)
+            .remove_collection(collection)
             .await
             .unwrap();
 
         let (_target_dir, target) = test_state().await;
-        let imported = target.import_collection(&ticket).await.unwrap();
-        assert_eq!(imported, collection);
+        let joined = target.join_collection(&invitation).await.unwrap();
+        assert_eq!(joined, collection);
 
         let storage = target.storage.read().await;
         assert!(storage.collection_exists(collection).await.unwrap());
@@ -770,7 +782,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reimport_is_idempotent() {
+    async fn rejoin_is_idempotent() {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
@@ -779,18 +791,24 @@ mod tests {
             .create_collection("Pending")
             .await
             .unwrap();
-        let ticket = share(&source, collection).await;
+        let invitation = share(&source, collection).await;
         source
             .storage
             .read()
             .await
-            .delete_collection(collection)
+            .remove_collection(collection)
             .await
             .unwrap();
 
         let (_target_dir, target) = test_state().await;
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
 
         let storage = target.storage.read().await;
         assert!(storage.collection_exists(collection).await.unwrap());
@@ -801,7 +819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_watches_and_resumes_pending_imports() {
+    async fn startup_watches_and_resumes_pending_collections() {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
@@ -810,15 +828,15 @@ mod tests {
             .create_collection("Pending at startup")
             .await
             .unwrap();
-        let ticket = share(&source, collection).await;
+        let invitation = share(&source, collection).await;
 
         let (_target_dir, target) = test_state().await;
-        let parsed: iroh_docs::DocTicket = ticket.parse().unwrap();
+        let ticket: iroh_docs::DocTicket = invitation.parse().unwrap();
         target
             .storage
             .read()
             .await
-            .register_collection_import(&parsed)
+            .register_collection(&ticket)
             .await
             .unwrap();
 
@@ -851,21 +869,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_then_reimport_attaches_a_fresh_watcher() {
+    async fn remove_then_rejoin_attaches_a_fresh_watcher() {
         let (_source_dir, source) = test_state().await;
         let (_target_dir, target) = test_state().await;
         let (collection, _) = source
             .storage
             .write()
             .await
-            .create_collection("Reimported")
+            .create_collection("Rejoined")
             .await
             .unwrap();
-        let ticket = share(&source, collection).await;
+        let invitation = share(&source, collection).await;
 
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
 
-        target.delete_collection(collection).await.unwrap();
+        target.remove_collection(collection).await.unwrap();
         assert!(!target
             .storage
             .read()
@@ -874,10 +895,13 @@ mod tests {
             .await
             .unwrap());
 
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
 
-        let path = _source_dir.path().join("after-delete.txt");
-        std::fs::write(&path, b"written after the re-import").unwrap();
+        let path = _source_dir.path().join("after-removal.txt");
+        std::fs::write(&path, b"written after rejoining").unwrap();
         let imported = source.pipeline.import_files(collection, vec![path]).await;
         assert!(imported.failed.is_empty(), "{:?}", imported.failed);
 
@@ -892,7 +916,7 @@ mod tests {
                     .unwrap();
                 if let Some(head) = heads.first() {
                     if let Some(record) = &head.record {
-                        if record.name == "after-delete.txt" {
+                        if record.name == "after-removal.txt" {
                             break;
                         }
                     }
@@ -901,34 +925,37 @@ mod tests {
             }
         })
         .await
-        .expect("the re-imported collection should receive the new document");
+        .expect("the rejoined collection should receive the new document");
 
         source.shutdown().await.unwrap();
         target.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn pending_import_can_be_deleted_and_reimported() {
+    async fn pending_collection_can_be_removed_and_rejoined() {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
             .write()
             .await
-            .create_collection("Gone before import")
+            .create_collection("Gone before join")
             .await
             .unwrap();
-        let ticket = share(&source, collection).await;
+        let invitation = share(&source, collection).await;
         source
             .storage
             .read()
             .await
-            .delete_collection(collection)
+            .remove_collection(collection)
             .await
             .unwrap();
 
         let (_target_dir, target) = test_state().await;
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
-        target.delete_collection(collection).await.unwrap();
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
+        target.remove_collection(collection).await.unwrap();
         assert!(!target
             .storage
             .read()
@@ -937,7 +964,10 @@ mod tests {
             .await
             .unwrap());
 
-        assert_eq!(target.import_collection(&ticket).await.unwrap(), collection);
+        assert_eq!(
+            target.join_collection(&invitation).await.unwrap(),
+            collection
+        );
         let storage = target.storage.read().await;
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);

@@ -139,45 +139,54 @@ describe('Collection settings sharing status', () => {
 });
 
 describe('Collection settings actions', () => {
-	it('creates a collaboration ticket that cannot be revoked', async () => {
+	it('creates an invitation and explains what it grants', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'share_collection') return 'ticket-123';
+			if (cmd === 'share_collection') return 'invitation-123';
 		});
 
 		renderPage();
+		expect(
+			screen.getByText(/Collaborators can’t see your conversations/),
+		).toBeInTheDocument();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 
-		expect(await screen.findByText('ticket-123')).toBeInTheDocument();
+		const dialog = screen.getByRole('dialog', { name: 'Share collection' });
 		expect(
-			screen.getByText(/Access cannot be revoked once shared/),
+			await within(dialog).findByText('invitation-123'),
 		).toBeInTheDocument();
+		expect(dialog).toHaveTextContent(
+			'Anyone with this invitation can view and change all documents, including those in Trash. Access cannot be revoked.',
+		);
+		expect(dialog).toHaveTextContent(
+			'Both of you must be online for the first sync.',
+		);
 	});
 
-	it('copies the share ticket to the clipboard', async () => {
+	it('copies the invitation to the clipboard', async () => {
 		const writeText = vi.fn(async () => {});
 		Object.defineProperty(navigator, 'clipboard', {
 			value: { writeText },
 			configurable: true,
 		});
 		mockIPC((cmd) => {
-			if (cmd === 'share_collection') return 'ticket-123';
+			if (cmd === 'share_collection') return 'invitation-123';
 		});
 
 		renderPage();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Copy' }));
 
-		expect(writeText).toHaveBeenCalledWith('ticket-123');
+		expect(writeText).toHaveBeenCalledWith('invitation-123');
 		expect(
 			await screen.findByRole('button', { name: 'Copied!' }),
 		).toBeInTheDocument();
 	});
 
-	it('reports why a share ticket could not be created', async () => {
+	it('reports why an invitation could not be created', async () => {
 		mockIPC((cmd) => {
 			if (cmd === 'share_collection')
 				throw { code: 'sharing', message: 'relay unavailable' };
@@ -185,17 +194,17 @@ describe('Collection settings actions', () => {
 
 		renderPage();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 
 		expect(await screen.findByRole('alert')).toHaveTextContent(
-			'Failed to generate share ticket: relay unavailable',
+			'Failed to create invitation: relay unavailable',
 		);
 	});
 
 	it('ignores a share request that fails after the modal was reopened', async () => {
 		const requests: {
-			resolve: (ticket: string) => void;
+			resolve: (invitation: string) => void;
 			reject: (error: unknown) => void;
 		}[] = [];
 
@@ -208,17 +217,17 @@ describe('Collection settings actions', () => {
 
 		renderPage();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 		await fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 
 		requests[0].reject({ code: 'sharing', message: 'relay unavailable' });
-		requests[1].resolve('ticket-123');
+		requests[1].resolve('invitation-123');
 
-		expect(await screen.findByText('ticket-123')).toBeInTheDocument();
+		expect(await screen.findByText('invitation-123')).toBeInTheDocument();
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
@@ -232,59 +241,62 @@ describe('Collection settings actions', () => {
 			configurable: true,
 		});
 		mockIPC((cmd) => {
-			if (cmd === 'share_collection') return 'ticket-123';
+			if (cmd === 'share_collection') return 'invitation-123';
 		});
 
 		renderPage();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Create collaboration ticket' }),
+			screen.getByRole('button', { name: 'Create invitation' }),
 		);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Copy' }));
 
 		expect(await screen.findByRole('alert')).toHaveTextContent(
-			"Couldn't copy the ticket. Select it and copy it manually.",
+			"Couldn't copy the invitation. Select it and copy it manually.",
 		);
 		expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
 	});
 
-	it('names a pending collection after its id in the delete confirmation', async () => {
+	it('names a pending collection after its id in the removal confirmation', async () => {
 		renderPage(sharingStatus, { ...collection, name: null });
 
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Delete collection' }),
+			screen.getByRole('button', { name: 'Remove collection' }),
 		);
 
 		expect(
-			screen.getByRole('dialog', { name: 'Delete collection' }),
-		).toHaveTextContent('Delete "Shared collection col1"?');
+			screen.getByRole('dialog', { name: 'Remove collection' }),
+		).toHaveTextContent('Remove "Shared collection col1" from Insight?');
 	});
 
-	it('states the deletion consequence and returns to the collection list', async () => {
-		const deleted: unknown[] = [];
+	it('explains what removal affects and returns to the collection list', async () => {
+		const removed: unknown[] = [];
 		mockIPC((cmd, payload) => {
-			if (cmd === 'delete_collection') {
-				deleted.push(payload);
+			if (cmd === 'remove_collection') {
+				removed.push(payload);
 				return undefined;
 			}
 		});
 
 		renderPage();
+		expect(
+			screen.getByText(/Stored document data remains on disk/),
+		).toBeInTheDocument();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Delete collection' }),
+			screen.getByRole('button', { name: 'Remove collection' }),
 		);
 
 		const dialog = await screen.findByRole('dialog', {
-			name: 'Delete collection',
+			name: 'Remove collection',
 		});
 		expect(dialog).toHaveTextContent(
-			'This deletes the collection, its documents, and its local conversations.',
+			'Remove "Climate Research" from Insight? This permanently deletes your local conversations in this collection. Other people’s copies are unaffected.',
 		);
 
 		await fireEvent.click(
-			within(dialog).getByRole('button', { name: 'Delete collection' }),
+			within(dialog).getByRole('button', { name: 'Remove collection' }),
 		);
 
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/collections'));
-		expect(deleted).toEqual([{ collectionId: 'col1' }]);
+		expect(removed).toEqual([{ collectionId: 'col1' }]);
 	});
 });

@@ -508,8 +508,8 @@ mod tests {
     }
 
     /// Collections that existed before startup are watched and their live
-    /// sync is resumed, so a previously shared or imported collection syncs
-    /// again after a restart.
+    /// sync is resumed, so collections previously shared or joined sync again
+    /// after a restart.
     #[tokio::test]
     async fn startup_resumes_live_sync_for_existing_collections() {
         let (_tmp, state) = test_state().await;
@@ -1303,21 +1303,21 @@ mod tests {
             .create_collection("Pending until first sync")
             .await
             .unwrap();
-        let ticket = source
+        let invitation = source
             .storage
             .read()
             .await
             .share_collection(namespace)
             .await
             .unwrap();
-        let ticket: iroh_docs::DocTicket = ticket.parse().unwrap();
+        let ticket: iroh_docs::DocTicket = invitation.parse().unwrap();
 
         let (_tmp, state) = test_state().await;
         let collection_id = state
             .storage
             .read()
             .await
-            .register_collection_import(&ticket)
+            .register_collection(&ticket)
             .await
             .unwrap()
             .to_string();

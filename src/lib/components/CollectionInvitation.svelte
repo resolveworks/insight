@@ -5,7 +5,7 @@
 
 	type State =
 		| { status: 'loading' }
-		| { status: 'ready'; ticket: string }
+		| { status: 'ready'; invitation: string }
 		| { status: 'error'; message: string };
 
 	interface Props {
@@ -22,22 +22,21 @@
 	<div class="flex flex-col gap-3">
 		<div class="flex items-start gap-2">
 			<code class="flex-1 font-mono text-xs break-all text-neutral-500">
-				{state.ticket}
+				{state.invitation}
 			</code>
 			<Button size="sm" variant="outline" onclick={onCopy}>
 				{copied ? 'Copied!' : 'Copy'}
 			</Button>
 		</div>
 		<p class="text-xs text-neutral-400">
-			Share this ticket with others so they can add, change, and delete
-			documents in this collection.
+			Anyone with this invitation can view and change all documents, including
+			those in Trash. Access cannot be revoked.
 		</p>
 		{#if copyError}
 			<Alert>{copyError}</Alert>
 		{/if}
 		<p class="text-xs text-neutral-500">
-			Access cannot be revoked once shared. Syncing requires this peer to be
-			available.
+			Both of you must be online for the first sync.
 		</p>
 	</div>
 {:else if state.status === 'error'}
@@ -45,6 +44,6 @@
 {:else}
 	<div class="flex items-center gap-2 text-sm text-neutral-400">
 		<LoadingSpinner size="sm" />
-		<span>Generating ticket...</span>
+		<span>Creating invitation...</span>
 	</div>
 {/if}

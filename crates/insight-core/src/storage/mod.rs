@@ -12,7 +12,7 @@
 //! entries are the catalog of roots a document has ever produced, and the
 //! mutable `selection/` entry names the one the reader presents. Bytes belong to
 //! the collection while its catalog entries and retained roots name them, and
-//! deleting a collection releases exactly its own tags. Garbage collection is
+//! removing a collection releases exactly its own tags. Garbage collection is
 //! disabled until a compatible iroh-blobs release fixes HashSeq retention, so
 //! unreferenced bytes currently remain in the store.
 
@@ -84,7 +84,7 @@ const FIGURE_PREFIX: &str = "figure/";
 
 /// The tag prefix that retains one namespace's extraction roots.
 ///
-/// Each root is named under this prefix, so deleting a collection releases
+/// Each root is named under this prefix, so removing a collection releases
 /// exactly its own roots and no other collection's. The tag carries the
 /// `HashSeq` format, which is what retains the root and the content it names.
 fn artifact_prefix(namespace_id: NamespaceId) -> String {
@@ -420,7 +420,7 @@ impl Storage {
         self.author_id
     }
 
-    /// The docs API, for opening authors and tickets.
+    /// The underlying iroh docs API.
     pub fn docs(&self) -> &DocsApi {
         self.docs.api()
     }
@@ -691,7 +691,7 @@ impl Storage {
         }
     }
 
-    /// Delete a collection, its entries and its retained roots.
+    /// Remove a collection, its entries and its retained roots.
     ///
     /// Dropping the namespace and releasing its artifact tags makes bytes no
     /// other collection names eligible for reclamation. The bytes remain on
@@ -700,7 +700,7 @@ impl Storage {
     /// The tags are released last, once the namespace is gone, so no collect
     /// run can observe a collection whose bytes are neither retained nor
     /// referenced by a replica that still exists.
-    pub async fn delete_collection(&self, namespace_id: NamespaceId) -> Result<()> {
+    pub async fn remove_collection(&self, namespace_id: NamespaceId) -> Result<()> {
         let _mutation = self.mutations.lock().await;
         self.docs.api().drop_doc(namespace_id).await?;
         self.docs_sync.flush_store().await?;
@@ -711,11 +711,11 @@ impl Storage {
             .delete_prefix(artifact_prefix(namespace_id))
             .await?;
         self.blobs.sync_db().await?;
-        tracing::info!("Deleted collection {namespace_id} ({released} artifact tags released)");
+        tracing::info!("Removed collection {namespace_id} ({released} artifact tags released)");
         Ok(())
     }
 
-    /// Generate a collaboration ticket for a collection.
+    /// Generate an invitation to join a collection.
     pub async fn share_collection(&self, namespace_id: NamespaceId) -> Result<String> {
         let doc = self
             .docs
@@ -730,7 +730,7 @@ impl Storage {
 
         doc.close().await?;
 
-        tracing::info!("Shared collection {} for collaboration", namespace_id);
+        tracing::info!("Created invitation for collection {}", namespace_id);
 
         Ok(ticket.to_string())
     }
@@ -746,10 +746,10 @@ impl Storage {
         }
     }
 
-    /// Register an imported collection without starting sync.
-    pub async fn register_collection_import(&self, ticket: &DocTicket) -> Result<NamespaceId> {
+    /// Register the local replica for an invitation without starting sync.
+    pub async fn register_collection(&self, ticket: &DocTicket) -> Result<NamespaceId> {
         tracing::info!(
-            "Registering collection {} from ticket with {} peer(s)",
+            "Registering collection {} from an invitation with {} peer(s)",
             ticket.capability.id(),
             ticket.nodes.len()
         );
@@ -768,7 +768,7 @@ impl Storage {
         Ok(namespace_id)
     }
 
-    /// Start syncing a registered collection with the peers from its ticket.
+    /// Start syncing a registered collection with the peers from its invitation.
     pub async fn start_collection_sync(&self, ticket: &DocTicket) -> Result<()> {
         let namespace_id = ticket.capability.id();
         let doc = self
@@ -2038,7 +2038,7 @@ mod tests {
         assert!(head.record.is_none());
     }
 
-    /// Retained roots are scoped to their collection, and deleting a collection
+    /// Retained roots are scoped to their collection, and removing a collection
     /// releases only its own.
     #[tokio::test]
     async fn retained_roots_are_scoped_to_their_collection() {
@@ -2060,12 +2060,12 @@ mod tests {
         assert_eq!(test.tag_count(test.namespace).await, 1);
         assert_eq!(test.tag_count(other).await, 1);
 
-        test.storage.delete_collection(other).await.unwrap();
+        test.storage.remove_collection(other).await.unwrap();
         assert_eq!(test.tag_count(other).await, 0);
         assert_eq!(
             test.tag_count(test.namespace).await,
             1,
-            "deleting one collection does not release another's roots"
+            "removing one collection does not release another's roots"
         );
         assert!(test
             .storage

@@ -191,7 +191,7 @@ impl Pipeline {
         }
     }
 
-    /// Rebuild from local storage, excluding collection deletion and shutdown
+    /// Rebuild from local storage, excluding collection removal and shutdown
     /// through the caller's collection-admin guard. Producers can still publish
     /// and queue reconciliation; that work observes storage after this rebuild.
     pub(crate) async fn rebuild_search_index(&self) -> anyhow::Result<()> {

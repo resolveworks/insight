@@ -117,8 +117,8 @@ describe('ConfirmDialog', () => {
 	it('renders title and message', async () => {
 		render(ConfirmDialog, {
 			props: {
-				title: 'Delete collection',
-				message: 'Delete "Research"? This cannot be undone.',
+				title: 'Remove collection',
+				message: 'Remove "Research" from Insight?',
 				onConfirm: vi.fn(),
 				onCancel: vi.fn(),
 			},
@@ -126,10 +126,10 @@ describe('ConfirmDialog', () => {
 		await tick();
 
 		expect(
-			screen.getByRole('heading', { name: 'Delete collection' }),
+			screen.getByRole('heading', { name: 'Remove collection' }),
 		).toBeInTheDocument();
 		expect(
-			screen.getByText('Delete "Research"? This cannot be undone.'),
+			screen.getByText('Remove "Research" from Insight?'),
 		).toBeInTheDocument();
 	});
 
@@ -138,8 +138,8 @@ describe('ConfirmDialog', () => {
 		const onCancel = vi.fn();
 		render(ConfirmDialog, {
 			props: {
-				title: 'Delete document',
-				message: 'Delete "report.pdf"?',
+				title: 'Delete conversation',
+				message: 'Delete "Research notes"?',
 				onConfirm,
 				onCancel,
 			},

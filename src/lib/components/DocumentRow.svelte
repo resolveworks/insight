@@ -73,7 +73,7 @@
 	{#if document.membership?.state === 'trashed'}
 		<p class="truncate text-sm text-neutral-800" title={name}>{name}</p>
 		<p class="mt-1 truncate text-xs text-neutral-500">
-			Deleted by {shortenId(document.membership.by)} · {formatTimestamp(
+			Trashed by {shortenId(document.membership.by)} · {formatTimestamp(
 				document.membership.at,
 			)}
 		</p>

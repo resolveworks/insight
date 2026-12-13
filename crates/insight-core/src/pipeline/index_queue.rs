@@ -88,7 +88,8 @@ impl IndexQueue {
 
     /// Close admission and wait until the worker has settled the collection's
     /// pending and running jobs. This barrier does not wait behind unrelated
-    /// pending jobs. Call before deleting storage or index records.
+    /// pending jobs. Call before removing the collection or deleting its index
+    /// records.
     pub async fn close_collection(&self, namespace_id: NamespaceId) {
         let rx = {
             let mut state = self.state.lock().await;

@@ -177,10 +177,10 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         .invoke_handler(tauri::generate_handler![
             commands::collections::get_collections,
             commands::collections::create_collection,
-            commands::collections::delete_collection,
             commands::collections::share_collection,
             commands::collections::get_collection_sharing_status,
-            commands::collections::import_collection,
+            commands::collections::join_collection,
+            commands::collections::remove_collection,
             commands::documents::get_documents,
             commands::documents::get_matching_document_ids,
             commands::documents::preview_document_batch,
