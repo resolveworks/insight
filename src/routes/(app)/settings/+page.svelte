@@ -37,7 +37,7 @@
 	{/snippet}
 	<CardSection
 		title="Language Model"
-		description="Choose a chat provider from the registry. Only the conversation is sent to the provider — documents never leave your machine."
+		description="Documents are stored locally. Research sends your conversation and relevant document content to your selected provider."
 	>
 		<ProviderSelector
 			provider={data.provider}
