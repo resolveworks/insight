@@ -20,7 +20,7 @@ import type {
 } from '#lib/types/documents.js';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import { load } from './+page';
-import DocumentPage from './+page.svelte';
+import DocumentPage from './+page@[collectionId].svelte';
 import type { PageProps } from './$types';
 
 vi.mock('@tauri-apps/api/event', () => ({

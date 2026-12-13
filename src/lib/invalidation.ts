@@ -28,9 +28,16 @@ export const dataKeys = {
 		`app:conversations:${collectionId}`,
 } as const;
 
-function invalidateData(
+async function invalidateData(
 	resource: Parameters<typeof invalidate>[0],
 ): Promise<void> {
+	// Kit invalidates the current page, not a destination already loading.
+	// A superseded navigation rejects; follow the one that replaced it.
+	while (navigating.complete) {
+		const navigation = navigating.complete;
+		await navigation.catch(() => {});
+		if (navigation === navigating.complete) break;
+	}
 	// Data refreshes should keep navigation context, such as a reader's list origin.
 	return invalidate(resource, true);
 }
@@ -95,7 +102,6 @@ export async function flushPipelineRefreshes(): Promise<void> {
 			const keys = [...pendingPipelineRefreshes];
 			pendingPipelineRefreshes.clear();
 			await Promise.all(keys.map(invalidateData));
-			if (navigating.type !== null) break;
 		}
 	} finally {
 		refreshing = false;
@@ -122,11 +128,7 @@ export function observePipelineProgress(
 		// Committed catalog changes and retained failures can show up while busy.
 		pendingPipelineRefreshes.add(dataKeys.listing(id));
 	}
-	if (
-		navigationReady &&
-		navigating.type === null &&
-		pendingPipelineRefreshes.size > 0
-	)
+	if (navigationReady && pendingPipelineRefreshes.size > 0)
 		void flushPipelineRefreshes();
 }
 

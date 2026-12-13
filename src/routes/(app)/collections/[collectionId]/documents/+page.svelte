@@ -2,6 +2,7 @@
 	import { goto, snapshot } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { open } from '@tauri-apps/plugin-dialog';
+	import { SvelteSet } from 'svelte/reactivity';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -10,7 +11,9 @@
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import ImportFailures from './ImportFailures.svelte';
 	import {
+		getImportCapabilities,
 		restoreDocument,
 		startImport,
 		trashDocument,
@@ -37,7 +40,7 @@
 
 	let importError = $state<string | null>(null);
 	let actionError = $state<string | null>(null);
-	let busyDocumentId = $state<string | null>(null);
+	const busyRows = new SvelteSet<string>();
 	let trashing = $state.raw<{
 		collectionId: string;
 		document: DocumentSummary;
@@ -71,9 +74,8 @@
 		reset: viewport.reset,
 	});
 	const total = $derived(viewport.total);
-	const collectionHasDocuments = $derived(collection.document_count > 0);
 	const canImport = $derived(
-		collection.name !== null || collectionHasDocuments || total > 0,
+		collection.name !== null || collection.document_count > 0 || total > 0,
 	);
 	const processing = $derived(
 		pipelineProgressFor(collectionId)?.active ?? false,
@@ -115,12 +117,13 @@
 		importError = null;
 		actionError = null;
 		try {
+			const { extensions } = await getImportCapabilities();
 			const files = await open({
 				multiple: true,
 				filters: [
 					{
 						name: 'Supported documents',
-						extensions: data.capabilities.extensions,
+						extensions,
 					},
 				],
 			});
@@ -141,25 +144,27 @@
 		if (!trashing) return;
 		const { document, collectionId: target } = trashing;
 		trashing = null;
-		void runAction(document, () => trashDocument(target, document.id));
+		void runAction(target, document.id, trashDocument);
 	}
 
 	function restore(document: DocumentSummary) {
-		void runAction(document, () => restoreDocument(collectionId, document.id));
+		void runAction(collectionId, document.id, restoreDocument);
 	}
 
 	async function runAction(
-		document: DocumentSummary,
-		action: () => Promise<void>,
+		target: string,
+		documentId: string,
+		action: (collectionId: string, documentId: string) => Promise<void>,
 	) {
+		const key = `${target}:${documentId}`;
 		actionError = null;
-		busyDocumentId = document.id;
+		busyRows.add(key);
 		try {
-			await action();
+			await action(target, documentId);
 		} catch (e) {
 			actionError = describeError(e);
 		} finally {
-			if (busyDocumentId === document.id) busyDocumentId = null;
+			busyRows.delete(key);
 		}
 	}
 </script>
@@ -167,21 +172,9 @@
 <Page bind:scrollElement>
 	<div bind:this={controls} class="flex flex-col gap-6">
 		{#if data.failures.length > 0}
-			<section
-				class="rounded-lg border border-neutral-300 bg-neutral-100 p-4 text-sm text-neutral-800"
-			>
-				<h2 id="import-failures" class="font-medium">Import failures</h2>
-				<ul
-					aria-labelledby="import-failures"
-					class="mt-2 list-disc space-y-1 ps-4 break-words"
-				>
-					{#each data.failures as failure, index (index)}
-						<li>
-							{failure.path}: {failure.message}
-						</li>
-					{/each}
-				</ul>
-			</section>
+			{#key `${collectionId}:${pipelineProgressFor(collectionId)?.import?.id}`}
+				<ImportFailures failures={data.failures} />
+			{/key}
 		{/if}
 
 		{#if importError}
@@ -283,10 +276,10 @@
 					title="Processing documents…"
 					description="Documents will appear here as they finish importing."
 				/>
-			{:else if view === 'active' && collectionHasDocuments}
+			{:else if view === 'active'}
 				<EmptyState
 					title="No active documents"
-					description="Nothing is active in this collection right now. Documents in Trash appear under All."
+					description="Use Add files to import documents. If any documents are in Trash, you can find them under All."
 				>
 					{#snippet action()}
 						<Button variant="outline" onclick={() => go('all')}>
@@ -322,7 +315,7 @@
 						style={`top: ${rank * DOCUMENT_ROW_PITCH}px; height: ${DOCUMENT_ROW_PITCH - 8}px`}
 						inert={rank < viewport.visible.start ||
 							rank >= viewport.visible.end}
-						busy={busyDocumentId === document.id}
+						busy={busyRows.has(`${collectionId}:${document.id}`)}
 						onTrash={requestTrash}
 						onRestore={restore}
 						selected={selection.has(document.id)}
