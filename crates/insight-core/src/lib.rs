@@ -731,40 +731,17 @@ mod tests {
         source.storage.remove_collection(collection).await.unwrap();
 
         let (_target_dir, target) = test_state().await;
-        let joined = target.join_collection(&invitation).await.unwrap();
-        assert_eq!(joined, collection);
-
         let storage = &target.storage;
-        assert!(storage.collection_exists(collection).await.unwrap());
-        let collections = storage.list_collections().await.unwrap();
-        assert_eq!(collections.len(), 1);
-        assert_eq!(collections[0].0, collection);
-        assert!(collections[0].1.is_none());
-
-        source.shutdown().await.unwrap();
-        target.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn rejoin_is_idempotent() {
-        let (_source_dir, source) = test_state().await;
-        let (collection, _) = source.storage.create_collection("Pending").await.unwrap();
-        let invitation = share(&source, collection).await;
-        source.storage.remove_collection(collection).await.unwrap();
-
-        let (_target_dir, target) = test_state().await;
-        assert_eq!(
-            target.join_collection(&invitation).await.unwrap(),
-            collection
-        );
-        assert_eq!(
-            target.join_collection(&invitation).await.unwrap(),
-            collection
-        );
-
-        let storage = &target.storage;
-        assert!(storage.collection_exists(collection).await.unwrap());
-        assert_eq!(storage.list_collections().await.unwrap().len(), 1);
+        for attempt in ["initial join", "retry"] {
+            let joined = target.join_collection(&invitation).await.unwrap();
+            assert_eq!(joined, collection, "{attempt}");
+            assert!(storage.collection_exists(collection).await.unwrap());
+            assert_eq!(
+                storage.list_collections().await.unwrap(),
+                [(collection, None)],
+                "{attempt}"
+            );
+        }
 
         source.shutdown().await.unwrap();
         target.shutdown().await.unwrap();

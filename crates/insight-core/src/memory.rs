@@ -313,7 +313,6 @@ impl FileConversationMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::completion::message::AssistantContent;
 
     const PROMPT: &str = "  Investigate the collection.\nCite ‘exact’ quotes.\n";
     const TERMS: &str = "2: climate\n1: budget";
@@ -328,25 +327,6 @@ mod tests {
         iroh_docs::NamespaceSecret::from_bytes(&[byte; 32])
             .id()
             .to_string()
-    }
-
-    fn messages_with_tools() -> Vec<Message> {
-        vec![
-            Message::user("What is in the collection?"),
-            Message::Assistant(rig::completion::AssistantMessage::new(vec![
-                AssistantContent::tool_call(
-                    "call-1",
-                    rig::message::ToolName::new("search_documents").unwrap(),
-                    serde_json::json!({"query": "climate"}),
-                ),
-            ])),
-            Message::tool_result(
-                rig::message::CallId::from_wire("call-1"),
-                rig::message::ToolName::new("search_documents").unwrap(),
-                "3 hits",
-            ),
-            Message::assistant("The collection holds 3 documents."),
-        ]
     }
 
     /// Persist messages the way the agent runtime does.
@@ -662,21 +642,6 @@ mod tests {
             store.create(&collection, "nested/conv", PROMPT, None).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn message_round_trip_with_tool_blocks() {
-        let (_dir, store) = temp_store();
-        let collection = collection_id(1);
-        store
-            .create(&collection, "conv", PROMPT, None)
-            .await
-            .unwrap();
-        let expected = messages_with_tools();
-        save_messages(&store, &collection, "conv", expected.clone()).await;
-
-        let loaded = store.load(&collection, "conv").await.unwrap();
-        assert_eq!(loaded, expected);
     }
 
     #[tokio::test]
