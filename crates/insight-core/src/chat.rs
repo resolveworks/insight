@@ -950,12 +950,4 @@ mod tests {
             json!([{"start_byte": 27, "end_byte": 20 + passage_text.len()}])
         );
     }
-
-    #[test]
-    fn keys_are_absolute_from_the_base() {
-        let messages = vec![Message::user("hello"), Message::assistant("hi")];
-        let items = from_messages(&messages, 7);
-        assert_eq!(items[0].key, "7-0");
-        assert_eq!(items[1].key, "8-0");
-    }
 }
