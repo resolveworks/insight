@@ -459,24 +459,17 @@ mod tests {
         query: &str,
     ) -> (iroh_docs::NamespaceId, String) {
         let (namespace, _) = app.storage.create_collection("Research").await.unwrap();
-        let report = app
-            .pipeline
+        app.pipeline
             .import_files(namespace, vec![path.to_path_buf()])
-            .await;
-        assert!(report.failed.is_empty(), "{:?}", report.failed);
-        let document_id = report.imported[0].document_id.clone();
+            .await
+            .unwrap();
 
         let research = app.research();
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let document_id = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
-                if !research
-                    .search(namespace, query, 10)
-                    .await
-                    .unwrap()
-                    .hits
-                    .is_empty()
-                {
-                    break;
+                let result = research.search(namespace, query, 10).await.unwrap();
+                if let Some(hit) = result.hits.into_iter().next() {
+                    break hit.document_id;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
