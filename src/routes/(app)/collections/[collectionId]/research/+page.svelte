@@ -2,13 +2,16 @@
 	import { goto, snapshot } from '$app/navigation';
 	import { tick } from 'svelte';
 	import type { PageProps } from './$types';
+	import Alert from '#lib/components/Alert.svelte';
 	import Chat from '#lib/components/Chat.svelte';
 	import ConversationSidebar from '#lib/components/ConversationSidebar.svelte';
 	import LoadingSpinner from '#lib/components/LoadingSpinner.svelte';
 	import SplitPane from '#lib/components/SplitPane.svelte';
+	import { documentCountLabel } from '#lib/api/collection.js';
 	import { isProviderReady } from '#lib/api/provider.js';
 	import { researchHref } from '#lib/chat/citation-link.js';
 	import { isNormalClick } from '#lib/navigation/links.js';
+	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import * as chat from '#lib/stores/conversations.svelte.js';
 	import SourcePreview from './SourcePreview.svelte';
 
@@ -20,6 +23,23 @@
 	const providerReady = $derived(isProviderReady(data.provider));
 	const activeCollectionId = $derived(chat.getActiveCollectionId());
 	const activeId = $derived(chat.getActiveId());
+	const search = $derived(pipelineProgressFor(collectionId)?.search);
+	const evidenceNotices = {
+		checking: 'Checking document search… Results may be incomplete.',
+		updating: 'Updating document search… Results may be incomplete.',
+		incomplete:
+			'Document search is incomplete. Some available text couldn’t be made searchable.',
+		unavailable:
+			'Document search is unavailable. Answers may not use this collection.',
+	} as const;
+	const evidenceNotice = $derived(
+		search && search.evidence !== 'ready'
+			? evidenceNotices[search.evidence]
+			: null,
+	);
+	const unnamed = $derived(search?.unnamed ?? 0);
+	const waiting = $derived(search?.waiting ?? 0);
+	const partial = $derived(search?.partial ?? 0);
 
 	// Conversation history is local: bind it as soon as the collection is
 	// known, independent of the chat provider. Only the main pane is gated.
@@ -140,14 +160,41 @@
 	{/snippet}
 
 	<div class="flex h-full">
-		<div class="min-w-0 flex-1" {@attach sourceLinks}>
+		<div class="flex min-w-0 flex-1 flex-col" {@attach sourceLinks}>
+			{#if evidenceNotice || unnamed > 0 || waiting > 0 || partial > 0}
+				<div class="mx-auto w-full max-w-2xl px-3 pt-3 sm:px-6">
+					<Alert variant="warning">
+						{#if evidenceNotice}<p>{evidenceNotice}</p>{/if}
+						{#if unnamed > 0}
+							<p>
+								Waiting for filenames to sync for {documentCountLabel(unnamed)}.
+							</p>
+						{/if}
+						{#if waiting > 0}
+							<p>
+								Text for {documentCountLabel(waiting)} isn’t available on this device
+								yet.
+							</p>
+						{/if}
+						{#if partial > 0}
+							<p>
+								Only part of the text is searchable for {documentCountLabel(
+									partial,
+								)}.
+							</p>
+						{/if}
+					</Alert>
+				</div>
+			{/if}
 			<!-- Chat points at Settings when no model is configured -->
 			{#if activeCollectionId !== collectionId || !collection}
 				<div class="flex h-full items-center justify-center text-neutral-400">
 					<LoadingSpinner size="lg" ariaLabel="Loading collection" />
 				</div>
 			{:else}
-				<Chat {collection} {providerReady} bind:scrollElement />
+				<div class="min-h-0 flex-1">
+					<Chat {collection} {providerReady} bind:scrollElement />
+				</div>
 			{/if}
 		</div>
 		{#if data.source}

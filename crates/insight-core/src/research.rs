@@ -15,10 +15,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::extraction::Diagnostics;
+use crate::pipeline::{Pipeline, SearchCoverage, SearchState};
 use crate::search::{self, SearchParams};
 use crate::storage::{
     DocumentHead, DocumentRecord, Evidence, FigureRef, Membership, ResultState, Storage,
 };
+use crate::AppState;
 
 /// The collection, document, revision and byte range one passage came from.
 ///
@@ -194,6 +196,8 @@ pub struct DocumentPage {
     pub total: usize,
     /// Preview rows still visible in storage.
     pub documents: Vec<DocumentSummary>,
+    /// Completeness of the local search projection used by this preview.
+    pub coverage: SearchCoverage,
 }
 
 /// A document's complete canonical extraction for the desktop reader.
@@ -263,15 +267,25 @@ pub struct SearchHit {
 /// A ranked search over one collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
-    /// Total hits before the limit.
+    /// Count in the index snapshot, before the limit and storage checks.
     pub total_hits: usize,
     /// The returned hits.
     pub hits: Vec<SearchHit>,
+    /// Completeness of the local search projection used by this query.
+    pub coverage: SearchCoverage,
 }
 
 /// Why a scoped read could not be served.
 #[derive(Debug, thiserror::Error)]
 pub enum ResearchError {
+    /// Search cannot use the index until initial verification finishes.
+    #[error("the local search index is still being checked; results are not available yet")]
+    SearchChecking,
+
+    /// There is no usable local index for this operation.
+    #[error("the local search index is unavailable")]
+    SearchUnavailable,
+
     /// The document is not an active member of the collection.
     #[error("document {document_id} is not in this collection")]
     NotFound {
@@ -336,16 +350,20 @@ impl ResearchError {
             | Self::WaitingForContent { document_id }
             | Self::StaleRevision { document_id, .. }
             | Self::ArtifactNotFound { document_id, .. } => Some(document_id),
-            Self::InvalidRange { .. } | Self::Storage(_) => None,
+            Self::SearchChecking
+            | Self::SearchUnavailable
+            | Self::InvalidRange { .. }
+            | Self::Storage(_) => None,
         }
     }
 }
 
-/// The scoped operations, over one search index and one storage.
+/// The scoped operations over storage and its optional search projection.
 #[derive(Clone)]
 pub struct Research {
     /// The local search index.
-    pub index: Arc<milli::Index>,
+    index: Option<Arc<milli::Index>>,
+    pipeline: Option<Arc<Pipeline>>,
     /// The collection storage.
     pub storage: Arc<RwLock<Storage>>,
 }
@@ -359,7 +377,58 @@ pub const MAX_SEARCH_HITS: usize = 50;
 impl Research {
     /// Build the operations over a search index and storage.
     pub fn new(index: Arc<milli::Index>, storage: Arc<RwLock<Storage>>) -> Self {
-        Self { index, storage }
+        Self {
+            index: Some(index),
+            pipeline: None,
+            storage,
+        }
+    }
+
+    /// Use the application's live coverage and reconciliation pipeline.
+    pub(crate) fn for_app(state: &AppState) -> Self {
+        Self {
+            index: state.index_worker.index().cloned(),
+            pipeline: Some(state.pipeline.clone()),
+            storage: state.storage.clone(),
+        }
+    }
+
+    pub(crate) async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
+        self.search_snapshot(collection_id).await.0
+    }
+
+    // Opening a milli snapshot and sampling pipeline progress are separate
+    // operations. Even a zero-hit query must notice a concurrent index commit.
+    async fn search_snapshot(&self, collection_id: &str) -> (SearchCoverage, u64) {
+        let progress = match &self.pipeline {
+            Some(pipeline) => pipeline.get_progress(collection_id).await,
+            None => None,
+        };
+        let (mut coverage, revision) = progress
+            .map(|p| (p.search, p.listing_revision))
+            .unwrap_or_default();
+        if self.index.is_none() {
+            coverage.catalog = SearchState::Unavailable;
+            coverage.evidence = SearchState::Unavailable;
+        }
+        (coverage, revision)
+    }
+
+    fn index_for(&self, status: SearchState) -> Result<&milli::Index, ResearchError> {
+        match status {
+            SearchState::Checking => Err(ResearchError::SearchChecking),
+            SearchState::Unavailable => Err(ResearchError::SearchUnavailable),
+            _ => self
+                .index
+                .as_deref()
+                .ok_or(ResearchError::SearchUnavailable),
+        }
+    }
+
+    async fn stale_result(&self, collection: NamespaceId, id: &str) {
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.stale_result(collection, id).await;
+        }
     }
 
     // =====================================================================
@@ -375,37 +444,89 @@ impl Research {
         limit: usize,
     ) -> Result<DocumentPage, ResearchError> {
         let collection_id = collection.to_string();
-        let catalog =
-            search::catalog_window(&self.index, &collection_id, false, "", 0, limit, None)?;
+        let snapshot = self.search_snapshot(&collection_id).await;
+        let mut coverage = snapshot.0;
+        let index = self.index_for(coverage.catalog)?;
+        let catalog = search::catalog_window(index, &collection_id, false, "", 0, limit, None)?;
         let ids: Vec<_> = catalog
             .documents
             .iter()
             .map(|row| row.id.as_str())
             .collect();
         let storage = self.storage.read().await;
-        let mut heads = Vec::with_capacity(ids.len());
-        for head in storage.document_heads_for(collection, &ids).await? {
-            let Some(head) = head? else { continue };
-            // A membership entry whose body is still arriving stays visible.
-            if head.record.as_ref().is_none_or(DocumentRecord::is_active) {
-                heads.push(head);
-            }
-        }
-        let indexed = search::extractions_index_coverage(
-            &self.index,
-            &collection_id,
-            heads
-                .iter()
-                .filter_map(|head| Some((head.id.as_str(), searchable_revision(head)?))),
-        )?;
+        let heads = storage
+            .document_heads_for(collection, &ids)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let indexed = if self.index_for(coverage.evidence).is_ok() {
+            Some(search::extractions_index_coverage(
+                index,
+                &collection_id,
+                heads
+                    .iter()
+                    .flatten()
+                    .filter_map(|head| Some((head.id.as_str(), searchable_revision(head)?))),
+            )?)
+        } else {
+            None
+        };
+        let mut stale = Vec::new();
         let mut documents = Vec::with_capacity(heads.len());
-        for head in heads {
+        for (row, head) in catalog.documents.iter().zip(heads) {
+            // A membership entry whose body is still arriving stays visible.
+            let Some(head) =
+                head.filter(|head| head.record.as_ref().is_none_or(DocumentRecord::is_active))
+            else {
+                mark_incomplete(&mut coverage.catalog);
+                if row.partially_indexed.is_some() {
+                    mark_incomplete(&mut coverage.evidence);
+                }
+                stale.push(row.id.as_str());
+                continue;
+            };
             let available = evidence_available(&storage, &head).await?;
-            documents.push(summary_of(&head, available, indexed.get(&head.id).copied()));
+            let mut summary = summary_of(&head, available, None);
+            let catalog_stale = summary.name != row.name
+                || summary.membership != row.membership
+                || summary.imported_by != row.imported_by
+                || summary.imported_at != row.imported_at
+                || summary.status != row.status;
+            let mut evidence_stale = false;
+            if let Some(indexed) = &indexed {
+                let expected = available && searchable_revision(&head).is_some();
+                summary.partially_indexed = if expected {
+                    indexed.get(&head.id).copied()
+                } else {
+                    None
+                };
+                evidence_stale = (expected && summary.partially_indexed.is_none())
+                    || row.partially_indexed != summary.partially_indexed
+                    || (row.partially_indexed.is_some() && row.name != summary.name);
+            }
+            if catalog_stale {
+                mark_incomplete(&mut coverage.catalog);
+            }
+            if evidence_stale {
+                mark_incomplete(&mut coverage.evidence);
+            }
+            if catalog_stale || evidence_stale {
+                stale.push(row.id.as_str());
+            }
+            documents.push(summary);
+        }
+        drop(storage);
+        for id in stale {
+            self.stale_result(collection, id).await;
+        }
+        if snapshot != self.search_snapshot(&collection_id).await {
+            mark_incomplete(&mut coverage.catalog);
+            mark_incomplete(&mut coverage.evidence);
         }
         Ok(DocumentPage {
             total: catalog.total,
             documents,
+            coverage,
         })
     }
 
@@ -415,15 +536,19 @@ impl Research {
         collection: NamespaceId,
         document_id: &str,
     ) -> Result<Option<DocumentSummary>, ResearchError> {
+        let collection_id = collection.to_string();
+        let coverage = self.search_coverage(&collection_id).await;
         let storage = self.storage.read().await;
         let Some(head) = storage.document_head(collection, document_id).await? else {
             return Ok(None);
         };
-        let collection_id = collection.to_string();
         let evidence_available = evidence_available(&storage, &head).await?;
-        let partially_indexed = match searchable_revision(&head) {
-            Some(revision) if evidence_available => {
-                search::extraction_index_coverage(&self.index, &collection_id, &head.id, revision)?
+        let partially_indexed = match (
+            self.index_for(coverage.evidence),
+            searchable_revision(&head),
+        ) {
+            (Ok(index), Some(revision)) if evidence_available => {
+                search::extraction_index_coverage(index, &collection_id, &head.id, revision)?
             }
             _ => None,
         };
@@ -450,8 +575,10 @@ impl Research {
         limit: usize,
     ) -> Result<SearchResponse, ResearchError> {
         let collection_id = collection.to_string();
+        let snapshot = self.search_snapshot(&collection_id).await;
+        let mut coverage = snapshot.0;
         let results = search::search_index(
-            &self.index,
+            self.index_for(coverage.evidence)?,
             SearchParams {
                 query,
                 limit: limit.min(MAX_SEARCH_HITS),
@@ -475,12 +602,22 @@ impl Research {
                     | ResearchError::NotExtracted { .. }
                     | ResearchError::WaitingForContent { .. }
                     | ResearchError::StaleRevision { .. },
-                ) => continue,
+                ) => {
+                    mark_incomplete(&mut coverage.evidence);
+                    self.stale_result(collection, &hit.document_id).await;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
-            let Some(record) = head.record.as_ref() else {
+            let record = head
+                .record
+                .as_ref()
+                .expect("a ready document has a membership record");
+            if record.name != hit.document_name {
+                mark_incomplete(&mut coverage.evidence);
+                self.stale_result(collection, &hit.document_id).await;
                 continue;
-            };
+            }
             let revision = hit.result_revision.clone();
 
             let (start, end, highlight) = match &hit.excerpt {
@@ -527,9 +664,13 @@ impl Research {
             });
         }
 
+        if snapshot != self.search_snapshot(&collection_id).await {
+            mark_incomplete(&mut coverage.evidence);
+        }
         Ok(SearchResponse {
             total_hits: results.total_hits,
             hits,
+            coverage,
         })
     }
 
@@ -612,6 +753,8 @@ impl Research {
                 message: "citation ranges require an explicit extraction revision".to_string(),
             });
         }
+        let collection_id = collection.to_string();
+        let coverage = self.search_coverage(&collection_id).await;
         let storage = self.storage.read().await;
         let (head, revision, root) = if let Some(revision) = revision {
             let (head, root) =
@@ -651,15 +794,11 @@ impl Research {
             ResultState::Ready { revision, .. } => Some(revision.clone()),
             ResultState::Pending | ResultState::Unknown { .. } => None,
         };
-        let partially_indexed = if searchable_revision(&head) == Some(revision.as_str()) {
-            search::extraction_index_coverage(
-                &self.index,
-                &collection.to_string(),
-                document_id,
-                &revision,
-            )?
-        } else {
-            None
+        let partially_indexed = match self.index_for(coverage.evidence) {
+            Ok(index) if searchable_revision(&head) == Some(revision.as_str()) => {
+                search::extraction_index_coverage(index, &collection_id, document_id, &revision)?
+            }
+            _ => None,
         };
         Ok(DocumentExtraction {
             document_id: head.id,
@@ -878,6 +1017,14 @@ impl Research {
             .await?
             .ok_or_else(|| waiting(document_id))?;
         Ok((head, evidence))
+    }
+}
+
+// A response that observed a stale result is incomplete even if reconciliation
+// finishes before the response is returned. Keep stronger health restrictions.
+fn mark_incomplete(state: &mut SearchState) {
+    if matches!(state, SearchState::Ready | SearchState::Updating) {
+        *state = SearchState::Incomplete;
     }
 }
 
@@ -1164,6 +1311,41 @@ mod tests {
             .unwrap()
             .hits
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn stored_content_is_readable_without_a_search_index() {
+        let (_temp, mut research, namespace, document_id) =
+            research_with_document("some stored text").await;
+        research.index = None;
+
+        let summary = research
+            .document(namespace, &document_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(summary.status, DocumentStatus::Ready { .. }));
+        assert_eq!(summary.partially_indexed, None);
+        let extraction = research
+            .extraction(namespace, &document_id, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(extraction.markdown, "some stored text");
+        assert_eq!(extraction.partially_indexed, None);
+        let passage = research
+            .read(namespace, &document_id, None, 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(passage.text(), extraction.markdown);
+
+        assert!(matches!(
+            research.search(namespace, "text", 10).await,
+            Err(ResearchError::SearchUnavailable)
+        ));
+        assert!(matches!(
+            research.documents(namespace, 10).await,
+            Err(ResearchError::SearchUnavailable)
+        ));
     }
 
     /// A trashed document is not served by scoped tool reads.

@@ -44,7 +44,9 @@ async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total
             .await
             .unwrap();
     }
-    app.state.rebuild_search_index().await.unwrap();
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
+    app.state.pipeline.unwatch(&ns).await.unwrap();
     // This member is already known to iroh, but not yet to Documents.
     app.membership_without_content(ns, "new.txt").await;
     let preview = list_documents(&app, ns).await;
@@ -96,7 +98,9 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
         .unwrap();
     doc.close().await.unwrap();
     drop(storage);
-    app.state.rebuild_search_index().await.unwrap();
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
+    app.state.pipeline.unwatch(&ns).await.unwrap();
 
     let waiting = list_documents(&app, ns).await;
     assert_eq!(waiting.total, 1);
@@ -138,11 +142,13 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
             text_extraction(&"word ".repeat(66_000)),
         )
         .await;
-    app.wait_for_hits(ns, "word", 1).await;
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
     let page = list_documents(&app, ns).await;
     assert_eq!(page.documents[0].partially_indexed, Some(true));
 
     // Select a readable replacement without indexing it.
+    app.state.pipeline.unwatch(&ns).await.unwrap();
     {
         let storage = app.state.storage.read().await;
         let root = storage

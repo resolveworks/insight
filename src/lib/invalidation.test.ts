@@ -1,3 +1,4 @@
+import { searchCoverage } from '../tests/fixtures/pipeline';
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { trashDocument } from './api/document';
@@ -31,6 +32,7 @@ function activeImport(
 		collection_id: collectionId,
 		revision: 1,
 		listing_revision: 0,
+		search: searchCoverage(),
 		active: true,
 		import: {
 			id: 1,
@@ -128,10 +130,30 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync', true);
 	});
 
+	it('refreshes collection counts once filename coverage is complete even if text is still updating', () => {
+		const progress = {
+			...activeImport('col-checking'),
+			search: searchCoverage({ catalog: 'checking', evidence: 'updating' }),
+		};
+		emit('pipeline-progress', progress);
+		expect(invalidate).not.toHaveBeenCalled();
+		emit('pipeline-progress', {
+			...progress,
+			revision: 2,
+			search: searchCoverage({ evidence: 'updating' }),
+		});
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		expect(invalidate).toHaveBeenCalledWith(
+			'app:collection:col-checking',
+			true,
+		);
+	});
+
 	it('waits for navigation to commit before refreshing and ignores stale idle events', async () => {
 		const progress = {
 			collection_id: 'col4',
 			listing_revision: 0,
+			search: searchCoverage(),
 			revision: 2,
 			active: true,
 			import: null,

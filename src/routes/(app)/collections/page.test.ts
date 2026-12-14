@@ -12,7 +12,12 @@ import { page } from '$app/state';
 import Page from './+page.svelte';
 import AppError from '../+error.svelte';
 import { load } from './+layout';
-import type { Collection } from '#lib/types/documents.js';
+import { load as loadCoverage } from './+page';
+import {
+	pipelineProgress,
+	searchCoverage,
+} from '../../../tests/fixtures/pipeline';
+import type { Collection, PipelineProgress } from '#lib/types/documents.js';
 
 const collection: Collection = {
 	id: 'col1',
@@ -22,12 +27,16 @@ const collection: Collection = {
 
 const providerStatus = { family: null, model: null, error: null };
 
-function renderPage(collections = [collection]) {
+function renderPage(
+	collections = [collection],
+	progress: PipelineProgress[] = [],
+) {
 	render(Page, {
 		props: {
 			params: {},
 			data: {
 				collections,
+				progress,
 				provider: { current: null, status: providerStatus },
 				providerError: null,
 			},
@@ -171,6 +180,48 @@ describe('Collections landing page', () => {
 		});
 		expect(workspaceLink).toHaveAttribute('href', '/collections/col1');
 		expect(screen.getByText('2 documents')).toBeInTheDocument();
+	});
+
+	it('shows counts only for collections with a complete filename listing on first open', async () => {
+		const checking = {
+			...collection,
+			id: 'checking',
+			name: 'Checking documents',
+		};
+		const syncing = { ...collection, id: 'syncing', name: 'Syncing documents' };
+		const textOnly = { ...collection, id: 'text-only', name: 'Updating text' };
+		mockIPC(
+			(cmd) => {
+				if (cmd === 'get_pipeline_progress')
+					return [
+						pipelineProgress(checking.id, {
+							search: searchCoverage({ catalog: 'checking' }),
+						}),
+						pipelineProgress(syncing.id, {
+							search: searchCoverage({ unnamed: 1 }),
+						}),
+						pipelineProgress(textOnly.id, {
+							search: searchCoverage({ evidence: 'updating' }),
+						}),
+					];
+			},
+			{ shouldMockEvents: true },
+		);
+
+		const { progress } = await loadCoverage();
+		renderPage([checking, syncing, textOnly, collection], progress);
+		expect(
+			screen.getByRole('link', { name: 'Checking documents' }),
+		).not.toHaveTextContent('2 documents');
+		expect(
+			screen.getByRole('link', { name: 'Syncing documents' }),
+		).not.toHaveTextContent('2 documents');
+		expect(
+			screen.getByRole('link', { name: /Updating text/ }),
+		).toHaveTextContent('2 documents');
+		expect(
+			screen.getByRole('link', { name: /Climate Research/ }),
+		).toHaveTextContent('2 documents');
 	});
 
 	it('shows a pending collection waiting for its first sync', () => {

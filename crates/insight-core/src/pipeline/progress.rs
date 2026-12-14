@@ -11,9 +11,42 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::coverage::{Coverage, Outcome};
 use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How current one side of the search projection is on this device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchState {
+    /// No outstanding changes or failures.
+    #[default]
+    Ready,
+    /// Initial verification has not finished.
+    Checking,
+    /// A change is being projected.
+    Updating,
+    /// Some changes could not be projected.
+    Incomplete,
+    /// No usable search environment.
+    Unavailable,
+}
+
+/// Index health and known coverage limits, independent of import progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCoverage {
+    /// Documents listing and filename search.
+    pub catalog: SearchState,
+    /// Research search, including selected evidence.
+    pub evidence: SearchState,
+    /// Known members awaiting a membership record.
+    pub unnamed: usize,
+    /// Active documents awaiting their selected content.
+    pub waiting: usize,
+    /// Active documents exceeding the search engine's position limit.
+    pub partial: usize,
+}
 
 /// The current progress of a collection's pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +60,8 @@ pub struct PipelineProgress {
     pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
     pub active: bool,
+    /// Search completeness on this device.
+    pub search: SearchCoverage,
     /// The current or latest completed period of import activity.
     pub import: Option<ImportProgress>,
 }
@@ -75,6 +110,7 @@ struct Reader {
 #[derive(Default)]
 struct CollectionProgress {
     snapshot: PipelineProgress,
+    coverage: Coverage,
     last_emitted_revision: u64,
     background: usize,
     outstanding: HashMap<u64, usize>,
@@ -84,7 +120,10 @@ struct CollectionProgress {
 
 impl CollectionProgress {
     fn refresh_active(&mut self) -> bool {
-        let active = !self.outstanding.is_empty() || self.background > 0;
+        let active = !self.outstanding.is_empty()
+            || self.background > 0
+            || self.coverage.pending > 0
+            || self.coverage.scanning;
         let changed = self.snapshot.active != active;
         self.snapshot.active = active;
         changed
@@ -223,6 +262,63 @@ impl ProgressTracker {
         Ok(())
     }
 
+    pub(super) async fn update_search(&self, id: &str, change: impl FnOnce(&mut Coverage)) {
+        let mut state = self.state.lock().await;
+        let collection = state.collection_or_insert(id);
+        change(&mut collection.coverage);
+        let next = collection.coverage.snapshot();
+        let active_changed = collection.refresh_active();
+        let previous = collection.snapshot.search;
+        if active_changed || previous != next {
+            collection.snapshot.search = next;
+            self.changed(
+                &mut state,
+                id,
+                active_changed
+                    || previous.catalog != next.catalog
+                    || previous.evidence != next.evidence,
+            );
+        }
+    }
+
+    pub(super) async fn scan_failed(&self) {
+        let mut state = self.state.lock().await;
+        let ids = state
+            .collections
+            .iter()
+            .filter(|(_, c)| c.coverage.scanning)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            let collection = state.collection_mut(&id);
+            collection.coverage.scanning = false;
+            collection.coverage.scan_failed = true;
+            collection.snapshot.search = collection.coverage.snapshot();
+            collection.refresh_active();
+            self.changed(&mut state, &id, true);
+        }
+    }
+
+    pub(super) async fn finish_index(&self, collection: &str, id: &str, outcome: Outcome) {
+        self.update_search(collection, |search| {
+            search.record(id, outcome);
+            search.pending -= 1;
+        })
+        .await;
+    }
+
+    pub(super) async fn unresolved(&self) -> Vec<(iroh_docs::NamespaceId, String)> {
+        let state = self.state.lock().await;
+        let mut unresolved = Vec::new();
+        for (collection, progress) in &state.collections {
+            let Ok(ns) = collection.parse::<iroh_docs::NamespaceId>() else {
+                continue;
+            };
+            unresolved.extend(progress.coverage.unresolved().map(|id| (ns, id.clone())));
+        }
+        unresolved
+    }
+
     /// Register a nonempty import request, joining any outstanding requests in this collection.
     pub async fn begin_import(&self, collection_id: &str, total: usize) -> ImportRequest {
         assert!(total > 0, "an import request must have at least one path");
@@ -335,7 +431,7 @@ impl ProgressTracker {
             .collections
             .values()
             .map(|p| &p.snapshot)
-            .filter(|p| p.active || p.import.is_some())
+            .filter(|p| p.active || p.import.is_some() || p.search != SearchCoverage::default())
             .cloned()
             .collect()
     }

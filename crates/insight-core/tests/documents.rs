@@ -477,9 +477,19 @@ async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
     drop(app);
 
     let reopened = App::at(temp.path()).await;
-    let results = reopened.search(ns, "replacement", 1).await;
+    // Inspect the persisted projection before startup verification can repair it.
+    let results = insight_core::search::search_index(
+        reopened.state.index_worker.index().unwrap(),
+        insight_core::search::SearchParams {
+            query: "replacement",
+            collection_id: &ns.to_string(),
+            offset: 0,
+            limit: 1,
+        },
+    )
+    .unwrap();
     assert_eq!(results.hits.len(), 1);
-    assert_eq!(results.hits[0].revision, revision);
+    assert_eq!(results.hits[0].result_revision, revision);
     reopened.stop().await;
 }
 

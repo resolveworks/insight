@@ -17,6 +17,7 @@ use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
+use crate::pipeline::SearchCoverage;
 use crate::research::{DocumentPage, Passage, Research, ResearchError, SearchHit};
 
 use crate::AppState;
@@ -50,7 +51,7 @@ impl ToolState {
         history_len: usize,
     ) -> Self {
         Self {
-            research: state.research(),
+            research: Research::for_app(state),
             collection_id,
             native_images,
             history_len,
@@ -94,7 +95,9 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
     match error {
         ResearchError::NotFound { .. } => ToolExecutionError::not_found(error.to_string()),
         ResearchError::InvalidRange { .. } => ToolExecutionError::invalid_args(error.to_string()),
-        ResearchError::NotExtracted { .. }
+        ResearchError::SearchChecking
+        | ResearchError::SearchUnavailable
+        | ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
         | ResearchError::StaleRevision { .. }
         | ResearchError::ArtifactNotFound { .. } => ToolExecutionError::other(error.to_string()),
@@ -128,10 +131,12 @@ pub struct SearchArgs {
 /// The search tool's ranked results with citable passage handles.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchOutput {
-    /// Total hits before the tool's limit.
+    /// Count in the index snapshot, before the tool's limit and storage checks.
     pub total_hits: usize,
     /// The returned hits in rank order.
     pub hits: Vec<SearchToolHit>,
+    /// Search completeness, even when no matches are returned.
+    pub coverage: SearchCoverage,
 }
 
 /// One search hit and the handle for its bounded passage.
@@ -152,7 +157,7 @@ impl Tool for Search {
 
     fn description(&self) -> String {
         format!(
-            "Keyword full-text search over the collection's documents. Returns up to {SEARCH_LIMIT} ranked hits. Each hit has a handle for its bounded passage: the matched text with context, or the start of the document for a filename-only hit. Use the handle to cite exact wording from that passage in your answer. For more text, pass the document, revision and starting byte from the passage's citation to `read`."
+            "Keyword full-text search over the collection's documents. Returns up to {SEARCH_LIMIT} ranked hits and their search coverage, even with no matches. Each hit has a handle for its bounded passage: the matched text with context, or the start of the document for a filename-only hit. Use the handle to cite exact wording from that passage in your answer. For more text, pass the document, revision and starting byte from the passage's citation to `read`."
         )
     }
 
@@ -177,6 +182,7 @@ impl Tool for Search {
         log::info!("Search completed: hits={}", response.hits.len());
         Ok(SearchOutput {
             total_hits: response.total_hits,
+            coverage: response.coverage,
             hits: response
                 .hits
                 .into_iter()
@@ -395,7 +401,7 @@ impl Tool for ListDocuments {
 
     fn description(&self) -> String {
         format!(
-            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync. Use search to find indexed evidence beyond this preview."
+            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync; check `coverage`. Use search to find indexed evidence beyond this preview."
         )
     }
 
@@ -425,6 +431,7 @@ mod tests {
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
+    use crate::pipeline::SearchState;
     use crate::research::{Citation, DocumentStatus};
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -732,7 +739,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(search(&state, "digital").await.unwrap().hits.is_empty());
+        let response = search(&state, "digital").await.unwrap();
+        assert!(response.hits.is_empty());
+        assert_eq!(response.coverage.evidence, SearchState::Incomplete);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while search(&state, "digital").await.unwrap().total_hits != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("search did not trigger reconciliation of the trashed hit");
         let err = read(
             &state,
             ReadArgs {
@@ -801,6 +817,33 @@ mod tests {
         assert_eq!(document.name.as_deref(), Some("text.pdf"));
         assert!(matches!(document.status, DocumentStatus::Ready { .. }));
         assert_eq!(document.partially_indexed, Some(false));
+
+        // Bypass the pipeline to leave a stale row behind in the catalog.
+        app.storage
+            .read()
+            .await
+            .trash_document(namespace, &document_id)
+            .await
+            .unwrap();
+        let list = ListDocuments::new(scope(&app, namespace, false));
+        let mut context = ToolContext::new();
+        let stale = list.call(&mut context, ListDocumentsArgs {}).await.unwrap();
+        assert!(stale.documents.is_empty());
+        assert_eq!(stale.coverage.catalog, SearchState::Incomplete);
+        assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while list
+                .call(&mut context, ListDocumentsArgs {})
+                .await
+                .unwrap()
+                .total
+                != 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the listing did not trigger reconciliation of the trashed row");
     }
 
     /// Tool schemas name their required arguments.

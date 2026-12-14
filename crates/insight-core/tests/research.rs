@@ -15,7 +15,7 @@ mod xberg_support;
 use insight_core::research::{
     Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
-use insight_core::search::indexed_document_ids;
+use insight_core::search::{self, indexed_document_ids};
 use insight_core::MembershipView;
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
@@ -592,11 +592,25 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.figures.len(), 1);
 
+    app.state.pipeline.unwatch(&namespace).await.unwrap();
     app.state
-        .pipeline
+        .storage
+        .read()
+        .await
         .trash_document(namespace, &document_id)
         .await
         .unwrap();
+    let candidates = search::search_index(
+        app.state.index_worker.index().unwrap(),
+        search::SearchParams {
+            query: "figure",
+            limit: 10,
+            offset: 0,
+            collection_id: &namespace.to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(candidates.hits.len(), 1, "the stale body is still indexed");
 
     assert!(
         app.search(namespace, "figure", 10).await.hits.is_empty(),
@@ -614,6 +628,8 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
             .await,
         Err(ResearchError::NotFound { .. })
     ));
+    app.state.watch_namespace(namespace).await.unwrap();
+    app.wait_for_pipeline_idle(namespace).await;
     assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
 
     app.state
@@ -761,29 +777,44 @@ async fn two_collections_scope_citations_and_figure_access() {
     app.stop().await;
 }
 
-/// Rebuilding the disposable index uses the stored evidence at its published
-/// revision and never runs the extractor again.
+/// Startup repairs the disposable index from stored evidence, without
+/// extracting again, and clears rows with no remaining membership.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn index_rebuild_uses_ready_evidence_without_extracting() {
-    let app = App::new().await;
-    let namespace = app.collection("Rebuild").await;
+async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = App::at(temp.path()).await;
+    let namespace = app.collection("Repair").await;
     let document_id = app.import_ready(namespace, "text.pdf", TEXT_PDF).await;
 
-    // Known evidence: if a rebuild extracted again, this text would be
-    // replaced by the PDF's real text and the revision would change.
+    // A parser would produce different text from this PDF.
     let known = "known evidence that only storage holds";
     let revision = app.commit_text(namespace, &document_id, known).await;
-    let other = app.collection("Also rebuilt").await;
-    app.known_document(
-        other,
-        "note.txt",
-        b"original bytes",
-        text_extraction("separate collection evidence"),
-    )
-    .await;
+    app.wait_for_pipeline_idle(namespace).await;
+    assert!(app
+        .state
+        .index_worker
+        .delete_documents(namespace.to_string(), vec![document_id.clone()])
+        .await
+        .unwrap());
 
-    // A record left over from a removed collection cannot be discovered by
-    // iterating only the collections currently registered in iroh.
+    // A row can outlive its membership even when the collection still exists.
+    let other = app.collection("Still present").await;
+    let extra = app
+        .import_ready(other, "extra.txt", b"extra evidence")
+        .await;
+    app.wait_for_pipeline_idle(other).await;
+    {
+        let storage = app.state.storage.read().await;
+        let doc = storage.docs().open(other).await.unwrap().unwrap();
+        doc.del(storage.author_id(), insight_core::storage::doc_key(&extra))
+            .await
+            .unwrap();
+        doc.close().await.unwrap();
+    }
+    assert!(app.maybe_head(other, &extra).await.is_none());
+    assert_eq!(app.documents(other, true, 0, 10).total, 1);
+
+    // A row can also outlive the entire collection.
     let obsolete = app.collection("Removed from storage").await;
     app.import_ready(obsolete, "obsolete.txt", b"obsolete evidence")
         .await;
@@ -796,29 +827,31 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
         .await
         .unwrap();
     let orphan = obsolete.to_string();
-    assert!(!indexed_document_ids(&app.state.search, &orphan)
-        .unwrap()
-        .is_empty());
-    let terms = app.state.index_worker.terms_cache();
-    terms
-        .lock()
-        .unwrap()
-        .insert(orphan.clone(), "cached terms".into());
-
-    app.state.rebuild_search_index().await.unwrap();
-
-    assert!(indexed_document_ids(&app.state.search, &orphan)
-        .unwrap()
-        .is_empty());
-    assert!(!terms.lock().unwrap().contains_key(&orphan));
-    assert_eq!(app.search(other, "separate", 10).await.hits.len(), 1);
-    let rebuilt = app.search(namespace, "known", 10).await;
-    assert_eq!(rebuilt.hits.len(), 1);
-    assert_eq!(
-        rebuilt.hits[0].revision, revision,
-        "the rebuilt index names the published revision"
+    assert!(
+        !indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+            .unwrap()
+            .is_empty()
     );
-    let quote = rebuilt.hits[0].quote.as_ref().expect("a body match");
+    app.stop().await;
+
+    let app = App::at(temp.path()).await;
+    app.state.restore_configs_from_settings().await.unwrap();
+    app.wait_for_pipeline_idle(namespace).await;
+    app.wait_for_pipeline_idle(other).await;
+
+    assert!(
+        indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(app.documents(other, true, 0, 10).total, 0);
+    let repaired = app.search(namespace, "known", 10).await;
+    assert_eq!(repaired.hits.len(), 1);
+    assert_eq!(
+        repaired.hits[0].revision, revision,
+        "the repaired index names the published revision"
+    );
+    let quote = repaired.hits[0].quote.as_ref().expect("a body match");
     let cited = open_quote(&app, namespace, quote).await;
     assert_eq!(&cited.markdown[quote.start_byte..quote.end_byte], "known");
     assert_eq!(full_text(&app, namespace, &document_id).await, known);
@@ -930,9 +963,9 @@ async fn waiting_states_describe_missing_content() {
     assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
     assert_eq!(summary.partially_indexed, None);
 
-    // The test wrote the membership directly to iroh, without queueing it.
-    // Rebuild explicitly to see that the catalog includes even unnamed members.
-    app.state.rebuild_search_index().await.unwrap();
+    // Starting observation includes existing members, even unnamed ones.
+    app.state.watch_namespace(namespace).await.unwrap();
+    app.wait_for_pipeline_idle(namespace).await;
     let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 1);
     assert_eq!(all.documents, [summary]);

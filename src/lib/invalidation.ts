@@ -1,7 +1,10 @@
 import { listen } from '@tauri-apps/api/event';
 import { invalidate } from '$app/navigation';
 import { navigating } from '$app/state';
-import { mergePipelineProgress } from '#lib/pipeline.svelte.js';
+import {
+	isCatalogComplete,
+	mergePipelineProgress,
+} from '#lib/pipeline.svelte.js';
 import type { PipelineProgress } from '#lib/types/documents.js';
 
 interface CollectionInvalidated {
@@ -12,8 +15,6 @@ interface SharingStatusChanged {
 	namespace: string | null;
 }
 
-const collectionPrefix = 'app:collection:';
-
 /** The data dependencies loads declare and mutations refresh. */
 export const dataKeys = {
 	collections: 'app:collections',
@@ -21,7 +22,7 @@ export const dataKeys = {
 	provider: 'app:provider',
 	ocr: 'app:ocr',
 	collection: (collectionId: string): `app:collection:${string}` =>
-		`${collectionPrefix}${collectionId}`,
+		`app:collection:${collectionId}`,
 	listing: (collectionId: string): `app:listing:${string}` =>
 		`app:listing:${collectionId}`,
 	conversations: (collectionId: string): `app:conversations:${string}` =>
@@ -50,15 +51,6 @@ export async function refreshCollections(): Promise<void> {
 /** Re-read a collection and its document list. */
 export async function refreshDocuments(collectionId: string): Promise<void> {
 	await invalidateData(dataKeys.collection(collectionId));
-}
-
-/** Re-read any open collection view after the global index changes. */
-export async function refreshAllDocuments(): Promise<void> {
-	await invalidateData(
-		(url) =>
-			url.href === dataKeys.collections ||
-			url.href.startsWith(collectionPrefix),
-	);
 }
 
 /** Re-read a collection and the collection list. */
@@ -118,8 +110,11 @@ export function observePipelineProgress(
 	if (!change) return;
 
 	const id = progress.collection_id;
-	if (!progress.active) {
-		// Refresh sidebar counts and open collection views when all work drains.
+	const catalogCompleted =
+		isCatalogComplete(progress.search) &&
+		!isCatalogComplete(change.previous?.search);
+	if (!progress.active || catalogCompleted) {
+		// The filename listing can be complete before text search catches up.
 		pendingPipelineRefreshes.add(dataKeys.collections);
 		pendingPipelineRefreshes.add(dataKeys.collection(id));
 	} else if (

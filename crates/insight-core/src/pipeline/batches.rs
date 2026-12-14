@@ -99,6 +99,7 @@ impl Pipeline {
                 Err(_) => report.failed += chunk.len(),
             }
         }
+        self.index_queue.content_changed().await;
         report.log_outcome("trash");
         report
     }
@@ -138,6 +139,7 @@ impl Pipeline {
                 report.record(result);
             }
             report.log_outcome("re-extraction");
+            pipeline.index_queue.content_changed().await;
             pipeline.progress.finish_background(&collection).await;
             report
         })

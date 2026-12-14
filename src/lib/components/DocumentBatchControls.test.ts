@@ -36,7 +36,13 @@ function listing({
 		query,
 	);
 	for (const id of ids) selection.set(id, true);
-	return { selection, collectionName, total: ids.length, disabled: false };
+	return {
+		selection,
+		collectionName,
+		total: ids.length,
+		disabled: false,
+		selectAllDisabled: false,
+	};
 }
 
 const reextract = () =>

@@ -240,7 +240,7 @@ impl Boundary {
     }
 
     /// Write a membership independently of Insight's commands under a second
-    /// author, as a peer would. The local catalog isn't updated by this fixture.
+    /// author, as a peer would. The watcher updates the catalog asynchronously.
     fn write_membership(&self, collection: &str, id: &str, name: &str, membership: Membership) {
         let doc = self.collection_doc(collection);
         let state = self._app.state::<AppState>();
@@ -326,7 +326,6 @@ impl Boundary {
 
         let doc = self.collection_doc(collection);
         let author = self.author();
-        let app = &self._app;
         tauri::async_runtime::block_on(async move {
             doc.set_hash(author, doc_key(document_id).into_bytes(), missing, len)
                 .await
@@ -334,10 +333,6 @@ impl Boundary {
             doc.close()
                 .await
                 .expect("closing the replica should succeed");
-            // set_hash above is local to this fixture, not a remote-insert
-            // event. Rebuild the catalog from the injected entry.
-            let state = app.state::<AppState>();
-            state.rebuild_search_index().await.unwrap();
         });
     }
 
@@ -990,8 +985,10 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
         json!([])
     );
     assert_eq!(boundary.import(&other, &[report])["failed"], json!([]));
-    let unnamed = "a".repeat(64);
-    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
+    eventually(
+        || boundary.documents(&collection, false, "", 0, 10),
+        |page| page["total"] == 3,
+    );
     let page = boundary.documents(&collection, false, " climate rep. ", 0, 10);
     assert_eq!(page["total"], 2);
     let first = &page["documents"][0]["id"];
@@ -1003,21 +1000,38 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
         )
         .unwrap();
 
-    let matches =
-        |include_trashed, query| {
-            boundary.call("get_matching_document_ids", json!({
-        "collectionId": collection, "includeTrashed": include_trashed, "query": query,
-    })).unwrap()
-        };
+    let matches = |include_trashed: bool, query: &str| {
+        eventually(
+            || {
+                boundary.call("get_matching_document_ids", json!({
+            "collectionId": collection, "includeTrashed": include_trashed, "query": query,
+        })).unwrap_or_else(|error| error)
+            },
+            Value::is_array,
+        )
+    };
     assert_eq!(matches(false, " climate rep. "), json!([first]));
     let ids = matches(true, r#""climate" -rep"#);
     assert_eq!(ids.as_array().unwrap().len(), 2);
     assert!(ids.as_array().unwrap().contains(first));
     assert!(ids.as_array().unwrap().contains(second));
     let visible = matches(false, " ");
-    assert_eq!(visible.as_array().unwrap().len(), 3);
-    assert!(visible.as_array().unwrap().contains(&json!(unnamed)));
+    assert_eq!(visible.as_array().unwrap().len(), 2);
     assert_eq!(matches(true, "--- ..."), json!([]));
+
+    let unnamed = "a".repeat(64);
+    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
+    eventually(
+        || boundary.documents(&collection, true, "", 0, 10),
+        |page| page["total"] == 4,
+    );
+    let error = boundary.call_err(
+        "get_matching_document_ids",
+        json!({
+            "collectionId": collection, "includeTrashed": true, "query": "climate",
+        }),
+    );
+    assert_eq!(error["message"], "The document list is incomplete");
 }
 
 #[test]
@@ -1054,11 +1068,6 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
             at: stamp.into(),
         },
     );
-    assert_eq!(
-        boundary.documents(&collection, false, "peer note", 0, 10)["total"],
-        1,
-        "catalog still has the old state"
-    );
     let report = boundary
         .call(
             "trash_documents",
@@ -1076,14 +1085,27 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
         peer["membership"]["at"], stamp,
         "do not rewrite the winning trash record"
     );
-    assert_eq!(
-        boundary.documents(&collection, false, "note.txt", 0, 10)["total"],
-        1,
-        "only the stale peer row remains"
+    let catalog = eventually(
+        || boundary.documents(&collection, true, "", 0, 10),
+        |page| {
+            page["total"] == 4
+                && page["documents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["membership"]["state"] == "trashed")
+                    .count()
+                    == 3
+        },
     );
     assert_eq!(
-        boundary.documents(&collection, false, "original unavailable", 0, 10)["total"],
-        0
+        catalog["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == unreadable)
+            .unwrap()["status"]["status"],
+        "waiting_for_content"
     );
     let retained = boundary
         .call(

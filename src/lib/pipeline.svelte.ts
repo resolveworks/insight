@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity';
-import type { PipelineProgress } from '#lib/types/documents.js';
+import type { PipelineProgress, SearchCoverage } from '#lib/types/documents.js';
 
 const COMPLETE_DISPLAY_MS = 4_000;
 
@@ -41,6 +41,11 @@ export function pipelineProgressFor(
 	collectionId: string,
 ): PipelineProgress | undefined {
 	return byCollection.get(collectionId)?.snapshot;
+}
+
+/** Whether filename results are complete enough to count or select all. */
+export function isCatalogComplete(search: SearchCoverage | undefined): boolean {
+	return !search || (search.catalog === 'ready' && search.unnamed === 0);
 }
 
 /** When the clean completion message should expire, even across navigation. */

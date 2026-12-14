@@ -1,3 +1,4 @@
+import { searchCoverage } from '../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
@@ -433,6 +434,7 @@ describe('Document commands', () => {
 				collection_id: 'col1',
 				revision: 3,
 				listing_revision: 0,
+				search: searchCoverage({ catalog: 'updating', evidence: 'updating' }),
 				active: true,
 				import: null,
 			},
@@ -440,6 +442,7 @@ describe('Document commands', () => {
 				collection_id: 'col2',
 				revision: 9,
 				listing_revision: 0,
+				search: searchCoverage({ waiting: 1, partial: 2 }),
 				active: false,
 				import: {
 					id: 2,

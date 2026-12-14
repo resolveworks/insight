@@ -7,16 +7,14 @@ use std::time::{Duration, Instant};
 use insight_core::extraction::ExtractedFigure;
 use insight_core::search::{catalog_window, CatalogWindow};
 use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
-use insight_core::{AppEvent, AppState, Config, Extraction};
+use insight_core::{AppState, Config, Extraction};
 use iroh_blobs::{hashseq::HashSeq, Hash};
 use iroh_docs::{DocTicket, NamespaceId};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
 
 struct Peer {
     temp: TempDir,
     state: AppState,
-    events: mpsc::UnboundedReceiver<AppEvent>,
 }
 
 impl Peer {
@@ -33,13 +31,9 @@ impl Peer {
             settings_file: temp.path().join("settings.json"),
         };
         config.ensure_dirs().unwrap();
-        let (state, events) = AppState::new(config).await.unwrap();
+        let (state, _events) = AppState::new(config).await.unwrap();
         state.restore_configs_from_settings().await.unwrap();
-        Self {
-            temp,
-            state,
-            events,
-        }
+        Self { temp, state }
     }
 
     async fn collection(&self) -> NamespaceId {
@@ -103,7 +97,7 @@ impl Peer {
 
     fn hits(&self, ns: NamespaceId, query: &str) -> usize {
         insight_core::search::search_index(
-            &self.state.search,
+            self.state.index_worker.index().unwrap(),
             insight_core::search::SearchParams {
                 query,
                 limit: 10,
@@ -118,7 +112,7 @@ impl Peer {
 
     fn page(&self, ns: NamespaceId, query: &str) -> CatalogWindow {
         catalog_window(
-            &self.state.search,
+            self.state.index_worker.index().unwrap(),
             &ns.to_string(),
             false,
             query,
@@ -129,20 +123,7 @@ impl Peer {
         .unwrap()
     }
 
-    async fn wait_for_catalog_pass(&mut self, ns: NamespaceId) {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if let AppEvent::CollectionInvalidated { namespace } =
-                    self.events.recv().await.unwrap()
-                {
-                    if namespace == ns {
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("catalog acquisition should finish");
+    async fn wait_for_pipeline_idle(&self, ns: NamespaceId) {
         eventually("search updates settle", || async {
             self.state
                 .pipeline
@@ -452,7 +433,7 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
+async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rejoin() {
     let source = Peer::new().await;
     let target = Peer::new().await;
     let ns = source.collection().await;
@@ -483,40 +464,38 @@ async fn cached_peer_content_indexes_on_discovery_but_not_on_passive_scans() {
         || async { target.hits(ns, "cached") == 1 },
     )
     .await;
-    // Drain the publication work before simulating a dropped index row.
+    // Work entirely from cached evidence from here on. Drain publications
+    // before simulating a lost row.
+    source.stop().await;
     target.state.pipeline.unwatch(&ns).await.unwrap();
-    assert_eq!(
-        target
-            .state
-            .index_worker
-            .delete_collection_documents(ns.to_string())
-            .await
-            .unwrap(),
-        1
-    );
+    assert!(target
+        .state
+        .index_worker
+        .delete_documents(ns.to_string(), vec![id.clone()])
+        .await
+        .unwrap());
     assert_eq!(target.hits(ns, "cached"), 0);
 
-    let mut target = Peer::open(target.stop().await).await;
-    target.wait_for_catalog_pass(ns).await;
+    let target = Peer::open(target.stop().await).await;
+    target.wait_for_pipeline_idle(ns).await;
+    assert_eq!(target.hits(ns, "cached"), 1, "startup repairs search");
+
+    // Lose the row again without detaching the watcher. Rejoining an already
+    // watched collection must verify it too, without a new peer publication.
+    assert!(target
+        .state
+        .index_worker
+        .delete_documents(ns.to_string(), vec![id.clone()])
+        .await
+        .unwrap());
+    assert_eq!(target.hits(ns, "cached"), 0);
+    target.join(&invitation).await;
+    target.wait_for_pipeline_idle(ns).await;
+    assert_eq!(target.hits(ns, "cached"), 1, "rejoining repairs search");
     assert_eq!(
         target.selected(ns, &id).await.as_deref(),
         Some(root.as_str())
     );
-    assert_eq!(
-        target.hits(ns, "cached"),
-        0,
-        "startup must not repair search"
-    );
-
-    while target.events.try_recv().is_ok() {}
-    target.join(&invitation).await;
-    target.wait_for_catalog_pass(ns).await;
-    assert_eq!(
-        target.hits(ns, "cached"),
-        0,
-        "rejoining must not repair search"
-    );
-    source.stop().await;
     target.stop().await;
 }
 
@@ -708,9 +687,9 @@ async fn check_teardown(action: Teardown) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn during_insert_burst(action: Teardown) {
-    let mut peer = Peer::new().await;
+    let peer = Peer::new().await;
     let ns = peer.collection().await;
-    peer.wait_for_catalog_pass(ns).await;
+    peer.wait_for_pipeline_idle(ns).await;
     let (writer, author) = {
         let storage = peer.state.storage.read().await;
         (

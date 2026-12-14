@@ -6,6 +6,7 @@
 mod acquisition;
 mod admission;
 mod batches;
+mod coverage;
 mod imports;
 mod index_queue;
 mod progress;
@@ -16,12 +17,14 @@ mod workers;
 pub use batches::BatchReport;
 pub use imports::{FailedFile, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
-pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
+pub use progress::{
+    ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage, SearchState,
+};
 pub use types::IndexJob;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::Context;
 use futures::{future::join_all, StreamExt};
 use iroh::Watcher;
 use iroh_docs::NamespaceId;
@@ -116,31 +119,110 @@ impl Pipeline {
         )
     }
 
-    /// Subscribe before sync starts, then acquire the existing catalog.
-    pub async fn watch(&self, namespace_id: NamespaceId) -> anyhow::Result<()> {
+    /// Mark existing catalogs unverified before the first desktop read, even
+    /// though subscription and verification run after the app opens.
+    pub(crate) async fn checking(&self, namespace: NamespaceId) {
+        self.progress
+            .update_search(&namespace.to_string(), |s| {
+                s.scanning = true;
+                s.unavailable = self.index_worker.index().is_none();
+            })
+            .await;
+    }
+
+    pub(crate) async fn scan_failed(&self) {
+        self.progress.scan_failed().await;
+    }
+
+    /// Subscribe before sync starts. Joining again also verifies existing rows.
+    pub async fn watch(&self, namespace: NamespaceId) -> anyhow::Result<()> {
+        let ids = self.index_worker.index().and_then(|index| {
+            crate::search::indexed_document_ids(index, &namespace.to_string()).ok()
+        });
+        self.watch_and_verify(namespace, ids).await
+    }
+
+    /// The startup caller enumerates milli once across all collections. The
+    /// iroh scan also seeds acquisition, but local search never waits on peers.
+    pub(crate) async fn watch_and_verify(
+        &self,
+        namespace: NamespaceId,
+        indexed: Option<HashSet<String>>,
+    ) -> anyhow::Result<()> {
+        self.checking(namespace).await;
         let mut watchers = self.watchers.write().await;
         anyhow::ensure!(
             !self.local_cancel.is_cancelled(),
             "the pipeline is shutting down"
         );
-        if watchers.contains_key(&namespace_id) {
-            return Ok(());
+        if watchers
+            .get(&namespace)
+            .is_some_and(CollectionWatcher::is_finished)
+        {
+            let watcher = watchers.remove(&namespace).expect("finished watcher");
+            let _ = watcher.shutdown().await;
         }
-        self.index_queue.open_collection(namespace_id).await;
-        let watcher = CollectionWatcher::spawn(
-            namespace_id,
-            self.storage.clone(),
-            self.index_queue.clone(),
-            self.events.clone(),
-            self.cancel.child_token(),
-        )
-        .await?;
-        if let Err(error) = self.operations.open_collection(namespace_id) {
-            watcher.shutdown().await?;
-            return Err(error);
+        let collection = namespace.to_string();
+        self.progress
+            .update_search(&collection, |s| s.observing_failed = false)
+            .await;
+        let observation = async {
+            if let std::collections::hash_map::Entry::Vacant(slot) = watchers.entry(namespace) {
+                self.index_queue.open_collection(namespace).await;
+                let watcher = CollectionWatcher::spawn(
+                    namespace,
+                    self.storage.clone(),
+                    self.index_queue.clone(),
+                    self.events.clone(),
+                    self.cancel.child_token(),
+                )
+                .await?;
+                if let Err(error) = self.operations.open_collection(namespace) {
+                    watcher.shutdown().await?;
+                    return Err(error);
+                }
+                slot.insert(watcher);
+            }
+            Ok(())
         }
-        watchers.insert(namespace_id, watcher);
-        Ok(())
+        .await;
+        let mut failed = indexed.is_none();
+        let mut ids = indexed.unwrap_or_default();
+        match self.storage.read().await.catalog_entries(namespace).await {
+            Ok(entries) => {
+                for entry in &entries {
+                    let Ok(key) = std::str::from_utf8(entry.key()) else {
+                        failed = true;
+                        continue;
+                    };
+                    if let Some(id) = key.strip_prefix(crate::storage::DOC_PREFIX) {
+                        ids.insert(id.to_owned());
+                    }
+                }
+                if let Some(watcher) = watchers.get(&namespace) {
+                    watcher.initial_catalog(entries);
+                }
+            }
+            Err(_) => {
+                log::error!("Unable to verify all collection members");
+                failed = true;
+            }
+        }
+        // Scan results are identities only: a concurrent update cannot be
+        // overwritten by an old snapshot, including when removing extra rows.
+        if self.index_worker.index().is_some() {
+            for id in ids {
+                self.index_queue.enqueue(namespace, id).await;
+            }
+        }
+        self.progress
+            .update_search(&collection, |s| {
+                s.scanning = false;
+                s.scan_failed = failed;
+                s.observing_failed |= observation.is_err();
+            })
+            .await;
+        observation
     }
 
     /// Close collection admission and settle publications, acquisition and
@@ -173,15 +255,17 @@ impl Pipeline {
         extraction: &str,
     ) -> anyhow::Result<()> {
         let _operation = self.operations.enter(namespace_id)?;
-        self.storage
+        let result = self
+            .storage
             .read()
             .await
             .select_extraction(namespace_id, document_id, extraction)
-            .await?;
+            .await;
         self.index_queue
             .enqueue(namespace_id, document_id.to_string())
             .await;
-        Ok(())
+        self.index_queue.content_changed().await;
+        result
     }
 
     /// Request ordinary catalog acquisition on an already watched collection.
@@ -191,81 +275,88 @@ impl Pipeline {
         }
     }
 
-    /// Rebuild from local storage, excluding collection removal and shutdown
-    /// through the caller's collection-admin guard. Producers can still publish
-    /// and queue reconciliation; that work observes storage after this rebuild.
-    pub(crate) async fn rebuild_search_index(&self) -> anyhow::Result<()> {
-        let _lane = self.index_lane.lock().await;
-        self.index_worker
-            .reset_catalog()
-            .await
-            .context("failed to clear search index")?;
-        workers::rebuild_documents(&self.storage, &self.index_worker)
-            .await
-            .context("failed to repopulate search index")
-    }
-
     /// Hide a retained source and update its catalog row before returning.
     pub async fn trash_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
     ) -> anyhow::Result<()> {
-        let _operation = self.operations.enter(namespace_id)?;
-        self.storage
-            .read()
-            .await
-            .trash_document(namespace_id, document_id)
-            .await?;
-        self.update_membership_catalog(namespace_id, &[document_id])
-            .await;
-        Ok(())
+        self.change_membership(namespace, id, true).await
     }
 
     /// Restore a source and update its catalog row without invoking a parser.
     pub async fn restore_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
     ) -> anyhow::Result<()> {
-        let _operation = self.operations.enter(namespace_id)?;
-        self.storage
-            .read()
-            .await
-            .restore_document(namespace_id, document_id)
-            .await?;
-        self.update_membership_catalog(namespace_id, &[document_id])
-            .await;
-        Ok(())
+        self.change_membership(namespace, id, false).await
+    }
+
+    async fn change_membership(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
+        trash: bool,
+    ) -> anyhow::Result<()> {
+        // As with batch trash, dropping a command future cannot abandon a
+        // publication, its index handoff, or pending progress accounting.
+        let operation = self.operations.enter(namespace)?;
+        let pipeline = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let _operation = operation;
+            let storage = pipeline.storage.read().await;
+            let result = if trash {
+                storage.trash_document(namespace, &id).await
+            } else {
+                storage.restore_document(namespace, &id).await
+            };
+            drop(storage);
+            if result.is_ok() {
+                pipeline.update_membership_catalog(namespace, &[&id]).await;
+            } else {
+                // A flush or close error may follow a committed publication.
+                pipeline.index_queue.enqueue(namespace, id).await;
+            }
+            pipeline.index_queue.content_changed().await;
+            result
+        })
+        .await?
     }
 
     async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_ids: &[&str]) {
         if document_ids.is_empty() {
             return;
         }
-        let result = {
-            // Read current winners after saving and inside the same lane as
-            // rebuild and background reconciliation. Do not replay our writes.
-            let _lane = self.index_lane.lock().await;
-            workers::reconcile_document_catalogs(
-                &self.storage,
-                &self.index_worker,
-                namespace_id,
-                document_ids,
-            )
+        self.progress
+            .update_search(&namespace_id.to_string(), |s| {
+                s.pending += document_ids.len()
+            })
+            .await;
+        let _lane = self.index_lane.lock().await;
+        workers::reconcile(
+            &self.storage,
+            &self.index_worker,
+            &self.progress,
+            namespace_id,
+            document_ids,
+            Some(&self.index_queue),
+        )
+        .await;
+    }
+
+    /// Current search coverage for the collection on this device.
+    pub async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
+        self.get_progress(collection_id)
             .await
-        };
-        match result {
-            Ok(ids) => {
-                for id in ids {
-                    self.index_queue.enqueue(namespace_id, id.to_owned()).await;
-                }
-            }
-            Err(_) => log::error!(
-                "Catalog reconciliation failed after saving membership for {} documents",
-                document_ids.len()
-            ),
-        }
+            .map(|p| p.search)
+            .unwrap_or_default()
+    }
+
+    /// A storage check contradicted an index result. Refresh the winning row.
+    pub(crate) async fn stale_result(&self, namespace: NamespaceId, id: &str) {
+        self.index_queue.enqueue(namespace, id.to_owned()).await;
     }
 
     /// Current collection progress.

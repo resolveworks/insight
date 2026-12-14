@@ -31,6 +31,9 @@ export function createDocumentSelection(
 			if (selected) ids.add(id);
 			else ids.delete(id);
 		},
+		cancelMatching() {
+			matchingRequest = undefined;
+		},
 		clear() {
 			matchingRequest = undefined;
 			ids.clear();

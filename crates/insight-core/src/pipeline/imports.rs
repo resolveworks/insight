@@ -226,6 +226,7 @@ impl Pipeline {
             }
             request.settle(failure).await;
         }
+        self.index_queue.content_changed().await;
         report
     }
 
@@ -356,6 +357,7 @@ impl Pipeline {
                     operation.cancel(),
                 )
                 .await;
+            pipeline.index_queue.content_changed().await;
             pipeline.progress.finish_background(&collection).await;
             anyhow::ensure!(
                 result?,
