@@ -459,13 +459,7 @@ mod tests {
         path: &std::path::Path,
         query: &str,
     ) -> (iroh_docs::NamespaceId, String) {
-        let (namespace, _) = app
-            .storage
-            .write()
-            .await
-            .create_collection("Research")
-            .await
-            .unwrap();
+        let (namespace, _) = app.storage.create_collection("Research").await.unwrap();
         let report = app
             .pipeline
             .import_files(namespace, vec![path.to_path_buf()])
@@ -671,8 +665,6 @@ mod tests {
         // would.
         let new_root = app
             .storage
-            .read()
-            .await
             .publish_extraction(
                 namespace,
                 &document_id,
@@ -687,8 +679,6 @@ mod tests {
             .await
             .unwrap();
         app.storage
-            .read()
-            .await
             .select_extraction(namespace, &document_id, &new_root)
             .await
             .unwrap();
@@ -733,8 +723,6 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         app.storage
-            .read()
-            .await
             .trash_document(namespace, &document_id)
             .await
             .unwrap();
@@ -772,14 +760,7 @@ mod tests {
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
         let (_, document_id) = import_and_wait(&app, &path, "digital").await;
-        let other = app
-            .storage
-            .write()
-            .await
-            .create_collection("Other")
-            .await
-            .unwrap()
-            .0;
+        let other = app.storage.create_collection("Other").await.unwrap().0;
         let state = scope(&app, other, false);
 
         assert!(search(&state, "digital").await.unwrap().hits.is_empty());
@@ -820,8 +801,6 @@ mod tests {
 
         // Bypass the pipeline to leave a stale row behind in the catalog.
         app.storage
-            .read()
-            .await
             .trash_document(namespace, &document_id)
             .await
             .unwrap();

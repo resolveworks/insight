@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use iroh_docs::NamespaceId;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -20,13 +20,13 @@ pub(super) struct CollectionWatcher {
 impl CollectionWatcher {
     pub(super) async fn spawn(
         namespace: NamespaceId,
-        storage: Arc<RwLock<Storage>>,
+        storage: Arc<Storage>,
         index: IndexQueue,
         events: mpsc::UnboundedSender<AppEvent>,
         cancel: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let (doc, mut stream) = storage.read().await.subscribe(namespace).await?;
-        let sharing = storage.read().await.sharing().clone();
+        let (doc, mut stream) = storage.subscribe(namespace).await?;
+        let sharing = storage.sharing().clone();
         let acquisition = AcquisitionQueue::default();
         let work = acquisition.clone();
         let stop = cancel.clone();

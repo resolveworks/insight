@@ -112,8 +112,6 @@ async fn require_collection(
     let namespace = collection_id.namespace();
     if !state
         .storage
-        .read()
-        .await
         .collection_exists(namespace)
         .await
         .storage_err()?
@@ -174,8 +172,6 @@ pub async fn get_extraction_history(
 ) -> CommandResult<Vec<ExtractionVersion>> {
     Ok(state
         .storage
-        .read()
-        .await
         .extraction_history(collection_id.namespace(), &document_id)
         .await?)
 }

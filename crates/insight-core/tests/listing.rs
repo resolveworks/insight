@@ -23,7 +23,7 @@ async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total
     let app = App::new().await;
     let ns = app.collection("Catalog").await;
     {
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         let author = storage.author_id();
         for number in (0..27).rev() {
@@ -60,8 +60,6 @@ async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total
     // Hide a named row in iroh, leaving the same 25 candidates in milli.
     app.state
         .storage
-        .read()
-        .await
         .trash_document(ns, &preview.documents[0].id)
         .await
         .unwrap();
@@ -80,7 +78,7 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
     let app = App::new().await;
     let ns = app.collection("Waiting").await;
     let id = Hash::new(b"missing original").to_hex();
-    let storage = app.state.storage.read().await;
+    let storage = &app.state.storage;
     let author = storage.author_id();
     let record = DocumentRecord {
         name: "arrived.txt".to_string(),
@@ -97,7 +95,6 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
         .await
         .unwrap();
     doc.close().await.unwrap();
-    drop(storage);
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
     app.state.pipeline.unwatch(&ns).await.unwrap();
@@ -112,14 +109,7 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
     );
 
     // Complete just the blob, without a new entry or catalog reconciliation.
-    app.state
-        .storage
-        .read()
-        .await
-        .blobs
-        .add_slice(bytes)
-        .await
-        .unwrap();
+    app.state.storage.blobs.add_slice(bytes).await.unwrap();
     assert_eq!(app.head(ns, &id).await.record, Some(record));
     let preview = list_documents(&app, ns).await;
     assert_eq!(preview.total, 1, "the total is the local catalog count");
@@ -150,7 +140,7 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
     // Select a readable replacement without indexing it.
     app.state.pipeline.unwatch(&ns).await.unwrap();
     {
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let root = storage
             .publish_extraction(ns, &id, text_extraction("Replacement evidence"))
             .await
@@ -165,7 +155,7 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
 
     // A peer's selection can arrive before the artifact it names.
     {
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         let selection = SelectionRecord {
             root: Hash::new(b"still downloading").to_hex(),

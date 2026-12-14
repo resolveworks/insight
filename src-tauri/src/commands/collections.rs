@@ -28,8 +28,6 @@ pub struct SharingStatusChanged {
 pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<CollectionInfo>> {
     let collections: Vec<_> = state
         .storage
-        .read()
-        .await
         .list_collections()
         .await
         .storage_err()?
@@ -67,10 +65,7 @@ pub async fn create_collection(
     name: String,
     state: State<'_, AppState>,
 ) -> CommandResult<CollectionInfo> {
-    let (namespace_id, metadata) = {
-        let storage = state.storage.read().await;
-        storage.create_collection(&name).await.storage_err()?
-    };
+    let (namespace_id, metadata) = state.storage.create_collection(&name).await.storage_err()?;
 
     // Watch the new collection for peer changes before any import lands in it.
     state.watch_namespace(namespace_id).await.internal_err()?;
@@ -100,9 +95,8 @@ pub async fn get_collection_sharing_status(
     state: State<'_, AppState>,
 ) -> CommandResult<CollectionSharingStatus> {
     let namespace_id = collection_id.namespace();
-    let storage = state.storage.read().await;
-
-    storage
+    state
+        .storage
         .collection_sharing_status(namespace_id)
         .await
         .storage_err()
@@ -115,10 +109,11 @@ pub async fn share_collection(
     state: State<'_, AppState>,
 ) -> CommandResult<String> {
     let namespace_id = collection_id.namespace();
-
-    let storage = state.storage.read().await;
-
-    storage.share_collection(namespace_id).await.storage_err()
+    state
+        .storage
+        .share_collection(namespace_id)
+        .await
+        .storage_err()
 }
 
 /// Join a collection using an invitation from [`share_collection`].

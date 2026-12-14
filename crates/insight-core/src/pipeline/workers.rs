@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use iroh_docs::NamespaceId;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::research::summary_of;
@@ -23,7 +23,7 @@ const BODY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// lane as the immediate membership updates. A later change gets another turn.
 pub fn spawn_index_worker(
     queue: IndexQueue,
-    storage: Arc<RwLock<Storage>>,
+    storage: Arc<Storage>,
     index_worker: IndexWorkerHandle,
     index_lane: Arc<Mutex<()>>,
     progress: ProgressTracker,
@@ -50,7 +50,7 @@ pub fn spawn_index_worker(
 /// For a local membership action, commit the visible row now but hand off
 /// any required body to the queue. Otherwise settle both stages here.
 pub(super) async fn reconcile(
-    storage: &RwLock<Storage>,
+    storage: &Storage,
     writer: &IndexWorkerHandle,
     progress: &ProgressTracker,
     namespace: NamespaceId,
@@ -120,7 +120,7 @@ pub(super) async fn reconcile(
 /// Outcomes start unverified. Only a successful catalog commit can advance
 /// them; an evidence failure cannot undo that commit or hide other members.
 async fn project(
-    storage: &RwLock<Storage>,
+    storage: &Storage,
     writer: &IndexWorkerHandle,
     progress: &ProgressTracker,
     namespace: NamespaceId,
@@ -132,23 +132,20 @@ async fn project(
     let mut members = Vec::new();
     let mut catalog = Vec::new();
     let mut absent = Vec::new();
+    for (i, head) in storage
+        .document_heads_for(namespace, ids)
+        .await?
+        .into_iter()
+        .enumerate()
     {
-        let storage = storage.read().await;
-        for (i, head) in storage
-            .document_heads_for(namespace, ids)
-            .await?
-            .into_iter()
-            .enumerate()
-        {
-            match head {
-                Ok(Some(head)) => {
-                    let (row, outcome) = catalog_document(&storage, namespace, &head).await;
-                    catalog.push(row);
-                    members.push((i, head, outcome));
-                }
-                Ok(None) => absent.push(i),
-                Err(_) => {} // A read error is not proof of absence.
+        match head {
+            Ok(Some(head)) => {
+                let (row, outcome) = catalog_document(storage, namespace, &head).await;
+                catalog.push(row);
+                members.push((i, head, outcome));
             }
+            Ok(None) => absent.push(i),
+            Err(_) => {} // A read error is not proof of absence.
         }
     }
     if !absent.is_empty() {
@@ -220,7 +217,7 @@ async fn project(
 }
 
 async fn write_bodies<'a>(
-    storage: &RwLock<Storage>,
+    storage: &Storage,
     writer: &IndexWorkerHandle,
     progress: &ProgressTracker,
     namespace: NamespaceId,
@@ -230,7 +227,7 @@ async fn write_bodies<'a>(
     let mut bodies = Vec::new();
     let mut size = 0;
     for head in heads {
-        let Ok(Some(evidence)) = storage.read().await.evidence(namespace, head).await else {
+        let Ok(Some(evidence)) = storage.evidence(namespace, head).await else {
             continue;
         };
         size += evidence.text.len();
@@ -305,7 +302,7 @@ mod tests {
 
     struct Fixture {
         dir: tempfile::TempDir,
-        storage: Arc<RwLock<Storage>>,
+        storage: Arc<Storage>,
         namespace: NamespaceId,
         index: Arc<Index>,
         writer: IndexWorkerHandle,
@@ -320,7 +317,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let storage = Storage::open(&dir.path().join("iroh")).await.unwrap();
             let (namespace, _) = storage.create_collection("Reconciliation").await.unwrap();
-            let storage = Arc::new(RwLock::new(storage));
+            let storage = Arc::new(storage);
             let index = Arc::new(search::open_index(&dir.path().join("search")).unwrap());
             let writer = search::spawn_index_worker(index.clone(), IndexerConfig::default());
             let cancel = CancellationToken::new();
@@ -353,7 +350,7 @@ mod tests {
         ) -> (String, String) {
             let path = self.dir.path().join(filename);
             std::fs::write(&path, filename).unwrap();
-            let storage = self.storage.read().await;
+            let storage = &self.storage;
             let prepared = storage.prepare_import(namespace, &path).await.unwrap();
             let published = storage
                 .publish_import(namespace, prepared, extraction(body))
@@ -417,7 +414,7 @@ mod tests {
         }
 
         async fn set_selection(&self, id: &str, revision: &str) {
-            let storage = self.storage.read().await;
+            let storage = &self.storage;
             let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
             doc.set_bytes(
                 storage.author_id(),
@@ -434,7 +431,7 @@ mod tests {
         }
 
         async fn discover_unnamed_member(&self) -> String {
-            let storage = self.storage.read().await;
+            let storage = &self.storage;
             let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
             let id = iroh_blobs::Hash::new(b"unknown-source").to_hex();
             doc.set_hash(
@@ -465,7 +462,7 @@ mod tests {
             timeout(DEADLINE, worker).await.unwrap().unwrap();
             self.progress.shutdown().await.unwrap();
             self.writer.shutdown().await.unwrap();
-            self.storage.read().await.shutdown().await.unwrap();
+            self.storage.shutdown().await.unwrap();
         }
     }
 
@@ -505,7 +502,7 @@ mod tests {
         assert_eq!(idle.listing_revision, metadata.listing_revision);
 
         {
-            let storage = test.storage.read().await;
+            let storage = &test.storage;
             let doc = storage.docs().open(namespace).await.unwrap().unwrap();
             doc.del(storage.author_id(), doc_key(&id)).await.unwrap();
             doc.close().await.unwrap();
@@ -633,8 +630,6 @@ mod tests {
         );
 
         test.storage
-            .read()
-            .await
             .select_extraction(test.namespace, &id, &original)
             .await
             .unwrap();
@@ -658,8 +653,6 @@ mod tests {
         assert_eq!(test.indexed_revision(&id), Some(revision.clone()));
 
         test.storage
-            .read()
-            .await
             .trash_document(test.namespace, &id)
             .await
             .unwrap();
@@ -685,8 +678,6 @@ mod tests {
         );
 
         test.storage
-            .read()
-            .await
             .restore_document(test.namespace, &id)
             .await
             .unwrap();
@@ -713,8 +704,6 @@ mod tests {
             .publish_file(test.namespace, "trash.txt", "trashed body")
             .await;
         test.storage
-            .read()
-            .await
             .trash_document(test.namespace, &trashed)
             .await
             .unwrap();
@@ -742,7 +731,7 @@ mod tests {
         assert_eq!(summary.membership, None);
 
         {
-            let storage = test.storage.read().await;
+            let storage = &test.storage;
             let doc = storage.docs().open(test.namespace).await.unwrap().unwrap();
             doc.del(storage.author_id(), doc_key(&unknown))
                 .await
@@ -786,24 +775,34 @@ mod tests {
     async fn collection_close_settles_pending_even_with_unrelated_work_ahead() {
         let mut test = Fixture::new().await;
         let (id, revision) = test.publish(test.namespace).await;
-        let unrelated = NamespaceId::from([1u8; 32]);
-        test.queue.enqueue(unrelated, id.clone()).await;
+        let (unrelated, _) = test.storage.create_collection("Unrelated").await.unwrap();
+        let (other, _) = test
+            .publish_file(unrelated, "unrelated.txt", "unrelated evidence")
+            .await;
+        test.queue.enqueue(unrelated, other.clone()).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         let queue = test.queue.clone();
         let close = queue.close_collection(test.namespace);
         tokio::pin!(close);
         assert!(futures::poll!(&mut close).is_pending());
 
-        // The unrelated job cannot read storage. Closing must still be able
-        // to discard the target job without waiting for the unrelated one.
-        let storage = test.storage.write().await;
+        // The unrelated job cannot commit while this LMDB writer is held.
+        // Closing must discard the target job without waiting for that commit.
+        let index = test.index.clone();
+        let writer_gate = index.write_txn().unwrap();
         let worker = test.start();
         timeout(DEADLINE, close).await.unwrap();
-        drop(storage);
+        assert!(test.is_active(unrelated).await);
+        drop(writer_gate);
         test.wait_idle(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
         assert_eq!(test.indexed_revision(&id), None);
+        test.wait_idle(unrelated).await;
+        assert_eq!(
+            search::indexed_document_ids(&test.index, &unrelated.to_string()).unwrap(),
+            [other].into_iter().collect()
+        );
 
         test.queue.open_collection(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
@@ -826,6 +825,6 @@ mod tests {
         assert_eq!(test.indexed_revision(&id), None);
         test.progress.shutdown().await.unwrap();
         test.writer.shutdown().await.unwrap();
-        test.storage.read().await.shutdown().await.unwrap();
+        test.storage.shutdown().await.unwrap();
     }
 }

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use futures::TryStreamExt;
-use tokio::sync::{watch, MutexGuard, RwLock};
+use tokio::sync::{watch, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use milli::update::IndexerConfig;
@@ -287,7 +287,7 @@ pub struct AppState {
     /// Shared device-local preferences.
     pub settings: Arc<SettingsFile>,
     /// Storage - initialized in setup(), always available to commands.
-    pub storage: Arc<RwLock<Storage>>,
+    pub storage: Arc<Storage>,
     /// Index worker handle for search write operations.
     pub index_worker: IndexWorkerHandle,
     /// File-backed conversation memory (messages + metadata sidecars).
@@ -313,9 +313,7 @@ impl AppState {
     pub async fn new(
         config: Config,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
-        let storage = Storage::open(&config.iroh_dir).await?;
-
-        let storage = Arc::new(RwLock::new(storage));
+        let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
         let index_worker = match search::open_or_recover_index(&config.search_dir) {
             Ok(index) => spawn_index_worker(Arc::new(index), IndexerConfig::default()),
             Err(_) => {
@@ -332,7 +330,7 @@ impl AppState {
         let (pipeline, events_rx) =
             Pipeline::new(storage.clone(), index_worker.clone(), settings.clone());
 
-        let mut namespaces = storage.read().await.docs().list().await?;
+        let mut namespaces = storage.docs().list().await?;
         while let Some((namespace, _)) = namespaces.try_next().await? {
             pipeline.checking(namespace).await;
         }
@@ -425,7 +423,7 @@ impl AppState {
         // the stores flush before returning the first teardown failure.
         let pipeline = self.pipeline.shutdown_and_join().await;
         let writer = self.index_worker.shutdown().await;
-        let storage = self.storage.read().await.shutdown().await;
+        let storage = self.storage.shutdown().await;
         pipeline.and(writer).and(storage)?;
 
         shutdown.completed = true;
@@ -464,8 +462,6 @@ impl AppState {
     async fn watch_existing_collections(&self) {
         let collections = async {
             self.storage
-                .read()
-                .await
                 .docs()
                 .list()
                 .await?
@@ -497,14 +493,7 @@ impl AppState {
                 continue;
             }
 
-            if self
-                .storage
-                .read()
-                .await
-                .resume_sync(*namespace_id)
-                .await
-                .is_err()
-            {
+            if self.storage.resume_sync(*namespace_id).await.is_err() {
                 log::warn!("Failed to resume collection sync at startup");
             }
         }
@@ -557,17 +546,11 @@ impl AppState {
         let namespace_id = ticket.capability.id();
         let _admin = self.collection_admin.enter().await?;
 
-        {
-            let storage = self.storage.read().await;
-            storage.register_collection(&ticket).await?;
-        }
+        self.storage.register_collection(&ticket).await?;
 
         self.pipeline.watch(namespace_id).await?;
 
-        {
-            let storage = self.storage.read().await;
-            storage.start_collection_sync(&ticket).await?;
-        }
+        self.storage.start_collection_sync(&ticket).await?;
 
         // An existing watcher may already have scanned before this rejoin.
         self.pipeline.acquire_catalog(namespace_id).await;
@@ -600,10 +583,7 @@ impl AppState {
 
         self.pipeline.unwatch(&namespace_id).await?;
 
-        {
-            let storage = self.storage.read().await;
-            storage.remove_collection(namespace_id).await?;
-        }
+        self.storage.remove_collection(namespace_id).await?;
 
         // The namespace is gone. Always delete its private conversations, even
         // if the disposable index is unavailable.
@@ -648,13 +628,7 @@ mod tests {
     }
 
     async fn share(state: &AppState, collection: iroh_docs::NamespaceId) -> String {
-        state
-            .storage
-            .read()
-            .await
-            .share_collection(collection)
-            .await
-            .unwrap()
+        state.storage.share_collection(collection).await.unwrap()
     }
 
     #[tokio::test]
@@ -662,8 +636,6 @@ mod tests {
         let (_dir, state) = test_state().await;
         let (namespace, _) = state
             .storage
-            .read()
-            .await
             .create_collection("Still open during shutdown")
             .await
             .unwrap();
@@ -686,13 +658,7 @@ mod tests {
                 .expect("new admin calls must not wait for shutdown")
                 .unwrap_err();
         assert!(error.to_string().contains("shutting down"), "{error}");
-        assert!(state
-            .storage
-            .read()
-            .await
-            .collection_exists(namespace)
-            .await
-            .unwrap());
+        assert!(state.storage.collection_exists(namespace).await.unwrap());
 
         release.send(()).unwrap();
         shutdown.await.unwrap().unwrap();
@@ -703,8 +669,6 @@ mod tests {
         let (_dir, state) = test_state().await;
         let (namespace, _) = state
             .storage
-            .read()
-            .await
             .create_collection("Remove private history")
             .await
             .unwrap();
@@ -729,13 +693,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert!(!state
-            .storage
-            .read()
-            .await
-            .collection_exists(namespace)
-            .await
-            .unwrap());
+        assert!(!state.storage.collection_exists(namespace).await.unwrap());
         state.shutdown().await.unwrap();
     }
 
@@ -755,26 +713,18 @@ mod tests {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
-            .write()
-            .await
             .create_collection("Gone before join")
             .await
             .unwrap();
         let invitation = share(&source, collection).await;
 
-        source
-            .storage
-            .read()
-            .await
-            .remove_collection(collection)
-            .await
-            .unwrap();
+        source.storage.remove_collection(collection).await.unwrap();
 
         let (_target_dir, target) = test_state().await;
         let joined = target.join_collection(&invitation).await.unwrap();
         assert_eq!(joined, collection);
 
-        let storage = target.storage.read().await;
+        let storage = &target.storage;
         assert!(storage.collection_exists(collection).await.unwrap());
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);
@@ -788,21 +738,9 @@ mod tests {
     #[tokio::test]
     async fn rejoin_is_idempotent() {
         let (_source_dir, source) = test_state().await;
-        let (collection, _) = source
-            .storage
-            .write()
-            .await
-            .create_collection("Pending")
-            .await
-            .unwrap();
+        let (collection, _) = source.storage.create_collection("Pending").await.unwrap();
         let invitation = share(&source, collection).await;
-        source
-            .storage
-            .read()
-            .await
-            .remove_collection(collection)
-            .await
-            .unwrap();
+        source.storage.remove_collection(collection).await.unwrap();
 
         let (_target_dir, target) = test_state().await;
         assert_eq!(
@@ -814,7 +752,7 @@ mod tests {
             collection
         );
 
-        let storage = target.storage.read().await;
+        let storage = &target.storage;
         assert!(storage.collection_exists(collection).await.unwrap());
         assert_eq!(storage.list_collections().await.unwrap().len(), 1);
 
@@ -827,8 +765,6 @@ mod tests {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
-            .write()
-            .await
             .create_collection("Pending at startup")
             .await
             .unwrap();
@@ -836,15 +772,9 @@ mod tests {
 
         let (_target_dir, target) = test_state().await;
         let ticket: iroh_docs::DocTicket = invitation.parse().unwrap();
-        target
-            .storage
-            .read()
-            .await
-            .register_collection(&ticket)
-            .await
-            .unwrap();
+        target.storage.register_collection(&ticket).await.unwrap();
 
-        let storage = target.storage.read().await;
+        let storage = &target.storage;
         assert!(storage.list_collections().await.unwrap()[0].1.is_none());
         assert!(
             !storage
@@ -853,15 +783,12 @@ mod tests {
                 .unwrap()
                 .sync_running
         );
-        drop(storage);
 
         target.restore_configs_from_settings().await.unwrap();
 
         assert!(
             target
                 .storage
-                .read()
-                .await
                 .collection_sharing_status(collection)
                 .await
                 .unwrap()
@@ -876,13 +803,7 @@ mod tests {
     async fn remove_then_rejoin_attaches_a_fresh_watcher() {
         let (_source_dir, source) = test_state().await;
         let (_target_dir, target) = test_state().await;
-        let (collection, _) = source
-            .storage
-            .write()
-            .await
-            .create_collection("Rejoined")
-            .await
-            .unwrap();
+        let (collection, _) = source.storage.create_collection("Rejoined").await.unwrap();
         let invitation = share(&source, collection).await;
 
         assert_eq!(
@@ -891,13 +812,7 @@ mod tests {
         );
 
         target.remove_collection(collection).await.unwrap();
-        assert!(!target
-            .storage
-            .read()
-            .await
-            .collection_exists(collection)
-            .await
-            .unwrap());
+        assert!(!target.storage.collection_exists(collection).await.unwrap());
 
         assert_eq!(
             target.join_collection(&invitation).await.unwrap(),
@@ -911,13 +826,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                let heads = target
-                    .storage
-                    .read()
-                    .await
-                    .document_heads(collection)
-                    .await
-                    .unwrap();
+                let heads = target.storage.document_heads(collection).await.unwrap();
                 if let Some(head) = heads.first() {
                     if let Some(record) = &head.record {
                         if record.name == "after-removal.txt" {
@@ -940,19 +849,11 @@ mod tests {
         let (_source_dir, source) = test_state().await;
         let (collection, _) = source
             .storage
-            .write()
-            .await
             .create_collection("Gone before join")
             .await
             .unwrap();
         let invitation = share(&source, collection).await;
-        source
-            .storage
-            .read()
-            .await
-            .remove_collection(collection)
-            .await
-            .unwrap();
+        source.storage.remove_collection(collection).await.unwrap();
 
         let (_target_dir, target) = test_state().await;
         assert_eq!(
@@ -960,19 +861,13 @@ mod tests {
             collection
         );
         target.remove_collection(collection).await.unwrap();
-        assert!(!target
-            .storage
-            .read()
-            .await
-            .collection_exists(collection)
-            .await
-            .unwrap());
+        assert!(!target.storage.collection_exists(collection).await.unwrap());
 
         assert_eq!(
             target.join_collection(&invitation).await.unwrap(),
             collection
         );
-        let storage = target.storage.read().await;
+        let storage = &target.storage;
         let collections = storage.list_collections().await.unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].0, collection);

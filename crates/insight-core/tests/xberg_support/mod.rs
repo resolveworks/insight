@@ -105,14 +105,7 @@ impl App {
 
     /// Create a collection and return its namespace.
     pub async fn collection(&self, name: &str) -> NamespaceId {
-        self.state
-            .storage
-            .write()
-            .await
-            .create_collection(name)
-            .await
-            .unwrap()
-            .0
+        self.state.storage.create_collection(name).await.unwrap().0
     }
 
     /// The scoped research operations over this app's index and storage.
@@ -124,8 +117,6 @@ impl App {
     pub async fn head(&self, namespace: NamespaceId, document_id: &str) -> DocumentHead {
         self.state
             .storage
-            .read()
-            .await
             .document_head(namespace, document_id)
             .await
             .unwrap()
@@ -140,8 +131,6 @@ impl App {
     ) -> Option<DocumentHead> {
         self.state
             .storage
-            .read()
-            .await
             .document_head(namespace, document_id)
             .await
             .unwrap()
@@ -152,8 +141,6 @@ impl App {
     pub async fn original(&self, namespace: NamespaceId, document_id: &str) -> Option<Vec<u8>> {
         self.state
             .storage
-            .read()
-            .await
             .original(namespace, document_id)
             .await
             .unwrap()
@@ -288,7 +275,7 @@ impl App {
     ) -> String {
         let path = self.path(name, original);
         let outcome = {
-            let storage = self.state.storage.read().await;
+            let storage = &self.state.storage;
             let prepared = storage.prepare_import(namespace, &path).await.unwrap();
             assert!(!prepared.duplicate, "{name} was already a member");
             storage
@@ -320,8 +307,6 @@ impl App {
         let root = self
             .state
             .storage
-            .read()
-            .await
             .publish_extraction(namespace, document_id, text_extraction(text))
             .await
             .unwrap();
@@ -396,8 +381,6 @@ impl App {
     async fn open_replica(&self, namespace: NamespaceId) -> iroh_docs::api::Doc {
         self.state
             .storage
-            .read()
-            .await
             .docs()
             .open(namespace)
             .await
@@ -414,7 +397,7 @@ impl App {
         let original = format!("original bytes for {name}");
         let record = DocumentRecord {
             name: name.to_string(),
-            imported_by: self.state.storage.read().await.author_id(),
+            imported_by: self.state.storage.author_id(),
             imported_at: chrono::Utc::now().to_rfc3339(),
             membership: Membership::Active,
         };
@@ -424,7 +407,7 @@ impl App {
         let document = self.open_replica(namespace).await;
         document
             .set_hash(
-                self.state.storage.read().await.author_id(),
+                self.state.storage.author_id(),
                 doc_key(&document_id).into_bytes(),
                 missing_hash,
                 record_bytes.len() as u64,

@@ -162,7 +162,7 @@ async fn acknowledged_trash_survives_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
         // Unlike import, this write has no subsequent readback or indexing
         // that could incidentally commit the pending replica transaction.
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let id = iroh_blobs::Hash::new(NOTE_TXT).to_hex();
         storage.trash_document(collection, &id).await.unwrap();
         process::exit(ACKNOWLEDGED);

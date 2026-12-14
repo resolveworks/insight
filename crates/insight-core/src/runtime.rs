@@ -86,13 +86,7 @@ pub async fn create_conversation(
     // Removal must not delete the collection's conversations between checking
     // membership and writing the private snapshot.
     let _admin = state.collection_admin.enter().await?;
-    if !state
-        .storage
-        .read()
-        .await
-        .collection_exists(namespace)
-        .await?
-    {
+    if !state.storage.collection_exists(namespace).await? {
         return Ok(None);
     }
 
@@ -221,13 +215,8 @@ async fn send_message_with_model(
 
     let namespace_id = NamespaceId::from_str(collection_id)
         .map_err(|_| anyhow!("invalid collection id: {collection_id}"))?;
-    let (exists, metadata) = {
-        let storage = state.storage.read().await;
-        (
-            storage.collection_exists(namespace_id).await?,
-            storage.get_collection_metadata(namespace_id).await?,
-        )
-    };
+    let exists = state.storage.collection_exists(namespace_id).await?;
+    let metadata = state.storage.get_collection_metadata(namespace_id).await?;
     anyhow::ensure!(exists, "collection not found: {collection_id}");
     let collection_name =
         metadata.map_or_else(|| collection_id.to_string(), |metadata| metadata.name);
@@ -387,8 +376,6 @@ mod tests {
     ) -> String {
         let (namespace_id, _) = state
             .storage
-            .write()
-            .await
             .create_collection(collection_name)
             .await
             .unwrap();
@@ -481,8 +468,6 @@ mod tests {
         let (_tmp, state) = test_state().await;
         let (collection_id, _) = state
             .storage
-            .write()
-            .await
             .create_collection("Shared Before Restart")
             .await
             .unwrap();
@@ -490,8 +475,6 @@ mod tests {
         assert!(
             !state
                 .storage
-                .read()
-                .await
                 .collection_sharing_status(collection_id)
                 .await
                 .unwrap()
@@ -503,8 +486,6 @@ mod tests {
         assert!(
             state
                 .storage
-                .read()
-                .await
                 .collection_sharing_status(collection_id)
                 .await
                 .unwrap()
@@ -1289,28 +1270,14 @@ mod tests {
         let (_source_tmp, source) = test_state().await;
         let (namespace, _) = source
             .storage
-            .write()
-            .await
             .create_collection("Pending until first sync")
             .await
             .unwrap();
-        let invitation = source
-            .storage
-            .read()
-            .await
-            .share_collection(namespace)
-            .await
-            .unwrap();
+        let invitation = source.storage.share_collection(namespace).await.unwrap();
         let ticket: iroh_docs::DocTicket = invitation.parse().unwrap();
 
         let (_tmp, state) = test_state().await;
-        let namespace = state
-            .storage
-            .read()
-            .await
-            .register_collection(&ticket)
-            .await
-            .unwrap();
+        let namespace = state.storage.register_collection(&ticket).await.unwrap();
         create_conversation(&state, namespace, "conv-pending", BASE_SYSTEM_PROMPT)
             .await
             .unwrap()

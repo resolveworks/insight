@@ -12,7 +12,6 @@ use anyhow::Result;
 use iroh_blobs::{api::blobs::BlobReader, Hash};
 use iroh_docs::NamespaceId;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
 use crate::extraction::Diagnostics;
 use crate::pipeline::{Pipeline, SearchCoverage, SearchState};
@@ -365,7 +364,7 @@ pub struct Research {
     index: Option<Arc<milli::Index>>,
     pipeline: Option<Arc<Pipeline>>,
     /// The collection storage.
-    pub storage: Arc<RwLock<Storage>>,
+    pub storage: Arc<Storage>,
 }
 
 /// Largest window a single read returns.
@@ -376,7 +375,7 @@ pub const MAX_SEARCH_HITS: usize = 50;
 
 impl Research {
     /// Build the operations over a search index and storage.
-    pub fn new(index: Arc<milli::Index>, storage: Arc<RwLock<Storage>>) -> Self {
+    pub fn new(index: Arc<milli::Index>, storage: Arc<Storage>) -> Self {
         Self {
             index: Some(index),
             pipeline: None,
@@ -476,8 +475,8 @@ impl Research {
             .iter()
             .map(|row| row.id.as_str())
             .collect();
-        let storage = self.storage.read().await;
-        let heads = storage
+        let heads = self
+            .storage
             .document_heads_for(collection, &ids)
             .await?
             .into_iter()
@@ -508,7 +507,7 @@ impl Research {
                 stale.push(row.id.as_str());
                 continue;
             };
-            let available = evidence_available(&storage, &head).await?;
+            let available = evidence_available(&self.storage, &head).await?;
             let mut summary = summary_of(&head, available, None);
             let catalog_stale = summary.name != row.name
                 || summary.membership != row.membership
@@ -538,7 +537,6 @@ impl Research {
             }
             documents.push(summary);
         }
-        drop(storage);
         for id in stale {
             self.stale_result(collection, id).await;
         }
@@ -561,11 +559,10 @@ impl Research {
     ) -> Result<Option<DocumentSummary>, ResearchError> {
         let collection_id = collection.to_string();
         let coverage = self.search_coverage(&collection_id).await;
-        let storage = self.storage.read().await;
-        let Some(head) = storage.document_head(collection, document_id).await? else {
+        let Some(head) = self.storage.document_head(collection, document_id).await? else {
             return Ok(None);
         };
-        let evidence_available = evidence_available(&storage, &head).await?;
+        let evidence_available = evidence_available(&self.storage, &head).await?;
         let partially_indexed = match (
             self.index_for(coverage.evidence),
             searchable_revision(&head),
@@ -749,8 +746,7 @@ impl Research {
         collection: NamespaceId,
         document_id: &str,
     ) -> Result<String, ResearchError> {
-        let storage = self.storage.read().await;
-        let head = Self::checked_head(&storage, collection, document_id, None).await?;
+        let head = Self::checked_head(&self.storage, collection, document_id, None).await?;
         Ok(head
             .revision()
             .expect("a ready document has a root")
@@ -778,13 +774,12 @@ impl Research {
         }
         let collection_id = collection.to_string();
         let coverage = self.search_coverage(&collection_id).await;
-        let storage = self.storage.read().await;
         let (head, revision, root) = if let Some(revision) = revision {
             let (head, root) =
-                Self::named_document(&storage, collection, document_id, revision).await?;
+                Self::named_document(&self.storage, collection, document_id, revision).await?;
             (head, revision.to_string(), root)
         } else {
-            let head = Self::checked_head(&storage, collection, document_id, None).await?;
+            let head = Self::checked_head(&self.storage, collection, document_id, None).await?;
             let revision = head
                 .revision()
                 .expect("a ready document has a root")
@@ -792,7 +787,8 @@ impl Research {
             let root = revision.parse().map_err(anyhow::Error::from)?;
             (head, revision, root)
         };
-        let (mime, evidence) = storage
+        let (mime, evidence) = self
+            .storage
             .artifact_evidence(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
@@ -848,13 +844,14 @@ impl Research {
         revision: &str,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
-        let storage = self.storage.read().await;
-        let (_, root) = Self::named_document(&storage, collection, document_id, revision).await?;
-        let figures = storage
+        let (_, root) =
+            Self::named_document(&self.storage, collection, document_id, revision).await?;
+        let figures = self
+            .storage
             .artifact_figures(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&storage, document_id, &figures, occurrence).await
+        Self::figure_payload(&self.storage, document_id, &figures, occurrence).await
     }
 
     /// Stream a member's original without requiring an extraction to be local.
@@ -866,17 +863,17 @@ impl Research {
         document_id: &str,
         revision: Option<&str>,
     ) -> Result<DocumentOriginal, ResearchError> {
-        let storage = self.storage.read().await;
         let (head, root) = if let Some(revision) = revision {
             let (head, root) =
-                Self::named_document(&storage, collection, document_id, revision).await?;
+                Self::named_document(&self.storage, collection, document_id, revision).await?;
             (head, Some(root))
         } else {
-            let head = Self::document_head(&storage, collection, document_id).await?;
+            let head = Self::document_head(&self.storage, collection, document_id).await?;
             Self::reader_record(&head, false)?;
             (head, None)
         };
-        let (len, reader) = storage
+        let (len, reader) = self
+            .storage
             .source_reader(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
@@ -902,13 +899,14 @@ impl Research {
         revision: &str,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
-        let storage = self.storage.read().await;
-        let head = Self::checked_head(&storage, collection, document_id, Some(revision)).await?;
-        let evidence = storage
+        let head =
+            Self::checked_head(&self.storage, collection, document_id, Some(revision)).await?;
+        let evidence = self
+            .storage
             .evidence(collection, &head)
             .await?
             .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&storage, document_id, &evidence.figures, occurrence).await
+        Self::figure_payload(&self.storage, document_id, &evidence.figures, occurrence).await
     }
 
     async fn figure_payload(
@@ -1033,9 +1031,9 @@ impl Research {
         document_id: &str,
         revision: Option<&str>,
     ) -> Result<(DocumentHead, Evidence), ResearchError> {
-        let storage = self.storage.read().await;
-        let head = Self::checked_head(&storage, collection, document_id, revision).await?;
-        let evidence = storage
+        let head = Self::checked_head(&self.storage, collection, document_id, revision).await?;
+        let evidence = self
+            .storage
             .evidence(collection, &head)
             .await?
             .ok_or_else(|| waiting(document_id))?;
@@ -1242,29 +1240,15 @@ mod tests {
         extraction: Extraction,
     ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Arc::new(RwLock::new(
-            Storage::open(&temp.path().join("iroh")).await.unwrap(),
-        ));
+        let storage = Arc::new(Storage::open(&temp.path().join("iroh")).await.unwrap());
         let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let (namespace, _) = storage
-            .write()
-            .await
-            .create_collection("Research")
-            .await
-            .unwrap();
+        let (namespace, _) = storage.create_collection("Research").await.unwrap();
 
         let path = temp.path().join("note.txt");
         std::fs::write(&path, &extraction.text).unwrap();
-        let prepared = storage
-            .write()
-            .await
-            .prepare_import(namespace, &path)
-            .await
-            .unwrap();
+        let prepared = storage.prepare_import(namespace, &path).await.unwrap();
         let document_id = prepared.document_id.clone();
         storage
-            .write()
-            .await
             .publish_import(namespace, prepared, extraction)
             .await
             .unwrap();
@@ -1278,20 +1262,12 @@ mod tests {
     #[tokio::test]
     async fn a_document_waiting_for_content_is_not_reported_missing() {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Arc::new(RwLock::new(
-            Storage::open(&temp.path().join("iroh")).await.unwrap(),
-        ));
+        let storage = Arc::new(Storage::open(&temp.path().join("iroh")).await.unwrap());
         let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let (namespace, _) = storage
-            .write()
-            .await
-            .create_collection("Arriving")
-            .await
-            .unwrap();
+        let (namespace, _) = storage.create_collection("Arriving").await.unwrap();
 
         let document_id = iroh_blobs::Hash::new(b"document whose record is arriving").to_hex();
         {
-            let storage = storage.write().await;
             let doc = storage.docs().open(namespace).await.unwrap().unwrap();
             doc.set_hash(
                 storage.author_id(),
@@ -1383,8 +1359,6 @@ mod tests {
 
         research
             .storage
-            .read()
-            .await
             .trash_document(namespace, &document_id)
             .await
             .unwrap();

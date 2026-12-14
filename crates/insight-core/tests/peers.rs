@@ -40,8 +40,6 @@ impl Peer {
         let ns = self
             .state
             .storage
-            .read()
-            .await
             .create_collection("Shared")
             .await
             .unwrap()
@@ -51,14 +49,7 @@ impl Peer {
     }
 
     async fn invitation(&self, ns: NamespaceId) -> String {
-        let invitation = self
-            .state
-            .storage
-            .read()
-            .await
-            .share_collection(ns)
-            .await
-            .unwrap();
+        let invitation = self.state.storage.share_collection(ns).await.unwrap();
         let mut ticket: DocTicket = invitation.parse().unwrap();
         for node in &mut ticket.nodes {
             node.addrs.retain(|addr| !addr.is_relay());
@@ -74,7 +65,7 @@ impl Peer {
     async fn publish(&self, ns: NamespaceId, extraction: Extraction) -> (String, String) {
         let path = self.temp.path().join("original.bin");
         std::fs::write(&path, b"not an extractable source format").unwrap();
-        let storage = self.state.storage.read().await;
+        let storage = &self.state.storage;
         let prepared = storage.prepare_import(ns, &path).await.unwrap();
         let outcome = storage
             .publish_import(ns, prepared, extraction)
@@ -87,8 +78,6 @@ impl Peer {
     async fn selected(&self, ns: NamespaceId, id: &str) -> Option<String> {
         self.state
             .storage
-            .read()
-            .await
             .document_head(ns, id)
             .await
             .unwrap()
@@ -176,8 +165,6 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
     let second = source
         .state
         .storage
-        .read()
-        .await
         .publish_extraction(ns, &id, extraction("bravo alternative", b"second asset"))
         .await
         .unwrap();
@@ -188,7 +175,7 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
     let invitation = source.invitation(ns).await;
     target.join(&invitation).await;
     eventually("all artifacts, including the unselected asset", || async {
-        let storage = target.state.storage.read().await;
+        let storage = &target.state.storage;
         storage.artifact_complete(&first).await.unwrap()
             && storage.artifact_complete(&second).await.unwrap()
     })
@@ -214,8 +201,6 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
     assert!(target
         .state
         .storage
-        .read()
-        .await
         .artifact_complete(&first)
         .await
         .unwrap());
@@ -242,16 +227,12 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
     assert!(target
         .state
         .storage
-        .read()
-        .await
         .artifact_complete(&first)
         .await
         .unwrap());
     assert!(target
         .state
         .storage
-        .read()
-        .await
         .artifact_complete(&second)
         .await
         .unwrap());
@@ -259,8 +240,6 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
         target
             .state
             .storage
-            .read()
-            .await
             .original(ns, &id)
             .await
             .unwrap()
@@ -282,35 +261,24 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
     let second = left
         .state
         .storage
-        .read()
-        .await
         .publish_extraction(ns, &id, extraction("second extraction", b"asset two"))
         .await
         .unwrap();
     let third = left
         .state
         .storage
-        .read()
-        .await
         .publish_extraction(ns, &id, extraction("third extraction", b"asset three"))
         .await
         .unwrap();
     let invitation = left.invitation(ns).await;
     right.join(&invitation).await;
     eventually("all alternatives before disconnect", || async {
-        right
-            .state
-            .storage
-            .read()
-            .await
-            .artifact_complete(&third)
-            .await
-            .unwrap()
+        right.state.storage.artifact_complete(&third).await.unwrap()
             && right.selected(ns, &id).await.as_deref() == Some(first.as_str())
     })
     .await;
     for peer in [&left, &right] {
-        let storage = peer.state.storage.read().await;
+        let storage = &peer.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         doc.leave().await.unwrap();
         doc.close().await.unwrap();
@@ -341,24 +309,10 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
     })
     .await;
     for peer in [&left, &right] {
-        let roots = peer
-            .state
-            .storage
-            .read()
-            .await
-            .extraction_roots(ns)
-            .await
-            .unwrap();
+        let roots = peer.state.storage.extraction_roots(ns).await.unwrap();
         assert_eq!(roots.len(), 3);
         for root in [&first, &second, &third] {
-            assert!(peer
-                .state
-                .storage
-                .read()
-                .await
-                .artifact_complete(root)
-                .await
-                .unwrap());
+            assert!(peer.state.storage.artifact_complete(root).await.unwrap());
         }
     }
     left.stop().await;
@@ -377,11 +331,11 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
     // Catalog and root have arrived, but none of the root's children have.
     // No sync/provider is started before shutdown.
     {
-        let storage = target.state.storage.read().await;
+        let storage = &target.state.storage;
         let ticket: DocTicket = invitation.parse().unwrap();
         storage.register_collection(&ticket).await.unwrap();
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
-        let source_storage = source.state.storage.read().await;
+        let source_storage = &source.state.storage;
         for entry in source_storage.catalog_entries(ns).await.unwrap() {
             if !entry.key().starts_with(b"extraction/") {
                 let bytes = source_storage
@@ -413,14 +367,7 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
     assert_eq!(target.hits(ns, "resumed"), 0);
     target.join(&invitation).await;
     eventually("reopened acquisition and automatic indexing", || async {
-        target
-            .state
-            .storage
-            .read()
-            .await
-            .artifact_complete(&root)
-            .await
-            .unwrap()
+        target.state.storage.artifact_complete(&root).await.unwrap()
             && target.hits(ns, "resumed") == 1
     })
     .await;
@@ -443,8 +390,8 @@ async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rej
     let invitation = source.invitation(ns).await;
     // All the bytes precede the entries that will name them for this namespace.
     {
-        let source = source.state.storage.read().await;
-        let target = target.state.storage.read().await;
+        let source = &source.state.storage;
+        let target = &target.state.storage;
         for entry in source.catalog_entries(ns).await.unwrap() {
             let hash = entry.content_hash().to_hex();
             let bytes = source.blob(&hash).await.unwrap().unwrap();
@@ -510,8 +457,6 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
     let second = source
         .state
         .storage
-        .read()
-        .await
         .publish_extraction(ns, &id, extraction("replacement evidence", b"new asset"))
         .await
         .unwrap();
@@ -524,8 +469,6 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
                 && target
                     .state
                     .storage
-                    .read()
-                    .await
                     .artifact_complete(&second)
                     .await
                     .unwrap()
@@ -541,7 +484,7 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
     let replacement = Hash::new(&bytes);
     {
         // Publish the new selection's entry, withholding its body.
-        let storage = source.state.storage.read().await;
+        let storage = &source.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         doc.set_hash(
             storage.author_id(),
@@ -567,15 +510,7 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
 
     // No new entry is inserted. Acquisition on rejoin makes the selection
     // usable and indexes the already-cached alternative.
-    source
-        .state
-        .storage
-        .read()
-        .await
-        .blobs
-        .add_slice(bytes)
-        .await
-        .unwrap();
+    source.state.storage.blobs.add_slice(bytes).await.unwrap();
     target.join(&invitation).await;
     eventually("the acquired selection is indexed", || async {
         target.selected(ns, &id).await.as_deref() == Some(second.as_str())
@@ -607,7 +542,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     let ns = source.collection().await;
     let id = Hash::new(b"remote-only original").to_hex();
     let bytes = {
-        let storage = source.state.storage.read().await;
+        let storage = &source.state.storage;
         let author = storage.author_id();
         let record = DocumentRecord {
             name: "April invoices.pdf".into(),
@@ -640,15 +575,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     .await;
     assert_eq!(target.page(ns, "invoices").total, 0);
     // Same iroh entry; only its membership body becomes downloadable on rejoin.
-    source
-        .state
-        .storage
-        .read()
-        .await
-        .blobs
-        .add_slice(bytes)
-        .await
-        .unwrap();
+    source.state.storage.blobs.add_slice(bytes).await.unwrap();
     target.join(&invitation).await;
     eventually(
         "downloaded filename matches without a selected extraction",
@@ -691,7 +618,7 @@ async fn during_insert_burst(action: Teardown) {
     let ns = peer.collection().await;
     peer.wait_for_pipeline_idle(ns).await;
     let (writer, author) = {
-        let storage = peer.state.storage.read().await;
+        let storage = &peer.state.storage;
         (
             storage.docs().open(ns).await.unwrap().unwrap(),
             storage.author_id(),
@@ -717,9 +644,8 @@ async fn during_insert_burst(action: Teardown) {
     };
     tokio::try_join!(biased; tokio::task::unconstrained(writes), writer.close(), teardown).unwrap();
     if let Teardown::Remove = action {
-        let storage = peer.state.storage.read().await;
+        let storage = &peer.state.storage;
         assert!(!storage.collection_exists(ns).await.unwrap());
-        drop(storage);
         peer.stop().await;
     }
 }
