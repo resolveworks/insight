@@ -12,12 +12,9 @@ use super::{
     CatalogCommit, CatalogDocument, DocumentBody,
 };
 
-/// The device-local search index, if it could be opened.
+/// The device-local search index.
 #[derive(Clone)]
-pub struct SearchIndex(Option<OpenIndex>);
-
-#[derive(Clone)]
-struct OpenIndex {
+pub struct SearchIndex {
     reader: Arc<Index>,
     indexer: Arc<Mutex<IndexerConfig>>,
 }
@@ -25,39 +22,31 @@ struct OpenIndex {
 impl SearchIndex {
     /// Share a milli index with serialized writes and independent readers.
     pub fn new(index: Index) -> Self {
-        Self(Some(OpenIndex {
+        Self {
             reader: Arc::new(index),
             indexer: Arc::new(Mutex::new(IndexerConfig::default())),
-        }))
+        }
     }
 
-    /// Continue with authoritative storage when search cannot be opened.
-    pub(crate) fn unavailable() -> Self {
-        Self(None)
-    }
-
-    /// The local reader, absent if this device cannot open search.
-    pub fn reader(&self) -> Option<&Arc<Index>> {
-        self.0.as_ref().map(|local| &local.reader)
+    /// The local index for reads independent of the write queue.
+    pub fn reader(&self) -> &Arc<Index> {
+        &self.reader
     }
 
     /// Wait for writes after their producers have stopped. Readers remain valid.
     pub(crate) async fn drain(&self) {
-        if let Some(local) = &self.0 {
-            drop(local.indexer.lock().await);
-        }
+        drop(self.indexer.lock().await);
     }
 
     async fn write<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Index, &IndexerConfig) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let local = self.0.as_ref().context("Search is unavailable")?;
         // Wait in FIFO order without occupying a blocking thread. Once the
         // write is handed off, dropping the caller cannot cancel it or let a
         // later write (or shutdown) overtake it.
-        let guard = local.indexer.clone().lock_owned().await;
-        let reader = local.reader.clone();
+        let guard = self.indexer.clone().lock_owned().await;
+        let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || {
             // Drop this task's index reference before releasing the guard so
             // drain also covers the mapping, not just the transaction.
@@ -156,7 +145,7 @@ mod tests {
     #[tokio::test]
     async fn failed_catalog_write_never_leaves_an_earlier_chunk_committed() {
         let (_dir, search_index) = test_index();
-        let index = search_index.reader().unwrap();
+        let index = search_index.reader();
         let mut documents: Vec<_> = (0..20).map(|id| document("col", &id.to_string())).collect();
         documents.push(document("col", "invalid id!"));
 
@@ -169,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn failed_body_write_keeps_catalog_rows_but_does_not_make_them_searchable() {
         let (_dir, search_index) = test_index();
-        let index = search_index.reader().unwrap();
+        let index = search_index.reader();
         search_index
             .write_catalog(vec![document("col", "doc1"), document("col", "doc2")])
             .await
@@ -207,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn document_deletion_is_scoped_to_collection() {
         let (_dir, search_index) = test_index();
-        let index = search_index.reader().unwrap();
+        let index = search_index.reader();
         search_index
             .write_catalog(vec![document("col1", "doc1"), document("col2", "doc1")])
             .await
@@ -230,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn drain_commits_a_submitted_write_even_after_the_caller_drops_it() {
         let (dir, search_index) = test_index();
-        let blocker = search_index.reader().unwrap().write_txn().unwrap();
+        let blocker = search_index.reader().write_txn().unwrap();
         {
             let write = search_index.write_catalog(vec![document("col", "doc1")]);
             tokio::pin!(write);

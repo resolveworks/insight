@@ -369,7 +369,7 @@ describe('formatResult', () => {
 	});
 
 	it('leaves a non-JSON message as it arrived', () => {
-		expect(formatResult('index unavailable')).toBe('index unavailable');
+		expect(formatResult('search query failed')).toBe('search query failed');
 	});
 });
 

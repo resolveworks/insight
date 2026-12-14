@@ -206,7 +206,8 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 	const target = { ...collection, id: 'coverage' };
 	const progress = pipelineProgress(target.id, {
 		search: searchCoverage({
-			evidence: 'updating',
+			catalog: 'checking',
+			evidence: 'checking',
 			unnamed: 1,
 			waiting: 2,
 			partial: 3,
@@ -225,6 +226,20 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 
 	const notice = screen.getByRole('status');
 	expect(notice).toHaveTextContent(
+		'Checking document search… Results aren’t ready yet.',
+	);
+	expect(
+		screen.getByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
+
+	await act(() =>
+		emit('pipeline-progress', {
+			...progress,
+			revision: 2,
+			search: { ...progress.search, catalog: 'updating', evidence: 'updating' },
+		}),
+	);
+	expect(notice).toHaveTextContent(
 		'Updating document search… Results may be incomplete.',
 	);
 	expect(notice).toHaveTextContent(
@@ -236,14 +251,11 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 	expect(notice).toHaveTextContent(
 		'Only part of the text is searchable for 3 documents.',
 	);
-	expect(
-		screen.getByPlaceholderText('Ask about your documents...'),
-	).toBeEnabled();
 
 	await act(() =>
 		emit('pipeline-progress', {
 			...progress,
-			revision: 2,
+			revision: 3,
 			search: searchCoverage({ evidence: 'incomplete', partial: 1 }),
 		}),
 	);
@@ -252,15 +264,6 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 		'Only part of the text is searchable for 1 document.',
 	);
 	expect(notice).not.toHaveTextContent('Waiting for filenames');
-
-	await act(() =>
-		emit('pipeline-progress', {
-			...progress,
-			revision: 3,
-			search: searchCoverage({ evidence: 'unavailable' }),
-		}),
-	);
-	expect(notice).toHaveTextContent('Document search is unavailable.');
 
 	await act(() =>
 		emit('pipeline-progress', {

@@ -59,17 +59,8 @@ pub async fn get_documents(
     state: State<'_, AppState>,
 ) -> CommandResult<CatalogWindow> {
     let namespace = require_collection(&state, collection_id).await?;
-    let Some(index) = state.search_index.reader() else {
-        // The layout renders search unavailability instead of a listing.
-        return Ok(CatalogWindow {
-            offset: 0,
-            total: 0,
-            documents: Vec::new(),
-            version: "unavailable".into(),
-        });
-    };
     search::catalog_window(
-        index,
+        state.search_index.reader(),
         &namespace.to_string(),
         include_trashed,
         &query,
@@ -94,10 +85,7 @@ pub async fn get_matching_document_ids(
         return Err(CommandError::internal("The document list is incomplete"));
     }
     search::catalog_matching_ids(
-        state
-            .search_index
-            .reader()
-            .ok_or_else(|| CommandError::internal("Search unavailable"))?,
+        state.search_index.reader(),
         &namespace.to_string(),
         include_trashed,
         &query,

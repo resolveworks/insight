@@ -278,6 +278,11 @@ impl CollectionAdmin {
     }
 }
 
+/// Startup could not open or safely recover the local search index.
+#[derive(Debug, thiserror::Error)]
+#[error("could not open the local search index")]
+pub struct SearchIndexOpenError;
+
 /// Application state shared across Tauri commands.
 #[derive(Clone)]
 pub struct AppState {
@@ -312,21 +317,16 @@ impl AppState {
     pub async fn new(
         config: Config,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
-        let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
+        // A failed index open must not leave the storage and sync services running.
         let search_dir = config.search_dir.clone();
-        let opened = tokio::task::spawn_blocking(move || {
+        let search_index = tokio::task::spawn_blocking(move || {
             search::open_or_recover_index(&search_dir).map(SearchIndex::new)
         })
         .await
-        .context("search index open task failed")?;
-        let search_index = match opened {
-            Ok(index) => index,
-            Err(_) => {
-                log::error!("Search is unavailable; continuing with collection storage");
-                SearchIndex::unavailable()
-            }
-        };
+        .context("search index open task failed")?
+        .context(SearchIndexOpenError)?;
 
+        let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
         let memory = Arc::new(FileConversationMemory::new(
             config.conversations_dir.clone(),
         )?);
@@ -480,10 +480,7 @@ impl AppState {
             self.pipeline.scan_failed().await;
             return;
         };
-        let mut indexed = self
-            .search_index
-            .reader()
-            .and_then(|index| search::catalog_ids(index).ok());
+        let mut indexed = search::catalog_ids(self.search_index.reader()).ok();
         for namespace_id in &collections {
             let ids = indexed
                 .as_mut()
@@ -591,7 +588,7 @@ impl AppState {
         self.storage.remove_collection(namespace_id).await?;
 
         // The namespace is gone. Always delete its private conversations, even
-        // if the disposable index is unavailable.
+        // if deleting the disposable index records fails.
         let (index, memory) = tokio::join!(
             self.search_index
                 .delete_collection_documents(collection_id.clone()),
@@ -619,11 +616,7 @@ mod tests {
     /// An AppState over a temporary data directory.
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = test_state_at(temp_dir.path()).await;
-        (temp_dir, state)
-    }
-
-    async fn test_state_at(dir: &std::path::Path) -> AppState {
+        let dir = temp_dir.path();
         let config = Config {
             data_dir: dir.to_path_buf(),
             iroh_dir: dir.join("iroh"),
@@ -633,7 +626,7 @@ mod tests {
         };
         config.ensure_dirs().unwrap();
         let (state, _events) = AppState::new(config).await.unwrap();
-        state
+        (temp_dir, state)
     }
 
     async fn share(state: &AppState, collection: iroh_docs::NamespaceId) -> String {
@@ -674,10 +667,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_collection_deletes_conversations_even_if_search_is_unavailable() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("search"), b"not a directory").unwrap();
-        let state = test_state_at(dir.path()).await;
+    async fn removing_a_collection_deletes_its_conversations() {
+        let (_dir, state) = test_state().await;
         let (namespace, _) = state
             .storage
             .create_collection("Remove private history")

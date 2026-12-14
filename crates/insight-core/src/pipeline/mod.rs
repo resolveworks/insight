@@ -123,10 +123,7 @@ impl Pipeline {
     /// though subscription and verification run after the app opens.
     pub(crate) async fn checking(&self, namespace: NamespaceId) {
         self.progress
-            .update_search(&namespace.to_string(), |s| {
-                s.scanning = true;
-                s.unavailable = self.search_index.reader().is_none();
-            })
+            .update_search(&namespace.to_string(), |s| s.scanning = true)
             .await;
     }
 
@@ -136,14 +133,15 @@ impl Pipeline {
 
     /// Subscribe before sync starts. Joining again also verifies existing rows.
     pub async fn watch(&self, namespace: NamespaceId) -> anyhow::Result<()> {
-        let ids = self.search_index.reader().and_then(|index| {
-            crate::search::indexed_document_ids(index, &namespace.to_string()).ok()
-        });
+        let ids =
+            crate::search::indexed_document_ids(self.search_index.reader(), &namespace.to_string())
+                .ok();
         self.watch_and_verify(namespace, ids).await
     }
 
-    /// The startup caller enumerates milli once across all collections. The
-    /// iroh scan also seeds acquisition, but local search never waits on peers.
+    /// The startup caller enumerates milli once across all collections. A failed
+    /// enumeration still verifies known members but leaves coverage incomplete.
+    /// The iroh scan also seeds acquisition, but local search never waits on peers.
     pub(crate) async fn watch_and_verify(
         &self,
         namespace: NamespaceId,
@@ -210,10 +208,8 @@ impl Pipeline {
         }
         // Scan results are identities only: a concurrent update cannot be
         // overwritten by an old snapshot, including when removing extra rows.
-        if self.search_index.reader().is_some() {
-            for id in ids {
-                self.index_queue.enqueue(namespace, id).await;
-            }
+        for id in ids {
+            self.index_queue.enqueue(namespace, id).await;
         }
         self.progress
             .update_search(&collection, |s| {

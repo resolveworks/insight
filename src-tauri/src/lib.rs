@@ -5,12 +5,13 @@ pub mod error;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::LevelFilter;
-use tauri::Manager;
+use tauri::{Manager, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::collections::SharingStatusChanged;
 use crate::commands::documents::CollectionInvalidated;
-use crate::core::{AppEvent, AppState, Config};
+use crate::core::{AppEvent, AppState, Config, SearchIndexOpenError};
 
 /// Whether the app's background work has been stopped, so the exit the shutdown
 /// requests is not deferred a second time.
@@ -132,6 +133,32 @@ fn desktop_log() -> tauri_plugin_log::Builder {
         .level_for("insight_core", LevelFilter::Info)
 }
 
+fn show_index_error(app: &tauri::AppHandle, error: &anyhow::Error) {
+    log::error!("Could not open the local search index at startup");
+    let handle = app.clone();
+    app.dialog()
+        .message(format!(
+            "Insight couldn’t open the local search index.\n\n\
+             Your documents and extractions are stored separately and haven’t been deleted.\n\n\
+             Details: {}\n\n\
+             Check available disk space and file permissions, then try again to restart Insight.",
+            error.root_cause()
+        ))
+        .title("Insight couldn’t start")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Try again".into(),
+            "Quit".into(),
+        ))
+        .show(move |retry| {
+            if retry {
+                handle.request_restart();
+            } else {
+                handle.exit(1);
+            }
+        });
+}
+
 /// Start the desktop app with its generated Tauri context.
 pub fn run(context: tauri::Context<tauri::Wry>) {
     tauri::Builder::default()
@@ -147,13 +174,24 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             let config = Config::load_or_default();
             config.ensure_dirs()?;
 
-            // Initialize state using Tauri's async runtime (fast, ~100ms)
-            let (state, app_events_rx) = tauri::async_runtime::block_on(AppState::new(config))?;
+            let (state, app_events_rx) = match tauri::async_runtime::block_on(AppState::new(config))
+            {
+                Ok(started) => started,
+                Err(error) if error.is::<SearchIndexOpenError>() => {
+                    show_index_error(app.handle(), &error);
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
             app.manage(state);
             let state = app.state::<AppState>();
 
             // Forward pipeline events to the frontend for the app's lifetime.
             app.manage(EventForwarder::spawn(app.handle().clone(), app_events_rx));
+
+            // Only start the frontend once its commands have a working AppState.
+            WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?
+                .build()?;
 
             // Restore the chat provider config from settings (no remote
             // connections opened yet) once the async runtime is up.
@@ -218,7 +256,10 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             // the only place that can wait for async work, and blocking it
             // would deadlock the event loop.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                // A failed startup has no services to stop before quitting or restarting.
+                if app_handle.try_state::<AppState>().is_none()
+                    || SHUTDOWN_DONE.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 api.prevent_exit();

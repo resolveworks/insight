@@ -198,7 +198,7 @@ async fn project(
     .await;
     // Read only revision and coverage flags, for both reused and new bodies.
     let indexed = search::extractions_index_coverage(
-        search_index.reader().expect("successful catalog commit"),
+        search_index.reader(),
         &collection,
         searchable.iter().map(|(_, head, _)| {
             (
@@ -324,7 +324,7 @@ mod tests {
             let storage = Arc::new(storage);
             let index = search::open_index(&dir.path().join("search")).unwrap();
             let search_index = SearchIndex::new(index);
-            let index = search_index.reader().unwrap().clone();
+            let index = search_index.reader().clone();
             let cancel = CancellationToken::new();
             let (tx, events) = mpsc::unbounded_channel();
             let progress = ProgressTracker::new(tx, cancel.child_token());
