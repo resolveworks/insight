@@ -289,11 +289,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     );
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.markdown, text);
-    assert_eq!(
-        extraction.partially_indexed,
-        Some(true),
-        "the reader is told coverage is partial"
-    );
     let listing = app.documents(namespace, false, 0, 10);
     assert_eq!(listing.documents[0].partially_indexed, Some(true));
 
@@ -328,7 +323,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         .await
         .unwrap();
     assert_eq!(cited.markdown, text);
-    assert_eq!(cited.partially_indexed, Some(true));
     let tail_read = app
         .research()
         .read(
@@ -466,7 +460,11 @@ async fn retained_citations_survive_selection_and_trash() {
         opened.current_revision.as_deref(),
         Some(new_revision.as_str())
     );
-    assert_eq!(opened.partially_indexed, None);
+    assert_eq!(opened.created_at, old.created_at);
+    assert!(matches!(
+        opened.document.membership,
+        MembershipView::Trashed { .. }
+    ));
     assert_eq!(
         research
             .extraction_figure(namespace, &document_id, &old.revision, 0)
@@ -952,24 +950,26 @@ async fn waiting_states_describe_missing_content() {
     let unknown_membership = app
         .membership_without_content(namespace, "unreadable.pdf")
         .await;
-    let summary = app
-        .research()
-        .document(namespace, &unknown_membership)
-        .await
-        .unwrap()
-        .expect("the membership key is known to storage");
-    assert_eq!(summary.id, unknown_membership);
-    assert_eq!(summary.name, None, "no name is invented");
-    assert_eq!(summary.membership, None);
-    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
-    assert_eq!(summary.partially_indexed, None);
+    assert!(matches!(
+        app.research().document(namespace, &unknown_membership).await,
+        Err(ResearchError::WaitingForContent { document_id }) if document_id == unknown_membership
+    ));
 
     // Starting observation includes existing members, even unnamed ones.
     app.state.watch_namespace(namespace).await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
     let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 1);
-    assert_eq!(all.documents, [summary]);
+    let [summary] = all.documents.as_slice() else {
+        panic!("the known member is listed");
+    };
+    assert_eq!(summary.id, unknown_membership);
+    assert_eq!(summary.name, None, "no name is invented");
+    assert_eq!(summary.membership, None);
+    assert_eq!(summary.imported_by, None);
+    assert_eq!(summary.imported_at, None);
+    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
+    assert_eq!(summary.partially_indexed, None);
     assert_eq!(
         app.documents(namespace, false, 0, 10).total,
         1,
@@ -1125,6 +1125,11 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
         .unwrap();
     assert_eq!(opened.markdown, retained.markdown);
     assert_eq!(opened.current_revision, None);
+    assert_eq!(
+        research.document(namespace, &document_id).await.unwrap(),
+        opened.document,
+        "metadata is available even when the selection has not synced"
+    );
     assert!(matches!(
         research
             .extraction(namespace, &document_id, Some(&missing_revision), &[])

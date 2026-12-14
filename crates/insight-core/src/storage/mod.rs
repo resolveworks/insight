@@ -907,7 +907,7 @@ impl Storage {
             .map(|(_, evidence)| evidence))
     }
 
-    /// Read the media type and evidence of an already authorized root.
+    /// Read the creation timestamp and evidence of an already authorized root.
     pub(crate) async fn artifact_evidence(
         &self,
         namespace_id: NamespaceId,
@@ -928,7 +928,7 @@ impl Storage {
             .with_context(|| format!("extraction {root} content is not UTF-8"))?;
         let figures = artifact.figures()?;
         Ok(Some((
-            artifact.metadata.mime,
+            artifact.metadata.created_at,
             Evidence {
                 text,
                 figures,

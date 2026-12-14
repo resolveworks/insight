@@ -1153,21 +1153,6 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
     })
 }
 
-/// Search coverage of the exact selected extraction, or `None` when the
-/// catalog row does not qualify for Research. Only read the indexed flags
-/// and revision; never deserialize the body to check coverage.
-pub(crate) fn extraction_index_coverage(
-    index: &Index,
-    collection_id: &str,
-    document_id: &str,
-    revision: &str,
-) -> Result<Option<bool>> {
-    Ok(
-        extractions_index_coverage(index, collection_id, [(document_id, revision)])?
-            .remove(document_id),
-    )
-}
-
 /// Read coverage for the requested revisions from one index snapshot.
 pub(crate) fn extractions_index_coverage<'a>(
     index: &Index,
@@ -2104,10 +2089,6 @@ mod tests {
         assert_eq!(results.hits.len(), 1, "early content stays searchable");
         let hit = &results.hits[0];
         assert!(hit.partially_indexed);
-        assert_eq!(
-            extraction_index_coverage(&index, "col1", "doc1", "test-revision").unwrap(),
-            Some(true)
-        );
 
         assert_eq!(
             hit.excerpt.as_ref().unwrap().total_bytes,
@@ -2128,14 +2109,6 @@ mod tests {
         let results = search(&index, "col1", "word");
         assert_eq!(results.hits.len(), 1);
         assert!(!results.hits[0].partially_indexed);
-        assert_eq!(
-            extraction_index_coverage(&index, "col1", "doc1", "test-revision").unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            extraction_index_coverage(&index, "col1", "missing", "test-revision").unwrap(),
-            None
-        );
     }
 
     #[test]

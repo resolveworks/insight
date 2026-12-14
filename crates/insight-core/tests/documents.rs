@@ -163,7 +163,7 @@ async fn plain_text_is_readable() {
     let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
 
     let extraction = app.extraction(namespace, &document_id).await;
-    assert_eq!(extraction.name, "note.txt");
+    assert_eq!(extraction.document.name, "note.txt");
     assert_eq!(
         app.full_text(namespace, &document_id).await,
         "first line of the note second line of the note\n"

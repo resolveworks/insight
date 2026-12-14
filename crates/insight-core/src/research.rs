@@ -140,6 +140,37 @@ impl From<&Membership> for MembershipView {
     }
 }
 
+/// Document membership and import metadata for the desktop reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentMetadata {
+    /// The basename the original was imported under.
+    pub name: String,
+    /// Whether the document is active or trashed.
+    pub membership: MembershipView,
+    /// Author that imported the original.
+    pub imported_by: String,
+    /// RFC 3339 import timestamp.
+    pub imported_at: String,
+}
+
+impl From<DocumentRecord> for DocumentMetadata {
+    fn from(record: DocumentRecord) -> Self {
+        let membership = match record.membership {
+            Membership::Active => MembershipView::Active,
+            Membership::Trashed { by, at } => MembershipView::Trashed {
+                by: by.to_string(),
+                at,
+            },
+        };
+        Self {
+            name: record.name,
+            membership,
+            imported_by: record.imported_by.to_string(),
+            imported_at: record.imported_at,
+        }
+    }
+}
+
 /// What a reader can honestly say about a document's content right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -204,22 +235,20 @@ pub struct DocumentPage {
 pub struct DocumentExtraction {
     /// The document this extraction describes.
     pub document_id: String,
-    /// The filename.
-    pub name: String,
+    /// The document's membership and import metadata.
+    pub document: DocumentMetadata,
     /// The exact root of the Markdown returned here.
     pub revision: String,
     /// The selected extraction's root, if its selection is readable.
     pub current_revision: Option<String>,
-    /// The MIME type the extractor detected for the original.
-    pub mime: String,
+    /// When this exact extraction run completed.
+    pub created_at: String,
     /// The verbatim canonical Markdown.
     pub markdown: String,
     /// Figures in document order, one per occurrence.
     pub figures: Vec<FigureHandle>,
     /// How the text was produced and what could not be read.
     pub diagnostics: Diagnostics,
-    /// Whether search coverage is partial for this revision, if indexed.
-    pub partially_indexed: Option<bool>,
 }
 
 /// A half-open UTF-8 byte range in the named extraction's canonical Markdown.
@@ -519,32 +548,18 @@ impl Research {
         })
     }
 
-    /// One document's summary, or `None` when the collection does not record it.
+    /// One active or trashed document's metadata, without its evidence.
     pub async fn document(
         &self,
         collection: NamespaceId,
         document_id: &str,
-    ) -> Result<Option<DocumentSummary>, ResearchError> {
-        let collection_id = collection.to_string();
-        let coverage = self.search_coverage(&collection_id).await;
-        let Some(head) = self.storage.document_head(collection, document_id).await? else {
-            return Ok(None);
-        };
-        let evidence_available = evidence_available(&self.storage, &head).await?;
-        let partially_indexed = match (
-            self.index_for(coverage.evidence),
-            searchable_revision(&head),
-        ) {
-            (Ok(index), Some(revision)) if evidence_available => {
-                search::extraction_index_coverage(index, &collection_id, &head.id, revision)?
-            }
-            _ => None,
-        };
-        Ok(Some(summary_of(
-            &head,
-            evidence_available,
-            partially_indexed,
-        )))
+    ) -> Result<DocumentMetadata, ResearchError> {
+        let head = Self::document_head(&self.storage, collection, document_id).await?;
+        Self::reader_record(&head, true)?;
+        Ok(head
+            .record
+            .expect("reader requires a membership record")
+            .into())
     }
 
     // =====================================================================
@@ -744,8 +759,6 @@ impl Research {
                 message: "citation ranges require an explicit extraction revision".to_string(),
             });
         }
-        let collection_id = collection.to_string();
-        let coverage = self.search_coverage(&collection_id).await;
         let (head, revision, root) = if let Some(revision) = revision {
             let (head, root) =
                 Self::named_document(&self.storage, collection, document_id, revision).await?;
@@ -759,7 +772,7 @@ impl Research {
             let root = revision.parse().map_err(anyhow::Error::from)?;
             (head, revision, root)
         };
-        let (mime, evidence) = self
+        let (created_at, evidence) = self
             .storage
             .artifact_evidence(collection, document_id, root)
             .await?
@@ -785,25 +798,18 @@ impl Research {
             ResultState::Ready { revision, .. } => Some(revision.clone()),
             ResultState::Pending | ResultState::Unknown { .. } => None,
         };
-        let partially_indexed = match self.index_for(coverage.evidence) {
-            Ok(index) if searchable_revision(&head) == Some(revision.as_str()) => {
-                search::extraction_index_coverage(index, &collection_id, document_id, &revision)?
-            }
-            _ => None,
-        };
         Ok(DocumentExtraction {
             document_id: head.id,
-            name: head
+            document: head
                 .record
                 .expect("reader requires a membership record")
-                .name,
+                .into(),
             revision,
             current_revision,
-            mime,
+            created_at,
             markdown: evidence.text,
             figures: figure_handles(&evidence.figures),
             diagnostics: evidence.diagnostics,
-            partially_indexed,
         })
     }
 

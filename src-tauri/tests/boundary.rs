@@ -705,6 +705,13 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     assert_eq!(arriving["name"], Value::Null, "no name is invented");
     assert_eq!(arriving["membership"], Value::Null, "no state is invented");
 
+    let metadata = boundary.call_err(
+        "get_document",
+        json!({ "collectionId": collection, "documentId": arriving_id }),
+    );
+    assert_eq!(metadata["code"], "waiting_for_content");
+    assert_eq!(metadata["document_id"], arriving_id.as_str());
+
     // Opening the original says the content is still coming: that is a
     // document state, not a failed operation.
     let original = boundary.call_err(
@@ -715,6 +722,11 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     assert_eq!(original["document_id"], arriving_id.as_str());
 
     // An unknown document is not a waiting one.
+    let missing = boundary.call_err(
+        "get_document",
+        json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
+    );
+    assert_eq!(missing["code"], "document_not_found");
     let missing = boundary.call_err(
         "open_document_original",
         json!({ "collectionId": collection, "documentId": "0".repeat(64), "revision": null }),
@@ -782,12 +794,31 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
     let document_id = document["id"].as_str().unwrap();
     let current = boundary.extraction(&collection, document_id);
     assert_eq!(current["document_id"], document_id);
-    assert_eq!(current["name"], "cafe.txt");
-    assert_eq!(current["mime"], "text/plain");
+    let args = json!({ "collectionId": collection, "documentId": document_id });
+    let metadata = boundary.call("get_document", args.clone()).unwrap();
+    assert_eq!(
+        metadata,
+        json!({
+            "name": "cafe.txt",
+            "membership": { "state": "active" },
+            "imported_by": document["imported_by"],
+            "imported_at": document["imported_at"],
+        })
+    );
+    assert_eq!(current["document"], metadata);
     assert_eq!(current["figures"], json!([]));
-    assert!(current.get("parser").is_none());
+    for key in ["name", "mime", "partially_indexed", "parser"] {
+        assert!(
+            current.get(key).is_none(),
+            "unexpected extraction field {key}"
+        );
+    }
     let revision = current["revision"].as_str().unwrap();
     assert_eq!(current["current_revision"], revision);
+    let history = boundary.call("get_extraction_history", args).unwrap();
+    assert_eq!(history[0]["revision"], revision);
+    assert!(current["created_at"].is_string());
+    assert_eq!(current["created_at"], history[0]["created_at"]);
     let markdown = current["markdown"].as_str().unwrap();
     assert_eq!(
         markdown,
@@ -806,6 +837,7 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
     })).expect("both ranges belong to the old extraction");
     assert_eq!(cited["revision"], revision);
     assert_eq!(cited["current_revision"], new_revision);
+    assert_eq!(cited["created_at"], current["created_at"]);
     assert_eq!(cited["markdown"], markdown);
 
     let wrong = boundary.call_err("get_document_extraction", json!({
@@ -875,6 +907,21 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         "trashed"
     );
     assert!(with_trashed["documents"][0]["membership"]["at"].is_string());
+    let trashed = boundary
+        .call(
+            "get_document",
+            json!({ "collectionId": collection, "documentId": document_id }),
+        )
+        .unwrap();
+    assert_eq!(
+        trashed,
+        json!({
+            "name": "trash.txt",
+            "membership": with_trashed["documents"][0]["membership"],
+            "imported_by": document["imported_by"],
+            "imported_at": document["imported_at"],
+        })
+    );
 
     let trashed_read = boundary.call_err(
         "get_document_extraction",
@@ -888,6 +935,7 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     })).expect("a named extraction is readable in trash even without ranges");
     assert_eq!(named["markdown"], "Kept for later.\n");
     assert_eq!(named["current_revision"], revision.as_str());
+    assert_eq!(named["document"], trashed);
 
     boundary
         .call(
