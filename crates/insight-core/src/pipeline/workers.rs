@@ -280,7 +280,7 @@ async fn catalog_document(
     (
         CatalogDocument {
             collection_id: namespace.to_string(),
-            summary: summary_of(head, matches!(complete, Ok(true)), None),
+            summary: summary_of(head, matches!(complete, Ok(true))),
             selected_revision: selected.map(str::to_owned),
         },
         outcome,
@@ -530,7 +530,7 @@ mod tests {
         test.search_index
             .write_catalog(vec![CatalogDocument {
                 collection_id: collection.clone(),
-                summary: summary_of(&head, true, None),
+                summary: summary_of(&head, true),
                 selected_revision: Some(revision),
             }])
             .await

@@ -238,13 +238,7 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
         .await
         .unwrap());
     assert_eq!(
-        target
-            .state
-            .storage
-            .original(ns, &id)
-            .await
-            .unwrap()
-            .unwrap(),
+        target.state.storage.blob(&id).await.unwrap().unwrap(),
         b"not an extractable source format"
     );
     assert_eq!(target.hits(ns, "bravo"), 1);

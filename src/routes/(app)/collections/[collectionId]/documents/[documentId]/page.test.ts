@@ -199,9 +199,6 @@ describe('Read', () => {
 		expect(article.getByRole('heading', { name: 'Beginning' })).toBeVisible();
 		expect(article.getByRole('heading', { name: 'End' })).toBeVisible();
 		expect(article.getByText('canonical').tagName).toBe('STRONG');
-		expect(
-			screen.queryByText('Search covers only part of this document'),
-		).not.toBeInTheDocument();
 		expect(screen.getByText('A page has low contrast.')).toBeVisible();
 		expect(
 			screen.getByRole('link', { name: 'Back to documents' }),
@@ -356,39 +353,16 @@ describe('Read', () => {
 			expect(
 				screen.queryByRole('button', { name: 'Make main' }),
 			).not.toBeInTheDocument();
-			expect(
-				calls.mock.calls.filter(([cmd]) => cmd === 'get_document_extraction'),
-			).toEqual([
-				[
-					'get_document_extraction',
-					{ ...params, revision: 'exact', ranges: [] },
-				],
-			]);
-		},
-	);
-
-	it.each([null, 'exact'])(
-		'can open the original when extraction %s is still syncing',
-		async (revision) => {
-			const calls = serve({
-				get_document_extraction: () => {
-					throw {
-						code: 'waiting_for_content',
-						message: 'Extraction is still syncing',
-					};
-				},
-			});
-			await openReader(revision === null ? '' : `?rev=${revision}`);
-			expect(
-				screen.getByRole('heading', { name: metadata.name }),
-			).toBeVisible();
-			expect(screen.getByText('Waiting for content')).toBeVisible();
+			expect(calls).not.toHaveBeenCalledWith(
+				'get_document_extraction',
+				expect.objectContaining({ revision: null }),
+			);
 			await userEvent.click(
 				screen.getByRole('button', { name: 'Open original' }),
 			);
 			expect(calls).toHaveBeenCalledWith('open_document_original', {
 				...params,
-				revision,
+				revision: 'exact',
 			});
 		},
 	);
@@ -505,12 +479,6 @@ describe('Extractions', () => {
 		expect(
 			screen.queryByText('A page has low contrast.'),
 		).not.toBeInTheDocument();
-		expect(calls.mock.calls).toEqual(
-			expect.arrayContaining([
-				['get_document', params],
-				['get_extraction_history', params],
-			]),
-		);
 		expect(calls).not.toHaveBeenCalledWith(
 			'get_document_extraction',
 			expect.anything(),

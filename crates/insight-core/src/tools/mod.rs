@@ -287,7 +287,6 @@ impl Tool for Read {
         args: ReadArgs,
     ) -> Result<ToolOutput, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
-        let research = self.state.research();
 
         if let Some(occurrence) = args.figure {
             return self
@@ -300,7 +299,9 @@ impl Tool for Read {
                 .await;
         }
 
-        let passage = research
+        let passage = self
+            .state
+            .research()
             .read(
                 namespace,
                 &args.document,

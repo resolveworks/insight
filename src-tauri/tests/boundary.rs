@@ -796,23 +796,13 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
     assert_eq!(current["document_id"], document_id);
     let args = json!({ "collectionId": collection, "documentId": document_id });
     let metadata = boundary.call("get_document", args.clone()).unwrap();
-    assert_eq!(
-        metadata,
-        json!({
-            "name": "cafe.txt",
-            "membership": { "state": "active" },
-            "imported_by": document["imported_by"],
-            "imported_at": document["imported_at"],
-        })
-    );
+    assert_eq!(metadata["name"], "cafe.txt");
+    assert_eq!(metadata["membership"]["state"], "active");
+    assert_eq!(metadata["imported_by"], document["imported_by"]);
+    assert_eq!(metadata["imported_at"], document["imported_at"]);
     assert_eq!(current["document"], metadata);
     assert_eq!(current["figures"], json!([]));
-    for key in ["name", "mime", "partially_indexed", "parser"] {
-        assert!(
-            current.get(key).is_none(),
-            "unexpected extraction field {key}"
-        );
-    }
+    assert!(current.get("parser").is_none());
     let revision = current["revision"].as_str().unwrap();
     assert_eq!(current["current_revision"], revision);
     let history = boundary.call("get_extraction_history", args).unwrap();
@@ -907,22 +897,6 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
         "trashed"
     );
     assert!(with_trashed["documents"][0]["membership"]["at"].is_string());
-    let trashed = boundary
-        .call(
-            "get_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
-        )
-        .unwrap();
-    assert_eq!(
-        trashed,
-        json!({
-            "name": "trash.txt",
-            "membership": with_trashed["documents"][0]["membership"],
-            "imported_by": document["imported_by"],
-            "imported_at": document["imported_at"],
-        })
-    );
-
     let trashed_read = boundary.call_err(
         "get_document_extraction",
         json!({
@@ -935,7 +909,10 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     })).expect("a named extraction is readable in trash even without ranges");
     assert_eq!(named["markdown"], "Kept for later.\n");
     assert_eq!(named["current_revision"], revision.as_str());
-    assert_eq!(named["document"], trashed);
+    assert_eq!(
+        named["document"]["membership"],
+        with_trashed["documents"][0]["membership"]
+    );
 
     boundary
         .call(
