@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use futures::{stream, StreamExt};
 use iroh_blobs::Hash;
 use iroh_docs::{Entry, NamespaceId};
-use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::{AppEvent, IndexQueue};
@@ -72,7 +72,7 @@ impl AcquisitionQueue {
 /// same pass; the library recognizes complete artifacts and resumes partials.
 pub(super) async fn run(
     namespace: NamespaceId,
-    storage: Arc<RwLock<Storage>>,
+    storage: Arc<Storage>,
     queue: AcquisitionQueue,
     index: IndexQueue,
     events: mpsc::UnboundedSender<AppEvent>,
@@ -87,7 +87,7 @@ pub(super) async fn run(
         let pass = async {
             let mut scanned = work.initial.unwrap_or_default();
             if work.scan {
-                match storage.read().await.catalog_entries(namespace).await {
+                match storage.catalog_entries(namespace).await {
                     Ok(entries) => scanned = entries,
                     Err(_) => {
                         log::warn!("Catalog acquisition scan failed")
@@ -126,7 +126,7 @@ pub(super) async fn run(
 
 async fn acquire(
     namespace: NamespaceId,
-    storage: &RwLock<Storage>,
+    storage: &Storage,
     index: &IndexQueue,
     entry: Entry,
     remote: bool,
@@ -138,7 +138,7 @@ async fn acquire(
             return;
         }
     };
-    match storage.read().await.acquire_entry(namespace, entry).await {
+    match storage.acquire_entry(namespace, entry).await {
         Ok(acquired) if acquired || remote => {}
         // Verification already covers cached entries; this path handles arrivals.
         Ok(_) => return,
@@ -152,7 +152,7 @@ async fn acquire(
         index.enqueue(namespace, id.to_string()).await;
     } else if let Some((id, root)) = extraction_key_parts(&key) {
         // Alternatives are shared in full but never replace the indexed default.
-        match storage.read().await.document_head(namespace, id).await {
+        match storage.document_head(namespace, id).await {
             Ok(Some(head)) if head.revision() == Some(root) => {
                 index.enqueue(namespace, id.to_string()).await;
             }

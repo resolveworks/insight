@@ -208,14 +208,7 @@ async fn an_unreadable_file_is_not_imported() {
         .await;
     assert!(report.imported.is_empty(), "{:?}", report.imported);
     assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
-    let heads = app
-        .state
-        .storage
-        .read()
-        .await
-        .document_heads(namespace)
-        .await
-        .unwrap();
+    let heads = app.state.storage.document_heads(namespace).await.unwrap();
     assert!(
         heads.is_empty(),
         "a failed import leaves no membership behind"
@@ -394,14 +387,7 @@ async fn a_missing_file_does_not_discard_the_batch() {
 
     let document_id = &report.imported[0].document_id;
     app.wait_for_ready(namespace, document_id).await;
-    let heads = app
-        .state
-        .storage
-        .read()
-        .await
-        .document_heads(namespace)
-        .await
-        .unwrap();
+    let heads = app.state.storage.document_heads(namespace).await.unwrap();
     assert!(
         matches!(heads.as_slice(), [head] if head.id == *document_id),
         "only the good file became a member: {heads:?}"
@@ -436,8 +422,6 @@ async fn a_shutdown_can_be_repeated_and_the_directory_reopens() {
     assert!(reopened
         .state
         .storage
-        .read()
-        .await
         .collection_exists(namespace)
         .await
         .unwrap());
@@ -445,7 +429,7 @@ async fn a_shutdown_can_be_repeated_and_the_directory_reopens() {
 }
 
 /// A selection already in flight can hand off its indexing job after quit starts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
     let temp = tempfile::tempdir().unwrap();
     let app = App::at(temp.path()).await;
@@ -455,20 +439,21 @@ async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
     let revision = app
         .state
         .storage
-        .read()
-        .await
         .publish_extraction(ns, &id, text_extraction("replacement evidence"))
         .await
         .unwrap();
 
     tokio::time::timeout(WAIT, async {
-        let gate = app.state.storage.write().await;
         let select = app.state.pipeline.select_extraction(ns, &id, &revision);
         let shutdown = app.state.shutdown();
         tokio::pin!(select, shutdown);
-        assert!(futures::poll!(&mut select).is_pending());
-        assert!(futures::poll!(&mut shutdown).is_pending());
-        drop(gate);
+        // Start quit while selection is waiting for its storage RPC. The
+        // current-thread runtime cannot service that RPC between these polls.
+        tokio::task::unconstrained(async {
+            assert!(futures::poll!(&mut select).is_pending());
+            assert!(futures::poll!(&mut shutdown).is_pending());
+        })
+        .await;
         tokio::try_join!(select, shutdown)
     })
     .await

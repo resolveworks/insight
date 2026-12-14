@@ -205,7 +205,7 @@ impl Boundary {
         let app = &self._app;
         tauri::async_runtime::block_on(async {
             let state = app.state::<AppState>();
-            let storage = state.storage.read().await;
+            let storage = &state.storage;
             let namespace = NamespaceId::from_str(collection).expect("a collection id");
             storage
                 .docs()
@@ -218,14 +218,7 @@ impl Boundary {
 
     /// The author this app writes collection entries with.
     fn author(&self) -> iroh_docs::AuthorId {
-        tauri::async_runtime::block_on(async {
-            self._app
-                .state::<AppState>()
-                .storage
-                .read()
-                .await
-                .author_id()
-        })
+        self._app.state::<AppState>().storage.author_id()
     }
 
     /// The membership record a collection publishes for a document.
@@ -245,14 +238,7 @@ impl Boundary {
         let doc = self.collection_doc(collection);
         let state = self._app.state::<AppState>();
         tauri::async_runtime::block_on(async {
-            let author = state
-                .storage
-                .read()
-                .await
-                .docs()
-                .author_create()
-                .await
-                .unwrap();
+            let author = state.storage.docs().author_create().await.unwrap();
             let body = serde_json::to_vec(&DocumentRecord {
                 name: name.into(),
                 imported_by: author,
@@ -279,8 +265,6 @@ impl Boundary {
         let prepared = tauri::async_runtime::block_on(async {
             state
                 .storage
-                .read()
-                .await
                 .prepare_import(namespace, &path)
                 .await
                 .unwrap()
@@ -346,7 +330,7 @@ impl Boundary {
         let namespace = NamespaceId::from_str(collection).unwrap();
         tauri::async_runtime::block_on(async {
             let state = self._app.state::<AppState>();
-            let storage = state.storage.read().await;
+            let storage = &state.storage;
             let root = storage
                 .publish_extraction(
                     namespace,
@@ -781,13 +765,7 @@ fn import_ipc_does_not_report_an_unavailable_index_writer_as_a_failure() {
     );
     let namespace = NamespaceId::from_str(&collection).unwrap();
     let document_id = tauri::async_runtime::block_on(async {
-        let heads = state
-            .storage
-            .read()
-            .await
-            .document_heads(namespace)
-            .await
-            .unwrap();
+        let heads = state.storage.document_heads(namespace).await.unwrap();
         assert_eq!(heads.len(), 1);
         heads.into_iter().next().unwrap().id
     });
@@ -1318,13 +1296,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     let namespace = NamespaceId::from_str(&collection).unwrap();
     tauri::async_runtime::block_on(async {
         state.pipeline.unwatch(&namespace).await.unwrap();
-        state
-            .storage
-            .read()
-            .await
-            .remove_collection(namespace)
-            .await
-            .unwrap();
+        state.storage.remove_collection(namespace).await.unwrap();
     });
 
     let error = boundary.call_err(

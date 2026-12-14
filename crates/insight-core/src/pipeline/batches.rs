@@ -79,12 +79,7 @@ impl Pipeline {
                 report.failed = ids.len() - report.completed - report.skipped;
                 break;
             }
-            let outcomes = self
-                .storage
-                .read()
-                .await
-                .trash_members(namespace_id, chunk)
-                .await;
+            let outcomes = self.storage.trash_members(namespace_id, chunk).await;
             match outcomes {
                 Ok(outcomes) => {
                     let mut changed = Vec::new();

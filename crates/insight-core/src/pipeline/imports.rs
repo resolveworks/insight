@@ -8,12 +8,11 @@ use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use anyhow::Context;
 use futures::{stream, StreamExt};
 use iroh_docs::NamespaceId;
-use tokio::sync::{Mutex, RwLockReadGuard, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::extraction::extract_cancellable;
 use crate::ocr::OcrPreferences;
-use crate::storage::Storage;
 
 use super::admission::LocalOperation;
 use super::progress::ImportRequest;
@@ -142,6 +141,13 @@ async fn acquire<'a>(
     }
 }
 
+// Cancel before starting storage work, not while awaiting it. The local
+// operation stays registered until the started Iroh work has settled.
+fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
+    anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
+    Ok(())
+}
+
 impl Pipeline {
     /// Import paths into storage and queue new publications for background indexing.
     /// The request keeps running if its caller stops awaiting the report.
@@ -240,10 +246,8 @@ impl Pipeline {
     ) -> anyhow::Result<(String, bool)> {
         let prepared = {
             let _slot = acquire(&self.imports.store, 1, cancel).await?;
-            self.import_storage(cancel)
-                .await?
-                .prepare_import(namespace_id, path)
-                .await?
+            check_cancelled(cancel)?;
+            self.storage.prepare_import(namespace_id, path).await?
         };
         let document_id = prepared.document_id.clone();
         if prepared.duplicate {
@@ -256,9 +260,9 @@ impl Pipeline {
             _ = cancel.cancelled() => anyhow::bail!("local operation cancelled"),
             key = candidate.lane.as_ref().expect("live import candidate").lock() => key,
         };
+        check_cancelled(cancel)?;
         if self
-            .import_storage(cancel)
-            .await?
+            .storage
             .has_document_member(namespace_id, &document_id)
             .await?
         {
@@ -280,11 +284,10 @@ impl Pipeline {
                 )
                 .await?
             };
-            anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
             // Once publication starts, drain it through catalog, selection and
             // membership writes even if the operation is subsequently cancelled.
-            self.import_storage(cancel)
-                .await?
+            check_cancelled(cancel)?;
+            self.storage
                 .publish_import(namespace_id, prepared, extraction)
                 .await?
                 .duplicate
@@ -300,26 +303,13 @@ impl Pipeline {
         Ok((document_id, false))
     }
 
-    // Waiting for access may be cancelled; a started Iroh operation is
-    // awaited so the store cannot be closed underneath it.
-    async fn import_storage(
-        &self,
-        cancel: &CancellationToken,
-    ) -> anyhow::Result<RwLockReadGuard<'_, Storage>> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => anyhow::bail!("local operation cancelled"),
-            storage = self.storage.read() => Ok(storage),
-        }
-    }
-
     async fn original_bytes(
         &self,
         document_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<Vec<u8>> {
-        self.import_storage(cancel)
-            .await?
+        check_cancelled(cancel)?;
+        self.storage
             .blob(document_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))
@@ -376,35 +366,35 @@ impl Pipeline {
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
     ) -> anyhow::Result<bool> {
-        let size = {
-            let storage = self.import_storage(cancel).await?;
-            if storage
-                .active_document(namespace_id, document_id)
-                .await?
-                .is_none()
-            {
-                return Ok(false);
-            }
-            storage.original_size(document_id).await?
-        };
-        let Some(size) = size else { return Ok(false) };
-        let _extraction = self.imports.extraction(size, cancel).await?;
-        let (name, bytes) = {
-            // Admission may wait behind other work. Check again at the point
-            // of use, without requiring the selected extraction to be local.
-            let storage = self.import_storage(cancel).await?;
-            let Some(record) = storage.active_document(namespace_id, document_id).await? else {
-                return Ok(false);
-            };
-            let Some(bytes) = storage.blob(document_id).await? else {
-                return Ok(false);
-            };
-            (record.name, bytes)
-        };
-        let extraction = extract_cancellable(bytes, &name, ocr, cancel, None).await?;
-        anyhow::ensure!(!cancel.is_cancelled(), "local operation cancelled");
-        self.import_storage(cancel)
+        check_cancelled(cancel)?;
+        if self
+            .storage
+            .active_document(namespace_id, document_id)
             .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let Some(size) = self.storage.original_size(document_id).await? else {
+            return Ok(false);
+        };
+        let _extraction = self.imports.extraction(size, cancel).await?;
+        // Admission may wait behind other work. Check again at the point
+        // of use, without requiring the selected extraction to be local.
+        check_cancelled(cancel)?;
+        let Some(record) = self
+            .storage
+            .active_document(namespace_id, document_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(bytes) = self.storage.blob(document_id).await? else {
+            return Ok(false);
+        };
+        let extraction = extract_cancellable(bytes, &record.name, ocr, cancel, None).await?;
+        check_cancelled(cancel)?;
+        self.storage
             .publish_extraction(namespace_id, document_id, extraction)
             .await?;
         Ok(true)

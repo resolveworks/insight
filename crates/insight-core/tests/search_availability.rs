@@ -98,7 +98,7 @@ async fn blocked_search_leaves_storage_usable_and_recovers_on_restart() {
 }
 
 async fn write_membership(app: &App, namespace: NamespaceId, id: &str, body: Vec<u8>) {
-    let storage = app.state.storage.read().await;
+    let storage = &app.state.storage;
     let doc = storage.docs().open(namespace).await.unwrap().unwrap();
     doc.set_bytes(storage.author_id(), doc_key(id), body)
         .await
@@ -148,7 +148,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
 
     let record = DocumentRecord {
         name: "corrected.txt".into(),
-        imported_by: app.state.storage.read().await.author_id(),
+        imported_by: app.state.storage.author_id(),
         imported_at: "2026-01-01T00:00:00Z".into(),
         membership: Membership::Active,
     };
@@ -177,7 +177,7 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     app.import_ready(right, "note.txt", NOTE_TXT).await;
     app.wait_for_pipeline_idle(left).await;
     let root = {
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let root = storage
             .publish_extraction(right, &id, text_extraction("Kestrel evidence"))
             .await

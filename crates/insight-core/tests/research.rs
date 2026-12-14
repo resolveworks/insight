@@ -595,8 +595,6 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     app.state.pipeline.unwatch(&namespace).await.unwrap();
     app.state
         .storage
-        .read()
-        .await
         .trash_document(namespace, &document_id)
         .await
         .unwrap();
@@ -804,7 +802,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
         .await;
     app.wait_for_pipeline_idle(other).await;
     {
-        let storage = app.state.storage.read().await;
+        let storage = &app.state.storage;
         let doc = storage.docs().open(other).await.unwrap().unwrap();
         doc.del(storage.author_id(), insight_core::storage::doc_key(&extra))
             .await
@@ -819,13 +817,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.import_ready(obsolete, "obsolete.txt", b"obsolete evidence")
         .await;
     app.wait_for_hits(obsolete, "obsolete", 1).await;
-    app.state
-        .storage
-        .read()
-        .await
-        .remove_collection(obsolete)
-        .await
-        .unwrap();
+    app.state.storage.remove_collection(obsolete).await.unwrap();
     let orphan = obsolete.to_string();
     assert!(
         !indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
@@ -1098,7 +1090,7 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
 
     let missing_root = Hash::new(b"extraction still arriving");
     let missing_revision = missing_root.to_hex();
-    let storage = app.state.storage.read().await;
+    let storage = &app.state.storage;
     let doc = storage.docs().open(namespace).await.unwrap().unwrap();
     for (key, hash) in [
         (
@@ -1115,7 +1107,6 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
             .unwrap();
     }
     doc.close().await.unwrap();
-    drop(storage);
 
     let research = app.research();
     let opened = research

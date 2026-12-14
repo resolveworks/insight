@@ -58,7 +58,7 @@ pub enum AppEvent {
 
 /// Owns local operations, collection acquisition tasks, and indexing.
 pub struct Pipeline {
-    storage: Arc<RwLock<Storage>>,
+    storage: Arc<Storage>,
     settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
     index_worker: IndexWorkerHandle,
@@ -78,7 +78,7 @@ pub struct Pipeline {
 impl Pipeline {
     /// Start indexing and network-state observation.
     pub fn new(
-        storage: Arc<RwLock<Storage>>,
+        storage: Arc<Storage>,
         index_worker: IndexWorkerHandle,
         settings: Arc<SettingsFile>,
     ) -> (Self, mpsc::UnboundedReceiver<AppEvent>) {
@@ -188,7 +188,7 @@ impl Pipeline {
         .await;
         let mut failed = indexed.is_none();
         let mut ids = indexed.unwrap_or_default();
-        match self.storage.read().await.catalog_entries(namespace).await {
+        match self.storage.catalog_entries(namespace).await {
             Ok(entries) => {
                 for entry in &entries {
                     let Ok(key) = std::str::from_utf8(entry.key()) else {
@@ -257,8 +257,6 @@ impl Pipeline {
         let _operation = self.operations.enter(namespace_id)?;
         let result = self
             .storage
-            .read()
-            .await
             .select_extraction(namespace_id, document_id, extraction)
             .await;
         self.index_queue
@@ -306,13 +304,12 @@ impl Pipeline {
         let id = id.to_owned();
         tokio::spawn(async move {
             let _operation = operation;
-            let storage = pipeline.storage.read().await;
+            let storage = &pipeline.storage;
             let result = if trash {
                 storage.trash_document(namespace, &id).await
             } else {
                 storage.restore_document(namespace, &id).await
             };
-            drop(storage);
             if result.is_ok() {
                 pipeline.update_membership_catalog(namespace, &[&id]).await;
             } else {
@@ -411,16 +408,12 @@ impl Drop for Pipeline {
 }
 
 fn spawn_relay_watcher(
-    storage: Arc<RwLock<Storage>>,
+    storage: Arc<Storage>,
     events: mpsc::UnboundedSender<AppEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let statuses = storage
-            .read()
-            .await
-            .home_relay_status()
-            .stream_updates_only();
+        let statuses = storage.home_relay_status().stream_updates_only();
         tokio::pin!(statuses);
         loop {
             tokio::select! {
