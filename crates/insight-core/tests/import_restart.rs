@@ -93,6 +93,7 @@ async fn assert_index_converges(
     revision: &str,
     term: &str,
 ) {
+    app.wait_for_pipeline_idle(collection).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let page = app.documents(collection, false, 0, 10);

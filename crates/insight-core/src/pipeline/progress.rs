@@ -281,6 +281,24 @@ impl ProgressTracker {
         }
     }
 
+    pub(super) async fn scan_failed(&self) {
+        let mut state = self.state.lock().await;
+        let ids = state
+            .collections
+            .iter()
+            .filter(|(_, c)| c.coverage.scanning)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            let collection = state.collection_mut(&id);
+            collection.coverage.scanning = false;
+            collection.coverage.scan_failed = true;
+            collection.snapshot.search = collection.coverage.snapshot();
+            collection.refresh_active();
+            self.changed(&mut state, &id, true);
+        }
+    }
+
     pub(super) async fn finish_index(&self, collection: &str, id: &str, outcome: Outcome) {
         self.update_search(collection, |search| {
             search.record(id, outcome);

@@ -461,11 +461,16 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
     )
     .unwrap();
     // This term is present in every body and in none of the filenames.
-    let result = state
-        .research()
-        .search(ns, "evidence", COUNT)
-        .await
-        .unwrap();
+    let result = search::search_index(
+        state.index_worker.index().unwrap(),
+        search::SearchParams {
+            query: "evidence",
+            collection_id: &collection,
+            offset: 0,
+            limit: COUNT,
+        },
+    )
+    .unwrap();
     state.shutdown().await.unwrap();
 
     assert_eq!(

@@ -394,15 +394,24 @@ impl Research {
     }
 
     pub(crate) async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
-        let mut coverage = match &self.pipeline {
-            Some(pipeline) => pipeline.search_coverage(collection_id).await,
-            None => SearchCoverage::default(),
+        self.search_snapshot(collection_id).await.0
+    }
+
+    // Opening a milli snapshot and sampling pipeline progress are separate
+    // operations. Even a zero-hit query must notice a concurrent index commit.
+    async fn search_snapshot(&self, collection_id: &str) -> (SearchCoverage, u64) {
+        let progress = match &self.pipeline {
+            Some(pipeline) => pipeline.get_progress(collection_id).await,
+            None => None,
         };
+        let (mut coverage, revision) = progress
+            .map(|p| (p.search, p.listing_revision))
+            .unwrap_or_default();
         if self.index.is_none() {
             coverage.catalog = SearchState::Unavailable;
             coverage.evidence = SearchState::Unavailable;
         }
-        coverage
+        (coverage, revision)
     }
 
     fn index_for(&self, status: SearchState) -> Result<&milli::Index, ResearchError> {
@@ -435,7 +444,8 @@ impl Research {
         limit: usize,
     ) -> Result<DocumentPage, ResearchError> {
         let collection_id = collection.to_string();
-        let mut coverage = self.search_coverage(&collection_id).await;
+        let snapshot = self.search_snapshot(&collection_id).await;
+        let mut coverage = snapshot.0;
         let index = self.index_for(coverage.catalog)?;
         let catalog = search::catalog_window(index, &collection_id, false, "", 0, limit, None)?;
         let ids: Vec<_> = catalog
@@ -509,6 +519,10 @@ impl Research {
         for id in stale {
             self.stale_result(collection, id).await;
         }
+        if snapshot != self.search_snapshot(&collection_id).await {
+            mark_incomplete(&mut coverage.catalog);
+            mark_incomplete(&mut coverage.evidence);
+        }
         Ok(DocumentPage {
             total: catalog.total,
             documents,
@@ -561,7 +575,8 @@ impl Research {
         limit: usize,
     ) -> Result<SearchResponse, ResearchError> {
         let collection_id = collection.to_string();
-        let mut coverage = self.search_coverage(&collection_id).await;
+        let snapshot = self.search_snapshot(&collection_id).await;
+        let mut coverage = snapshot.0;
         let results = search::search_index(
             self.index_for(coverage.evidence)?,
             SearchParams {
@@ -649,6 +664,9 @@ impl Research {
             });
         }
 
+        if snapshot != self.search_snapshot(&collection_id).await {
+            mark_incomplete(&mut coverage.evidence);
+        }
         Ok(SearchResponse {
             total_hits: results.total_hits,
             hits,

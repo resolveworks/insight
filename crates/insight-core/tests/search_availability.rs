@@ -144,3 +144,68 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
         .any(|row| { row.id == broken && row.name.as_deref() == Some("corrected.txt") }));
     app.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_entry() {
+    use insight_core::storage::{extraction_key, selection_key, SelectionRecord};
+    use iroh_blobs::Hash;
+    use xberg_support::text_extraction;
+
+    let app = App::new().await;
+    let left = app.collection("Waiting").await;
+    let right = app.collection("Selecting").await;
+    let id = app.import_ready(left, "note.txt", NOTE_TXT).await;
+    app.import_ready(right, "note.txt", NOTE_TXT).await;
+    app.wait_for_pipeline_idle(left).await;
+    let root = {
+        let storage = app.state.storage.read().await;
+        let root = storage
+            .publish_extraction(right, &id, text_extraction("Kestrel evidence"))
+            .await
+            .unwrap();
+        let doc = storage.docs().open(left).await.unwrap().unwrap();
+        let author = storage.author_id();
+        let len = storage.blob(&root).await.unwrap().unwrap().len();
+        doc.set_hash(
+            author,
+            extraction_key(&id, &root),
+            root.parse().unwrap(),
+            len as u64,
+        )
+        .await
+        .unwrap();
+        // The peer sent the selection entry, but not its record body.
+        let body = serde_json::to_vec(&SelectionRecord {
+            root: root.clone(),
+            mime: "text/plain".into(),
+        })
+        .unwrap();
+        doc.set_hash(
+            author,
+            selection_key(&id),
+            Hash::new(&body),
+            body.len() as u64,
+        )
+        .await
+        .unwrap();
+        doc.close().await.unwrap();
+        root
+    };
+    app.state.watch_namespace(left).await.unwrap();
+    app.wait_for_pipeline_idle(left).await;
+    let before = app.search(left, "kestrel", 10).await;
+    assert!(before.hits.is_empty());
+    assert_eq!(before.coverage.waiting, 1);
+    // Only the other collection publishes an entry. Its selection supplies
+    // exactly the bytes missing from this device's shared blob store.
+    app.state
+        .pipeline
+        .select_extraction(right, &id, &root)
+        .await
+        .unwrap();
+    let found = app.wait_for_hits(left, "kestrel", 1).await;
+    assert_eq!(found.hits[0].revision, root);
+    wait_for_coverage(&app, left, SearchState::Ready).await;
+    assert_eq!(app.search(left, "kestrel", 10).await.coverage.waiting, 0);
+    app.stop().await;
+}

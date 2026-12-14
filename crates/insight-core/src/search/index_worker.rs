@@ -94,8 +94,8 @@ impl IndexWorkerHandle {
     ///
     /// Every request queued before this one is processed first, so a shutdown
     /// never loses an index write that was already accepted. Once this returns
-    /// the worker no longer holds the index, which is what lets the same search
-    /// directory be opened again in this process.
+    /// the writer thread has released its mapping. The reader remains valid
+    /// until all handles are dropped.
     ///
     /// Calling this more than once, including concurrently, is a no-op that
     /// returns only after the thread has been joined.
@@ -275,14 +275,11 @@ fn process_request(
             documents,
             response_tx,
         } => {
-            let result = write_catalog_batch(index, indexer_config, documents).map(
-                |(commit, changed_terms)| {
-                    if !changed_terms.is_empty() {
-                        invalidate_terms(terms_cache, &changed_terms);
-                    }
-                    commit
-                },
-            );
+            let result = write_catalog_batch(index, indexer_config, documents).inspect(|commit| {
+                if !commit.changed_collections.is_empty() {
+                    invalidate_terms(terms_cache, &commit.changed_collections);
+                }
+            });
             let _ = response_tx.send(result);
         }
         IndexRequest::IndexBodies {

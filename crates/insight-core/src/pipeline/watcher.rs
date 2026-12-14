@@ -61,6 +61,7 @@ impl CollectionWatcher {
                     // An insert may have committed even if the operation that
                     // published it subsequently failed during flush or close.
                     LiveEvent::InsertLocal { entry } => {
+                        index.content_changed().await;
                         if let Some(id) = std::str::from_utf8(entry.key())
                             .ok()
                             .and_then(document_id_from_key)

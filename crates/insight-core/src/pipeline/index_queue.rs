@@ -21,6 +21,7 @@ struct QueueState {
     // The single consumer resolves these barriers between batches, after it
     // has finished all running work and accounted for the purged jobs.
     closing: HashMap<NamespaceId, Vec<oneshot::Sender<()>>>,
+    check_gaps: bool,
     stopping: bool,
     stopped: bool,
 }
@@ -71,7 +72,19 @@ impl IndexQueue {
     /// Running work may have observed older state, so it gets a follow-up.
     pub async fn enqueue(&self, namespace_id: NamespaceId, document_id: String) {
         let mut state = self.state.lock().await;
-        if state.stopping || state.closed.contains(&namespace_id) {
+        if !state.stopping {
+            self.schedule(&mut state, namespace_id, document_id).await;
+            self.ready.notify_one();
+        }
+    }
+
+    async fn schedule(
+        &self,
+        state: &mut QueueState,
+        namespace_id: NamespaceId,
+        document_id: String,
+    ) {
+        if state.closed.contains(&namespace_id) {
             return;
         }
         let key = (namespace_id, document_id);
@@ -83,15 +96,15 @@ impl IndexQueue {
             .await;
         state.pending.insert(key.clone());
         state.ready.push_back(key);
-        self.ready.notify_one();
     }
 
     /// One shared blob store backs every collection. Check only outstanding
     /// gaps when a burst of writes or acquisitions has settled.
     pub(super) async fn content_changed(&self) {
-        for (ns, id) in self.progress.unresolved().await {
-            self.enqueue(ns, id).await;
-        }
+        // Observe gaps *after* the running batch records its outcomes. A blob
+        // may have arrived between the availability check and the commit.
+        self.state.lock().await.check_gaps = true;
+        self.ready.notify_one();
     }
 
     pub(super) async fn observation_failed(&self, ns: NamespaceId) {
@@ -150,6 +163,11 @@ impl IndexQueue {
                 self.purge_closed(&mut state).await;
                 if cancel.is_cancelled() {
                     return None;
+                }
+                if state.ready.is_empty() && std::mem::take(&mut state.check_gaps) {
+                    for (ns, id) in self.progress.unresolved().await {
+                        self.schedule(&mut state, ns, id).await;
+                    }
                 }
                 if let Some(jobs) = state.take_batch(limit) {
                     return Some(jobs);

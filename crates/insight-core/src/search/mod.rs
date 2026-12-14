@@ -118,7 +118,7 @@ pub fn open_or_recover_index(path: &Path) -> Result<Index> {
         index_path_metadata(&path.join(INDEX_LOCK_FILE), false)?;
         match (open_index(path), before) {
             (Err(error), Some(before)) if index_is_damaged(&error) => {
-                log::warn!("Search index is damaged; creating an empty index: {error:#}");
+                log::warn!("Search index is damaged; creating an empty index");
                 replace_damaged_index(path, &before)?;
                 open_index(path)
             }
@@ -254,7 +254,7 @@ fn lock_index_for_recovery(file: &File) -> io::Result<()> {
     file.try_lock().map_err(Into::into)
 }
 
-/// The complete settings of a fresh or explicitly rebuilt catalog.
+/// The complete settings for a new search environment.
 fn configure_catalog<'i>(
     wtxn: &mut milli::heed::RwTxn<'i>,
     index: &'i Index,
@@ -391,9 +391,8 @@ fn write_catalog_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
     documents: Vec<CatalogDocument>,
-) -> Result<(CatalogCommit, HashSet<String>)> {
+) -> Result<CatalogCommit> {
     let mut changed_collections = HashSet::new();
-    let mut changed_terms = HashSet::new();
     let mut needs_body = Vec::with_capacity(documents.len());
     let mut replacements = Vec::new();
     let mut updates = Vec::new();
@@ -413,53 +412,46 @@ fn write_catalog_batch(
             let rows = index.documents(&txn, [internal_id])?;
             let (_, row) = rows.first().context("missing catalog row")?;
             let field = |name| fields.id(name).and_then(|id| row.get(id));
-            let summary: DocumentSummary =
-                serde_json::from_slice(field("summary").context("catalog row has no summary")?)?;
-            let selected: Option<String> = field("selected_revision")
-                .map(serde_json::from_slice)
-                .transpose()?;
-            let indexed: Option<String> = field("result_revision")
-                .map(serde_json::from_slice)
-                .transpose()?;
-            let was_ready: bool = serde_json::from_slice(
-                field("research_ready").context("catalog row has no Research eligibility")?,
-            )?;
-            let keep_body =
-                document.readable() && indexed.is_some() && indexed == document.selected_revision;
-            let research_ready = can_index && keep_body;
-            needs_body.push(can_index && !keep_body);
+            // The body and its revision were committed atomically. Check their
+            // presence and identity, never parse the evidence just to verify it.
+            let indexed = field("result_revision");
+            let partial = field("partially_indexed");
+            let has_content = field("content").is_some();
+            let keep_body = document.readable()
+                && has_content
+                && matches!(partial, Some(b"true" | b"false"))
+                && indexed
+                    .and_then(|v| serde_json::from_slice::<String>(v).ok())
+                    .is_some_and(|revision| Some(revision) == document.selected_revision);
+            let replace = (!keep_body && (indexed.is_some() || has_content || partial.is_some()))
+                || (field("document_name").is_some() && document.summary.name.is_none())
+                || (field("selected_revision").is_some() && document.selected_revision.is_none());
+            let ready = can_index && keep_body && !replace;
+            needs_body.push(can_index && !ready);
 
-            if (indexed.is_some() && !keep_body)
-                || (summary.name.is_some() && document.summary.name.is_none())
-                || (selected.is_some() && document.selected_revision.is_none())
-            {
-                if was_ready {
-                    changed_terms.insert(document.collection_id.clone());
-                }
-                changed_collections.insert(document.collection_id.clone());
-                replacements.push(document.fields(id, false)?);
-            } else if summary != document.summary
-                || selected != document.selected_revision
-                || was_ready != research_ready
-            {
-                if was_ready != research_ready
-                    || (research_ready && summary.name != document.summary.name)
-                {
-                    changed_terms.insert(document.collection_id.clone());
-                }
-                changed_collections.insert(document.collection_id.clone());
-                updates.push(document.fields(id, research_ready)?);
+            // Compare the same projection we write, including the denormalized
+            // filename, visibility and filter flags, not just the summary.
+            let collection = document.collection_id.clone();
+            let desired = document.fields(id, ready)?;
+            if replace {
+                changed_collections.insert(collection);
+                replacements.push(desired);
+            } else if desired.iter().any(|(key, value)| {
+                field(key)
+                    .and_then(|v| serde_json::from_slice::<Value>(v).ok())
+                    .as_ref()
+                    != Some(value)
+            }) {
+                changed_collections.insert(collection);
+                updates.push(desired);
             }
         }
     }
     index_documents(index, indexer_config, replacements, updates)?;
-    Ok((
-        CatalogCommit {
-            needs_body,
-            changed_collections,
-        },
-        changed_terms,
-    ))
+    Ok(CatalogCommit {
+        needs_body,
+        changed_collections,
+    })
 }
 
 /// Attach whole evidence bodies and enable Research in the same commit.
@@ -579,11 +571,17 @@ fn token_positions_overflow<'a>(tokens: impl Iterator<Item = milli::tokenizer::T
 /// A malformed document can reject a batch; storage failures affect the
 /// whole environment and must not be retried one document at a time.
 pub(crate) fn document_error(error: &anyhow::Error) -> bool {
+    use milli::UserError;
+    let user = match error.downcast_ref::<milli::Error>() {
+        Some(milli::Error::UserError(cause)) => Some(cause),
+        _ => error.downcast_ref::<UserError>(),
+    };
     matches!(
-        error.downcast_ref::<milli::Error>(),
-        Some(milli::Error::UserError(_))
-    ) || error.is::<milli::UserError>()
-        || error.is::<serde_json::Error>()
+        user,
+        Some(UserError::InvalidDocumentId { .. } | UserError::MissingDocumentId { .. })
+    ) || error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|e| !e.is_io())
 }
 
 fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {

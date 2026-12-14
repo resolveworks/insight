@@ -392,17 +392,15 @@ impl AppState {
     ///    the pipeline and stores,
     /// 2. settles in-flight publications, stops collection watchers and
     ///    acquisition, then drains all accepted indexing work,
-    /// 3. stops the search index writer and waits for its thread, releasing the
-    ///    index directory,
+    /// 3. stops the search index writer and waits for its thread,
     /// 4. shuts storage down: the docs engine, gossip, the blob store and the
     ///    endpoint, in that order, which flushes the stores to disk and releases
     ///    the files they hold.
     ///
     /// Concurrent callers are serialized: each returns only after the one
     /// performing the shutdown has completed, never as soon as another caller
-    /// has taken the tasks. Afterwards the app's data directory can be opened
-    /// again in this process, which is what makes a restart observable without
-    /// a process boundary. The state must not be used after this returns, and
+    /// has taken the tasks. Drop the state and all search readers before opening
+    /// the directory again. The state must not be used after this returns, and
     /// calling it again after a successful shutdown is a no-op.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut shutdown = self.shutdown.lock().await;
@@ -478,6 +476,7 @@ impl AppState {
         .await;
         let Ok(collections) = collections else {
             log::error!("Cannot enumerate local collections for search verification");
+            self.pipeline.scan_failed().await;
             return;
         };
         let mut indexed = self

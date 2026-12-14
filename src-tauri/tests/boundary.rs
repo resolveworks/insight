@@ -985,11 +985,9 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
         json!([])
     );
     assert_eq!(boundary.import(&other, &[report])["failed"], json!([]));
-    let unnamed = "a".repeat(64);
-    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
     eventually(
         || boundary.documents(&collection, false, "", 0, 10),
-        |page| page["total"] == 4,
+        |page| page["total"] == 3,
     );
     let page = boundary.documents(&collection, false, " climate rep. ", 0, 10);
     assert_eq!(page["total"], 2);
@@ -1002,21 +1000,38 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
         )
         .unwrap();
 
-    let matches =
-        |include_trashed, query| {
-            boundary.call("get_matching_document_ids", json!({
-        "collectionId": collection, "includeTrashed": include_trashed, "query": query,
-    })).unwrap()
-        };
+    let matches = |include_trashed: bool, query: &str| {
+        eventually(
+            || {
+                boundary.call("get_matching_document_ids", json!({
+            "collectionId": collection, "includeTrashed": include_trashed, "query": query,
+        })).unwrap_or_else(|error| error)
+            },
+            Value::is_array,
+        )
+    };
     assert_eq!(matches(false, " climate rep. "), json!([first]));
     let ids = matches(true, r#""climate" -rep"#);
     assert_eq!(ids.as_array().unwrap().len(), 2);
     assert!(ids.as_array().unwrap().contains(first));
     assert!(ids.as_array().unwrap().contains(second));
     let visible = matches(false, " ");
-    assert_eq!(visible.as_array().unwrap().len(), 3);
-    assert!(visible.as_array().unwrap().contains(&json!(unnamed)));
+    assert_eq!(visible.as_array().unwrap().len(), 2);
     assert_eq!(matches(true, "--- ..."), json!([]));
+
+    let unnamed = "a".repeat(64);
+    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
+    eventually(
+        || boundary.documents(&collection, true, "", 0, 10),
+        |page| page["total"] == 4,
+    );
+    let error = boundary.call_err(
+        "get_matching_document_ids",
+        json!({
+            "collectionId": collection, "includeTrashed": true, "query": "climate",
+        }),
+    );
+    assert_eq!(error["message"], "The document list is incomplete");
 }
 
 #[test]

@@ -130,6 +130,10 @@ impl Pipeline {
             .await;
     }
 
+    pub(crate) async fn scan_failed(&self) {
+        self.progress.scan_failed().await;
+    }
+
     /// Subscribe before sync starts. Joining again also verifies existing rows.
     pub async fn watch(&self, namespace: NamespaceId) -> anyhow::Result<()> {
         let ids = self.index_worker.index().and_then(|index| {
@@ -251,15 +255,17 @@ impl Pipeline {
         extraction: &str,
     ) -> anyhow::Result<()> {
         let _operation = self.operations.enter(namespace_id)?;
-        self.storage
+        let result = self
+            .storage
             .read()
             .await
             .select_extraction(namespace_id, document_id, extraction)
-            .await?;
+            .await;
         self.index_queue
             .enqueue(namespace_id, document_id.to_string())
             .await;
-        Ok(())
+        self.index_queue.content_changed().await;
+        result
     }
 
     /// Request ordinary catalog acquisition on an already watched collection.
@@ -271,36 +277,52 @@ impl Pipeline {
 
     /// Hide a retained source and update its catalog row before returning.
     pub async fn trash_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
     ) -> anyhow::Result<()> {
-        let _operation = self.operations.enter(namespace_id)?;
-        self.storage
-            .read()
-            .await
-            .trash_document(namespace_id, document_id)
-            .await?;
-        self.update_membership_catalog(namespace_id, &[document_id])
-            .await;
-        Ok(())
+        self.change_membership(namespace, id, true).await
     }
 
     /// Restore a source and update its catalog row without invoking a parser.
     pub async fn restore_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
     ) -> anyhow::Result<()> {
-        let _operation = self.operations.enter(namespace_id)?;
-        self.storage
-            .read()
-            .await
-            .restore_document(namespace_id, document_id)
-            .await?;
-        self.update_membership_catalog(namespace_id, &[document_id])
-            .await;
-        Ok(())
+        self.change_membership(namespace, id, false).await
+    }
+
+    async fn change_membership(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        id: &str,
+        trash: bool,
+    ) -> anyhow::Result<()> {
+        // As with batch trash, dropping a command future cannot abandon a
+        // publication, its index handoff, or pending progress accounting.
+        let operation = self.operations.enter(namespace)?;
+        let pipeline = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let _operation = operation;
+            let storage = pipeline.storage.read().await;
+            let result = if trash {
+                storage.trash_document(namespace, &id).await
+            } else {
+                storage.restore_document(namespace, &id).await
+            };
+            drop(storage);
+            if result.is_ok() {
+                pipeline.update_membership_catalog(namespace, &[&id]).await;
+            } else {
+                // A flush or close error may follow a committed publication.
+                pipeline.index_queue.enqueue(namespace, id).await;
+            }
+            pipeline.index_queue.content_changed().await;
+            result
+        })
+        .await?
     }
 
     async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_ids: &[&str]) {

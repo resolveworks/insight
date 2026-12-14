@@ -183,32 +183,19 @@ async fn project(
     if searchable.is_empty() {
         return Ok(());
     }
-    let mut bodies = Vec::new();
-    let mut size = 0;
-    for &(_, head, needed) in &searchable {
-        if !needed {
-            continue;
-        }
-        let Ok(Some(evidence)) = storage.read().await.evidence(namespace, head).await else {
-            continue;
-        };
-        size += evidence.text.len();
-        bodies.push(DocumentBody {
-            result_revision: head.revision().expect("readable selection").to_owned(),
-            document_id: head.id.clone(),
-            content: evidence.text,
-            collection_id: collection.clone(),
-        });
-        if size >= BODY_BATCH_BYTES {
-            writer.index_bodies(std::mem::take(&mut bodies)).await?;
-            progress.catalog_changed(&collection).await;
-            size = 0;
-        }
-    }
-    if !bodies.is_empty() {
-        writer.index_bodies(bodies).await?;
-        progress.catalog_changed(&collection).await;
-    }
+    // A failed write does not invalidate bodies from previous transactions.
+    // Confirm coverage even on error so only missing bodies need a retry.
+    let write = write_bodies(
+        storage,
+        writer,
+        progress,
+        namespace,
+        &collection,
+        searchable
+            .iter()
+            .filter_map(|&(_, head, needed)| needed.then_some(head)),
+    )
+    .await;
     // Read only revision and coverage flags, for both reused and new bodies.
     let indexed = search::extractions_index_coverage(
         writer.index().expect("successful catalog commit"),
@@ -228,6 +215,40 @@ async fn project(
                 Outcome::Current
             };
         }
+    }
+    write
+}
+
+async fn write_bodies<'a>(
+    storage: &RwLock<Storage>,
+    writer: &IndexWorkerHandle,
+    progress: &ProgressTracker,
+    namespace: NamespaceId,
+    collection: &str,
+    heads: impl Iterator<Item = &'a DocumentHead>,
+) -> anyhow::Result<()> {
+    let mut bodies = Vec::new();
+    let mut size = 0;
+    for head in heads {
+        let Ok(Some(evidence)) = storage.read().await.evidence(namespace, head).await else {
+            continue;
+        };
+        size += evidence.text.len();
+        bodies.push(DocumentBody {
+            result_revision: head.revision().expect("readable selection").to_owned(),
+            document_id: head.id.clone(),
+            content: evidence.text,
+            collection_id: collection.to_owned(),
+        });
+        if size >= BODY_BATCH_BYTES {
+            writer.index_bodies(std::mem::take(&mut bodies)).await?;
+            progress.catalog_changed(collection).await;
+            size = 0;
+        }
+    }
+    if !bodies.is_empty() {
+        writer.index_bodies(bodies).await?;
+        progress.catalog_changed(collection).await;
     }
     Ok(())
 }

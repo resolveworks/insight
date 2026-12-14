@@ -1,5 +1,5 @@
-//! Authoritative membership and selection reads. Only a rebuild needs every
-//! head; browsing, ordering and counting documents belong to the milli catalog.
+//! Authoritative membership and selection reads. Browsing, ordering and
+//! counting documents belong to the local search catalog.
 
 use std::collections::HashMap;
 
