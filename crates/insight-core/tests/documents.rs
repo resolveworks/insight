@@ -202,11 +202,12 @@ async fn canonical_image_reference_resolves_to_a_figure() {
     let extraction = app.extraction(namespace, &unicode).await;
     assert_eq!(extraction.figures[0].occurrence, 0);
     assert_eq!(extraction.figures[0].mime, "image/jpeg");
-    let figure = app
+    let (revision, figure) = app
         .research()
-        .figure(namespace, &unicode, &extraction.revision, 0)
+        .figure(namespace, &unicode, None, 0)
         .await
         .unwrap();
+    assert_eq!(revision, extraction.revision);
     assert!(!figure.bytes.is_empty());
     app.stop().await;
 }

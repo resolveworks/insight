@@ -410,13 +410,13 @@ async fn retained_citations_survive_selection_and_trash() {
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &old.revision, 0)
+            .figure(namespace, &document_id, Some(&old.revision), 0)
             .await,
         Err(ResearchError::StaleRevision { .. })
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &new_revision, 0)
+            .figure(namespace, &document_id, Some(&new_revision), 0)
             .await,
         Err(ResearchError::InvalidRange { .. })
     ));
@@ -614,7 +614,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     );
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &extraction.revision, 0)
+            .figure(namespace, &document_id, Some(&extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
@@ -635,9 +635,9 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .unwrap();
 
     // Reading and figures are served from the unchanged result immediately.
-    let figure = app
+    let (_, figure) = app
         .research()
-        .figure(namespace, &document_id, &extraction.revision, 0)
+        .figure(namespace, &document_id, Some(&extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
@@ -691,9 +691,9 @@ async fn two_collections_scope_citations_and_figure_access() {
     // Figures are addressed by document, revision and occurrence within the
     // requested collection.
     let extraction = app.extraction(left, &shared).await;
-    let figure = app
+    let (_, figure) = app
         .research()
-        .figure(left, &shared, &extraction.revision, 0)
+        .figure(left, &shared, Some(&extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
@@ -704,7 +704,7 @@ async fn two_collections_scope_citations_and_figure_access() {
         .figure(
             left,
             &shared,
-            &extraction.revision,
+            Some(&extraction.revision),
             extraction.figures.len(),
         )
         .await
@@ -715,9 +715,9 @@ async fn two_collections_scope_citations_and_figure_access() {
     );
     // Each collection's independently completed run has its own identity.
     let right_extraction = app.extraction(right, &shared).await;
-    let same = app
+    let (_, same) = app
         .research()
-        .figure(right, &shared, &right_extraction.revision, 0)
+        .figure(right, &shared, Some(&right_extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(same.bytes, figure.bytes);
@@ -746,7 +746,7 @@ async fn two_collections_scope_citations_and_figure_access() {
     let left_extraction = app.extraction(left, &left_only).await;
     assert!(matches!(
         app.research()
-            .figure(right, &left_only, &left_extraction.revision, 0)
+            .figure(right, &left_only, Some(&left_extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
@@ -759,13 +759,13 @@ async fn two_collections_scope_citations_and_figure_access() {
         .unwrap();
     assert!(matches!(
         app.research()
-            .figure(left, &shared, &extraction.revision, 0)
+            .figure(left, &shared, Some(&extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(app
         .research()
-        .figure(right, &shared, &right_extraction.revision, 0)
+        .figure(right, &shared, Some(&right_extraction.revision), 0)
         .await
         .is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
@@ -991,7 +991,7 @@ async fn waiting_states_describe_missing_content() {
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &unknown_membership, "any-revision", 0)
+            .figure(namespace, &unknown_membership, Some("any-revision"), 0)
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));

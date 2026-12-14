@@ -726,20 +726,6 @@ impl Research {
         )
     }
 
-    /// The selected revision of an active document, for a tool opening a
-    /// figure without an explicit revision.
-    pub async fn current_revision(
-        &self,
-        collection: NamespaceId,
-        document_id: &str,
-    ) -> Result<String, ResearchError> {
-        let head = Self::checked_head(&self.storage, collection, document_id, None).await?;
-        Ok(head
-            .revision()
-            .expect("a ready document has a root")
-            .to_string())
-    }
-
     // =====================================================================
     // Desktop reader
     // =====================================================================
@@ -824,12 +810,7 @@ impl Research {
     ) -> Result<FigurePayload, ResearchError> {
         let (_, root) =
             Self::named_document(&self.storage, collection, document_id, revision).await?;
-        let figures = self
-            .storage
-            .artifact_figures(collection, document_id, root)
-            .await?
-            .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&self.storage, document_id, &figures, occurrence).await
+        Self::figure_payload(&self.storage, collection, document_id, root, occurrence).await
     }
 
     /// Stream a member's original without requiring an extraction to be local.
@@ -869,30 +850,34 @@ impl Research {
     // Shared resolution
     // =====================================================================
 
-    /// A figure's bytes, checked against the document's current revision.
+    /// A figure and its resolved revision from the current extraction of an
+    /// active document. If supplied, `revision` must match that extraction.
     pub async fn figure(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: &str,
+        revision: Option<&str>,
         occurrence: usize,
-    ) -> Result<FigurePayload, ResearchError> {
-        let head =
-            Self::checked_head(&self.storage, collection, document_id, Some(revision)).await?;
-        let evidence = self
-            .storage
-            .evidence(collection, &head)
-            .await?
-            .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&self.storage, document_id, &evidence.figures, occurrence).await
+    ) -> Result<(String, FigurePayload), ResearchError> {
+        let head = Self::checked_head(&self.storage, collection, document_id, revision).await?;
+        let revision = head.revision().expect("a ready document has a root");
+        let root = revision.parse().map_err(anyhow::Error::from)?;
+        let payload =
+            Self::figure_payload(&self.storage, collection, document_id, root, occurrence).await?;
+        Ok((revision.to_string(), payload))
     }
 
     async fn figure_payload(
         storage: &Storage,
+        collection: NamespaceId,
         document_id: &str,
-        figures: &[FigureRef],
+        root: Hash,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
+        let figures = storage
+            .artifact_figures(collection, document_id, root)
+            .await?
+            .ok_or_else(|| waiting(document_id))?;
         let Some(figure) = figures.get(occurrence) else {
             return Err(ResearchError::InvalidRange {
                 message: format!(
