@@ -82,7 +82,7 @@ fn collection_terms_document(state: &AppState, collection_id: &str) -> Result<Do
             // Refresh under the lock so a concurrent index write's invalidation
             // cannot be followed by inserting the snapshot it just invalidated.
             let terms = crate::search::get_collection_terms(
-                &state.search,
+                state.index_worker.index().context("search unavailable")?,
                 collection_id,
                 COLLECTION_TERMS_LIMIT,
             )

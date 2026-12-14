@@ -51,7 +51,7 @@ impl BlockedWriter {
     async fn hold(state: &AppState) -> Self {
         let (locked_tx, locked_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        let index = state.search.clone();
+        let index = state.index_worker.index().unwrap().clone();
         let task = tokio::task::spawn_blocking(move || {
             let _txn = index.write_txn().unwrap();
             locked_tx.send(()).unwrap();
@@ -450,8 +450,16 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
 
     // Read the persisted index directly on reopen, before starting watchers.
     let (state, _events) = AppState::new(config).await.unwrap();
-    let catalog =
-        search::catalog_window(&state.search, &collection, false, "", 0, COUNT, None).unwrap();
+    let catalog = search::catalog_window(
+        state.index_worker.index().unwrap(),
+        &collection,
+        false,
+        "",
+        0,
+        COUNT,
+        None,
+    )
+    .unwrap();
     // This term is present in every body and in none of the filenames.
     let result = state
         .research()
@@ -510,9 +518,11 @@ async fn unavailable_index_writer_does_not_fail_storage_mutations() {
         .get_import_failures(&collection)
         .await
         .is_empty());
-    assert!(search::indexed_document_ids(&state.search, &collection)
-        .unwrap()
-        .is_empty());
+    assert!(
+        search::indexed_document_ids(state.index_worker.index().unwrap(), &collection)
+            .unwrap()
+            .is_empty()
+    );
 
     state.pipeline.trash_document(ns, id).await.unwrap();
     let trashed = state.research().document(ns, id).await.unwrap().unwrap();
@@ -583,20 +593,38 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
         .unwrap());
     state.watch_namespace(ns).await.unwrap();
     wait_for_pipeline_idle(&state, &collection).await;
-    let trashed =
-        search::catalog_window(&state.search, &collection, true, "", 0, 10, None).unwrap();
+    let trashed = search::catalog_window(
+        state.index_worker.index().unwrap(),
+        &collection,
+        true,
+        "",
+        0,
+        10,
+        None,
+    )
+    .unwrap();
     assert_eq!(trashed.total, 1);
     assert_eq!(&trashed.documents[0].id, id);
     assert!(!trashed.documents[0].is_active());
     let external_id = search::document_external_id(&collection, id);
-    assert!(
-        search::get_indexed_document_by_external_id(&state.search, &external_id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(search::get_indexed_document_by_external_id(
+        state.index_worker.index().unwrap(),
+        &external_id
+    )
+    .unwrap()
+    .is_none());
 
     state.pipeline.restore_document(ns, id).await.unwrap();
-    let page = search::catalog_window(&state.search, &collection, false, "", 0, 10, None).unwrap();
+    let page = search::catalog_window(
+        state.index_worker.index().unwrap(),
+        &collection,
+        false,
+        "",
+        0,
+        10,
+        None,
+    )
+    .unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(&page.documents[0].id, id);
 
@@ -621,7 +649,8 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.imported.len(), 1);
     let previous = wait_for_idle(&mut events, &collection).await;
-    let indexed = search::indexed_document_ids(&state.search, &collection).unwrap();
+    let indexed =
+        search::indexed_document_ids(state.index_worker.index().unwrap(), &collection).unwrap();
     assert_eq!(indexed.len(), 1);
     assert!(indexed.contains(&report.imported[0].document_id));
 
@@ -660,8 +689,10 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
         .collection_exists(ns)
         .await
         .unwrap());
-    assert!(search::indexed_document_ids(&state.search, &collection)
-        .unwrap()
-        .is_empty());
+    assert!(
+        search::indexed_document_ids(state.index_worker.index().unwrap(), &collection)
+            .unwrap()
+            .is_empty()
+    );
     state.shutdown().await.unwrap();
 }

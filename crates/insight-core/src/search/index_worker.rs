@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::Context;
-use milli::update::{ClearDocuments, IndexerConfig};
+use milli::update::IndexerConfig;
 use milli::Index;
 use tokio::sync::{mpsc, oneshot};
 
@@ -43,10 +43,6 @@ enum IndexRequest {
         document_ids: Vec<String>,
         response_tx: oneshot::Sender<anyhow::Result<bool>>,
     },
-    /// Clear all documents and install the current catalog settings.
-    ResetCatalog {
-        response_tx: oneshot::Sender<anyhow::Result<()>>,
-    },
     /// Delete every document index record in a collection.
     DeleteCollectionDocuments {
         collection_id: String,
@@ -60,6 +56,7 @@ enum IndexRequest {
 /// [`IndexWorkerHandle::shutdown`] stops it and waits for its thread.
 #[derive(Clone)]
 pub struct IndexWorkerHandle {
+    index: Option<Arc<Index>>,
     worker: Arc<Worker>,
     terms_cache: TermsCache,
 }
@@ -75,6 +72,24 @@ struct Worker {
 }
 
 impl IndexWorkerHandle {
+    /// A closed writer when even opening the disposable environment failed.
+    pub(crate) fn unavailable() -> Self {
+        let (tx, _) = mpsc::channel(1);
+        Self {
+            index: None,
+            worker: Arc::new(Worker {
+                tx,
+                join: tokio::sync::Mutex::new(None),
+            }),
+            terms_cache: TermsCache::default(),
+        }
+    }
+
+    /// The local reader, absent if this device cannot open search.
+    pub fn index(&self) -> Option<&Arc<Index>> {
+        self.index.as_ref()
+    }
+
     /// Stop the worker and wait for its thread to finish.
     ///
     /// Every request queued before this one is processed first, so a shutdown
@@ -175,19 +190,6 @@ impl IndexWorkerHandle {
             .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
     }
 
-    /// Clear all documents and install the current catalog settings. Returns after commit.
-    pub(crate) async fn reset_catalog(&self) -> anyhow::Result<()> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.worker
-            .tx
-            .send(IndexRequest::ResetCatalog { response_tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker channel closed"))?;
-        response_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("Index worker dropped response"))?
-    }
-
     /// Delete every document index record in a collection.
     ///
     /// Returns the number of records deleted.
@@ -224,6 +226,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
     let terms_cache = TermsCache::default();
     let worker_terms_cache = terms_cache.clone();
 
+    let reader = index.clone();
     let join = thread::Builder::new()
         .name("index-worker".into())
         .spawn(move || {
@@ -248,6 +251,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
         .expect("Failed to spawn index worker thread");
 
     IndexWorkerHandle {
+        index: Some(reader),
         worker: Arc::new(Worker {
             tx,
             join: tokio::sync::Mutex::new(Some(join)),
@@ -310,21 +314,6 @@ fn process_request(
                     .remove(&collection_id);
             }
 
-            let _ = response_tx.send(result);
-        }
-
-        IndexRequest::ResetCatalog { response_tx } => {
-            let result = (|| -> anyhow::Result<()> {
-                let mut txn = index.write_txn()?;
-                ClearDocuments::new(&mut txn, index).execute()?;
-                super::configure_catalog(&mut txn, index, indexer_config)?;
-                txn.commit()?;
-                terms_cache
-                    .lock()
-                    .expect("terms cache lock poisoned")
-                    .clear();
-                Ok(())
-            })();
             let _ = response_tx.send(result);
         }
 

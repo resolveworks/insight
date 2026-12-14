@@ -138,6 +138,7 @@ impl Pipeline {
                 report.record(result);
             }
             report.log_outcome("re-extraction");
+            pipeline.index_queue.content_changed().await;
             pipeline.progress.finish_background(&collection).await;
             report
         })

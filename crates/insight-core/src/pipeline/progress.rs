@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::coverage::{Coverage, Outcome};
 use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -109,6 +110,7 @@ struct Reader {
 #[derive(Default)]
 struct CollectionProgress {
     snapshot: PipelineProgress,
+    coverage: Coverage,
     last_emitted_revision: u64,
     background: usize,
     outstanding: HashMap<u64, usize>,
@@ -118,7 +120,10 @@ struct CollectionProgress {
 
 impl CollectionProgress {
     fn refresh_active(&mut self) -> bool {
-        let active = !self.outstanding.is_empty() || self.background > 0;
+        let active = !self.outstanding.is_empty()
+            || self.background > 0
+            || self.coverage.pending > 0
+            || self.coverage.scanning;
         let changed = self.snapshot.active != active;
         self.snapshot.active = active;
         changed
@@ -255,6 +260,45 @@ impl ProgressTracker {
             task.await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn update_search(&self, id: &str, change: impl FnOnce(&mut Coverage)) {
+        let mut state = self.state.lock().await;
+        let collection = state.collection_or_insert(id);
+        change(&mut collection.coverage);
+        let next = collection.coverage.snapshot();
+        let active_changed = collection.refresh_active();
+        let previous = collection.snapshot.search;
+        if active_changed || previous != next {
+            collection.snapshot.search = next;
+            self.changed(
+                &mut state,
+                id,
+                active_changed
+                    || previous.catalog != next.catalog
+                    || previous.evidence != next.evidence,
+            );
+        }
+    }
+
+    pub(super) async fn finish_index(&self, collection: &str, id: &str, outcome: Outcome) {
+        self.update_search(collection, |search| {
+            search.record(id, outcome);
+            search.pending -= 1;
+        })
+        .await;
+    }
+
+    pub(super) async fn unresolved(&self) -> Vec<(iroh_docs::NamespaceId, String)> {
+        let state = self.state.lock().await;
+        let mut unresolved = Vec::new();
+        for (collection, progress) in &state.collections {
+            let Ok(ns) = collection.parse::<iroh_docs::NamespaceId>() else {
+                continue;
+            };
+            unresolved.extend(progress.coverage.unresolved().map(|id| (ns, id.clone())));
+        }
+        unresolved
     }
 
     /// Register a nonempty import request, joining any outstanding requests in this collection.

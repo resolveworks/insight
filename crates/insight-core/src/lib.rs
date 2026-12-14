@@ -31,11 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
+use futures::TryStreamExt;
 use tokio::sync::{watch, MutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use milli::update::IndexerConfig;
-use milli::Index;
 use serde::{Deserialize, Serialize};
 
 /// Collection info - the canonical summary used across API responses and agent
@@ -247,7 +247,7 @@ struct ShutdownState {
     completed: bool,
 }
 
-/// Serializes collection lifetimes with global index rebuilds, not document operations.
+/// Serializes collection lifetimes, not document operations.
 #[derive(Default)]
 struct CollectionAdmin {
     serial: tokio::sync::Mutex<()>,
@@ -288,10 +288,6 @@ pub struct AppState {
     pub settings: Arc<SettingsFile>,
     /// Storage - initialized in setup(), always available to commands.
     pub storage: Arc<RwLock<Storage>>,
-    /// Search index - shared for reads, writes go through the index worker.
-    ///
-    /// Note: no `RwLock` needed since LMDB handles read concurrency internally.
-    pub search: Arc<Index>,
     /// Index worker handle for search write operations.
     pub index_worker: IndexWorkerHandle,
     /// File-backed conversation memory (messages + metadata sidecars).
@@ -319,13 +315,14 @@ impl AppState {
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
         let storage = Storage::open(&config.iroh_dir).await?;
 
-        let index = search::open_index(&config.search_dir)?;
-        let indexer_config = IndexerConfig::default();
-
         let storage = Arc::new(RwLock::new(storage));
-        let search = Arc::new(index);
-
-        let index_worker = spawn_index_worker(search.clone(), indexer_config);
+        let index_worker = match search::open_or_recover_index(&config.search_dir) {
+            Ok(index) => spawn_index_worker(Arc::new(index), IndexerConfig::default()),
+            Err(_) => {
+                log::error!("Search is unavailable; continuing with collection storage");
+                IndexWorkerHandle::unavailable()
+            }
+        };
 
         let memory = Arc::new(FileConversationMemory::new(
             config.conversations_dir.clone(),
@@ -335,12 +332,16 @@ impl AppState {
         let (pipeline, events_rx) =
             Pipeline::new(storage.clone(), index_worker.clone(), settings.clone());
 
+        let mut namespaces = storage.read().await.docs().list().await?;
+        while let Some((namespace, _)) = namespaces.try_next().await? {
+            pipeline.checking(namespace).await;
+        }
+
         Ok((
             Self {
                 config,
                 settings,
                 storage,
-                search,
                 index_worker,
                 memory,
                 pipeline: Arc::new(pipeline),
@@ -354,7 +355,7 @@ impl AppState {
 
     /// The scoped research operations over this state's index and storage.
     pub fn research(&self) -> Research {
-        Research::new(self.search.clone(), self.storage.clone())
+        Research::for_app(self)
     }
 
     /// Register and start a chat run for one conversation.
@@ -438,7 +439,7 @@ impl AppState {
     /// collections. Called once at startup.
     ///
     /// Subscribe to every existing collection before resuming live sync.
-    /// Watchers acquire missing peer content without repairing the local index.
+    /// Verify local search independently of missing peer content.
     ///
     /// Fails when the persisted settings cannot be read or parsed; invalid
     /// settings are never silently treated as an unconfigured provider.
@@ -463,21 +464,36 @@ impl AppState {
 
     /// Subscribe to and resume live sync for every existing collection.
     async fn watch_existing_collections(&self) {
-        let collections = {
-            let storage = self.storage.read().await;
-            match storage.list_collections().await {
-                Ok(c) => c,
-                Err(_) => {
-                    log::warn!("Failed to list collections for watching");
-                    return;
-                }
-            }
+        let collections = async {
+            self.storage
+                .read()
+                .await
+                .docs()
+                .list()
+                .await?
+                .map_ok(|(id, _)| id)
+                .try_collect::<Vec<_>>()
+                .await
+        }
+        .await;
+        let Ok(collections) = collections else {
+            log::error!("Cannot enumerate local collections for search verification");
+            return;
         };
-
-        for (namespace_id, _) in &collections {
-            // Subscribe before sync starts so startup neighbor and sync events
-            // reach the watcher rather than landing before it listens.
-            if self.pipeline.watch(*namespace_id).await.is_err() {
+        let mut indexed = self
+            .index_worker
+            .index()
+            .and_then(|index| search::catalog_ids(index).ok());
+        for namespace_id in &collections {
+            let ids = indexed
+                .as_mut()
+                .map(|all| all.remove(&namespace_id.to_string()).unwrap_or_default());
+            if self
+                .pipeline
+                .watch_and_verify(*namespace_id, ids)
+                .await
+                .is_err()
+            {
                 log::error!("Failed to watch collection at startup");
                 continue;
             }
@@ -491,6 +507,23 @@ impl AppState {
                 .is_err()
             {
                 log::warn!("Failed to resume collection sync at startup");
+            }
+        }
+
+        // A crash between removing a namespace and deleting its index rows
+        // leaves records that no live collection scan can discover.
+        for (collection, ids) in indexed.unwrap_or_default() {
+            let ids: Vec<_> = ids.into_iter().collect();
+            for chunk in ids.chunks(128) {
+                if self
+                    .index_worker
+                    .delete_documents(collection.clone(), chunk.to_vec())
+                    .await
+                    .is_err()
+                {
+                    log::error!("Failed to remove obsolete search records");
+                    break;
+                }
             }
         }
 
@@ -543,14 +576,6 @@ impl AppState {
         log::info!("Joined collection");
 
         Ok(namespace_id)
-    }
-
-    /// Rebuild the disposable search index for all local collections from
-    /// their published extractions, without downloading or extracting anything.
-    /// Searches may see incomplete results until the rebuild succeeds.
-    pub async fn rebuild_search_index(&self) -> anyhow::Result<()> {
-        let _admin = self.collection_admin.enter().await?;
-        self.pipeline.rebuild_search_index().await
     }
 
     /// Remove a collection and delete its conversations and search index entries.
@@ -662,11 +687,6 @@ mod tests {
                 .expect("new admin calls must not wait for shutdown")
                 .unwrap_err();
         assert!(error.to_string().contains("shutting down"), "{error}");
-        let error = tokio::time::timeout(Duration::from_secs(5), state.rebuild_search_index())
-            .await
-            .expect("a new rebuild must not wait for shutdown")
-            .unwrap_err();
-        assert!(error.to_string().contains("shutting down"), "{error}");
         assert!(state
             .storage
             .read()
@@ -677,18 +697,6 @@ mod tests {
 
         release.send(()).unwrap();
         shutdown.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn rebuild_reports_when_the_index_cannot_be_cleared() {
-        let (_dir, state) = test_state().await;
-        state.index_worker.shutdown().await.unwrap();
-        let error = state.rebuild_search_index().await.unwrap_err();
-        assert!(
-            error.to_string().contains("failed to clear search index"),
-            "{error:#}"
-        );
-        state.shutdown().await.unwrap();
     }
 
     #[tokio::test]

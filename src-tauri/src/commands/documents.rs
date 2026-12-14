@@ -59,8 +59,17 @@ pub async fn get_documents(
     state: State<'_, AppState>,
 ) -> CommandResult<CatalogWindow> {
     let namespace = require_collection(&state, collection_id).await?;
+    let Some(index) = state.index_worker.index() else {
+        // The layout renders search unavailability instead of a listing.
+        return Ok(CatalogWindow {
+            offset: 0,
+            total: 0,
+            documents: Vec::new(),
+            version: "unavailable".into(),
+        });
+    };
     search::catalog_window(
-        &state.search,
+        index,
         &namespace.to_string(),
         include_trashed,
         &query,
@@ -80,8 +89,15 @@ pub async fn get_matching_document_ids(
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<String>> {
     let namespace = require_collection(&state, collection_id).await?;
+    let coverage = state.pipeline.search_coverage(&namespace.to_string()).await;
+    if coverage.catalog != crate::core::pipeline::SearchState::Ready || coverage.unnamed > 0 {
+        return Err(CommandError::internal("The document list is incomplete"));
+    }
     search::catalog_matching_ids(
-        &state.search,
+        state
+            .index_worker
+            .index()
+            .ok_or_else(|| CommandError::internal("Search unavailable"))?,
         &namespace.to_string(),
         include_trashed,
         &query,

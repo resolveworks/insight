@@ -3,26 +3,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context;
-use futures::TryStreamExt;
 use iroh_docs::NamespaceId;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::research::summary_of;
-use crate::search::{CatalogDocument, DocumentBody, IndexWorkerHandle};
+use crate::search::{self, CatalogDocument, DocumentBody, IndexWorkerHandle};
 use crate::storage::{DocumentHead, ResultState, Storage};
 
+use super::coverage::Outcome;
 use super::index_queue::IndexQueue;
 use super::progress::ProgressTracker;
-use super::types::IndexJob;
 
-// Whole-document content is larger than typical milli records; keep the
-// documents in one transaction bounded as well as the queue's active work.
+// A single oversized extraction still goes through intact.
 const INDEX_BATCH: usize = 20;
+const BODY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Start the index worker. Artifact acquisition, never content-ready events,
-/// schedules the follow-up when selected content is unavailable.
+/// Start the sole consumer. Each batch reads current winners inside the same
+/// lane as the immediate membership updates. A later change gets another turn.
 pub fn spawn_index_worker(
     queue: IndexQueue,
     storage: Arc<RwLock<Storage>>,
@@ -33,282 +31,237 @@ pub fn spawn_index_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            // Work queued during a rebuild must read current heads, not write
-            // a pre-rebuild snapshot. Always await submitted writer requests.
             let _lane = index_lane.lock().await;
-            reconcile_batch(&storage, &index_worker, &progress, &cancel, jobs).await;
+            let mut groups = HashMap::<_, Vec<_>>::new();
+            for job in &jobs {
+                groups
+                    .entry(job.namespace_id)
+                    .or_default()
+                    .push(job.document_id.as_str());
+            }
+            for (namespace, ids) in groups {
+                reconcile(&storage, &index_worker, &progress, namespace, &ids, None).await;
+            }
         }
         queue.shutdown().await;
     })
 }
 
-async fn reconcile_batch(
+/// For a local membership action, commit the visible row now but hand off
+/// any required body to the queue. Otherwise settle both stages here.
+pub(super) async fn reconcile(
     storage: &RwLock<Storage>,
-    index_worker: &IndexWorkerHandle,
+    writer: &IndexWorkerHandle,
     progress: &ProgressTracker,
-    cancel: &CancellationToken,
-    jobs: Vec<IndexJob>,
+    namespace: NamespaceId,
+    ids: &[&str],
+    defer: Option<&IndexQueue>,
 ) {
-    let mut members = Vec::new();
-    let mut evictions: HashMap<String, Vec<String>> = HashMap::new();
-    for job in &jobs {
-        if cancel.is_cancelled() {
-            break;
+    let collection = namespace.to_string();
+    let mut work = vec![ids];
+    while let Some(batch) = work.pop() {
+        let mut outcomes = vec![Outcome::CatalogFailed; batch.len()];
+        let result = project(
+            storage,
+            writer,
+            progress,
+            namespace,
+            batch,
+            &mut outcomes,
+            defer.is_some(),
+        )
+        .await;
+        if let Err(error) = &result {
+            // A rejected input aborts its entire milli transaction. Split only
+            // document errors, never fan out a disk or writer failure.
+            if batch.len() > 1 && search::document_error(error) {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                work.extend([right, left]);
+                continue;
+            }
         }
-        match storage
-            .read()
-            .await
-            .document_head(job.namespace_id, &job.document_id)
-            .await
-        {
-            Ok(Some(head)) => members.push((job.namespace_id, head)),
-            Ok(None) => evictions
-                .entry(job.namespace_id.to_string())
-                .or_default()
-                .push(job.document_id.clone()),
-            Err(_) => log::error!("Reading winning head failed"),
-        }
-    }
-
-    // Rebuild callers receive detailed errors. Background logs must not include
-    // the evidence or identifiers that may be present in their error chains.
-    let errors = reconcile_members(storage, index_worker, Some(progress), cancel, members).await;
-    if !errors.is_empty() {
-        log::error!("Index reconciliation failed: {} errors", errors.len());
-    }
-    for (collection, ids) in evictions {
-        if cancel.is_cancelled() {
-            break;
-        }
-        match index_worker.delete_documents(collection.clone(), ids).await {
-            Ok(true) => progress.catalog_changed(&collection).await,
-            Ok(false) => {}
-            Err(_) => log::error!("Evicting absent catalog members failed"),
-        }
-    }
-    for job in jobs {
-        progress
-            .finish_background(&job.namespace_id.to_string())
+        if defer.is_none() && outcomes.iter().any(|o| o.failed()) {
+            // One fresh observation after a failed attempt. Never run a
+            // self-reenqueuing job when the failure persists.
+            let retry: Vec<_> = batch
+                .iter()
+                .zip(&outcomes)
+                .filter_map(|(&id, o)| o.failed().then_some(id))
+                .collect();
+            let mut retried = vec![Outcome::CatalogFailed; retry.len()];
+            let _ = project(
+                storage,
+                writer,
+                progress,
+                namespace,
+                &retry,
+                &mut retried,
+                false,
+            )
             .await;
+            for (old, new) in outcomes.iter_mut().filter(|o| o.failed()).zip(retried) {
+                *old = new;
+            }
+        }
+        if outcomes.iter().any(|o| o.failed()) {
+            log::error!("Search reconciliation incomplete");
+        }
+        for (&id, outcome) in batch.iter().zip(outcomes) {
+            if let Some(queue) = defer {
+                if outcome.failed() || outcome == Outcome::NeedsBody {
+                    queue.enqueue(namespace, id.to_owned()).await;
+                }
+            }
+            progress.finish_index(&collection, id, outcome).await;
+        }
     }
 }
 
-/// Populate a cleared index from local iroh membership and available evidence.
-/// The caller excludes normal reconciliation for the duration of the rebuild.
-pub(super) async fn rebuild_documents(
+/// Outcomes start unverified. Only a successful catalog commit can advance
+/// them; an evidence failure cannot undo that commit or hide other members.
+async fn project(
     storage: &RwLock<Storage>,
-    index_worker: &IndexWorkerHandle,
+    writer: &IndexWorkerHandle,
+    progress: &ProgressTracker,
+    namespace: NamespaceId,
+    ids: &[&str],
+    outcomes: &mut [Outcome],
+    defer: bool,
 ) -> anyhow::Result<()> {
-    let namespaces: Vec<_> = storage
-        .read()
-        .await
-        .docs()
-        .list()
-        .await?
-        .map_ok(|(namespace, _)| namespace)
-        .try_collect()
-        .await?;
-    let cancel = CancellationToken::new();
-    for namespace in namespaces {
-        let mut heads = storage
-            .read()
-            .await
-            .document_heads(namespace)
+    let collection = namespace.to_string();
+    let mut members = Vec::new();
+    let mut catalog = Vec::new();
+    let mut absent = Vec::new();
+    {
+        let storage = storage.read().await;
+        for (i, head) in storage
+            .document_heads_for(namespace, ids)
             .await?
-            .into_iter();
-        loop {
-            let members: Vec<_> = heads
-                .by_ref()
-                .take(INDEX_BATCH)
-                .map(|head| (namespace, head))
-                .collect();
-            if members.is_empty() {
-                break;
+            .into_iter()
+            .enumerate()
+        {
+            match head {
+                Ok(Some(head)) => {
+                    let (row, outcome) = catalog_document(&storage, namespace, &head).await;
+                    catalog.push(row);
+                    members.push((i, head, outcome));
+                }
+                Ok(None) => absent.push(i),
+                Err(_) => {} // A read error is not proof of absence.
             }
-            if let Some(error) = reconcile_members(storage, index_worker, None, &cancel, members)
-                .await
-                .into_iter()
-                .next()
-            {
-                return Err(error);
+        }
+    }
+    if !absent.is_empty() {
+        let remove = absent.iter().map(|&i| ids[i].to_owned()).collect();
+        if let Ok(changed) = writer.delete_documents(collection.clone(), remove).await {
+            if changed {
+                progress.catalog_changed(&collection).await;
             }
+            for i in absent {
+                outcomes[i] = Outcome::Current;
+            }
+        }
+    }
+    if members.is_empty() {
+        return Ok(());
+    }
+    let commit = writer.write_catalog(catalog).await?;
+    if !commit.changed_collections.is_empty() {
+        progress.catalog_changed(&collection).await;
+    }
+    let mut searchable = Vec::new();
+    for ((i, head, state), needs_body) in members.iter().zip(commit.needs_body) {
+        if *state != Outcome::Current || !head.is_active() {
+            outcomes[*i] = *state;
+        } else if needs_body && defer {
+            outcomes[*i] = Outcome::NeedsBody;
+        } else {
+            outcomes[*i] = Outcome::EvidenceFailed;
+            searchable.push((*i, head, needs_body));
+        }
+    }
+    if searchable.is_empty() {
+        return Ok(());
+    }
+    let mut bodies = Vec::new();
+    let mut size = 0;
+    for &(_, head, needed) in &searchable {
+        if !needed {
+            continue;
+        }
+        let Ok(Some(evidence)) = storage.read().await.evidence(namespace, head).await else {
+            continue;
+        };
+        size += evidence.text.len();
+        bodies.push(DocumentBody {
+            result_revision: head.revision().expect("readable selection").to_owned(),
+            document_id: head.id.clone(),
+            content: evidence.text,
+            collection_id: collection.clone(),
+        });
+        if size >= BODY_BATCH_BYTES {
+            writer.index_bodies(std::mem::take(&mut bodies)).await?;
+            progress.catalog_changed(&collection).await;
+            size = 0;
+        }
+    }
+    if !bodies.is_empty() {
+        writer.index_bodies(bodies).await?;
+        progress.catalog_changed(&collection).await;
+    }
+    // Read only revision and coverage flags, for both reused and new bodies.
+    let indexed = search::extractions_index_coverage(
+        writer.index().expect("successful catalog commit"),
+        &collection,
+        searchable.iter().map(|(_, head, _)| {
+            (
+                head.id.as_str(),
+                head.revision().expect("readable selection"),
+            )
+        }),
+    )?;
+    for (i, head, _) in searchable {
+        if let Some(partial) = indexed.get(&head.id) {
+            outcomes[i] = if *partial {
+                Outcome::Partial
+            } else {
+                Outcome::Current
+            };
         }
     }
     Ok(())
 }
 
-/// Refresh changed rows after local membership writes. Return the IDs that
-/// still need evidence indexing. The caller holds the lane through the commit.
-pub(super) async fn reconcile_document_catalogs<'a>(
-    storage: &RwLock<Storage>,
-    index_worker: &IndexWorkerHandle,
-    namespace: NamespaceId,
-    document_ids: &[&'a str],
-) -> anyhow::Result<Vec<&'a str>> {
-    let mut catalog = Vec::with_capacity(document_ids.len());
-    let mut members = Vec::with_capacity(document_ids.len());
-    let mut absent = Vec::new();
-    {
-        let storage = storage.read().await;
-        let heads = storage.document_heads_for(namespace, document_ids).await?;
-        for (&id, head) in document_ids.iter().zip(heads) {
-            match head {
-                Ok(Some(head)) => {
-                    let (document, artifact_error) =
-                        catalog_document(&storage, namespace, &head).await;
-                    if artifact_error.is_some() {
-                        log::error!("Checking selected artifact for catalog failed");
-                    }
-                    catalog.push(document);
-                    members.push(id);
-                }
-                Ok(None) => absent.push(id.to_owned()),
-                Err(_) => log::error!("Reading winning head failed"),
-            }
-        }
-    }
-    if !absent.is_empty()
-        && index_worker
-            .delete_documents(namespace.to_string(), absent)
-            .await
-            .is_err()
-    {
-        log::error!("Evicting absent catalog members failed");
-    }
-    if catalog.is_empty() {
-        return Ok(Vec::new());
-    }
-    let commit = index_worker
-        .write_catalog(catalog)
-        .await
-        .context("commit catalog metadata")?;
-    Ok(members
-        .into_iter()
-        .zip(commit.needs_body)
-        .filter_map(|(id, needed)| needed.then_some(id))
-        .collect())
-}
-
-/// Project the winning head without reading evidence bodies. A failed
-/// completeness check still leaves enough information to write the metadata.
 async fn catalog_document(
     storage: &Storage,
     namespace: NamespaceId,
     head: &DocumentHead,
-) -> (CatalogDocument, Option<anyhow::Error>) {
-    let selected_revision = match &head.result {
+) -> (CatalogDocument, Outcome) {
+    let selected = match &head.result {
         ResultState::Ready { revision, .. } => Some(revision.as_str()),
         _ => None,
     };
-    let (evidence_available, error) = match selected_revision.filter(|_| head.record.is_some()) {
-        Some(revision) => match storage.artifact_complete(revision).await {
-            Ok(complete) => (complete, None),
-            Err(error) => (
-                false,
-                Some(error.context(format!(
-                    "check selected artifact {revision} for {namespace}/{}",
-                    head.id
-                ))),
-            ),
+    let complete = match selected.filter(|_| head.record.is_some()) {
+        Some(revision) => storage.artifact_complete(revision).await,
+        None => Ok(false),
+    };
+    let outcome = if head.record.is_none() {
+        Outcome::Unnamed
+    } else if complete.is_err() {
+        Outcome::EvidenceFailed
+    } else if head.is_active() && matches!(complete, Ok(false)) {
+        Outcome::Waiting
+    } else {
+        Outcome::Current
+    };
+    (
+        CatalogDocument {
+            collection_id: namespace.to_string(),
+            summary: summary_of(head, matches!(complete, Ok(true)), None),
+            selected_revision: selected.map(str::to_owned),
         },
-        None => (false, None),
-    };
-    let catalog = CatalogDocument {
-        collection_id: namespace.to_string(),
-        summary: summary_of(head, evidence_available, None),
-        selected_revision: selected_revision.map(str::to_owned),
-    };
-    (catalog, error)
-}
-
-/// Reconcile known members in two commits, so evidence reads and writes never
-/// roll back the metadata. Failure of an individual artifact doesn't skip the
-/// rest of the batch. Rebuilds refresh explicitly and do not report progress
-/// here. Neither mode downloads content or invokes an extractor.
-async fn reconcile_members(
-    storage: &RwLock<Storage>,
-    index_worker: &IndexWorkerHandle,
-    progress: Option<&ProgressTracker>,
-    cancel: &CancellationToken,
-    members: Vec<(NamespaceId, DocumentHead)>,
-) -> Vec<anyhow::Error> {
-    let mut errors = Vec::new();
-    if members.is_empty() {
-        return errors;
-    }
-    let mut catalog = Vec::with_capacity(members.len());
-    {
-        let storage = storage.read().await;
-        for (namespace, head) in &members {
-            if cancel.is_cancelled() {
-                return errors;
-            }
-            let (document, artifact_error) = catalog_document(&storage, *namespace, head).await;
-            catalog.push(document);
-            errors.extend(artifact_error);
-        }
-    }
-    if cancel.is_cancelled() {
-        return errors;
-    }
-    let commit = match index_worker.write_catalog(catalog).await {
-        Ok(commit) => commit,
-        Err(error) => {
-            errors.push(error.context("commit catalog metadata"));
-            return errors;
-        }
-    };
-
-    if let Some(progress) = progress {
-        for collection in commit.changed_collections {
-            progress.catalog_changed(&collection).await;
-        }
-    }
-
-    let mut bodies = Vec::new();
-    if commit.needs_body.contains(&true) {
-        let storage = storage.read().await;
-        for ((namespace, head), needed) in members.into_iter().zip(commit.needs_body) {
-            if cancel.is_cancelled() {
-                return errors;
-            }
-            if !needed {
-                continue;
-            }
-            let revision = head.revision().expect("body needs a selected revision");
-            match storage.evidence(namespace, &head).await.with_context(|| {
-                format!(
-                    "read selected artifact {revision} for {namespace}/{}",
-                    head.id
-                )
-            }) {
-                Ok(Some(evidence)) => bodies.push(DocumentBody {
-                    result_revision: revision.to_string(),
-                    document_id: head.id,
-                    content: evidence.text,
-                    collection_id: namespace.to_string(),
-                }),
-                Ok(None) => errors.push(anyhow::anyhow!(
-                    "complete selected artifact {revision} for {namespace}/{} has no evidence",
-                    head.id
-                )),
-                Err(error) => errors.push(error),
-            }
-        }
-    }
-    if !bodies.is_empty() && !cancel.is_cancelled() {
-        match index_worker.index_bodies(bodies).await {
-            Ok(changed_collections) => {
-                if let Some(progress) = progress {
-                    for collection in changed_collections {
-                        progress.catalog_changed(&collection).await;
-                    }
-                }
-            }
-            Err(error) => errors.push(error.context("commit catalog evidence")),
-        }
-    }
-    errors
+        outcome,
+    )
 }
 
 #[cfg(test)]
@@ -732,7 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebuild_includes_unnamed_and_trashed_members_until_membership_disappears() {
+    async fn reconciliation_includes_unnamed_and_trashed_members_until_membership_disappears() {
         let mut test = Fixture::new().await;
         let (active, revision) = test.publish(test.namespace).await;
         let (trashed, _) = test
@@ -745,9 +698,12 @@ mod tests {
             .await
             .unwrap();
         let unknown = test.discover_unnamed_member().await;
-        rebuild_documents(&test.storage, &test.writer)
-            .await
-            .unwrap();
+        for id in [&active, &trashed, &unknown] {
+            test.queue.enqueue(test.namespace, id.clone()).await;
+        }
+        let worker = test.start();
+        let progress = test.wait_idle(test.namespace).await;
+        assert_eq!(progress.search.unnamed, 1);
 
         assert_eq!(test.indexed_revision(&active), Some(revision));
         let row = test.row(&trashed).unwrap();
@@ -772,7 +728,6 @@ mod tests {
                 .unwrap();
             doc.close().await.unwrap();
         }
-        let worker = test.start();
         test.queue.enqueue(test.namespace, unknown.clone()).await;
         test.wait_idle(test.namespace).await;
         assert!(test.row(&unknown).is_none());
@@ -782,23 +737,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebuild_returns_evidence_errors_without_rolling_back_catalog() {
-        let test = Fixture::new().await;
+    async fn evidence_errors_leave_catalog_and_other_documents_searchable() {
+        let mut test = Fixture::new().await;
         let (active, _) = test.publish(test.namespace).await;
         let (other, wrong_source_root) = test
             .publish_file(test.namespace, "other.txt", "valid body")
             .await;
         test.set_selection(&active, &wrong_source_root).await;
-        let error = rebuild_documents(&test.storage, &test.writer)
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("belongs to"));
+        test.queue.enqueue(test.namespace, active.clone()).await;
+        test.queue.enqueue(test.namespace, other.clone()).await;
+        let worker = test.start();
+        let progress = test.wait_idle(test.namespace).await;
+        assert_eq!(progress.search.catalog, crate::pipeline::SearchState::Ready);
+        assert_eq!(
+            progress.search.evidence,
+            crate::pipeline::SearchState::Incomplete
+        );
         let row = test.row(&active).unwrap();
         assert_eq!(row["document_name"], "source.txt");
         assert_eq!(row["research_ready"], false);
         assert!(!row.contains_key("result_revision"));
         assert_eq!(test.indexed_revision(&other), Some(wrong_source_root));
-        let worker = test.start();
         test.stop(worker).await;
     }
 

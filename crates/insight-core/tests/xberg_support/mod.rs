@@ -215,7 +215,7 @@ impl App {
         limit: usize,
     ) -> CatalogWindow {
         catalog_window(
-            &self.state.search,
+            self.state.index_worker.index().unwrap(),
             &namespace.to_string(),
             include_trashed,
             "",

@@ -18,6 +18,7 @@ const CONCURRENT_ACQUISITIONS: usize = 4;
 #[derive(Default)]
 struct Pending {
     scan: bool,
+    initial: Option<Vec<Entry>>,
     remote: HashMap<(Vec<u8>, Hash), Entry>,
 }
 
@@ -36,6 +37,14 @@ impl AcquisitionQueue {
         self.wake.notify_one();
     }
 
+    pub(super) fn initial(&self, entries: Vec<Entry>) {
+        self.pending
+            .lock()
+            .expect("acquisition queue poisoned")
+            .initial = Some(entries);
+        self.wake.notify_one();
+    }
+
     pub(super) fn remote_entry(&self, entry: Entry) {
         self.pending
             .lock()
@@ -51,7 +60,7 @@ impl AcquisitionQueue {
             tokio::pin!(wake);
             let work =
                 std::mem::take(&mut *self.pending.lock().expect("acquisition queue poisoned"));
-            if work.scan || !work.remote.is_empty() {
+            if work.scan || work.initial.is_some() || !work.remote.is_empty() {
                 return work;
             }
             wake.await;
@@ -76,7 +85,7 @@ pub(super) async fn run(
             work = queue.next() => work,
         };
         let pass = async {
-            let mut scanned = Vec::new();
+            let mut scanned = work.initial.unwrap_or_default();
             if work.scan {
                 match storage.read().await.catalog_entries(namespace).await {
                     Ok(entries) => scanned = entries,
@@ -84,15 +93,15 @@ pub(super) async fn run(
                         log::warn!("Catalog acquisition scan failed")
                     }
                 }
-                // A scan can supply the same entry but cannot replace the
-                // remote notification, even if the bytes were already cached.
-                if !work.remote.is_empty() {
-                    scanned.retain(|entry| {
-                        !work
-                            .remote
-                            .contains_key(&(entry.key().to_vec(), entry.content_hash()))
-                    });
-                }
+            }
+            // A scan can supply the same entry but cannot replace the
+            // remote notification, even if the bytes were already cached.
+            if !work.remote.is_empty() {
+                scanned.retain(|entry| {
+                    !work
+                        .remote
+                        .contains_key(&(entry.key().to_vec(), entry.content_hash()))
+                });
             }
             let entries = work
                 .remote
@@ -104,6 +113,7 @@ pub(super) async fn run(
                     acquire(namespace, &storage, &index, entry, remote)
                 })
                 .await;
+            index.content_changed().await;
             let _ = events.send(AppEvent::CollectionInvalidated { namespace });
         };
         tokio::select! {
@@ -130,7 +140,7 @@ async fn acquire(
     };
     match storage.read().await.acquire_entry(namespace, entry).await {
         Ok(acquired) if acquired || remote => {}
-        // Passive scans acquire missing bytes, not missing index rows.
+        // Verification already covers cached entries; this path handles arrivals.
         Ok(_) => return,
         Err(_) => {
             log::warn!("Published content acquisition failed");

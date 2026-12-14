@@ -576,6 +576,16 @@ fn token_positions_overflow<'a>(tokens: impl Iterator<Item = milli::tokenizer::T
     false
 }
 
+/// A malformed document can reject a batch; storage failures affect the
+/// whole environment and must not be retried one document at a time.
+pub(crate) fn document_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<milli::Error>(),
+        Some(milli::Error::UserError(_))
+    ) || error.is::<milli::UserError>()
+        || error.is::<serde_json::Error>()
+}
+
 fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {
     if documents.is_empty() {
         return Ok(None);
@@ -638,7 +648,7 @@ fn index_documents(
     )?;
 
     if let Some(error) = operation_stats.into_iter().find_map(|stat| stat.error) {
-        anyhow::bail!("Document operation error: {}", error);
+        return Err(error.into());
     }
 
     let mut wtxn = index.write_txn()?;
@@ -1284,6 +1294,21 @@ fn collection_external_ids(
         if external_id.starts_with(&prefix) {
             ids.push(external_id.to_string());
         }
+    }
+    Ok(ids)
+}
+
+/// Enumerate every collection's projection once, including namespaces which
+/// have since been removed from storage. No document bodies are decoded.
+pub(crate) fn catalog_ids(index: &Index) -> Result<HashMap<String, HashSet<String>>> {
+    let txn = index.read_txn()?;
+    let mut ids = HashMap::<_, HashSet<_>>::new();
+    for entry in index.external_documents_ids().iter(&txn)? {
+        let (key, _) = entry?;
+        let (collection, document) = key.split_once('_').context("invalid catalog identity")?;
+        ids.entry(collection.to_owned())
+            .or_default()
+            .insert(document.to_owned());
     }
     Ok(ids)
 }

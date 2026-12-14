@@ -387,7 +387,7 @@ impl Research {
     /// Use the application's live coverage and reconciliation pipeline.
     pub(crate) fn for_app(state: &AppState) -> Self {
         Self {
-            index: Some(state.search.clone()),
+            index: state.index_worker.index().cloned(),
             pipeline: Some(state.pipeline.clone()),
             storage: state.storage.clone(),
         }

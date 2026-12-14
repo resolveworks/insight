@@ -28,7 +28,6 @@ impl CollectionWatcher {
         let (doc, mut stream) = storage.read().await.subscribe(namespace).await?;
         let sharing = storage.read().await.sharing().clone();
         let acquisition = AcquisitionQueue::default();
-        acquisition.catalog();
         let work = acquisition.clone();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -47,16 +46,28 @@ impl CollectionWatcher {
                     event = stream.next() => event,
                 };
                 let Some(event) = event else {
+                    index.observation_failed(namespace).await;
                     break;
                 };
                 let event = match event {
                     Ok(event) => event,
                     Err(_) => {
                         log::warn!("Collection event failed");
+                        index.observation_failed(namespace).await;
                         continue;
                     }
                 };
                 match event {
+                    // An insert may have committed even if the operation that
+                    // published it subsequently failed during flush or close.
+                    LiveEvent::InsertLocal { entry } => {
+                        if let Some(id) = std::str::from_utf8(entry.key())
+                            .ok()
+                            .and_then(document_id_from_key)
+                        {
+                            index.enqueue(namespace, id.to_owned()).await;
+                        }
+                    }
                     LiveEvent::InsertRemote { entry, .. } => {
                         if let Some(id) = std::str::from_utf8(entry.key())
                             .ok()
@@ -106,7 +117,6 @@ impl CollectionWatcher {
                         work.catalog();
                     }
                     // A raw root arriving says nothing about its children.
-                    // Local mutations hand indexing off explicitly.
                     _ => {}
                 }
             }
@@ -124,6 +134,14 @@ impl CollectionWatcher {
             acquisition,
             task,
         })
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.task.is_finished() || self.cancel.is_cancelled()
+    }
+
+    pub(super) fn initial_catalog(&self, entries: Vec<iroh_docs::Entry>) {
+        self.acquisition.initial(entries);
     }
 
     pub(super) fn acquire_catalog(&self) {

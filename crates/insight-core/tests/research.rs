@@ -601,7 +601,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .await
         .unwrap();
     let candidates = search::search_index(
-        &app.state.search,
+        app.state.index_worker.index().unwrap(),
         search::SearchParams {
             query: "figure",
             limit: 10,
@@ -827,9 +827,11 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
         .await
         .unwrap();
     let orphan = obsolete.to_string();
-    assert!(!indexed_document_ids(&app.state.search, &orphan)
-        .unwrap()
-        .is_empty());
+    assert!(
+        !indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+            .unwrap()
+            .is_empty()
+    );
     app.stop().await;
 
     let app = App::at(temp.path()).await;
@@ -837,9 +839,11 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_pipeline_idle(namespace).await;
     app.wait_for_pipeline_idle(other).await;
 
-    assert!(indexed_document_ids(&app.state.search, &orphan)
-        .unwrap()
-        .is_empty());
+    assert!(
+        indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(app.documents(other, true, 0, 10).total, 0);
     let repaired = app.search(namespace, "known", 10).await;
     assert_eq!(repaired.hits.len(), 1);

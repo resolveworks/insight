@@ -79,11 +79,25 @@ impl IndexQueue {
             return;
         }
         self.progress
-            .add_background(&namespace_id.to_string())
+            .update_search(&namespace_id.to_string(), |s| s.pending += 1)
             .await;
         state.pending.insert(key.clone());
         state.ready.push_back(key);
         self.ready.notify_one();
+    }
+
+    /// One shared blob store backs every collection. Check only outstanding
+    /// gaps when a burst of writes or acquisitions has settled.
+    pub(super) async fn content_changed(&self) {
+        for (ns, id) in self.progress.unresolved().await {
+            self.enqueue(ns, id).await;
+        }
+    }
+
+    pub(super) async fn observation_failed(&self, ns: NamespaceId) {
+        self.progress
+            .update_search(&ns.to_string(), |s| s.observing_failed = true)
+            .await;
     }
 
     /// Close admission and wait until the worker has settled the collection's
@@ -176,7 +190,9 @@ impl IndexQueue {
 
     async fn discard_pending(&self, job: &IndexJob) {
         let collection = job.namespace_id.to_string();
-        self.progress.finish_background(&collection).await;
+        self.progress
+            .update_search(&collection, |s| s.pending -= 1)
+            .await;
     }
 
     fn release_closures(state: &mut QueueState) {
