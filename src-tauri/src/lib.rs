@@ -324,11 +324,9 @@ mod tests {
         let file = root.join("private-source.txt");
         std::fs::write(&file, "private-text").unwrap();
         let paths = [file, root.join("private-missing.txt")].map(|p| p.display().to_string());
-        let report = commands::documents::start_import(paths.to_vec(), id, state.clone())
+        commands::documents::start_import(paths.into(), id, state.clone())
             .await
             .unwrap();
-        assert_eq!(report.failed.len(), 1);
-        assert_eq!(report.failed[0].path, paths[1]);
 
         // The missing conversation's identifier is in the error returned on the channel.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

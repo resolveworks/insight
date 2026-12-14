@@ -140,16 +140,16 @@ impl Boundary {
         path
     }
 
-    /// Import files and return the request's failures after all paths settle.
-    fn import(&self, collection: &str, paths: &[PathBuf]) -> Value {
-        self.call(
+    /// Import files and wait for the request to finish.
+    fn import(&self, collection: &str, paths: &[PathBuf]) {
+        self.invoke(
             "start_import",
             json!({
                 "collectionId": collection,
                 "paths": paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
             }),
         )
-        .expect("start_import should succeed")
+        .expect("start_import should succeed");
     }
 
     fn documents(
@@ -410,7 +410,7 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
         .unwrap();
     let collection = boundary.create_collection("OCR preferences");
     let note = boundary.write_file("note.txt", b"Local research evidence");
-    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    boundary.import(&collection, &[note]);
     let member = boundary.only_document(&collection);
     let document = member["id"].as_str().unwrap();
     let args = json!({"collectionId": collection, "documentId": document});
@@ -475,10 +475,7 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
 
     let later_collection = boundary.create_collection("Later imports");
     let later_note = boundary.write_file("later.txt", b"More research evidence");
-    assert_eq!(
-        boundary.import(&later_collection, &[later_note])["failed"],
-        json!([])
-    );
+    boundary.import(&later_collection, &[later_note]);
     let later_member = boundary.only_document(&later_collection);
     let later_history = boundary
         .call(
@@ -495,7 +492,7 @@ fn reextraction_requires_valid_explicit_ocr_preferences() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Invalid OCR recipe");
     let note = boundary.write_file("note.txt", b"Local research evidence");
-    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    boundary.import(&collection, &[note]);
     let member = boundary.only_document(&collection);
     let args = json!({"collectionId": collection, "documentId": member["id"]});
     let history = boundary
@@ -619,8 +616,7 @@ fn collections_report_visible_catalog_counts() {
     assert!(collections[0]["created_at"].is_string());
 
     // A successful blank extraction is a member.
-    let blank = boundary.import(&collection, &[fixture_path("blank.pdf")]);
-    assert_eq!(blank, json!({ "failed": [] }));
+    boundary.import(&collection, &[fixture_path("blank.pdf")]);
     let document = boundary.only_document(&collection);
     assert_eq!(document["status"]["status"], "ready");
     let blank_id = document["id"].as_str().unwrap();
@@ -673,10 +669,7 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Arriving");
     let path = boundary.write_file("note.txt", "Local bytes.\n".as_bytes());
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[path]);
 
     // A peer published the key; its record content has not downloaded.
     let arriving_id = "a".repeat(64);
@@ -730,24 +723,54 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 }
 
 #[test]
-fn import_ipc_reports_only_failures_and_retains_them_per_collection() {
+fn import_ipc_retains_file_failures_per_collection_without_returning_a_report() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Import outcomes");
     let missing = boundary._data.path().join("missing.txt");
 
-    let report = boundary.import(&collection, std::slice::from_ref(&missing));
-    let message = report["failed"][0]["message"]
-        .as_str()
-        .expect("failure message");
-    assert!(!message.is_empty());
-    let failure = json!({
-        "path": missing.to_string_lossy(), "message": message,
-    });
-    assert_eq!(report, json!({ "failed": [failure] }));
-    assert_eq!(boundary.import_failures(&collection), report["failed"]);
+    let response = boundary
+        .call(
+            "start_import",
+            json!({ "collectionId": collection, "paths": [missing.to_string_lossy()] }),
+        )
+        .expect("a file failure does not reject the request");
+    assert_eq!(response, Value::Null);
 
+    let failures = boundary.import_failures(&collection);
+    let message = failures[0]["message"].as_str().expect("failure message");
+    assert!(!message.is_empty());
+    assert_eq!(
+        failures,
+        json!([{ "path": missing.to_string_lossy(), "message": message }])
+    );
     let other = boundary.create_collection("Other collection");
     assert_eq!(boundary.import_failures(&other), json!([]));
+}
+
+#[test]
+fn import_ipc_rejects_invalid_saved_ocr_preferences_without_file_failures() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Invalid import preferences");
+    // Arrange invalid persisted settings without going through the validated save command.
+    boundary.write_file(
+        "settings.json",
+        br#"{"ocr":{"engine":"paddleocr","languages":["jpn","eng"]}}"#,
+    );
+    boundary.import(&collection, &[]);
+
+    let note = boundary.write_file("note.txt", b"Local research evidence");
+    let error = boundary.call_err(
+        "start_import",
+        json!({ "collectionId": collection, "paths": [note.to_string_lossy()] }),
+    );
+    assert_eq!(error["code"], "external_error");
+    let message = error["message"].as_str().expect("import error message");
+    assert!(message.starts_with("Could not start import:"), "{message}");
+    assert!(
+        message.contains("PaddleOCR only accepts one recognition language"),
+        "{message}"
+    );
+    assert_eq!(boundary.import_failures(&collection), json!([]));
 }
 
 #[test]
@@ -758,10 +781,7 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
         "cafe.txt",
         "Préface: the Café agrees.\nAnother CAFÉ said so.\n".as_bytes(),
     );
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[path]);
     let document = boundary.only_document(&collection);
     let document_id = document["id"].as_str().unwrap();
     let current = boundary.extraction(&collection, document_id);
@@ -803,10 +823,7 @@ fn unavailable_and_out_of_range_reads_are_structured_errors() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unavailable");
     let path = boundary.write_file("unavailable.txt", "éclair\n".as_bytes());
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[path]);
     let document = boundary.only_document(&collection);
     let document_id = document["id"].as_str().unwrap();
     let current = boundary.extraction(&collection, document_id);
@@ -840,8 +857,9 @@ fn an_unreadable_file_is_refused_at_import_without_a_member() {
     let collection = boundary.create_collection("Unreadable");
     let path = boundary.write_file("broken.pdf", b"this is not a document");
 
-    let report = boundary.import(&collection, &[path]);
-    let failed = report["failed"].as_array().unwrap();
+    boundary.import(&collection, &[path]);
+    let failures = boundary.import_failures(&collection);
+    let failed = failures.as_array().unwrap();
     assert_eq!(failed.len(), 1);
     assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
     assert!(
@@ -859,10 +877,7 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Trash");
     let path = boundary.write_file("trash.txt", "Kept for later.\n".as_bytes());
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[path]);
     let document = boundary.only_document(&collection);
     let document_id = document["id"].as_str().unwrap();
     let extraction = boundary.extraction(&collection, document_id);
@@ -926,11 +941,8 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
     let report = boundary.write_file("Climate report.txt", b"First source.");
     let archive = boundary.write_file("Climate republic.txt", b"Second source.");
     let distractor = boundary.write_file("Notes.txt", b"Climate report keyword in the body only.");
-    assert_eq!(
-        boundary.import(&collection, &[report.clone(), archive, distractor])["failed"],
-        json!([])
-    );
-    assert_eq!(boundary.import(&other, &[report])["failed"], json!([]));
+    boundary.import(&collection, &[report.clone(), archive, distractor]);
+    boundary.import(&other, &[report]);
     eventually(
         || boundary.documents(&collection, false, "", 0, 10),
         |page| page["total"] == 3,
@@ -985,7 +997,7 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Trash selection");
     let note = boundary.write_file("Note.txt", b"Retained evidence.");
-    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    boundary.import(&collection, &[note]);
     let member = boundary.only_document(&collection);
     let id = member["id"].as_str().unwrap();
     let revision = boundary.extraction(&collection, id)["revision"].clone();
@@ -1069,7 +1081,7 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Re-extract selection");
     let note = boundary.write_file("Selected.txt", b"Selected evidence.");
-    assert_eq!(boundary.import(&collection, &[note])["failed"], json!([]));
+    boundary.import(&collection, &[note]);
     let member = boundary.only_document(&collection);
     let selected_id = member["id"].as_str().unwrap();
     let original_selection = boundary.extraction(&collection, selected_id)["revision"].clone();
@@ -1199,10 +1211,7 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
 
     let bravo = boundary.write_file("Bravo.txt", b"Second source.");
     let charlie = boundary.write_file("Charlie.txt", b"Third source.");
-    assert_eq!(
-        boundary.import(&collection, &[charlie, bravo])["failed"],
-        json!([])
-    );
+    boundary.import(&collection, &[charlie, bravo]);
     let initial = eventually(|| window(None, "", false, 0), |page| page["total"] == 2);
     assert!(version(&initial) > version(&empty));
     assert_eq!(initial["documents"][0]["name"], "Bravo.txt");
@@ -1213,7 +1222,7 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
     assert_eq!(anchored["documents"][0]["id"], anchor);
 
     let alpha = boundary.write_file("Alpha.txt", b"First source.");
-    assert_eq!(boundary.import(&collection, &[alpha])["failed"], json!([]));
+    boundary.import(&collection, &[alpha]);
     let moved = eventually(
         || window(Some(anchor), "", false, 0),
         |page| page["total"] == 3,
@@ -1253,10 +1262,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Removed");
     let path = boundary.write_file("note.txt", b"Stored before removal.");
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[path]);
     boundary.only_document(&collection);
 
     // Simulate namespace removal with unsuccessful index cleanup.
@@ -1302,10 +1308,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
 fn figures_are_binary_responses() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Figures");
-    assert_eq!(
-        boundary.import(&collection, &[fixture_path("resource.pdf")]),
-        json!({ "failed": [] })
-    );
+    boundary.import(&collection, &[fixture_path("resource.pdf")]);
     let document = boundary.only_document(&collection);
     let document_id = document["id"].as_str().unwrap();
     let extraction = boundary.extraction(&collection, document_id);

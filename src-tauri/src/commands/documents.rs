@@ -21,7 +21,7 @@ use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
-    AppState, DocumentExtraction, DocumentSummary, ExtractionRange, PipelineProgress,
+    AppState, DocumentExtraction, DocumentSummary, ExtractionRange, PipelineProgress, SettingsError,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -421,34 +421,30 @@ impl From<FailedFile> for FailedImport {
     }
 }
 
-/// Failures attributable to one import request.
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportReport {
-    /// Files this request could not import.
-    pub failed: Vec<FailedImport>,
-}
-
-/// Import files into a collection and return any publication failures.
+/// Import files into a collection, rejecting the request if it cannot start.
 ///
-/// Indexing runs separately. Re-read the listing for successful imports.
+/// Per-file failures are available through `get_import_failures`. Indexing runs separately.
 #[tauri::command]
 pub async fn start_import(
     paths: Vec<String>,
     collection_id: CollectionId,
     state: State<'_, AppState>,
-) -> CommandResult<ImportReport> {
-    let namespace_id = collection_id.namespace();
-    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let report = state.pipeline.import_files(namespace_id, paths).await;
-    log::info!(
-        "Import finished: imported={}, failed={}",
-        report.imported.len(),
-        report.failed.len()
-    );
-
-    Ok(ImportReport {
-        failed: report.failed.into_iter().map(FailedImport::from).collect(),
-    })
+) -> CommandResult<()> {
+    let paths = paths.into_iter().map(PathBuf::from).collect();
+    state
+        .pipeline
+        .import_files(collection_id.namespace(), paths)
+        .await
+        .map_err(|error| {
+            let message = format!("Could not start import: {error:#}");
+            if error.is::<OcrPreferencesError>() {
+                CommandError::external(message)
+            } else if error.is::<SettingsError>() {
+                CommandError::storage(message)
+            } else {
+                CommandError::internal(message)
+            }
+        })
 }
 
 /// Read retained failure details for the collection's current or latest import period.
