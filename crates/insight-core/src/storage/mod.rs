@@ -105,14 +105,14 @@ fn figure_name(occurrence: usize) -> String {
 // Import and publication
 // =============================================================================
 
-/// One file's import outcome: membership is what makes a document exist.
-#[derive(Debug, Clone)]
-pub struct ImportOutcome {
-    /// The document as the collection now records it.
-    pub document: DocumentHead,
-    /// Whether these bytes were already a member (under any name, trashed or
-    /// not) and the import therefore changed nothing.
-    pub duplicate: bool,
+/// The result of publishing one prepared import into a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// The extraction was cataloged and selected, and membership was published.
+    Published,
+    /// These bytes were already a member, under any name and even if trashed.
+    /// The import changed nothing in the collection.
+    Duplicate,
 }
 
 /// A stored original whose extraction has not been published yet.
@@ -1281,40 +1281,32 @@ impl Storage {
             .context("Collection not found")?;
 
         let result = async {
-            let duplicate = Self::has_membership_entry(&doc, &document_id).await?;
-            if !duplicate {
-                let (root, len, mime) = stored.with_context(|| {
-                    format!("previously observed member {document_id} is absent")
-                })?;
-                let selection = SelectionRecord {
-                    root: root.hash().to_hex(),
-                    mime,
-                };
-                let record = DocumentRecord {
-                    name,
-                    imported_by: self.author_id,
-                    imported_at: chrono::Utc::now().to_rfc3339(),
-                    membership: Membership::Active,
-                };
-                let selected = self
-                    .stage_record(selection_key(&document_id), &selection)
-                    .await?;
-                let member = self.stage_record(doc_key(&document_id), &record).await?;
-                let artifact = self.stage_artifact(&doc, &document_id, root, len).await?;
-                // Membership is the duplicate check. Publish it last so an
-                // interruption before selection cannot block a fresh import.
-                self.publish_entries(&doc, artifact.into_iter().chain([selected, member]))
-                    .await?;
+            if Self::has_membership_entry(&doc, &document_id).await? {
+                return Ok(ImportOutcome::Duplicate);
             }
 
-            let document = self
-                .head_on(&doc, &document_id)
-                .await?
-                .context("newly written membership entry read back as absent")?;
-            Ok(ImportOutcome {
-                document,
-                duplicate,
-            })
+            let (root, len, mime) = stored
+                .with_context(|| format!("previously observed member {document_id} is absent"))?;
+            let selection = SelectionRecord {
+                root: root.hash().to_hex(),
+                mime,
+            };
+            let record = DocumentRecord {
+                name,
+                imported_by: self.author_id,
+                imported_at: chrono::Utc::now().to_rfc3339(),
+                membership: Membership::Active,
+            };
+            let selected = self
+                .stage_record(selection_key(&document_id), &selection)
+                .await?;
+            let member = self.stage_record(doc_key(&document_id), &record).await?;
+            let artifact = self.stage_artifact(&doc, &document_id, root, len).await?;
+            // Membership is the duplicate check. Publish it last so an
+            // interruption before selection cannot block a fresh import.
+            self.publish_entries(&doc, artifact.into_iter().chain([selected, member]))
+                .await?;
+            Ok(ImportOutcome::Published)
         }
         .await;
         doc.close().await?;
@@ -1767,6 +1759,7 @@ mod tests {
                 .prepare_import(self.namespace, &path)
                 .await
                 .unwrap();
+            let document_id = prepared.document_id.clone();
             self.storage
                 .publish_import(
                     self.namespace,
@@ -1774,9 +1767,8 @@ mod tests {
                     extraction(std::str::from_utf8(bytes).unwrap(), "text/plain"),
                 )
                 .await
-                .unwrap()
-                .document
-                .id
+                .unwrap();
+            document_id
         }
 
         async fn tag_count(&self, namespace: NamespaceId) -> usize {
@@ -1978,8 +1970,8 @@ mod tests {
         );
     }
 
-    /// A duplicate import reports the existing member without renaming it,
-    /// restoring it, replacing its selection, or adding another catalog root.
+    /// A duplicate import leaves the existing member's name, trash state,
+    /// selection, and catalog unchanged.
     #[tokio::test]
     async fn a_duplicate_import_changes_nothing() {
         let test = test_storage().await;
@@ -2004,12 +1996,14 @@ mod tests {
             .publish_import(test.namespace, first, extraction("text", "text/plain"))
             .await
             .unwrap();
-        assert!(!published.duplicate);
-        let root = published
-            .document
-            .revision()
-            .expect("first selection")
-            .to_owned();
+        assert_eq!(published, ImportOutcome::Published);
+        let head = test
+            .storage
+            .document_head(test.namespace, &document_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let root = head.revision().expect("first selection");
         test.storage
             .trash_document(test.namespace, &document_id)
             .await
@@ -2037,17 +2031,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(outcome.duplicate);
-            let record = outcome
-                .document
-                .record
-                .as_ref()
-                .expect("the member's record");
+            assert_eq!(outcome, ImportOutcome::Duplicate);
+            let head = test
+                .storage
+                .document_head(test.namespace, &document_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let record = head.record.as_ref().expect("the member's record");
             assert_eq!(record.name, "original.txt", "a duplicate does not rename");
             assert!(!record.is_active(), "a duplicate does not restore");
             assert_eq!(
-                outcome.document.revision(),
-                Some(root.as_str()),
+                head.revision(),
+                Some(root),
                 "a duplicate does not replace the selection"
             );
             assert_eq!(

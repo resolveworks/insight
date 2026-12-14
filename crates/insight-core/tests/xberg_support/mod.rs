@@ -273,27 +273,29 @@ impl App {
         original: &[u8],
         extraction: Extraction,
     ) -> String {
+        use insight_core::storage::ImportOutcome;
+
         let path = self.path(name, original);
-        let outcome = {
-            let storage = &self.state.storage;
-            let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-            assert!(!prepared.duplicate, "{name} was already a member");
-            storage
-                .publish_import(namespace, prepared, extraction)
-                .await
-                .unwrap()
-        };
-        assert!(!outcome.duplicate, "{name}'s extraction was not published");
-        self.state
-            .pipeline
-            .select_extraction(
-                namespace,
-                &outcome.document.id,
-                outcome.document.revision().unwrap(),
-            )
+        let storage = &self.state.storage;
+        let prepared = storage.prepare_import(namespace, &path).await.unwrap();
+        let id = prepared.document_id.clone();
+        let outcome = storage
+            .publish_import(namespace, prepared, extraction)
             .await
             .unwrap();
-        outcome.document.id
+        assert_eq!(
+            outcome,
+            ImportOutcome::Published,
+            "{name} was already a member"
+        );
+        let head = self.head(namespace, &id).await;
+        // Publication already selected this revision; the pipeline call queues indexing.
+        self.state
+            .pipeline
+            .select_extraction(namespace, &id, head.revision().unwrap())
+            .await
+            .unwrap();
+        id
     }
 
     /// Publish known text as a document's extraction and select it, returning
