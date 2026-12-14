@@ -15,6 +15,38 @@ use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How current one side of the search projection is on this device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchState {
+    /// No outstanding changes or failures.
+    #[default]
+    Ready,
+    /// Initial verification has not finished.
+    Checking,
+    /// A change is being projected.
+    Updating,
+    /// Some changes could not be projected.
+    Incomplete,
+    /// No usable search environment.
+    Unavailable,
+}
+
+/// Index health and known coverage limits, independent of import progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCoverage {
+    /// Documents listing and filename search.
+    pub catalog: SearchState,
+    /// Research search, including selected evidence.
+    pub evidence: SearchState,
+    /// Known members awaiting a membership record.
+    pub unnamed: usize,
+    /// Active documents awaiting their selected content.
+    pub waiting: usize,
+    /// Active documents exceeding the search engine's position limit.
+    pub partial: usize,
+}
+
 /// The current progress of a collection's pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineProgress {
@@ -27,6 +59,8 @@ pub struct PipelineProgress {
     pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
     pub active: bool,
+    /// Search completeness on this device.
+    pub search: SearchCoverage,
     /// The current or latest completed period of import activity.
     pub import: Option<ImportProgress>,
 }
@@ -335,7 +369,7 @@ impl ProgressTracker {
             .collections
             .values()
             .map(|p| &p.snapshot)
-            .filter(|p| p.active || p.import.is_some())
+            .filter(|p| p.active || p.import.is_some() || p.search != SearchCoverage::default())
             .cloned()
             .collect()
     }

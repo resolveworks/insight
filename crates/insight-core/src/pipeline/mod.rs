@@ -16,7 +16,9 @@ mod workers;
 pub use batches::BatchReport;
 pub use imports::{FailedFile, ImportReport, ImportedFile};
 pub use index_queue::IndexQueue;
-pub use progress::{ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress};
+pub use progress::{
+    ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage, SearchState,
+};
 pub use types::IndexJob;
 
 use std::sync::Arc;
@@ -266,6 +268,19 @@ impl Pipeline {
                 document_ids.len()
             ),
         }
+    }
+
+    /// Current search coverage for the collection on this device.
+    pub async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
+        self.get_progress(collection_id)
+            .await
+            .map(|p| p.search)
+            .unwrap_or_default()
+    }
+
+    /// A storage check contradicted an index result. Refresh the winning row.
+    pub(crate) async fn stale_result(&self, namespace: NamespaceId, id: &str) {
+        self.index_queue.enqueue(namespace, id.to_owned()).await;
     }
 
     /// Current collection progress.
