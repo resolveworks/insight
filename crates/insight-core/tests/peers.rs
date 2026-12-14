@@ -86,7 +86,7 @@ impl Peer {
 
     fn hits(&self, ns: NamespaceId, query: &str) -> usize {
         insight_core::search::search_index(
-            self.state.search_index.reader().unwrap(),
+            self.state.search_index.reader(),
             insight_core::search::SearchParams {
                 query,
                 limit: 10,
@@ -101,7 +101,7 @@ impl Peer {
 
     fn page(&self, ns: NamespaceId, query: &str) -> CatalogWindow {
         catalog_window(
-            self.state.search_index.reader().unwrap(),
+            self.state.search_index.reader(),
             &ns.to_string(),
             false,
             query,

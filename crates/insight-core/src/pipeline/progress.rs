@@ -29,8 +29,6 @@ pub enum SearchState {
     Updating,
     /// Some changes could not be projected.
     Incomplete,
-    /// No usable search environment.
-    Unavailable,
 }
 
 /// Index health and known coverage limits, independent of import progress.

@@ -38,7 +38,7 @@ The collection terms are a snapshot from the start of this conversation. Use the
 
 Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
-Search for relevant documents and read further when you need more context. Use the latest coverage from `search` and `list_documents` to qualify your findings. If search is incomplete or unavailable, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
+Search for relevant documents and read further when you need more context. Use the latest coverage from `search` and `list_documents` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
 Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search hit or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
@@ -56,7 +56,6 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
             SearchState::Checking => "being checked (coverage not yet verified)",
             SearchState::Updating => "updating (results may be incomplete)",
             SearchState::Incomplete => "incomplete (some changes could not be indexed)",
-            SearchState::Unavailable => "unavailable",
         }
     }
 
@@ -71,7 +70,7 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
     format!(
         "You are working in collection \"{collection_name}\". Your search, list and read tools only cover this collection.\n\n\
          On this device, the document catalog is {catalog} and evidence search is {evidence}. Known counts: {unnamed} members awaiting a membership record, {waiting} active documents awaiting selected content, and {partial} active documents only partially indexed because of the search engine's token limit. Counts may be unknown or incomplete while coverage isn't ready; zero known does not rule out more. Content not yet synced and text beyond the index's limit won't be found by search.\n\n\
-         Use the latest tool coverage to qualify findings. Tool totals describe the local index snapshot, not the whole collection. If search is incomplete or unavailable, say so rather than concluding that evidence doesn't exist. Direct reads can still open known documents with locally available content."
+         Use the latest tool coverage to qualify findings. Tool totals describe the local index snapshot, not the whole collection. If a search tool fails or reports incomplete coverage, say so rather than concluding that evidence doesn't exist. Direct reads can still open known documents with locally available content."
     )
 }
 

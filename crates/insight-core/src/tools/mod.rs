@@ -96,7 +96,6 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::NotFound { .. } => ToolExecutionError::not_found(error.to_string()),
         ResearchError::InvalidRange { .. } => ToolExecutionError::invalid_args(error.to_string()),
         ResearchError::SearchChecking
-        | ResearchError::SearchUnavailable
         | ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
         | ResearchError::StaleRevision { .. }

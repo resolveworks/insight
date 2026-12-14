@@ -65,7 +65,7 @@ fn acknowledged_revision(stdout: &str) -> &str {
 async fn hold_search_writer(app: &App) -> oneshot::Sender<()> {
     let (locked_tx, locked_rx) = oneshot::channel();
     let (release, release_rx) = oneshot::channel();
-    let index = app.state.search_index.reader().unwrap().clone();
+    let index = app.state.search_index.reader().clone();
     tokio::task::spawn_blocking(move || {
         let _txn = index.write_txn().unwrap();
         locked_tx.send(()).unwrap();

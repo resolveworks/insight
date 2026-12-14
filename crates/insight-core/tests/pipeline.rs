@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use insight_core::pipeline::{PipelineProgress, SearchState};
+use insight_core::pipeline::PipelineProgress;
 use insight_core::storage::EXTRACTION_PREFIX;
 use insight_core::{search, AppEvent, AppState, Config};
 use iroh_blobs::Hash;
@@ -49,7 +49,7 @@ impl BlockedWriter {
     async fn hold(state: &AppState) -> Self {
         let (locked_tx, locked_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        let index = state.search_index.reader().unwrap().clone();
+        let index = state.search_index.reader().clone();
         let task = tokio::task::spawn_blocking(move || {
             let _txn = index.write_txn().unwrap();
             locked_tx.send(()).unwrap();
@@ -348,7 +348,7 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
     // Read the persisted index directly on reopen, before starting watchers.
     let (state, _events) = AppState::new(config).await.unwrap();
     let catalog = search::catalog_window(
-        state.search_index.reader().unwrap(),
+        state.search_index.reader(),
         &collection,
         false,
         "",
@@ -359,7 +359,7 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
     .unwrap();
     // This term is present in every body and in none of the filenames.
     let result = search::search_index(
-        state.search_index.reader().unwrap(),
+        state.search_index.reader(),
         search::SearchParams {
             query: "evidence",
             collection_id: &collection,
@@ -384,81 +384,6 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
     let hit_ids: BTreeSet<_> = result.hits.into_iter().map(|hit| hit.document_id).collect();
     assert_eq!(catalog_ids, ids);
     assert_eq!(hit_ids, ids);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn unavailable_search_does_not_fail_storage_mutations() {
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::write(temp.path().join("search"), b"not a directory").unwrap();
-    let (state, _events) = app_at(temp.path()).await;
-    let ns = collection(&state, "Unavailable search").await;
-    state.watch_namespace(ns).await.unwrap();
-    let path = temp.path().join("note.txt");
-    std::fs::write(&path, b"still readable without search").unwrap();
-
-    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
-        .await
-        .expect("the import should settle even if the index is unavailable");
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 1);
-    let id = &report.imported[0].document_id;
-    let stored = state
-        .research()
-        .extraction(ns, id, None, &[])
-        .await
-        .unwrap();
-    assert!(stored.markdown.contains("still readable without search"));
-    let collection = ns.to_string();
-    wait_for_pipeline_idle(&state, &collection).await;
-    let progress = state.pipeline.get_progress(&collection).await.unwrap();
-    assert_eq!(progress.listing_revision, 0, "no catalog commit");
-    assert_eq!(progress.search.catalog, SearchState::Unavailable);
-    assert_eq!(progress.search.evidence, SearchState::Unavailable);
-    let import = progress.import.unwrap();
-    assert!(!import.active);
-    assert_eq!((import.done, import.total), (1, 1));
-    assert_eq!(import.failed_to_import, 0);
-    assert!(state
-        .pipeline
-        .get_import_failures(&collection)
-        .await
-        .is_empty());
-
-    state.pipeline.trash_document(ns, id).await.unwrap();
-    let trashed = state.research().document(ns, id).await.unwrap().unwrap();
-    assert!(!trashed.is_active());
-    let error = state.pipeline.trash_document(ns, id).await.unwrap_err();
-    assert!(
-        error.to_string().contains("not an active member"),
-        "{error}"
-    );
-
-    state.pipeline.restore_document(ns, id).await.unwrap();
-    let restored = state.research().document(ns, id).await.unwrap().unwrap();
-    assert!(restored.is_active());
-    let error = state.pipeline.restore_document(ns, id).await.unwrap_err();
-    assert!(error.to_string().contains("not trashed"), "{error}");
-    let evidence = state
-        .research()
-        .extraction(ns, id, None, &[])
-        .await
-        .unwrap();
-    assert_eq!(evidence.revision, stored.revision);
-
-    let report = state
-        .pipeline
-        .trash_documents(ns, vec![id.clone()])
-        .await
-        .unwrap();
-    assert_eq!((report.completed, report.skipped, report.failed), (1, 0, 0));
-    assert!(!state
-        .research()
-        .document(ns, id)
-        .await
-        .unwrap()
-        .unwrap()
-        .is_active());
-    state.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -488,7 +413,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     state.watch_namespace(ns).await.unwrap();
     wait_for_pipeline_idle(&state, &collection).await;
     let trashed = search::catalog_window(
-        state.search_index.reader().unwrap(),
+        state.search_index.reader(),
         &collection,
         true,
         "",
@@ -503,7 +428,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
 
     state.pipeline.restore_document(ns, id).await.unwrap();
     let page = search::catalog_window(
-        state.search_index.reader().unwrap(),
+        state.search_index.reader(),
         &collection,
         false,
         "",
@@ -536,8 +461,7 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.imported.len(), 1);
     wait_for_idle(&mut events, &collection).await;
-    let indexed =
-        search::indexed_document_ids(state.search_index.reader().unwrap(), &collection).unwrap();
+    let indexed = search::indexed_document_ids(state.search_index.reader(), &collection).unwrap();
     assert_eq!(indexed.len(), 1);
     assert!(indexed.contains(&report.imported[0].document_id));
 
@@ -569,7 +493,7 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
 
     assert!(!state.storage.collection_exists(ns).await.unwrap());
     assert!(
-        search::indexed_document_ids(state.search_index.reader().unwrap(), &collection)
+        search::indexed_document_ids(state.search_index.reader(), &collection)
             .unwrap()
             .is_empty()
     );

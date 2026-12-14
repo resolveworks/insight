@@ -835,7 +835,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.state.storage.remove_collection(obsolete).await.unwrap();
     let orphan = obsolete.to_string();
     assert!(
-        !indexed_document_ids(app.state.search_index.reader().unwrap(), &orphan)
+        !indexed_document_ids(app.state.search_index.reader(), &orphan)
             .unwrap()
             .is_empty()
     );
@@ -847,7 +847,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_pipeline_idle(other).await;
 
     assert!(
-        indexed_document_ids(app.state.search_index.reader().unwrap(), &orphan)
+        indexed_document_ids(app.state.search_index.reader(), &orphan)
             .unwrap()
             .is_empty()
     );

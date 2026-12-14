@@ -281,10 +281,6 @@ pub enum ResearchError {
     #[error("the local search index is still being checked; results are not available yet")]
     SearchChecking,
 
-    /// There is no usable local index for this operation.
-    #[error("the local search index is unavailable")]
-    SearchUnavailable,
-
     /// The document is not an active member of the collection.
     #[error("document {document_id} is not in this collection")]
     NotFound {
@@ -349,19 +345,16 @@ impl ResearchError {
             | Self::WaitingForContent { document_id }
             | Self::StaleRevision { document_id, .. }
             | Self::ArtifactNotFound { document_id, .. } => Some(document_id),
-            Self::SearchChecking
-            | Self::SearchUnavailable
-            | Self::InvalidRange { .. }
-            | Self::Storage(_) => None,
+            Self::SearchChecking | Self::InvalidRange { .. } | Self::Storage(_) => None,
         }
     }
 }
 
-/// The scoped operations over storage and its optional search projection.
+/// The scoped operations over storage and its search projection.
 #[derive(Clone)]
 pub struct Research {
     /// The local search index.
-    index: Option<Arc<milli::Index>>,
+    index: Arc<milli::Index>,
     pipeline: Arc<Pipeline>,
     /// The collection storage.
     storage: Arc<Storage>,
@@ -377,7 +370,7 @@ impl Research {
     /// Use the application's live coverage and reconciliation pipeline.
     pub(crate) fn for_app(state: &AppState) -> Self {
         Self {
-            index: state.search_index.reader().cloned(),
+            index: state.search_index.reader().clone(),
             pipeline: state.pipeline.clone(),
             storage: state.storage.clone(),
         }
@@ -401,7 +394,7 @@ impl Research {
         }
 
         // Computing frequencies scans the index vocabulary even for a short sample.
-        let index = self.index.clone().ok_or(ResearchError::SearchUnavailable)?;
+        let index = self.index.clone();
         let collection = collection_id.to_owned();
         let terms = tokio::task::spawn_blocking(move || {
             search::get_collection_terms(&index, &collection, limit)
@@ -413,27 +406,18 @@ impl Research {
     // Opening a milli snapshot and sampling pipeline progress are separate
     // operations. Even a zero-hit query must notice a concurrent index commit.
     async fn search_snapshot(&self, collection_id: &str) -> (SearchCoverage, u64) {
-        let (mut coverage, revision) = self
-            .pipeline
+        self.pipeline
             .get_progress(collection_id)
             .await
             .map(|p| (p.search, p.listing_revision))
-            .unwrap_or_default();
-        if self.index.is_none() {
-            coverage.catalog = SearchState::Unavailable;
-            coverage.evidence = SearchState::Unavailable;
-        }
-        (coverage, revision)
+            .unwrap_or_default()
     }
 
     fn index_for(&self, status: SearchState) -> Result<&milli::Index, ResearchError> {
-        match status {
-            SearchState::Checking => Err(ResearchError::SearchChecking),
-            SearchState::Unavailable => Err(ResearchError::SearchUnavailable),
-            _ => self
-                .index
-                .as_deref()
-                .ok_or(ResearchError::SearchUnavailable),
+        if status == SearchState::Checking {
+            Err(ResearchError::SearchChecking)
+        } else {
+            Ok(&self.index)
         }
     }
 

@@ -24,7 +24,6 @@ impl Outcome {
 
 #[derive(Default)]
 pub(super) struct Coverage {
-    pub unavailable: bool,
     pub scanning: bool,
     pub scan_failed: bool,
     pub observing_failed: bool,
@@ -65,9 +64,7 @@ impl Coverage {
     pub fn snapshot(&mut self) -> SearchCoverage {
         // A live update queued during a scan must settle before we certify it.
         self.checking = self.scanning || (self.checking && self.pending != 0);
-        let catalog = if self.unavailable {
-            SearchState::Unavailable
-        } else if self.checking {
+        let catalog = if self.checking {
             SearchState::Checking
         } else if self.scan_failed || self.observing_failed || !self.catalog_failed.is_empty() {
             SearchState::Incomplete

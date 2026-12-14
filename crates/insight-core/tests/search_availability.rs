@@ -2,12 +2,10 @@
 
 mod xberg_support;
 
-use std::{fs, time::Duration};
+use std::time::Duration;
 
 use insight_core::pipeline::SearchState;
-use insight_core::research::DocumentStatus;
 use insight_core::storage::{doc_key, DocumentRecord, Membership};
-use insight_core::{runtime::create_conversation, ResearchError, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::time::{sleep, Instant};
 use xberg_support::{App, NOTE_TXT, WAIT};
@@ -28,83 +26,6 @@ async fn wait_for_coverage(app: &App, namespace: NamespaceId, state: SearchState
         );
         sleep(Duration::from_millis(25)).await;
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocked_search_leaves_storage_usable_and_recovers_on_restart() {
-    let temp = tempfile::tempdir().unwrap();
-    let search_path = temp.path().join("search");
-    fs::write(&search_path, b"not a directory").unwrap();
-
-    let app = App::at(temp.path()).await;
-    let notes = app.collection("Notes").await;
-    app.state.watch_namespace(notes).await.unwrap();
-    let id = app.import_ready(notes, "note.txt", NOTE_TXT).await;
-    // The parser cannot reproduce this selected extraction from the original.
-    let text = "Peregrine evidence from a retained extraction.";
-    let revision = app.commit_text(notes, &id, text).await;
-    fs::remove_file(temp.path().join("note.txt")).unwrap();
-    wait_for_coverage(&app, notes, SearchState::Unavailable).await;
-
-    let research = app.research();
-    assert!(matches!(
-        research.documents(notes, 10).await,
-        Err(ResearchError::SearchUnavailable)
-    ));
-    assert!(matches!(
-        research.search(notes, "peregrine", 10).await,
-        Err(ResearchError::SearchUnavailable)
-    ));
-    let summary = research.document(notes, &id).await.unwrap().unwrap();
-    assert!(matches!(summary.status, DocumentStatus::Ready { .. }));
-    assert_eq!(summary.partially_indexed, None);
-    let passage = research
-        .read(notes, &id, Some(&revision), 0, 100)
-        .await
-        .unwrap();
-    assert_eq!(passage.text(), text);
-    assert_eq!(app.original(notes, &id).await.as_deref(), Some(NOTE_TXT));
-    let retained = app.extraction(notes, &id).await;
-    assert_eq!(retained.revision, revision);
-    assert_eq!(retained.markdown, text);
-    assert_eq!(retained.partially_indexed, None);
-    let conversation = create_conversation(&app.state, notes, "before", BASE_SYSTEM_PROMPT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(conversation.collection_terms.is_none());
-    app.stop().await;
-
-    fs::remove_file(search_path).unwrap();
-    let reopened = App::at(temp.path()).await;
-    reopened
-        .state
-        .restore_configs_from_settings()
-        .await
-        .unwrap();
-    wait_for_coverage(&reopened, notes, SearchState::Ready).await;
-    let page = reopened.research().documents(notes, 10).await.unwrap();
-    assert!(matches!(page.documents.as_slice(), [row] if row.id == id));
-    let results = reopened.search(notes, "peregrine", 10).await;
-    assert!(
-        matches!(results.hits.as_slice(), [hit] if hit.document_id == id
-        && hit.revision == revision && hit.quote.is_some())
-    );
-    // Recovery changes live search, not the context of existing conversations.
-    let saved = reopened
-        .state
-        .memory
-        .load_meta(&notes.to_string(), "before")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(saved.collection_terms.is_none());
-    let fresh = create_conversation(&reopened.state, notes, "after", BASE_SYSTEM_PROMPT)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(fresh.collection_terms.unwrap().contains("peregrine"));
-    reopened.stop().await;
 }
 
 async fn write_membership(app: &App, namespace: NamespaceId, id: &str, body: Vec<u8>) {
