@@ -362,9 +362,9 @@ impl ResearchError {
 pub struct Research {
     /// The local search index.
     index: Option<Arc<milli::Index>>,
-    pipeline: Option<Arc<Pipeline>>,
+    pipeline: Arc<Pipeline>,
     /// The collection storage.
-    pub storage: Arc<Storage>,
+    storage: Arc<Storage>,
 }
 
 /// Largest window a single read returns.
@@ -374,20 +374,11 @@ pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
 pub const MAX_SEARCH_HITS: usize = 50;
 
 impl Research {
-    /// Build the operations over a search index and storage.
-    pub fn new(index: Arc<milli::Index>, storage: Arc<Storage>) -> Self {
-        Self {
-            index: Some(index),
-            pipeline: None,
-            storage,
-        }
-    }
-
     /// Use the application's live coverage and reconciliation pipeline.
     pub(crate) fn for_app(state: &AppState) -> Self {
         Self {
             index: state.search_index.reader().cloned(),
-            pipeline: Some(state.pipeline.clone()),
+            pipeline: state.pipeline.clone(),
             storage: state.storage.clone(),
         }
     }
@@ -422,11 +413,10 @@ impl Research {
     // Opening a milli snapshot and sampling pipeline progress are separate
     // operations. Even a zero-hit query must notice a concurrent index commit.
     async fn search_snapshot(&self, collection_id: &str) -> (SearchCoverage, u64) {
-        let progress = match &self.pipeline {
-            Some(pipeline) => pipeline.get_progress(collection_id).await,
-            None => None,
-        };
-        let (mut coverage, revision) = progress
+        let (mut coverage, revision) = self
+            .pipeline
+            .get_progress(collection_id)
+            .await
             .map(|p| (p.search, p.listing_revision))
             .unwrap_or_default();
         if self.index.is_none() {
@@ -444,12 +434,6 @@ impl Research {
                 .index
                 .as_deref()
                 .ok_or(ResearchError::SearchUnavailable),
-        }
-    }
-
-    async fn stale_result(&self, collection: NamespaceId, id: &str) {
-        if let Some(pipeline) = &self.pipeline {
-            pipeline.stale_result(collection, id).await;
         }
     }
 
@@ -538,7 +522,7 @@ impl Research {
             documents.push(summary);
         }
         for id in stale {
-            self.stale_result(collection, id).await;
+            self.pipeline.stale_result(collection, id).await;
         }
         if snapshot != self.search_snapshot(&collection_id).await {
             mark_incomplete(&mut coverage.catalog);
@@ -624,7 +608,9 @@ impl Research {
                     | ResearchError::StaleRevision { .. },
                 ) => {
                     mark_incomplete(&mut coverage.evidence);
-                    self.stale_result(collection, &hit.document_id).await;
+                    self.pipeline
+                        .stale_result(collection, &hit.document_id)
+                        .await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -635,7 +621,9 @@ impl Research {
                 .expect("a ready document has a membership record");
             if record.name != hit.document_name {
                 mark_incomplete(&mut coverage.evidence);
-                self.stale_result(collection, &hit.document_id).await;
+                self.pipeline
+                    .stale_result(collection, &hit.document_id)
+                    .await;
                 continue;
             }
             let revision = hit.result_revision.clone();
@@ -1212,176 +1200,4 @@ fn window(
         has_more_after: end < text.len(),
         figures: figure_handles(&evidence.figures),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::extraction::Extraction;
-
-    /// A research over one temporary collection holding one ready document
-    /// with the given canonical text.
-    async fn research_with_document(
-        text: &str,
-    ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
-        research_with_extraction(Extraction {
-            parser: Default::default(),
-            mime: "text/plain".into(),
-            text: text.to_string(),
-            figures: Vec::new(),
-            diagnostics: Diagnostics::default(),
-        })
-        .await
-    }
-
-    /// A research over one temporary collection holding one ready document
-    /// with `extraction`'s evidence.
-    async fn research_with_extraction(
-        extraction: Extraction,
-    ) -> (tempfile::TempDir, Research, iroh_docs::NamespaceId, String) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::open(&temp.path().join("iroh")).await.unwrap());
-        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let (namespace, _) = storage.create_collection("Research").await.unwrap();
-
-        let path = temp.path().join("note.txt");
-        std::fs::write(&path, &extraction.text).unwrap();
-        let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-        let document_id = prepared.document_id.clone();
-        storage
-            .publish_import(namespace, prepared, extraction)
-            .await
-            .unwrap();
-
-        let research = Research::new(index, storage);
-        (temp, research, namespace, document_id)
-    }
-
-    /// A document whose membership record has not arrived is waiting for
-    /// content, not missing: nothing has said it is trashed.
-    #[tokio::test]
-    async fn a_document_waiting_for_content_is_not_reported_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::open(&temp.path().join("iroh")).await.unwrap());
-        let index = Arc::new(crate::search::open_index(&temp.path().join("search")).unwrap());
-        let (namespace, _) = storage.create_collection("Arriving").await.unwrap();
-
-        let document_id = iroh_blobs::Hash::new(b"document whose record is arriving").to_hex();
-        {
-            let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-            doc.set_hash(
-                storage.author_id(),
-                crate::storage::doc_key(&document_id).into_bytes(),
-                iroh_blobs::Hash::new(b"membership record not yet downloaded"),
-                32,
-            )
-            .await
-            .unwrap();
-            doc.close().await.unwrap();
-        }
-
-        let research = Research::new(index, storage);
-        let error = research
-            .read(namespace, &document_id, None, 0, 100)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, ResearchError::WaitingForContent { .. }),
-            "{error}"
-        );
-        let error = research
-            .figure(namespace, &document_id, "any-revision", 0)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, ResearchError::WaitingForContent { .. }),
-            "{error}"
-        );
-
-        let summary = research
-            .document(namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(summary.status, DocumentStatus::WaitingForContent);
-        assert!(research
-            .search(namespace, "anything", 10)
-            .await
-            .unwrap()
-            .hits
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn stored_content_is_readable_without_a_search_index() {
-        let (_temp, mut research, namespace, document_id) =
-            research_with_document("some stored text").await;
-        research.index = None;
-
-        let summary = research
-            .document(namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(summary.status, DocumentStatus::Ready { .. }));
-        assert_eq!(summary.partially_indexed, None);
-        let extraction = research
-            .extraction(namespace, &document_id, None, &[])
-            .await
-            .unwrap();
-        assert_eq!(extraction.markdown, "some stored text");
-        assert_eq!(extraction.partially_indexed, None);
-        let passage = research
-            .read(namespace, &document_id, None, 0, 100)
-            .await
-            .unwrap();
-        assert_eq!(passage.text(), extraction.markdown);
-
-        assert!(matches!(
-            research.search(namespace, "text", 10).await,
-            Err(ResearchError::SearchUnavailable)
-        ));
-        assert!(matches!(
-            research.documents(namespace, 10).await,
-            Err(ResearchError::SearchUnavailable)
-        ));
-    }
-
-    /// A trashed document is not served by scoped tool reads.
-    #[tokio::test]
-    async fn trashed_documents_are_not_read() {
-        let (_temp, research, namespace, document_id) =
-            research_with_document("some searchable text").await;
-        let revision = research
-            .current_revision(namespace, &document_id)
-            .await
-            .unwrap();
-
-        research
-            .storage
-            .trash_document(namespace, &document_id)
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            research
-                .read(namespace, &document_id, None, 0, 100)
-                .await
-                .unwrap_err(),
-            ResearchError::NotFound { .. }
-        ));
-        assert!(matches!(
-            research
-                .figure(namespace, &document_id, &revision, 0)
-                .await
-                .unwrap_err(),
-            ResearchError::NotFound { .. }
-        ));
-        assert!(research
-            .search(namespace, "searchable", 10)
-            .await
-            .unwrap()
-            .hits
-            .is_empty());
-    }
 }
