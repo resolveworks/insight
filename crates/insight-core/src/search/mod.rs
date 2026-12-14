@@ -296,7 +296,7 @@ fn configure_catalog<'i>(
 ///
 /// The same document ID can occur in multiple collections, so the collection
 /// is part of the identity.
-pub(crate) fn document_external_id(collection_id: &str, document_id: &str) -> String {
+fn document_external_id(collection_id: &str, document_id: &str) -> String {
     format!("{}{document_id}", collection_prefix(collection_id))
 }
 
@@ -361,14 +361,6 @@ struct IndexedDocument {
     /// Whether part of the content exceeded milli's per-field token-position
     /// limit and is therefore not searchable.
     partially_indexed: bool,
-}
-
-impl IndexedDocument {
-    /// Deserialize an indexed document from its stored JSON fields.
-    fn from_document(document: Map<String, Value>) -> Result<Self> {
-        serde_json::from_value(Value::Object(document))
-            .context("indexed document does not match the search schema")
-    }
 }
 
 /// Acknowledgement of a catalog metadata batch.
@@ -1050,10 +1042,16 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     matcher_settings.create_char_map(true);
     let matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
 
+    let field_ids = index.fields_ids_map(&rtxn)?;
     let mut hits = Vec::with_capacity(result.documents_ids.len());
     for (doc_id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
-        let document = get_indexed_document(index, &rtxn, doc_id)?
+        let docs = index.documents(&rtxn, [doc_id])?;
+        let (_, row) = docs
+            .first()
             .with_context(|| format!("search hit references missing indexed document {doc_id}"))?;
+        let fields = milli::all_obkv_to_json(row, &field_ids)?;
+        let document: IndexedDocument = serde_json::from_value(Value::Object(fields))
+            .context("indexed document does not match the search schema")?;
         let excerpt = excerpt_around_match(&matcher_builder, &document.content);
 
         hits.push(SearchHit {
@@ -1153,35 +1151,6 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
         total_bytes: text.len(),
         quote,
     })
-}
-
-/// Get a document as a JSON object using an existing transaction.
-pub(crate) fn get_document(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    doc_id: u32,
-) -> Result<Option<Map<String, Value>>> {
-    let fields_ids_map = index.fields_ids_map(rtxn)?;
-
-    let docs = index.documents(rtxn, [doc_id])?;
-    if let Some((_id, obkv)) = docs.first() {
-        let obj = milli::all_obkv_to_json(obkv, &fields_ids_map)?;
-        Ok(Some(obj))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Get an indexed body and its metadata, if the catalog row holds a body.
-fn get_indexed_document(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    doc_id: u32,
-) -> Result<Option<IndexedDocument>> {
-    get_document(index, rtxn, doc_id)?
-        .filter(|fields| fields.contains_key("result_revision"))
-        .map(IndexedDocument::from_document)
-        .transpose()
 }
 
 /// Search coverage of the exact selected extraction, or `None` when the

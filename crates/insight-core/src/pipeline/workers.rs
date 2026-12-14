@@ -514,31 +514,31 @@ mod tests {
         let mut test = Fixture::new().await;
         let namespace = test.namespace;
         let collection = namespace.to_string();
-        let (id, _) = test.publish(namespace).await;
-        // Take the catalog-only path that a local membership action uses.
-        test.progress.add_background(&collection).await;
-        test.progress
-            .update_search(&collection, |s| s.pending += 1)
-            .await;
-        reconcile(
-            &test.storage,
-            &test.search_index,
-            &test.progress,
-            namespace,
-            &[&id],
-            Some(&test.queue),
-        )
-        .await;
-        let metadata = test.progress.get(&collection).await.unwrap();
+        let (id, revision) = test.publish(namespace).await;
+        let head = test
+            .storage
+            .document_head(namespace, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        // Start with a catalog row whose selected evidence still needs indexing.
+        test.search_index
+            .write_catalog(vec![CatalogDocument {
+                collection_id: collection.clone(),
+                summary: summary_of(&head, true, None),
+                selected_revision: Some(revision),
+            }])
+            .await
+            .unwrap();
         let page =
             search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.documents[0].partially_indexed, None);
 
         let worker = test.start();
+        test.progress.add_background(&collection).await;
+        test.queue.enqueue(namespace, id).await;
         let coverage = test
-            .wait_progress(namespace, |p| {
-                p.listing_revision > metadata.listing_revision
-            })
+            .wait_progress(namespace, |p| p.listing_revision > 0)
             .await;
         assert!(coverage.is_active());
         let page =
