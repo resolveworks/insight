@@ -21,7 +21,7 @@
 		selectionDisabled: boolean;
 		onSelect: (selected: boolean) => void;
 		rank: number;
-		total: number;
+		total?: number;
 		style: string;
 		inert: boolean;
 	}
@@ -56,7 +56,7 @@
 	{inert}
 	data-document-id={document.id}
 	aria-posinset={rank + 1}
-	aria-setsize={total}
+	aria-setsize={total ?? -1}
 	href={active ? href : undefined}
 	onlinkclick={(event) => followFromDocumentList(event, href)}
 >

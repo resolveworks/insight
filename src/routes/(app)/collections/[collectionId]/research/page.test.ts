@@ -20,6 +20,12 @@ import { goto } from '$app/navigation';
 import type { Citation, TranscriptItem } from '#lib/types/chat.js';
 import type { DocumentExtraction } from '#lib/types/documents.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
+import { emit } from '@tauri-apps/api/event';
+import { startInvalidationListeners } from '#lib/invalidation.js';
+import {
+	pipelineProgress,
+	searchCoverage,
+} from '../../../../../tests/fixtures/pipeline';
 import { page } from '$app/state';
 import { load as rootLoad } from '../../../../+layout';
 import { load as researchLayoutLoad } from './+layout';
@@ -193,6 +199,78 @@ const readyProvider = {
 	current: null,
 	status: { family: 'openai', model: 'test-model', error: null },
 } as const;
+
+it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {
+	mockIPC(() => null, { shouldMockEvents: true });
+	await startInvalidationListeners();
+	const target = { ...collection, id: 'coverage' };
+	const progress = pipelineProgress(target.id, {
+		search: searchCoverage({
+			evidence: 'updating',
+			unnamed: 1,
+			waiting: 2,
+			partial: 3,
+		}),
+	});
+	await emit('pipeline-progress', progress);
+	renderPage({
+		collections: [target],
+		collection: target,
+		conversations: [],
+		provider: readyProvider,
+		providerError: null,
+		source: null,
+		progress: undefined,
+	});
+
+	const notice = screen.getByRole('status');
+	expect(notice).toHaveTextContent(
+		'Updating document search… Results may be incomplete.',
+	);
+	expect(notice).toHaveTextContent(
+		'Waiting for filenames to sync for 1 document.',
+	);
+	expect(notice).toHaveTextContent(
+		'Text for 2 documents isn’t available on this device yet.',
+	);
+	expect(notice).toHaveTextContent(
+		'Only part of the text is searchable for 3 documents.',
+	);
+	expect(
+		screen.getByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
+
+	await act(() =>
+		emit('pipeline-progress', {
+			...progress,
+			revision: 2,
+			search: searchCoverage({ evidence: 'incomplete', partial: 1 }),
+		}),
+	);
+	expect(notice).toHaveTextContent('Document search is incomplete.');
+	expect(notice).toHaveTextContent(
+		'Only part of the text is searchable for 1 document.',
+	);
+	expect(notice).not.toHaveTextContent('Waiting for filenames');
+
+	await act(() =>
+		emit('pipeline-progress', {
+			...progress,
+			revision: 3,
+			search: searchCoverage({ evidence: 'unavailable' }),
+		}),
+	);
+	expect(notice).toHaveTextContent('Document search is unavailable.');
+
+	await act(() =>
+		emit('pipeline-progress', {
+			...progress,
+			revision: 4,
+			search: searchCoverage(),
+		}),
+	);
+	expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
 
 function item(
 	fields: Pick<TranscriptItem, 'key' | 'kind' | 'text'> &

@@ -35,9 +35,11 @@
 		collectionName: string;
 		total: number;
 		disabled: boolean;
+		selectAllDisabled: boolean;
 	}
 
-	let { selection, collectionName, total, disabled }: Props = $props();
+	let { selection, collectionName, total, disabled, selectAllDisabled }: Props =
+		$props();
 	let confirmation = $state.raw<Batch | null>(null);
 	let submitted = $state.raw<{ from: string; target: string }>();
 
@@ -120,7 +122,10 @@
 		<Button
 			variant="outline"
 			size="sm"
-			disabled={disabled || selection.matching || total === 0}
+			disabled={disabled ||
+				selectAllDisabled ||
+				selection.matching ||
+				total === 0}
 			onclick={selection.selectAll}
 		>
 			{selection.matching

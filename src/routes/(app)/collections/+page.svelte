@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { untrack } from 'svelte';
 	import Alert from '#lib/components/Alert.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -13,9 +14,15 @@
 	import CollectionCard from '#lib/components/CollectionCard.svelte';
 	import { createCollection } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
+	import { observePipelineProgress } from '#lib/invalidation.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+
+	$effect.pre(() => {
+		const progress = data.progress;
+		untrack(() => progress.forEach(observePipelineProgress));
+	});
 
 	// Join modal state
 	let showJoinModal = $state(false);

@@ -4,6 +4,10 @@
 		collectionDisplayName,
 		documentCountLabel,
 	} from '#lib/api/collection.js';
+	import {
+		isCatalogComplete,
+		pipelineProgressFor,
+	} from '#lib/pipeline.svelte.js';
 	import type { Collection } from '#lib/types/documents.js';
 
 	interface Props {
@@ -18,9 +22,11 @@
 	<h3 class="text-sm font-semibold text-neutral-800">
 		{collectionDisplayName(collection)}
 	</h3>
-	<p class="mt-1 text-sm text-neutral-500">
-		{collection.name === null
-			? 'Waiting for first sync'
-			: documentCountLabel(collection.document_count)}
-	</p>
+	{#if collection.name === null}
+		<p class="mt-1 text-sm text-neutral-500">Waiting for first sync</p>
+	{:else if isCatalogComplete(pipelineProgressFor(collection.id)?.search)}
+		<p class="mt-1 text-sm text-neutral-500">
+			{documentCountLabel(collection.document_count)}
+		</p>
+	{/if}
 </Card>

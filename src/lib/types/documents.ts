@@ -130,6 +130,22 @@ export interface ImportProgress {
 	reading: { name: string; pages_read: number } | null;
 }
 
+/** How current the local filename listing or extracted text search is. */
+export type SearchState =
+	'ready' | 'checking' | 'updating' | 'incomplete' | 'unavailable';
+
+/** Search coverage for this collection on this device. */
+export interface SearchCoverage {
+	catalog: SearchState;
+	evidence: SearchState;
+	/** Known documents without a filename yet. */
+	unnamed: number;
+	/** Active documents with filenames but without their selected evidence. */
+	waiting: number;
+	/** Active documents whose text is only partly searchable. */
+	partial: number;
+}
+
 /** Current pipeline activity and the latest retained import, if any. */
 export interface PipelineProgress {
 	collection_id: string;
@@ -137,6 +153,7 @@ export interface PipelineProgress {
 	listing_revision: number;
 	active: boolean;
 	import: ImportProgress | null;
+	search: SearchCoverage;
 }
 
 /** The import formats supported by this build. */

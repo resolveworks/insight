@@ -9,10 +9,15 @@ import {
 	within,
 } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
+import { emit } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
-import { dataKeys } from '#lib/invalidation.js';
+import { dataKeys, startInvalidationListeners } from '#lib/invalidation.js';
+import {
+	pipelineProgress,
+	searchCoverage,
+} from '../../../../../tests/fixtures/pipeline';
 import Page from './+page.svelte';
 import DetailPage from './[documentId]/+page@[collectionId].svelte';
 import { load as loadLayout } from './+layout';
@@ -25,6 +30,7 @@ import type {
 	DocumentWindow,
 	ImportCapabilities,
 	ImportFailure,
+	SearchCoverage,
 } from '#lib/types/documents.js';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -226,6 +232,90 @@ describe('Collection documents load', () => {
 			limit: 80,
 		});
 		expect(data.listing.documents).toEqual([summary()]);
+	});
+});
+
+describe('Filename search coverage', () => {
+	it('keeps verified rows usable during lag, but does not claim incomplete results are exhaustive', async () => {
+		const target = { ...collection, id: 'coverage' };
+		const params = { collectionId: target.id };
+		const matches = Promise.withResolvers<string[]>();
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'get_matching_document_ids') return matches.promise;
+		});
+		mockIPC(ipc, { shouldMockEvents: true });
+		await startInvalidationListeners();
+
+		let revision = 0;
+		const publish = (search: Partial<SearchCoverage>) =>
+			act(() =>
+				emit(
+					'pipeline-progress',
+					pipelineProgress(target.id, {
+						revision: ++revision,
+						search: searchCoverage(search),
+					}),
+				),
+			);
+		const initial = pageData({ collection: target, query: 'report' });
+		await publish({ catalog: 'checking' });
+		const rendered = render(Page, { props: { data: initial, params } });
+		expect(screen.getByText('Checking the document list…')).toBeVisible();
+		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
+		expect(screen.queryByText('1 matching document')).not.toBeInTheDocument();
+		expect(screen.queryByText('No matching documents')).not.toBeInTheDocument();
+
+		await publish({ catalog: 'updating' });
+		const selectAll = () =>
+			screen.getByRole('button', { name: 'Select all matching documents' });
+		expect(screen.getByText(/Updating the document list/)).toBeVisible();
+		expect(screen.getByRole('link', { name: /report.pdf/ })).toBeVisible();
+		expect(screen.queryByText('1 matching document')).not.toBeInTheDocument();
+		expect(screen.getByRole('listitem')).toHaveAttribute('aria-setsize', '-1');
+		expect(selectAll()).toBeDisabled();
+		expect(
+			screen.getByRole('checkbox', { name: 'Select report.pdf' }),
+		).toBeEnabled();
+		await userEvent.setup().click(selectAll());
+		expect(ipc).not.toHaveBeenCalled();
+
+		await publish({ evidence: 'incomplete', waiting: 1 });
+		expect(
+			screen.queryByText(/Updating the document list/),
+		).not.toBeInTheDocument();
+		expect(screen.getByText('1 matching document')).toBeVisible();
+		expect(selectAll()).toBeEnabled();
+		await fireEvent.click(selectAll());
+		expect(
+			screen.getByRole('button', { name: 'Selecting matches…' }),
+		).toBeDisabled();
+		await publish({ catalog: 'incomplete' });
+		await act(() => matches.resolve(['doc1']));
+		expect(screen.getByText(/The document list is incomplete/)).toBeVisible();
+		expect(selectAll()).toBeDisabled();
+		expect(
+			screen.getByRole('checkbox', { name: 'Select report.pdf' }),
+		).not.toBeChecked();
+
+		await publish({ catalog: 'unavailable' });
+		expect(screen.getByText(/filename search are unavailable/)).toBeVisible();
+		expect(screen.getByRole('searchbox')).toBeDisabled();
+		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
+
+		await rendered.rerender({
+			data: pageData({ collection: target, query: 'other', documents: [] }),
+			params,
+		});
+		await publish({ unnamed: 1 });
+		expect(
+			screen.getByText('Waiting for filenames to sync for 1 document.'),
+		).toBeVisible();
+		expect(screen.queryByText('No matching documents')).not.toBeInTheDocument();
+		expect(screen.queryByText('0 matching documents')).not.toBeInTheDocument();
+
+		await publish({});
+		expect(screen.queryByText(/Waiting for filenames/)).not.toBeInTheDocument();
+		expect(screen.getByText('No matching documents')).toBeVisible();
 	});
 });
 
