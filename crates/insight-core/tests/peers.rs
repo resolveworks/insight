@@ -309,10 +309,17 @@ async fn offline_explicit_selections_converge_without_losing_alternatives() {
     })
     .await;
     for peer in [&left, &right] {
-        let roots = peer.state.storage.extraction_roots(ns).await.unwrap();
-        assert_eq!(roots.len(), 3);
+        let history = peer
+            .state
+            .storage
+            .extraction_history(ns, &id)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 3);
         for root in [&first, &second, &third] {
-            assert!(peer.state.storage.artifact_complete(root).await.unwrap());
+            assert!(history
+                .iter()
+                .any(|version| &version.revision == root && version.available));
         }
     }
     left.stop().await;

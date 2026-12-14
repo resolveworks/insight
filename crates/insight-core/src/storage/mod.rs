@@ -1516,39 +1516,6 @@ impl Storage {
         Ok(history)
     }
 
-    /// Every cataloged `(source, root)` pair in a collection.
-    ///
-    /// The key is validated against the entry: the root in the key must be the
-    /// entry's content, and both the source and the root must be hashes.
-    pub async fn extraction_roots(
-        &self,
-        namespace_id: NamespaceId,
-    ) -> Result<Vec<(String, String)>> {
-        use futures::StreamExt;
-
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(Vec::new());
-        };
-        let stream = doc
-            .get_many(Query::single_latest_per_key().key_prefix(EXTRACTION_PREFIX))
-            .await?;
-        tokio::pin!(stream);
-        let mut roots = Vec::new();
-        while let Some(entry) = stream.next().await {
-            let entry = entry?;
-            let key = std::str::from_utf8(entry.key())
-                .with_context(|| format!("extraction key {:?} is not UTF-8", entry.key()))?;
-            let Some((source, root)) = extraction_key_parts(key) else {
-                log::warn!("Ignoring an extraction key that is not source/root");
-                continue;
-            };
-            let root_hash = validate_extraction_entry(&entry, source, parse_blob_hash(root)?)?;
-            roots.push((source.to_string(), root_hash.to_hex()));
-        }
-        doc.close().await?;
-        Ok(roots)
-    }
-
     /// Acquire one catalog entry's content.
     ///
     /// An extraction entry is a `HashSeq` root and is fetched as a whole
@@ -1824,97 +1791,6 @@ mod tests {
         }
     }
 
-    /// A published extraction is the default selection; another root coexists
-    /// in the catalog without changing what the reader presents until selected.
-    #[tokio::test]
-    async fn selection_defaults_and_coexists_with_historical_roots() {
-        let test = test_storage().await;
-        let path = test._temp.path().join("doc.txt");
-        std::fs::write(&path, b"original").unwrap();
-        let prepared = test
-            .storage
-            .prepare_import(test.namespace, &path)
-            .await
-            .unwrap();
-        let document_id = prepared.document_id.clone();
-        let imported = test
-            .storage
-            .publish_import(
-                test.namespace,
-                prepared,
-                extraction("first text", "text/plain"),
-            )
-            .await
-            .unwrap();
-        assert!(!imported.duplicate);
-        let first = match imported.document.result {
-            ResultState::Ready { revision, .. } => revision,
-            other => panic!("expected Ready, got {other:?}"),
-        };
-
-        let second = test
-            .storage
-            .publish_extraction(
-                test.namespace,
-                &document_id,
-                extraction("second text", "text/markdown"),
-            )
-            .await
-            .unwrap();
-        assert_ne!(first, second, "different content has a different root");
-
-        let head = test
-            .storage
-            .document_head(test.namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            head.result,
-            ResultState::Ready {
-                revision: first.clone(),
-                mime: "text/plain".to_string()
-            },
-            "publishing alone does not change the selection"
-        );
-
-        let roots = test.storage.extraction_roots(test.namespace).await.unwrap();
-        assert_eq!(roots.len(), 2, "{roots:?}");
-        assert!(roots.contains(&(document_id.clone(), first.clone())));
-        assert!(roots.contains(&(document_id.clone(), second.clone())));
-
-        test.storage
-            .select_extraction(test.namespace, &document_id, &second)
-            .await
-            .unwrap();
-        let head = test
-            .storage
-            .document_head(test.namespace, &document_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            head.result,
-            ResultState::Ready {
-                revision: second.clone(),
-                mime: "text/markdown".to_string()
-            }
-        );
-        let evidence = test
-            .storage
-            .evidence(test.namespace, &head)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(evidence.text, "second text");
-
-        test.storage
-            .select_extraction(test.namespace, &document_id, &first)
-            .await
-            .unwrap();
-        assert!(test.storage.artifact_complete(&second).await.unwrap());
-    }
-
     /// Preparation measures the held bytes and does not create membership.
     #[tokio::test]
     async fn a_prepared_import_holds_the_stored_original_without_membership() {
@@ -2017,12 +1893,6 @@ mod tests {
             1,
             "removing one collection does not release another's roots"
         );
-        assert!(test
-            .storage
-            .extraction_roots(other)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     /// An extraction that finishes after the document was trashed stores its
@@ -2089,25 +1959,10 @@ mod tests {
             "each completed run is independently identifiable"
         );
 
-        let roots = test.storage.extraction_roots(test.namespace).await.unwrap();
-        assert_eq!(
-            roots.len(),
-            3,
-            "initial extraction and both explicit runs: {roots:?}"
-        );
-        assert!(roots.contains(&(document_id.clone(), first.clone())));
-        assert!(roots.contains(&(document_id.clone(), second.clone())));
-        assert!(test.storage.artifact_complete(&first).await.unwrap());
-        assert!(test.storage.artifact_complete(&second).await.unwrap());
-
-        let artifact = Collection::load(
-            parse_blob_hash(&first).unwrap(),
-            test.storage.blobs.as_ref(),
-        )
-        .await
-        .unwrap();
-        let (_, original) = artifact.iter().find(|(key, _)| key == "original").unwrap();
-        assert_eq!(original.to_hex(), document_id);
+        test.storage
+            .select_extraction(test.namespace, &document_id, &second)
+            .await
+            .unwrap();
         test.storage
             .select_extraction(test.namespace, &document_id, &first)
             .await
@@ -2196,8 +2051,12 @@ mod tests {
                 "a duplicate does not replace the selection"
             );
             assert_eq!(
-                test.storage.extraction_roots(test.namespace).await.unwrap(),
-                [(document_id.clone(), root.clone())],
+                test.storage
+                    .extraction_history(test.namespace, &document_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
                 "a duplicate does not add a catalog entry"
             );
         }

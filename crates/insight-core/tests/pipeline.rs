@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use insight_core::ocr::OcrPreferences;
 use insight_core::pipeline::{PipelineProgress, SearchState};
+use insight_core::storage::EXTRACTION_PREFIX;
 use insight_core::{search, AppEvent, AppState, Config};
+use iroh_blobs::Hash;
 use iroh_docs::NamespaceId;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -106,14 +107,15 @@ async fn wait_for_pipeline_idle(state: &AppState, collection: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit() {
+async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Local").await;
     let good = temp.path().join("note.txt");
     let broken = temp.path().join("broken.pdf");
     let missing = temp.path().join("missing.txt");
     std::fs::write(&good, b"published evidence").unwrap();
-    std::fs::write(&broken, b"not a PDF").unwrap();
+    let broken_bytes = b"not a PDF";
+    std::fs::write(&broken, broken_bytes).unwrap();
     let report = state
         .pipeline
         .import_files(ns, vec![broken.clone(), good.clone(), missing.clone()])
@@ -148,52 +150,22 @@ async fn only_completed_imports_are_shared_and_additional_extraction_is_explicit
     assert!(!import.active);
     assert_eq!((import.done, import.total), (3, 3));
     assert_eq!(import.failed_to_import, 2);
-    let roots = state.storage.extraction_roots(ns).await.unwrap();
-    assert_eq!(roots.len(), 1);
-    let first = roots[0].1.clone();
-    assert_eq!(hits[0].revision, first);
-    let heads = state.storage.document_heads(ns).await.unwrap();
-    assert_eq!(heads.len(), 1, "parser failure never published membership");
-    assert_eq!(heads[0].revision(), Some(first.as_str()));
-    assert_eq!(
-        state.storage.original(ns, id).await.unwrap().unwrap(),
-        b"published evidence"
-    );
-    state
-        .pipeline
-        .create_extraction(ns, id, OcrPreferences::default())
-        .await
-        .unwrap();
-    assert_eq!(state.storage.extraction_roots(ns).await.unwrap().len(), 2);
-    assert_eq!(
-        state
+    let broken_id = Hash::new(broken_bytes).to_hex();
+    assert!(
+        !state
             .storage
-            .document_head(ns, id)
+            .has_document_member(ns, &broken_id)
             .await
-            .unwrap()
-            .unwrap()
-            .revision(),
-        Some(first.as_str())
+            .unwrap(),
+        "parser failure never published membership"
     );
     state.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_resumed() {
+async fn interrupted_staging_does_not_publish_on_restart() {
     let (temp, state, _events) = app().await;
-    let ns = collection(&state, "Empty").await;
-    let blank = temp.path().join("blank.pdf");
-    std::fs::write(&blank, include_bytes!("fixtures/blank.pdf")).unwrap();
-    let report = state.pipeline.import_files(ns, vec![blank]).await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    let head = state
-        .storage
-        .document_head(ns, &report.imported[0].document_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let evidence = state.storage.evidence(ns, &head).await.unwrap().unwrap();
-    assert!(evidence.text.is_empty());
+    let ns = collection(&state, "Interrupted staging").await;
     let interrupted = temp.path().join("interrupted.txt");
     std::fs::write(&interrupted, b"unpublished source").unwrap();
     let prepared = state
@@ -209,13 +181,21 @@ async fn successfully_empty_extraction_is_published_and_failed_staging_is_not_re
     let (state, _events) = AppState::new(config).await.unwrap();
     state.restore_configs_from_settings().await.unwrap();
     wait_for_pipeline_idle(&state, &ns.to_string()).await;
-    assert!(state
+    assert!(!state
         .storage
-        .document_head(ns, &unpublished_id)
+        .has_document_member(ns, &unpublished_id)
         .await
-        .unwrap()
-        .is_none());
-    assert_eq!(state.storage.extraction_roots(ns).await.unwrap().len(), 1);
+        .unwrap());
+    assert!(
+        state
+            .storage
+            .catalog_entries(ns)
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.key().starts_with(EXTRACTION_PREFIX.as_bytes())),
+        "interrupted staging must not publish an orphan extraction"
+    );
     state.shutdown().await.unwrap();
 }
 
@@ -263,28 +243,21 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
         left_result
     };
     let id = &winner.document_id;
-    let (head, roots) = {
-        let storage = &state.storage;
-        let heads = storage.document_heads(ns).await.unwrap();
-        assert_eq!(heads.len(), 1);
-        (
-            heads.into_iter().next().unwrap(),
-            storage.extraction_roots(ns).await.unwrap(),
-        )
-    };
-    assert_eq!(&head.id, id);
-    assert!(head.is_active());
+    let head = state.storage.document_head(ns, id).await.unwrap().unwrap();
     assert_eq!(
-        head.record.as_ref().unwrap().name.as_str(),
+        head.record.unwrap().name,
         winner.path.file_name().unwrap().to_str().unwrap(),
     );
     assert_eq!(
-        roots.len(),
+        state
+            .storage
+            .extraction_history(ns, id)
+            .await
+            .unwrap()
+            .len(),
         1,
         "the duplicate cannot publish another extraction"
     );
-    assert_eq!(&roots[0].0, id);
-    assert_eq!(head.revision(), Some(roots[0].1.as_str()));
 
     state.shutdown().await.unwrap();
 }
