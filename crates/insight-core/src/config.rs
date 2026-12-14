@@ -36,11 +36,10 @@ impl Config {
         }
     }
 
-    /// Ensure all required directories exist
+    /// Ensure the required storage directories exist. Search manages its own directory.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.iroh_dir)?;
-        std::fs::create_dir_all(&self.search_dir)?;
         std::fs::create_dir_all(&self.conversations_dir)?;
         Ok(())
     }
@@ -161,6 +160,29 @@ impl SettingsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_directories_are_created_even_if_the_index_path_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let config = Config {
+            search_dir: data_dir.join("search"),
+            iroh_dir: data_dir.join("iroh"),
+            conversations_dir: data_dir.join("conversations"),
+            settings_file: data_dir.join("settings.json"),
+            data_dir,
+        };
+        std::fs::write(&config.search_dir, b"not a directory").unwrap();
+
+        config.ensure_dirs().unwrap();
+
+        assert!(config.iroh_dir.is_dir());
+        assert!(config.conversations_dir.is_dir());
+        assert_eq!(
+            std::fs::read(&config.search_dir).unwrap(),
+            b"not a directory"
+        );
+    }
 
     #[test]
     fn settings_all_defaults_when_empty_object() {
