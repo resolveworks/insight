@@ -3,8 +3,8 @@ import { refreshCollection } from '#lib/invalidation.js';
 import type {
 	DocumentBatchReport,
 	DocumentExtraction,
+	DocumentMetadata,
 	DocumentWindow,
-	DocumentSummary,
 	ExtractionHistoryEntry,
 	ImportCapabilities,
 	ImportFailure,
@@ -73,12 +73,12 @@ export async function reextractDocuments(
 	return report;
 }
 
-/** Read one document's summary. */
+/** Read one member's metadata without reading an extraction. */
 export async function getDocument(
 	collectionId: string,
 	documentId: string,
-): Promise<DocumentSummary> {
-	return invoke<DocumentSummary>('get_document', {
+): Promise<DocumentMetadata> {
+	return invoke<DocumentMetadata>('get_document', {
 		collectionId,
 		documentId,
 	});

@@ -1239,9 +1239,9 @@ describe('Virtual document results', () => {
 						params: { ...params, documentId: 'catalog-5301' },
 						data: {
 							...pageData(),
-							summary: null,
 							view: {
 								kind: 'problem',
+								document: null,
 								revision: null,
 								problem: {
 									title: 'No extraction',

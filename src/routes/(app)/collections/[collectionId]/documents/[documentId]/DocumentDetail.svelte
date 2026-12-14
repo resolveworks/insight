@@ -22,15 +22,18 @@
 	}
 
 	let { data, collectionId, documentId }: Props = $props();
-	const { summary, view } = $derived(data);
+	const { view } = $derived(data);
+	const document = $derived(
+		view.kind === 'read' ? view.extraction.document : view.document,
+	);
 	const documentListHref = $derived(page.state.documentListHref);
 	const listHref = $derived(resolve(`collections/${collectionId}/documents`));
 	const readerHref = $derived(
 		resolve(`collections/${collectionId}/documents/${documentId}`),
 	);
-	const active = $derived(summary?.membership?.state === 'active');
+	const active = $derived(document?.membership.state === 'active');
 	const trashed = $derived(
-		summary?.membership?.state === 'trashed' ? summary.membership : null,
+		document?.membership.state === 'trashed' ? document.membership : null,
 	);
 	const onExtractions = $derived(view.kind === 'extractions');
 	const revision = $derived(
@@ -108,25 +111,19 @@
 		<div class="mt-3 flex flex-wrap items-start justify-between gap-3">
 			<div class="min-w-0">
 				<h2 class="text-xl font-semibold wrap-break-word text-neutral-800">
-					{documentName(documentId, summary?.name ?? null)}
+					{documentName(documentId, document?.name ?? null)}
 				</h2>
-				{#if summary !== null && (summary.imported_at !== null || summary.imported_by !== null)}
+				{#if document !== null}
 					<div
 						class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-neutral-500"
 					>
-						{#if summary.imported_at !== null}
-							<span>Added {formatTimestamp(summary.imported_at)}</span>
-						{/if}
-						{#if summary.imported_by !== null}
-							{#if summary.imported_at !== null}<span aria-hidden="true">
-									·
-								</span>{/if}
-							<span>{summary.imported_by}</span>
-						{/if}
+						<span>Added {formatTimestamp(document.imported_at)}</span>
+						<span aria-hidden="true">·</span>
+						<span>{document.imported_by}</span>
 					</div>
 				{/if}
 			</div>
-			{#if summary !== null && view.kind !== 'invalid' && (trashed === null || revision !== null)}
+			{#if document !== null && view.kind !== 'invalid' && (trashed === null || revision !== null)}
 				<Button
 					variant="outline"
 					size="sm"
@@ -193,7 +190,6 @@
 				{collectionId}
 				{documentId}
 				{readerHref}
-				{active}
 				{followDetailLink}
 				{view}
 			/>
