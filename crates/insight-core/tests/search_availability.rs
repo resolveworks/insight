@@ -6,7 +6,7 @@ use std::{fs, time::Duration};
 
 use insight_core::pipeline::SearchState;
 use insight_core::storage::{doc_key, DocumentRecord, Membership};
-use insight_core::ResearchError;
+use insight_core::{runtime::create_conversation, ResearchError, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::time::{sleep, Instant};
 use xberg_support::{App, NOTE_TXT, WAIT};
@@ -58,6 +58,11 @@ async fn blocked_search_leaves_storage_usable_and_recovers_on_restart() {
     assert_eq!(retained.revision, revision);
     assert_eq!(retained.markdown, text);
     assert_eq!(retained.partially_indexed, None);
+    let conversation = create_conversation(&app.state, notes, "before", BASE_SYSTEM_PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(conversation.collection_terms.is_none());
     app.stop().await;
 
     fs::remove_file(search_path).unwrap();
@@ -75,6 +80,20 @@ async fn blocked_search_leaves_storage_usable_and_recovers_on_restart() {
         matches!(results.hits.as_slice(), [hit] if hit.document_id == id
         && hit.revision == revision && hit.quote.is_some())
     );
+    // Recovery changes live search, not the context of existing conversations.
+    let saved = reopened
+        .state
+        .memory
+        .load_meta(&notes.to_string(), "before")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.collection_terms.is_none());
+    let fresh = create_conversation(&reopened.state, notes, "after", BASE_SYSTEM_PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh.collection_terms.unwrap().contains("peregrine"));
     reopened.stop().await;
 }
 

@@ -96,22 +96,13 @@ pub async fn start_chat(
     }
 
     let namespace = collection_id.namespace();
-    {
-        let storage = state.storage.read().await;
-        if !storage.collection_exists(namespace).await.storage_err()? {
-            return Err(CommandError::collection_not_found());
-        }
-    }
-
-    let collection_id = namespace.to_string();
     let id = uuid::Uuid::new_v4().to_string();
-    let meta = state
-        .memory
-        .create(&collection_id, &id, BASE_SYSTEM_PROMPT)
+    let meta = runtime::create_conversation(&state, namespace, &id, BASE_SYSTEM_PROMPT)
         .await
-        .storage_err()?;
+        .storage_err()?
+        .ok_or_else(CommandError::collection_not_found)?;
 
-    conversation_view(&state, &collection_id, &id, meta.title).await
+    conversation_view(&state, &namespace.to_string(), &id, meta.title).await
 }
 
 /// Delete a conversation: cancel any in-flight generation, then remove it

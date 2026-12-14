@@ -397,6 +397,29 @@ impl Research {
         self.search_snapshot(collection_id).await.0
     }
 
+    /// Sample terms only from verified search. Unlike individual hits, term
+    /// counts cannot be checked against storage if coverage changes mid-scan.
+    pub(crate) async fn collection_terms(
+        &self,
+        collection_id: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<search::TermFrequency>>> {
+        let snapshot = self.search_snapshot(collection_id).await;
+        let coverage = snapshot.0;
+        if coverage.catalog != SearchState::Ready || coverage.evidence != SearchState::Ready {
+            return Ok(None);
+        }
+
+        // Computing frequencies scans the index vocabulary even for a short sample.
+        let index = self.index.clone().ok_or(ResearchError::SearchUnavailable)?;
+        let collection = collection_id.to_owned();
+        let terms = tokio::task::spawn_blocking(move || {
+            search::get_collection_terms(&index, &collection, limit)
+        })
+        .await??;
+        Ok((snapshot == self.search_snapshot(collection_id).await).then_some(terms))
+    }
+
     // Opening a milli snapshot and sampling pipeline progress are separate
     // operations. Even a zero-hit query must notice a concurrent index commit.
     async fn search_snapshot(&self, collection_id: &str) -> (SearchCoverage, u64) {
