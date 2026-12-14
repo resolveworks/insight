@@ -34,6 +34,17 @@ function readProblem(error: unknown) {
 	throw error;
 }
 
+async function loadDocumentMetadata(collectionId: string, documentId: string) {
+	try {
+		return {
+			document: await getDocument(collectionId, documentId),
+			problem: null,
+		};
+	} catch (error) {
+		return { document: null, problem: readProblem(error) };
+	}
+}
+
 async function loadExtractionHistory(collectionId: string, documentId: string) {
 	try {
 		return {
@@ -59,61 +70,54 @@ export const load: PageLoad = async ({ params, depends, url }) => {
 	const requestedTab = url.searchParams.get('tab');
 	const revisions = url.searchParams.getAll('rev');
 
-	let summary;
-	try {
-		summary = await getDocument(collectionId, documentId);
-	} catch (error) {
-		return {
-			summary: null,
-			view: {
-				kind: 'problem' as const,
-				revision: null,
-				problem: readProblem(error),
-			},
-		};
-	}
-
-	const active = summary.membership?.state === 'active';
-	if (active && requestedTab === 'extractions') {
-		depends(dataKeys.ocr);
-		const [history, ocr] = await Promise.all([
-			loadExtractionHistory(collectionId, documentId),
-			loadOcrSettings(),
-		]);
-		return { summary, view: { kind: 'extractions' as const, history, ocr } };
-	}
-
 	const revision = revisions[0] ?? null;
-	if (
+	const invalidRevision =
 		revisions.length > 1 ||
-		(revision !== null && (!revision || revision.trim() !== revision))
-	) {
-		return { summary, view: { kind: 'invalid' as const } };
+		(revision !== null && (!revision || revision.trim() !== revision));
+
+	let document;
+	if (requestedTab === 'extractions' || invalidRevision) {
+		const metadata = await loadDocumentMetadata(collectionId, documentId);
+		if (metadata.document === null) {
+			return {
+				view: {
+					kind: 'problem' as const,
+					document: null,
+					revision: null,
+					problem: metadata.problem,
+				},
+			};
+		}
+		document = metadata.document;
+		if (
+			requestedTab === 'extractions' &&
+			document.membership.state === 'active'
+		) {
+			depends(dataKeys.ocr);
+			const [history, ocr] = await Promise.all([
+				loadExtractionHistory(collectionId, documentId),
+				loadOcrSettings(),
+			]);
+			return { view: { kind: 'extractions' as const, document, history, ocr } };
+		}
+		if (invalidRevision)
+			return { view: { kind: 'invalid' as const, document } };
 	}
 
-	// A named extraction can be read even when the member is in trash or not main.
-	let extraction;
 	try {
-		extraction = await getDocumentExtraction(
+		const extraction = await getDocumentExtraction(
 			collectionId,
 			documentId,
 			revision,
 			[],
 		);
+		return { view: { kind: 'read' as const, revision, extraction } };
 	} catch (error) {
-		return {
-			summary,
-			view: { kind: 'problem' as const, revision, problem: readProblem(error) },
-		};
+		const problem = readProblem(error);
+		// Metadata can restore the header and actions, but cannot override the
+		// exact read's error (a named extraction may sync before membership).
+		document ??= (await loadDocumentMetadata(collectionId, documentId))
+			.document;
+		return { view: { kind: 'problem' as const, document, revision, problem } };
 	}
-	const history = active
-		? await loadExtractionHistory(collectionId, documentId)
-		: null;
-	const version =
-		history?.entries?.find((entry) => entry.revision === extraction.revision) ??
-		null;
-	return {
-		summary,
-		view: { kind: 'read' as const, revision, extraction, version },
-	};
 };

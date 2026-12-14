@@ -36,6 +36,7 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 ## Invariants the code does not state
 
 - Collections are expected to contain tens of thousands of documents; design ingestion, indexing, storage, and sync for that scale.
+- **milli is for discovery. iroh is for reading.** Use milli for browsing, counts and search. Open a known document, original, extraction or figure from iroh by ID or revision, without consulting the index or search coverage.
 - iroh is authoritative for collection membership, originals, and extractions. milli is a disposable local index. Insight verifies and reconciles it automatically from local iroh data on startup, after changes and on failure, without re-extracting. An index failure is not a failed storage mutation. Communicate incomplete search separately from content that has not synced and milli’s coverage limits. No user maintenance, persistent repair jobs, or migrations.
 - Documents browses and searches filenames in milli: one row per known collection member, independent of evidence availability. Research searches only active rows with indexed evidence for the selected revision. Index the complete canonical extraction; milli covers at most the first 65,536 token positions of a field; a document beyond that is marked `partially_indexed`, and its full extraction remains readable.
 - A document's page count is derived from its canonical extraction's units, never stored.

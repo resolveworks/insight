@@ -21,7 +21,8 @@ use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
-    AppState, DocumentExtraction, DocumentSummary, ExtractionRange, PipelineProgress, SettingsError,
+    AppState, DocumentExtraction, DocumentMetadata, ExtractionRange, PipelineProgress,
+    SettingsError,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
@@ -109,23 +110,18 @@ async fn require_collection(
     Ok(namespace)
 }
 
-/// One document's summary.
-///
-/// A document the collection does not record is `document_not_found`; a member
-/// whose content has not synced is returned with that status rather than a
-/// fabricated blank name, and a trashed member is returned with its trashed
-/// membership so the caller can say so.
+/// Membership and import metadata for an active or trashed document.
+/// A member whose record has not synced returns `waiting_for_content`.
 #[tauri::command]
 pub async fn get_document(
     collection_id: CollectionId,
     document_id: String,
     state: State<'_, AppState>,
-) -> CommandResult<DocumentSummary> {
-    state
+) -> CommandResult<DocumentMetadata> {
+    Ok(state
         .research()
         .document(collection_id.namespace(), &document_id)
-        .await?
-        .ok_or_else(|| CommandError::document_not_found(document_id))
+        .await?)
 }
 
 /// Complete canonical Markdown and figure handles for the desktop reader.

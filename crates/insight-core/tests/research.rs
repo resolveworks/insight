@@ -289,11 +289,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     );
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.markdown, text);
-    assert_eq!(
-        extraction.partially_indexed,
-        Some(true),
-        "the reader is told coverage is partial"
-    );
     let listing = app.documents(namespace, false, 0, 10);
     assert_eq!(listing.documents[0].partially_indexed, Some(true));
 
@@ -328,7 +323,6 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         .await
         .unwrap();
     assert_eq!(cited.markdown, text);
-    assert_eq!(cited.partially_indexed, Some(true));
     let tail_read = app
         .research()
         .read(
@@ -416,13 +410,13 @@ async fn retained_citations_survive_selection_and_trash() {
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &old.revision, 0)
+            .figure(namespace, &document_id, Some(&old.revision), 0)
             .await,
         Err(ResearchError::StaleRevision { .. })
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &new_revision, 0)
+            .figure(namespace, &document_id, Some(&new_revision), 0)
             .await,
         Err(ResearchError::InvalidRange { .. })
     ));
@@ -466,7 +460,11 @@ async fn retained_citations_survive_selection_and_trash() {
         opened.current_revision.as_deref(),
         Some(new_revision.as_str())
     );
-    assert_eq!(opened.partially_indexed, None);
+    assert_eq!(opened.created_at, old.created_at);
+    assert!(matches!(
+        opened.document.membership,
+        MembershipView::Trashed { .. }
+    ));
     assert_eq!(
         research
             .extraction_figure(namespace, &document_id, &old.revision, 0)
@@ -616,7 +614,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     );
     assert!(matches!(
         app.research()
-            .figure(namespace, &document_id, &extraction.revision, 0)
+            .figure(namespace, &document_id, Some(&extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
@@ -637,9 +635,9 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .unwrap();
 
     // Reading and figures are served from the unchanged result immediately.
-    let figure = app
+    let (_, figure) = app
         .research()
-        .figure(namespace, &document_id, &extraction.revision, 0)
+        .figure(namespace, &document_id, Some(&extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
@@ -693,9 +691,9 @@ async fn two_collections_scope_citations_and_figure_access() {
     // Figures are addressed by document, revision and occurrence within the
     // requested collection.
     let extraction = app.extraction(left, &shared).await;
-    let figure = app
+    let (_, figure) = app
         .research()
-        .figure(left, &shared, &extraction.revision, 0)
+        .figure(left, &shared, Some(&extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
@@ -706,7 +704,7 @@ async fn two_collections_scope_citations_and_figure_access() {
         .figure(
             left,
             &shared,
-            &extraction.revision,
+            Some(&extraction.revision),
             extraction.figures.len(),
         )
         .await
@@ -717,9 +715,9 @@ async fn two_collections_scope_citations_and_figure_access() {
     );
     // Each collection's independently completed run has its own identity.
     let right_extraction = app.extraction(right, &shared).await;
-    let same = app
+    let (_, same) = app
         .research()
-        .figure(right, &shared, &right_extraction.revision, 0)
+        .figure(right, &shared, Some(&right_extraction.revision), 0)
         .await
         .unwrap();
     assert_eq!(same.bytes, figure.bytes);
@@ -748,7 +746,7 @@ async fn two_collections_scope_citations_and_figure_access() {
     let left_extraction = app.extraction(left, &left_only).await;
     assert!(matches!(
         app.research()
-            .figure(right, &left_only, &left_extraction.revision, 0)
+            .figure(right, &left_only, Some(&left_extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
@@ -761,13 +759,13 @@ async fn two_collections_scope_citations_and_figure_access() {
         .unwrap();
     assert!(matches!(
         app.research()
-            .figure(left, &shared, &extraction.revision, 0)
+            .figure(left, &shared, Some(&extraction.revision), 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(app
         .research()
-        .figure(right, &shared, &right_extraction.revision, 0)
+        .figure(right, &shared, Some(&right_extraction.revision), 0)
         .await
         .is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
@@ -952,24 +950,26 @@ async fn waiting_states_describe_missing_content() {
     let unknown_membership = app
         .membership_without_content(namespace, "unreadable.pdf")
         .await;
-    let summary = app
-        .research()
-        .document(namespace, &unknown_membership)
-        .await
-        .unwrap()
-        .expect("the membership key is known to storage");
-    assert_eq!(summary.id, unknown_membership);
-    assert_eq!(summary.name, None, "no name is invented");
-    assert_eq!(summary.membership, None);
-    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
-    assert_eq!(summary.partially_indexed, None);
+    assert!(matches!(
+        app.research().document(namespace, &unknown_membership).await,
+        Err(ResearchError::WaitingForContent { document_id }) if document_id == unknown_membership
+    ));
 
     // Starting observation includes existing members, even unnamed ones.
     app.state.watch_namespace(namespace).await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
     let all = app.documents(namespace, true, 0, 10);
     assert_eq!(all.total, 1);
-    assert_eq!(all.documents, [summary]);
+    let [summary] = all.documents.as_slice() else {
+        panic!("the known member is listed");
+    };
+    assert_eq!(summary.id, unknown_membership);
+    assert_eq!(summary.name, None, "no name is invented");
+    assert_eq!(summary.membership, None);
+    assert_eq!(summary.imported_by, None);
+    assert_eq!(summary.imported_at, None);
+    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
+    assert_eq!(summary.partially_indexed, None);
     assert_eq!(
         app.documents(namespace, false, 0, 10).total,
         1,
@@ -991,7 +991,7 @@ async fn waiting_states_describe_missing_content() {
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &unknown_membership, "any-revision", 0)
+            .figure(namespace, &unknown_membership, Some("any-revision"), 0)
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));
@@ -1125,6 +1125,11 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
         .unwrap();
     assert_eq!(opened.markdown, retained.markdown);
     assert_eq!(opened.current_revision, None);
+    assert_eq!(
+        research.document(namespace, &document_id).await.unwrap(),
+        opened.document,
+        "metadata is available even when the selection has not synced"
+    );
     assert!(matches!(
         research
             .extraction(namespace, &document_id, Some(&missing_revision), &[])

@@ -838,7 +838,7 @@ impl Storage {
     }
 
     /// A document's membership record body, or `None` when it has not synced.
-    async fn read_document_record(&self, hash: Hash) -> Result<Option<DocumentRecord>> {
+    pub(crate) async fn read_document_record(&self, hash: Hash) -> Result<Option<DocumentRecord>> {
         let Some(bytes) = self.blob_by_hash(hash).await? else {
             return Ok(None);
         };
@@ -857,21 +857,51 @@ impl Storage {
         Ok(Some(record))
     }
 
-    /// Look up an exact retained root, independently of selection or local
-    /// content availability. An unrelated blob in the local store is not a
-    /// catalog entry in this collection.
-    pub(crate) async fn cataloged_root(
+    /// Look up membership and, for a pinned read, the exact retained root on
+    /// one replica. Either key may arrive first. Neither requires selection.
+    pub(crate) async fn reader_entries(
         &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        revision: &str,
-    ) -> Result<Option<Hash>> {
-        let Some(doc) = self.open_collection(namespace_id).await? else {
-            return Ok(None);
+        namespace: NamespaceId,
+        id: &str,
+        revision: Option<&str>,
+    ) -> Result<(Option<Hash>, Option<Hash>)> {
+        let Some(doc) = self.open_collection(namespace).await? else {
+            return Ok((None, None));
         };
-        let entry = self.extraction_entry(&doc, document_id, revision).await;
+        let member = entry_hash(&doc, doc_key(id)).await;
+        let root = match revision {
+            Some(revision) => self.extraction_entry(&doc, id, revision).await,
+            None => Ok(None),
+        };
         doc.close().await?;
-        entry
+        Ok((member?, root?))
+    }
+
+    /// Current selection for comparison with a named extraction. An absent
+    /// or still downloading selection does not prevent reading a retained run.
+    pub(crate) async fn selected_revision(
+        &self,
+        namespace: NamespaceId,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let doc = self
+            .open_collection(namespace)
+            .await?
+            .context("Collection not found")?;
+        let selection = self.selection_on(&doc, id).await;
+        doc.close().await?;
+        Ok(selection?.map(|record| record.root))
+    }
+
+    async fn selection_on(
+        &self,
+        doc: &iroh_docs::api::Doc,
+        id: &str,
+    ) -> Result<Option<SelectionRecord>> {
+        match entry_hash(doc, selection_key(id)).await? {
+            Some(hash) => self.read_selection_record(hash).await,
+            None => Ok(None),
+        }
     }
 
     async fn extraction_entry(
@@ -907,7 +937,7 @@ impl Storage {
             .map(|(_, evidence)| evidence))
     }
 
-    /// Read the media type and evidence of an already authorized root.
+    /// Read the creation timestamp and evidence of an already authorized root.
     pub(crate) async fn artifact_evidence(
         &self,
         namespace_id: NamespaceId,
@@ -928,7 +958,7 @@ impl Storage {
             .with_context(|| format!("extraction {root} content is not UTF-8"))?;
         let figures = artifact.figures()?;
         Ok(Some((
-            artifact.metadata.mime,
+            artifact.metadata.created_at,
             Evidence {
                 text,
                 figures,
@@ -966,36 +996,6 @@ impl Storage {
             artifact.metadata.source,
         );
         Ok(Some(artifact))
-    }
-
-    /// A figure's bytes and media type from one extraction root of an active
-    /// document.
-    pub async fn figure(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        root: &str,
-        occurrence: usize,
-    ) -> Result<Option<FigureRecord>> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        if !head.is_active() || head.revision() != Some(root) {
-            return Ok(None);
-        }
-        let Some(evidence) = self.evidence(namespace_id, &head).await? else {
-            return Ok(None);
-        };
-        let Some(figure) = evidence.figures.get(occurrence) else {
-            return Ok(None);
-        };
-        let Some(bytes) = self.blob(&figure.blob).await? else {
-            return Ok(None);
-        };
-        Ok(Some(FigureRecord {
-            mime: figure.mime.clone(),
-            bytes,
-        }))
     }
 
     // =========================================================================
@@ -1151,27 +1151,6 @@ impl Storage {
     /// without checking collection membership or loading the blob body.
     pub(crate) async fn original_size(&self, id: &str) -> Result<Option<u64>> {
         self.blob_size(parse_blob_hash(id)?).await
-    }
-
-    /// A document's original bytes, when it is an active member and the bytes
-    /// are complete locally.
-    ///
-    /// Read independently of extraction: an accepted original can be opened
-    /// whether its extraction is pending, selected, or not started. The whole
-    /// file is returned, so a caller serving a large original to a client uses
-    /// [`crate::research::Research::original`] instead.
-    pub async fn original(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some(head) = self.document_head(namespace_id, document_id).await? else {
-            return Ok(None);
-        };
-        if !head.is_active() {
-            return Ok(None);
-        }
-        self.blob(document_id).await
     }
 
     /// A streaming reader and size of an authorized source, when local.
@@ -1465,10 +1444,11 @@ impl Storage {
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-        let head = self
-            .head_on(&doc, document_id)
-            .await?
-            .context("Document not found")?;
+        anyhow::ensure!(
+            Self::has_membership_entry(&doc, document_id).await?,
+            "Document not found"
+        );
+        let selection = self.selection_on(&doc, document_id).await?;
         let prefix = format!("{EXTRACTION_PREFIX}{document_id}/");
         let stream = doc
             .get_many(Query::single_latest_per_key().key_prefix(prefix.as_bytes()))
@@ -1493,7 +1473,7 @@ impl Storage {
             });
             history.push(ExtractionVersion {
                 revision: revision.to_owned(),
-                current: head.revision() == Some(revision),
+                current: selection.as_ref().is_some_and(|s| s.root == revision),
                 available,
                 created_at,
                 ocr,
@@ -1705,15 +1685,6 @@ fn validate_extraction_entry(entry: &Entry, source: &str, root: Hash) -> Result<
     Ok(root)
 }
 
-/// A figure's bytes with the metadata the extraction recorded for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FigureRecord {
-    /// The figure's media type.
-    pub mime: String,
-    /// The encoded image bytes.
-    pub bytes: Vec<u8>,
-}
-
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
@@ -1922,52 +1893,33 @@ mod tests {
         assert_eq!(head.revision(), Some(root.as_str()));
     }
 
-    /// Two runs with the same source, parser and output are still separate
-    /// immutable artifacts, with individually addressable figure occurrences.
+    /// Identical extraction runs are independently retained.
     #[tokio::test]
     async fn independent_runs_are_cataloged() {
         let test = test_storage().await;
-        let document_id = test.import("doc.txt", b"original").await;
-
-        let figure = crate::extraction::ExtractedFigure {
-            bytes: b"same figure bytes".to_vec(),
-            mime: "image/png".to_string(),
-        };
-        let mut run = extraction("same text", "text/plain");
-        run.figures = vec![figure.clone(), figure];
-
+        let id = test.import("doc.txt", b"original").await;
+        let run = extraction("same text", "text/plain");
         let first = test
             .storage
-            .publish_extraction(test.namespace, &document_id, run.clone())
+            .publish_extraction(test.namespace, &id, run.clone())
             .await
             .unwrap();
         let second = test
             .storage
-            .publish_extraction(test.namespace, &document_id, run)
+            .publish_extraction(test.namespace, &id, run)
             .await
             .unwrap();
-        assert_ne!(
-            first, second,
-            "each completed run is independently identifiable"
-        );
-
-        test.storage
-            .select_extraction(test.namespace, &document_id, &second)
+        assert_ne!(first, second);
+        let history = test
+            .storage
+            .extraction_history(test.namespace, &id)
             .await
             .unwrap();
-        test.storage
-            .select_extraction(test.namespace, &document_id, &first)
-            .await
-            .unwrap();
-        assert_eq!(
-            test.storage
-                .figure(test.namespace, &document_id, &first, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .bytes,
-            b"same figure bytes"
-        );
+        for revision in [first, second] {
+            assert!(history
+                .iter()
+                .any(|entry| entry.revision == revision && entry.available));
+        }
     }
 
     /// A duplicate import leaves the existing member's name, trash state,

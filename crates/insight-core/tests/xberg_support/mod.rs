@@ -139,11 +139,15 @@ impl App {
     /// The document's original bytes, when it is an active member and they are
     /// local.
     pub async fn original(&self, namespace: NamespaceId, document_id: &str) -> Option<Vec<u8>> {
-        self.state
-            .storage
-            .original(namespace, document_id)
-            .await
-            .unwrap()
+        use tokio::io::AsyncReadExt;
+        let mut original = match self.research().original(namespace, document_id, None).await {
+            Ok(original) => original,
+            Err(insight_core::ResearchError::NotFound { .. }) => return None,
+            Err(error) => panic!("cannot read original: {error}"),
+        };
+        let mut bytes = Vec::new();
+        original.reader.read_to_end(&mut bytes).await.unwrap();
+        Some(bytes)
     }
 
     /// A document's reader projection.

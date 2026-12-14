@@ -304,14 +304,18 @@ function extraction(
 ): DocumentExtraction {
 	return {
 		document_id: 'doc-1',
-		name: 'Report',
+		document: {
+			name: 'Report',
+			membership: { state: 'active' },
+			imported_by: 'Reporter',
+			imported_at: '2024-01-15T10:30:00Z',
+		},
 		revision: 'retained-root',
 		current_revision: 'current-root',
-		mime: 'application/pdf',
+		created_at: '2024-01-16T10:30:00Z',
 		diagnostics: {},
 		figures: [],
 		markdown,
-		partially_indexed: false,
 		...overrides,
 	};
 }
@@ -546,6 +550,7 @@ describe('Research source preview', () => {
 			name: 'Source preview',
 		});
 		const article = await within(preview).findByRole('article');
+		expect(within(preview).getByTitle('Report')).toHaveTextContent('Report');
 		expect(article).toHaveTextContent('Outside the quote.');
 		expect(article).toHaveTextContent('The full ending.');
 		expect(

@@ -15,7 +15,7 @@ import { formatTimestamp } from '#lib/format.js';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
 	DocumentExtraction,
-	DocumentSummary,
+	DocumentMetadata,
 	ExtractionHistoryEntry,
 } from '#lib/types/documents.js';
 import type { OcrSettings } from '#lib/types/ocr.js';
@@ -39,17 +39,14 @@ const ocrSettings: OcrSettings = {
 	tesseract_languages: ['eng', 'deu'],
 	paddle_languages: ['eng', 'deu'],
 };
-const summary: DocumentSummary = {
-	id: params.documentId,
+const metadata: DocumentMetadata = {
 	name: 'notes.pdf',
 	membership: { state: 'active' },
 	imported_by: 'Reporter',
 	imported_at: '2024-01-15T10:30:00Z',
-	status: { status: 'ready', mime: 'application/pdf' },
-	partially_indexed: true,
 };
-const trashed: DocumentSummary = {
-	...summary,
+const trashed: DocumentMetadata = {
+	...metadata,
 	membership: { state: 'trashed', by: 'Reporter', at: '2024-03-10T01:00:00Z' },
 };
 
@@ -59,16 +56,15 @@ function extraction(
 ): DocumentExtraction {
 	return {
 		document_id: params.documentId,
-		name: 'notes.pdf',
-		revision: 'current-root',
-		current_revision: 'current-root',
-		mime: 'application/pdf',
+		document: metadata,
+		revision: currentEntry.revision,
+		current_revision: currentEntry.revision,
+		created_at: currentEntry.created_at,
 		markdown,
 		figures: [],
 		diagnostics: {
 			warnings: [{ source: 'pdf', message: 'A page has low contrast.' }],
 		},
-		partially_indexed: true,
 		...overrides,
 	};
 }
@@ -78,7 +74,7 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 		if (Object.hasOwn(overrides, command)) return overrides[command](payload);
 		switch (command) {
 			case 'get_document':
-				return summary;
+				return metadata;
 			case 'get_document_extraction':
 				return extraction();
 			case 'get_extraction_history':
@@ -126,19 +122,19 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-const currentEntry: ExtractionHistoryEntry = {
+const currentEntry = {
 	revision: 'current-root',
 	current: true,
 	available: true,
-	created_at: '2024-01-15T10:30:00Z',
+	created_at: '2024-01-15T10:35:00Z',
 	ocr: {
 		engine: 'automatic',
 		languages: [],
 		tessdata: null,
 		paddle_model: null,
 	},
-};
-const newEntry: ExtractionHistoryEntry = {
+} satisfies ExtractionHistoryEntry;
+const newEntry = {
 	revision: 'new-root',
 	current: false,
 	available: true,
@@ -149,7 +145,7 @@ const newEntry: ExtractionHistoryEntry = {
 		tessdata: 'best',
 		paddle_model: null,
 	},
-};
+} satisfies ExtractionHistoryEntry;
 const reextractLabel = 'Re-extract…';
 const extractionsQuery = '?tab=extractions';
 const revisionQuery = '?rev=new-root';
@@ -166,22 +162,22 @@ function savedVersions() {
 }
 
 describe('Read', () => {
-	it('defaults to the main extraction with shared file details and no extraction actions', async () => {
-		const calls = serve({ get_extraction_history: () => [currentEntry] });
+	it('loads the main extraction and its header in a single read, with no extraction actions', async () => {
+		const calls = serve();
 		const { depends } = await openReader();
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
-		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
 			...params,
 			revision: null,
 			ranges: [],
 		});
 		expect(screen.getByRole('heading', { name: 'notes.pdf' })).toBeVisible();
 		expect(
-			screen.getByText(`Added ${formatTimestamp(summary.imported_at!)}`),
+			screen.getByText(`Added ${formatTimestamp(metadata.imported_at)}`),
 		).toBeVisible();
 		expect(screen.getByText('Reporter')).toBeVisible();
 		expect(screen.getByText(/Main extraction/)).toHaveTextContent(
-			formatTimestamp(currentEntry.created_at!),
+			formatTimestamp(currentEntry.created_at),
 		);
 		expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute(
 			'aria-current',
@@ -203,9 +199,6 @@ describe('Read', () => {
 		expect(article.getByRole('heading', { name: 'Beginning' })).toBeVisible();
 		expect(article.getByRole('heading', { name: 'End' })).toBeVisible();
 		expect(article.getByText('canonical').tagName).toBe('STRONG');
-		expect(
-			screen.getByText('Search covers only part of this document'),
-		).toBeVisible();
 		expect(screen.getByText('A page has low contrast.')).toBeVisible();
 		expect(
 			screen.getByRole('link', { name: 'Back to documents' }),
@@ -223,8 +216,11 @@ describe('Read', () => {
 	it('returns through history to the filtered list after the collection refreshes', async () => {
 		const listHref = '/collections/col1/documents?view=all&q=notes';
 		page.state = { documentListHref: listHref };
-		let name = summary.name;
-		serve({ get_document: () => ({ ...summary, name }) });
+		let name = metadata.name;
+		serve({
+			get_document_extraction: () =>
+				extraction(undefined, { document: { ...metadata, name } }),
+		});
 		const reader = await openReader();
 		const back = vi.spyOn(history, 'back').mockImplementation(() => {});
 
@@ -261,11 +257,19 @@ describe('Read', () => {
 
 	it('reads named revisions in trash and can open their original, but offers no mutations', async () => {
 		const calls = serve({
-			get_document: () => trashed,
 			get_document_extraction: () =>
-				extraction('# Retained text', { revision: 'retained-root' }),
+				extraction('# Retained text', {
+					document: trashed,
+					revision: 'retained-root',
+					created_at: '2024-01-15T10:33:00Z',
+				}),
 		});
 		await openReader('?rev=retained-root');
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+			...params,
+			revision: 'retained-root',
+			ranges: [],
+		});
 		expect(screen.getByText('In trash')).toBeVisible();
 		expect(
 			screen.getByRole('heading', { name: 'Retained text' }),
@@ -280,7 +284,6 @@ describe('Read', () => {
 		expect(
 			screen.queryByRole('button', { name: reextractLabel }),
 		).not.toBeInTheDocument();
-		expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
 
 		await userEvent.click(
 			screen.getByRole('button', { name: 'Open original' }),
@@ -291,30 +294,41 @@ describe('Read', () => {
 		});
 	});
 
-	it('does not offer Open original in trash without a named revision', async () => {
-		serve({
-			get_document: () => trashed,
-			get_document_extraction: () => {
-				throw { code: 'document_not_found', message: 'Not an active member' };
-			},
-		});
-		await openReader();
-		expect(screen.getByText('In trash')).toBeVisible();
-		expect(
-			screen.queryByRole('button', { name: 'Open original' }),
-		).not.toBeInTheDocument();
-	});
+	it.each(['', extractionsQuery])(
+		'keeps the trash header but offers no original or extraction history without an active member (%s)',
+		async (query) => {
+			const calls = serve({
+				get_document: () => trashed,
+				get_document_extraction: () => {
+					throw { code: 'document_not_found', message: 'Not an active member' };
+				},
+			});
+			await openReader(query);
+			expect(
+				screen.getByRole('heading', { name: metadata.name }),
+			).toBeVisible();
+			expect(screen.getByText('In trash')).toBeVisible();
+			expect(screen.getByText('This document is not available')).toBeVisible();
+			expect(
+				screen.queryByRole('link', { name: 'Extractions' }),
+			).not.toBeInTheDocument();
+			expect(
+				screen.queryByRole('button', { name: 'Open original' }),
+			).not.toBeInTheDocument();
+			expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
+		},
+	);
 
 	it.each(['?rev=one&rev=two', '?rev=', '?rev=%20name'])(
 		'rejects an ambiguous or empty revision rather than opening main (%s)',
 		async (url) => {
 			const calls = serve();
 			await openReader(url);
+			expect(
+				screen.getByRole('heading', { name: metadata.name }),
+			).toBeVisible();
 			expect(screen.getByText('Invalid extraction link')).toBeVisible();
-			expect(calls).not.toHaveBeenCalledWith(
-				'get_document_extraction',
-				expect.anything(),
-			);
+			expect(calls).toHaveBeenCalledExactlyOnceWith('get_document', params);
 			expect(
 				screen.queryByRole('button', { name: 'Open original' }),
 			).not.toBeInTheDocument();
@@ -343,27 +357,68 @@ describe('Read', () => {
 				'get_document_extraction',
 				expect.objectContaining({ revision: null }),
 			);
+			await userEvent.click(
+				screen.getByRole('button', { name: 'Open original' }),
+			);
+			expect(calls).toHaveBeenCalledWith('open_document_original', {
+				...params,
+				revision: 'exact',
+			});
 		},
 	);
 
-	it('distinguishes a missing member from an extraction that has not synced', async () => {
-		serve({
-			get_document: () => {
-				throw { code: 'document_not_found', message: 'Not a member' };
-			},
-		});
-		await openReader('?rev=exact');
-		expect(screen.getByText('This document is not available')).toBeVisible();
-	});
+	it.each([
+		['document_not_found', 'This document is not available'],
+		['waiting_for_content', 'Waiting for content'],
+	])(
+		'keeps the pinned %s error even if membership is missing',
+		async (code, title) => {
+			serve({
+				get_document_extraction: () => {
+					throw { code, message: 'Cannot read this revision yet' };
+				},
+				get_document: () => {
+					throw { code: 'document_not_found', message: 'Not a member' };
+				},
+			});
+			await openReader('?rev=exact');
+			expect(screen.getByText(title)).toBeVisible();
+			expect(screen.getByText('Cannot read this revision yet')).toBeVisible();
+			expect(
+				screen.queryByRole('button', { name: 'Open original' }),
+			).not.toBeInTheDocument();
+		},
+	);
 
-	it('propagates operational read errors without presenting them as waiting or missing', async () => {
+	it('propagates operational extraction errors without fetching metadata', async () => {
 		const error = { code: 'io', message: 'Cannot read extraction' };
-		serve({
+		const calls = serve({
 			get_document_extraction: () => {
 				throw error;
 			},
 		});
 		await expect(loadData()).rejects.toEqual(error);
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+			...params,
+			revision: null,
+			ranges: [],
+		});
+	});
+
+	it('propagates operational metadata errors even when the extraction is waiting', async () => {
+		const error = { code: 'io', message: 'Cannot read metadata' };
+		serve({
+			get_document_extraction: () => {
+				throw {
+					code: 'waiting_for_content',
+					message: 'Extraction is still syncing',
+				};
+			},
+			get_document: () => {
+				throw error;
+			},
+		});
+		await expect(loadData('?rev=exact')).rejects.toEqual(error);
 	});
 });
 
@@ -382,7 +437,7 @@ describe('Extractions', () => {
 				(payload as { revision: string | null }).revision === newEntry.revision
 					? extraction('# Exact retained text', {
 							revision: newEntry.revision,
-							partially_indexed: null,
+							created_at: newEntry.created_at,
 							diagnostics: {
 								warnings: [
 									{ source: 'pdf', message: 'This version used OCR.' },
@@ -403,8 +458,9 @@ describe('Extractions', () => {
 		await userEvent.click(screen.getByRole('link', { name: 'Extractions' }));
 		expect(goto).toHaveBeenCalledWith(readerPath + extractionsQuery, options);
 		calls.mockClear();
+		// An explicit Extractions tab takes precedence over a malformed Read link.
 		await detail.rerender({
-			data: (await loadData(extractionsQuery)).data,
+			data: (await loadData(extractionsQuery + '&rev=')).data,
 			params,
 		});
 		expect(screen.getByRole('heading', { name: 'notes.pdf' })).toBe(filename);
@@ -435,7 +491,7 @@ describe('Extractions', () => {
 
 		const [latest, main, peer] = savedVersions().map((row) => within(row));
 		expect(
-			latest.getByText(formatTimestamp(newEntry.created_at!)),
+			latest.getByText(formatTimestamp(newEntry.created_at)),
 		).toBeVisible();
 		expect(
 			latest.getByText(
@@ -443,7 +499,7 @@ describe('Extractions', () => {
 			),
 		).toBeVisible();
 		expect(
-			main.getByText(formatTimestamp(currentEntry.created_at!)),
+			main.getByText(formatTimestamp(currentEntry.created_at)),
 		).toBeVisible();
 		expect(main.getByText('Main')).toBeVisible();
 		expect(peer.getByText('Not available on this device')).toBeVisible();
@@ -469,7 +525,7 @@ describe('Extractions', () => {
 			screen.getByRole('heading', { name: 'Exact retained text' }),
 		).toBeVisible();
 		expect(screen.getByText(/Reading extraction from/)).toHaveTextContent(
-			formatTimestamp(newEntry.created_at!),
+			formatTimestamp(newEntry.created_at),
 		);
 		expect(screen.getByText('This version used OCR.')).toBeVisible();
 		expect(
@@ -517,18 +573,13 @@ describe('Extractions', () => {
 		expect(goto).not.toHaveBeenCalled();
 	});
 
-	it('keeps Read usable and re-extraction available when the history read fails', async () => {
+	it('keeps re-extraction available when the history read fails', async () => {
 		serve({
 			get_extraction_history: () => {
 				throw { code: 'internal', message: 'History read failed' };
 			},
 		});
-		const detail = await openReader();
-		expect(screen.getByRole('article')).toBeVisible();
-		await detail.rerender({
-			data: (await loadData(extractionsQuery)).data,
-			params,
-		});
+		await openReader(extractionsQuery);
 		expect(screen.getByRole('alert')).toHaveTextContent(
 			'Failed to load extraction history: History read failed',
 		);
@@ -585,7 +636,7 @@ describe('Extractions', () => {
 
 	it('re-extracts with the edited OCR preferences without changing defaults or selecting the result', async () => {
 		const job = Promise.withResolvers<void>();
-		let entries = [currentEntry];
+		let entries: ExtractionHistoryEntry[] = [currentEntry];
 		const calls = serve({
 			get_extraction_history: () => entries,
 			create_extraction: () => job.promise,
@@ -726,15 +777,16 @@ describe('Make main', () => {
 				extraction('# Named extraction', {
 					revision: newEntry.revision,
 					current_revision: selected,
+					created_at: newEntry.created_at,
 				}),
-			get_extraction_history: () =>
-				[newEntry, currentEntry].map((entry) => ({
-					...entry,
-					current: entry.revision === selected,
-				})),
 			select_extraction: () => job.promise,
 		});
 		const reader = await openReader(revisionQuery);
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+			...params,
+			revision: newEntry.revision,
+			ranges: [],
+		});
 		const heading = screen.getByRole('heading', { name: 'Named extraction' });
 		expect(
 			screen.getByText(
@@ -763,7 +815,7 @@ describe('Make main', () => {
 			heading,
 		);
 		expect(screen.getByText(/Main extraction/)).toHaveTextContent(
-			formatTimestamp(newEntry.created_at!),
+			formatTimestamp(newEntry.created_at),
 		);
 		expect(
 			screen.queryByRole('link', { name: 'Back to main' }),
@@ -774,28 +826,13 @@ describe('Make main', () => {
 		expect(goto).not.toHaveBeenCalled();
 	});
 
-	it('does not offer to make a named revision main when it is not fully available', async () => {
-		serve({
-			get_document_extraction: () =>
-				extraction('# Named extraction', { revision: newEntry.revision }),
-			get_extraction_history: () => [
-				{ ...newEntry, available: false, created_at: null, ocr: null },
-			],
-		});
-		await openReader(revisionQuery);
-		expect(
-			screen.getByRole('heading', { name: 'Named extraction' }),
-		).toBeVisible();
-		expect(
-			screen.queryByRole('button', { name: 'Make main' }),
-		).not.toBeInTheDocument();
-	});
-
 	it('reports selection errors without navigating or replacing the text', async () => {
 		serve({
 			get_document_extraction: () =>
-				extraction('# Named extraction', { revision: newEntry.revision }),
-			get_extraction_history: () => [newEntry, currentEntry],
+				extraction('# Named extraction', {
+					revision: newEntry.revision,
+					created_at: newEntry.created_at,
+				}),
 			select_extraction: () => {
 				throw { code: 'io', message: 'Cannot save selection' };
 			},

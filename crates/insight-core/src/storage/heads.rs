@@ -41,22 +41,11 @@ impl Storage {
         Ok(heads)
     }
 
-    pub(super) async fn head_on(&self, doc: &Doc, id: &str) -> Result<Option<DocumentHead>> {
+    async fn head_on(&self, doc: &Doc, id: &str) -> Result<Option<DocumentHead>> {
         let Some(membership) = entry_hash(doc, doc_key(id)).await? else {
             return Ok(None);
         };
         let selection = entry_hash(doc, selection_key(id)).await?;
-        self.read_head(id.to_owned(), membership, selection)
-            .await
-            .map(Some)
-    }
-
-    async fn read_head(
-        &self,
-        id: String,
-        membership: Hash,
-        selection: Option<Hash>,
-    ) -> Result<DocumentHead> {
         let record = self.read_document_record(membership).await?;
         let result = match selection {
             None => ResultState::Pending,
@@ -70,7 +59,11 @@ impl Storage {
                 },
             },
         };
-        Ok(DocumentHead { id, record, result })
+        Ok(Some(DocumentHead {
+            id: id.to_owned(),
+            record,
+            result,
+        }))
     }
 }
 

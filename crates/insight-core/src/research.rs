@@ -140,6 +140,30 @@ impl From<&Membership> for MembershipView {
     }
 }
 
+/// Document membership and import metadata for the desktop reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentMetadata {
+    /// The basename the original was imported under.
+    pub name: String,
+    /// Whether the document is active or trashed.
+    pub membership: MembershipView,
+    /// Author that imported the original.
+    pub imported_by: String,
+    /// RFC 3339 import timestamp.
+    pub imported_at: String,
+}
+
+impl From<DocumentRecord> for DocumentMetadata {
+    fn from(record: DocumentRecord) -> Self {
+        Self {
+            name: record.name,
+            membership: MembershipView::from(&record.membership),
+            imported_by: record.imported_by.to_string(),
+            imported_at: record.imported_at,
+        }
+    }
+}
+
 /// What a reader can honestly say about a document's content right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -204,22 +228,20 @@ pub struct DocumentPage {
 pub struct DocumentExtraction {
     /// The document this extraction describes.
     pub document_id: String,
-    /// The filename.
-    pub name: String,
+    /// The document's membership and import metadata.
+    pub document: DocumentMetadata,
     /// The exact root of the Markdown returned here.
     pub revision: String,
     /// The selected extraction's root, if its selection is readable.
     pub current_revision: Option<String>,
-    /// The MIME type the extractor detected for the original.
-    pub mime: String,
+    /// When this exact extraction run completed.
+    pub created_at: String,
     /// The verbatim canonical Markdown.
     pub markdown: String,
     /// Figures in document order, one per occurrence.
     pub figures: Vec<FigureHandle>,
     /// How the text was produced and what could not be read.
     pub diagnostics: Diagnostics,
-    /// Whether search coverage is partial for this revision, if indexed.
-    pub partially_indexed: Option<bool>,
 }
 
 /// A half-open UTF-8 byte range in the named extraction's canonical Markdown.
@@ -476,7 +498,7 @@ impl Research {
                 continue;
             };
             let available = evidence_available(&self.storage, &head).await?;
-            let mut summary = summary_of(&head, available, None);
+            let mut summary = summary_of(&head, available);
             let catalog_stale = summary.name != row.name
                 || summary.membership != row.membership
                 || summary.imported_by != row.imported_by
@@ -519,34 +541,6 @@ impl Research {
         })
     }
 
-    /// One document's summary, or `None` when the collection does not record it.
-    pub async fn document(
-        &self,
-        collection: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<DocumentSummary>, ResearchError> {
-        let collection_id = collection.to_string();
-        let coverage = self.search_coverage(&collection_id).await;
-        let Some(head) = self.storage.document_head(collection, document_id).await? else {
-            return Ok(None);
-        };
-        let evidence_available = evidence_available(&self.storage, &head).await?;
-        let partially_indexed = match (
-            self.index_for(coverage.evidence),
-            searchable_revision(&head),
-        ) {
-            (Ok(index), Some(revision)) if evidence_available => {
-                search::extraction_index_coverage(index, &collection_id, &head.id, revision)?
-            }
-            _ => None,
-        };
-        Ok(Some(summary_of(
-            &head,
-            evidence_available,
-            partially_indexed,
-        )))
-    }
-
     // =====================================================================
     // Search
     // =====================================================================
@@ -577,7 +571,7 @@ impl Research {
 
         let mut hits = Vec::with_capacity(results.hits.len());
         for hit in results.hits {
-            let (head, evidence) = match self
+            let (record, revision, evidence) = match self
                 .ready_document(collection, &hit.document_id, Some(&hit.result_revision))
                 .await
             {
@@ -599,10 +593,6 @@ impl Research {
                 }
                 Err(error) => return Err(error),
             };
-            let record = head
-                .record
-                .as_ref()
-                .expect("a ready document has a membership record");
             if record.name != hit.document_name {
                 mark_incomplete(&mut coverage.evidence);
                 self.pipeline
@@ -610,7 +600,6 @@ impl Research {
                     .await;
                 continue;
             }
-            let revision = hit.result_revision.clone();
 
             let (start, end, highlight) = match &hit.excerpt {
                 Some(excerpt) => (
@@ -629,7 +618,7 @@ impl Research {
                 &evidence,
                 &record.name,
                 &collection_id,
-                &head.id,
+                &hit.document_id,
                 &revision,
                 start,
                 end,
@@ -638,7 +627,7 @@ impl Research {
 
             let quote = highlight.map(|range| Citation {
                 collection_id: collection_id.clone(),
-                document_id: head.id.clone(),
+                document_id: hit.document_id.clone(),
                 document_name: record.name.clone(),
                 revision: revision.clone(),
                 start_byte: range.start,
@@ -646,8 +635,8 @@ impl Research {
             });
 
             hits.push(SearchHit {
-                document_id: head.id.clone(),
-                document_name: record.name.clone(),
+                document_id: hit.document_id,
+                document_name: record.name,
                 revision,
                 score: search::compute_hit_score(&hit.scores),
                 partially_indexed: hit.partially_indexed,
@@ -682,17 +671,9 @@ impl Research {
         start_byte: usize,
         max_bytes: usize,
     ) -> Result<Passage, ResearchError> {
-        let (head, evidence) = self
+        let (record, revision, evidence) = self
             .ready_document(collection, document_id, revision)
             .await?;
-        let record = head
-            .record
-            .as_ref()
-            .expect("a ready document always has a membership record");
-        let revision = head
-            .revision()
-            .expect("a ready document always has a revision")
-            .to_string();
 
         let max_bytes = max_bytes.clamp(1, MAX_PASSAGE_BYTES);
         let end = evidence
@@ -703,7 +684,7 @@ impl Research {
             &evidence,
             &record.name,
             &collection.to_string(),
-            &head.id,
+            document_id,
             &revision,
             start_byte,
             end,
@@ -711,23 +692,19 @@ impl Research {
         )
     }
 
-    /// The selected revision of an active document, for a tool opening a
-    /// figure without an explicit revision.
-    pub async fn current_revision(
-        &self,
-        collection: NamespaceId,
-        document_id: &str,
-    ) -> Result<String, ResearchError> {
-        let head = Self::checked_head(&self.storage, collection, document_id, None).await?;
-        Ok(head
-            .revision()
-            .expect("a ready document has a root")
-            .to_string())
-    }
-
     // =====================================================================
     // Desktop reader
     // =====================================================================
+
+    /// One active or trashed document's metadata, without its selection or evidence.
+    pub async fn document(
+        &self,
+        collection: NamespaceId,
+        document_id: &str,
+    ) -> Result<DocumentMetadata, ResearchError> {
+        let (record, _) = self.reader_record(collection, document_id, None).await?;
+        Ok(record.into())
+    }
 
     /// The full extraction, either current and active or explicitly named.
     /// Ranges are checked against the exact named Markdown, without a passage
@@ -744,22 +721,22 @@ impl Research {
                 message: "citation ranges require an explicit extraction revision".to_string(),
             });
         }
-        let collection_id = collection.to_string();
-        let coverage = self.search_coverage(&collection_id).await;
-        let (head, revision, root) = if let Some(revision) = revision {
-            let (head, root) =
-                Self::named_document(&self.storage, collection, document_id, revision).await?;
-            (head, revision.to_string(), root)
+        let (record, root, current_revision) = if let Some(revision) = revision {
+            let (record, root) = self
+                .reader_record(collection, document_id, Some(revision))
+                .await?;
+            let current = self
+                .storage
+                .selected_revision(collection, document_id)
+                .await?;
+            (record, root.expect("named extraction"), current)
         } else {
-            let head = Self::checked_head(&self.storage, collection, document_id, None).await?;
-            let revision = head
-                .revision()
-                .expect("a ready document has a root")
-                .to_string();
-            let root = revision.parse().map_err(anyhow::Error::from)?;
-            (head, revision, root)
+            let (record, root) = self
+                .checked_selection(collection, document_id, None)
+                .await?;
+            (record, root, Some(root.to_hex()))
         };
-        let (mime, evidence) = self
+        let (created_at, evidence) = self
             .storage
             .artifact_evidence(collection, document_id, root)
             .await?
@@ -781,29 +758,15 @@ impl Research {
                 });
             }
         }
-        let current_revision = match &head.result {
-            ResultState::Ready { revision, .. } => Some(revision.clone()),
-            ResultState::Pending | ResultState::Unknown { .. } => None,
-        };
-        let partially_indexed = match self.index_for(coverage.evidence) {
-            Ok(index) if searchable_revision(&head) == Some(revision.as_str()) => {
-                search::extraction_index_coverage(index, &collection_id, document_id, &revision)?
-            }
-            _ => None,
-        };
         Ok(DocumentExtraction {
-            document_id: head.id,
-            name: head
-                .record
-                .expect("reader requires a membership record")
-                .name,
-            revision,
+            document_id: document_id.to_owned(),
+            document: record.into(),
+            revision: root.to_hex(),
             current_revision,
-            mime,
+            created_at,
             markdown: evidence.text,
             figures: figure_handles(&evidence.figures),
             diagnostics: evidence.diagnostics,
-            partially_indexed,
         })
     }
 
@@ -816,14 +779,16 @@ impl Research {
         revision: &str,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
-        let (_, root) =
-            Self::named_document(&self.storage, collection, document_id, revision).await?;
-        let figures = self
-            .storage
-            .artifact_figures(collection, document_id, root)
-            .await?
-            .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&self.storage, document_id, &figures, occurrence).await
+        let (_, root) = self
+            .reader_record(collection, document_id, Some(revision))
+            .await?;
+        self.figure_payload(
+            collection,
+            document_id,
+            root.expect("named extraction"),
+            occurrence,
+        )
+        .await
     }
 
     /// Stream a member's original without requiring an extraction to be local.
@@ -835,25 +800,21 @@ impl Research {
         document_id: &str,
         revision: Option<&str>,
     ) -> Result<DocumentOriginal, ResearchError> {
-        let (head, root) = if let Some(revision) = revision {
-            let (head, root) =
-                Self::named_document(&self.storage, collection, document_id, revision).await?;
-            (head, Some(root))
-        } else {
-            let head = Self::document_head(&self.storage, collection, document_id).await?;
-            Self::reader_record(&head, false)?;
-            (head, None)
-        };
+        let (record, root) = self
+            .reader_record(collection, document_id, revision)
+            .await?;
+        if revision.is_none() && !record.is_active() {
+            return Err(ResearchError::NotFound {
+                document_id: document_id.to_owned(),
+            });
+        }
         let (len, reader) = self
             .storage
             .source_reader(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
         Ok(DocumentOriginal {
-            name: head
-                .record
-                .expect("reader requires a membership record")
-                .name,
+            name: record.name,
             len,
             reader,
         })
@@ -863,30 +824,36 @@ impl Research {
     // Shared resolution
     // =====================================================================
 
-    /// A figure's bytes, checked against the document's current revision.
+    /// A figure and its resolved revision from the current extraction of an
+    /// active document. If supplied, `revision` must match that extraction.
     pub async fn figure(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: &str,
+        revision: Option<&str>,
         occurrence: usize,
-    ) -> Result<FigurePayload, ResearchError> {
-        let head =
-            Self::checked_head(&self.storage, collection, document_id, Some(revision)).await?;
-        let evidence = self
-            .storage
-            .evidence(collection, &head)
-            .await?
-            .ok_or_else(|| waiting(document_id))?;
-        Self::figure_payload(&self.storage, document_id, &evidence.figures, occurrence).await
+    ) -> Result<(String, FigurePayload), ResearchError> {
+        let (_, root) = self
+            .checked_selection(collection, document_id, revision)
+            .await?;
+        let payload = self
+            .figure_payload(collection, document_id, root, occurrence)
+            .await?;
+        Ok((root.to_hex(), payload))
     }
 
     async fn figure_payload(
-        storage: &Storage,
+        &self,
+        collection: NamespaceId,
         document_id: &str,
-        figures: &[FigureRef],
+        root: Hash,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
+        let figures = self
+            .storage
+            .artifact_figures(collection, document_id, root)
+            .await?
+            .ok_or_else(|| waiting(document_id))?;
         let Some(figure) = figures.get(occurrence) else {
             return Err(ResearchError::InvalidRange {
                 message: format!(
@@ -896,7 +863,8 @@ impl Research {
             });
         };
 
-        let bytes = storage
+        let bytes = self
+            .storage
             .blob(&figure.blob)
             .await?
             .ok_or_else(|| waiting(document_id))?;
@@ -906,82 +874,70 @@ impl Research {
         })
     }
 
-    async fn document_head(
-        storage: &Storage,
+    /// A named root can arrive before membership. Do not confuse an entry
+    /// still syncing with a missing document or an unretained revision.
+    async fn reader_record(
+        &self,
         collection: NamespaceId,
         document_id: &str,
-    ) -> Result<DocumentHead, ResearchError> {
-        storage
-            .document_head(collection, document_id)
-            .await?
-            .ok_or_else(|| ResearchError::NotFound {
-                document_id: document_id.to_string(),
-            })
-    }
-
-    fn reader_record(
-        head: &DocumentHead,
-        allow_trashed: bool,
-    ) -> Result<&DocumentRecord, ResearchError> {
-        // A known entry whose membership record has not arrived is waiting,
-        // not missing: nothing has said it is trashed.
-        let record = head.record.as_ref().ok_or_else(|| waiting(&head.id))?;
-        if !allow_trashed && !record.is_active() {
-            return Err(ResearchError::NotFound {
-                document_id: head.id.clone(),
+        revision: Option<&str>,
+    ) -> Result<(DocumentRecord, Option<Hash>), ResearchError> {
+        let (member, root) = self
+            .storage
+            .reader_entries(collection, document_id, revision)
+            .await?;
+        let Some(member) = member else {
+            return Err(if root.is_some() {
+                waiting(document_id)
+            } else {
+                ResearchError::NotFound {
+                    document_id: document_id.to_owned(),
+                }
+            });
+        };
+        if let (Some(revision), None) = (revision, root) {
+            return Err(ResearchError::ArtifactNotFound {
+                document_id: document_id.to_owned(),
+                revision: revision.to_owned(),
             });
         }
-        Ok(record)
-    }
-
-    async fn named_document(
-        storage: &Storage,
-        collection: NamespaceId,
-        document_id: &str,
-        revision: &str,
-    ) -> Result<(DocumentHead, Hash), ResearchError> {
-        let head = storage.document_head(collection, document_id).await?;
-        let root = storage
-            .cataloged_root(collection, document_id, revision)
-            .await?;
-        match (head, root) {
-            (Some(head), Some(root)) => {
-                Self::reader_record(&head, true)?;
-                Ok((head, root))
-            }
-            // The catalog entry can sync before even the membership key.
-            (None, Some(_)) => Err(waiting(document_id)),
-            (Some(_), None) => Err(ResearchError::ArtifactNotFound {
-                document_id: document_id.to_string(),
-                revision: revision.to_string(),
-            }),
-            (None, None) => Err(ResearchError::NotFound {
-                document_id: document_id.to_string(),
-            }),
-        }
+        let record = self
+            .storage
+            .read_document_record(member)
+            .await?
+            .ok_or_else(|| waiting(document_id))?;
+        Ok((record, root))
     }
 
     /// Resolve active membership and the current extraction, checking the
     /// caller's revision before any offsets or figure occurrences are used.
-    async fn checked_head(
-        storage: &Storage,
+    async fn checked_selection(
+        &self,
         collection: NamespaceId,
         document_id: &str,
         revision: Option<&str>,
-    ) -> Result<DocumentHead, ResearchError> {
-        let head = Self::document_head(storage, collection, document_id).await?;
-        Self::reader_record(&head, false)?;
-
-        if let Some(expected) = revision {
-            if head.revision() != Some(expected) {
-                return Err(ResearchError::StaleRevision {
-                    document_id: document_id.to_string(),
-                    revision: expected.to_string(),
-                });
-            }
+    ) -> Result<(DocumentRecord, Hash), ResearchError> {
+        let missing = || ResearchError::NotFound {
+            document_id: document_id.to_owned(),
+        };
+        let head = self
+            .storage
+            .document_head(collection, document_id)
+            .await?
+            .ok_or_else(missing)?;
+        let stale = revision.filter(|expected| head.revision() != Some(*expected));
+        let record = head.record.ok_or_else(|| waiting(document_id))?;
+        if !record.is_active() {
+            return Err(missing());
+        }
+        if let Some(expected) = stale {
+            return Err(ResearchError::StaleRevision {
+                document_id: document_id.to_string(),
+                revision: expected.to_string(),
+            });
         }
 
-        match &head.result {
+        match head.result {
             // The collection knows the document but has no extraction for it:
             // nothing was published, so there is no text to read.
             ResultState::Pending => Err(ResearchError::NotExtracted {
@@ -990,10 +946,10 @@ impl Research {
             }),
             // The extraction is named but its content has not arrived.
             ResultState::Unknown { .. } => Err(waiting(document_id)),
-            ResultState::Ready { .. } => Ok(()),
-        }?;
-
-        Ok(head)
+            ResultState::Ready { revision, .. } => {
+                Ok((record, revision.parse().map_err(anyhow::Error::from)?))
+            }
+        }
     }
 
     /// Resolve an active document's current evidence.
@@ -1002,14 +958,16 @@ impl Research {
         collection: NamespaceId,
         document_id: &str,
         revision: Option<&str>,
-    ) -> Result<(DocumentHead, Evidence), ResearchError> {
-        let head = Self::checked_head(&self.storage, collection, document_id, revision).await?;
-        let evidence = self
+    ) -> Result<(DocumentRecord, String, Evidence), ResearchError> {
+        let (record, root) = self
+            .checked_selection(collection, document_id, revision)
+            .await?;
+        let (_, evidence) = self
             .storage
-            .evidence(collection, &head)
+            .artifact_evidence(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
-        Ok((head, evidence))
+        Ok((record, root.to_hex(), evidence))
     }
 }
 
@@ -1058,13 +1016,8 @@ async fn evidence_available(storage: &Storage, head: &DocumentHead) -> Result<bo
 /// Build one document's listing summary.
 ///
 /// `evidence_available` is whether the selected extraction's whole artifact is
-/// complete locally and `partially_indexed` is the current Research coverage. No
-/// evidence text and no image bytes are read to build it.
-pub(crate) fn summary_of(
-    head: &DocumentHead,
-    evidence_available: bool,
-    partially_indexed: Option<bool>,
-) -> DocumentSummary {
+/// complete locally. Search coverage is supplied separately by the index.
+pub(crate) fn summary_of(head: &DocumentHead, evidence_available: bool) -> DocumentSummary {
     let membership = head
         .record
         .as_ref()
@@ -1099,11 +1052,7 @@ pub(crate) fn summary_of(
             .as_ref()
             .map(|record| record.imported_at.clone()),
         status,
-        partially_indexed: if evidence_available {
-            partially_indexed
-        } else {
-            None
-        },
+        partially_indexed: None,
     }
 }
 

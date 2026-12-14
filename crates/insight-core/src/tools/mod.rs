@@ -287,7 +287,6 @@ impl Tool for Read {
         args: ReadArgs,
     ) -> Result<ToolOutput, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
-        let research = self.state.research();
 
         if let Some(occurrence) = args.figure {
             return self
@@ -300,7 +299,9 @@ impl Tool for Read {
                 .await;
         }
 
-        let passage = research
+        let passage = self
+            .state
+            .research()
             .read(
                 namespace,
                 &args.document,
@@ -330,17 +331,10 @@ impl Read {
         revision: Option<&str>,
         occurrence: usize,
     ) -> Result<ToolOutput, ToolExecutionError> {
-        let research = self.state.research();
-        let revision = match revision {
-            Some(revision) => revision.to_string(),
-            None => research
-                .current_revision(namespace, document)
-                .await
-                .map_err(research_error)?,
-        };
-
-        let figure = research
-            .figure(namespace, document, &revision, occurrence)
+        let (revision, figure) = self
+            .state
+            .research()
+            .figure(namespace, document, revision, occurrence)
             .await
             .map_err(research_error)?;
 
@@ -599,6 +593,7 @@ mod tests {
         assert_eq!(passage.figures[0].occurrence, 0);
         assert_eq!(passage.figures[0].mime, "image/jpeg");
 
+        // An omitted revision still yields a reference to the exact extraction.
         let output = read(
             &text_state,
             ReadArgs {
@@ -630,7 +625,7 @@ mod tests {
             &image_state,
             ReadArgs {
                 document: document_id,
-                revision: None,
+                revision: Some(reference.figure.revision),
                 offset: None,
                 max_bytes: None,
                 figure: Some(0),
