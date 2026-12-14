@@ -36,7 +36,10 @@ struct Boundary {
 
 impl Boundary {
     fn new() -> Self {
-        let data = tempfile::tempdir().unwrap();
+        Self::at(tempfile::tempdir().unwrap())
+    }
+
+    fn at(data: tempfile::TempDir) -> Self {
         let config = Config {
             data_dir: data.path().to_path_buf(),
             iroh_dir: data.path().join("iroh"),
@@ -44,8 +47,7 @@ impl Boundary {
             conversations_dir: data.path().join("conversations"),
             settings_file: data.path().join("settings.json"),
         };
-        std::fs::create_dir_all(&config.iroh_dir).unwrap();
-        std::fs::create_dir_all(&config.search_dir).unwrap();
+        config.ensure_dirs().unwrap();
 
         let (state, events) =
             tauri::async_runtime::block_on(AppState::new(config)).expect("state should open");
@@ -752,12 +754,13 @@ fn import_ipc_reports_only_failures_and_retains_them_per_collection() {
 }
 
 #[test]
-fn import_ipc_does_not_report_an_unavailable_index_writer_as_a_failure() {
-    let boundary = Boundary::new();
+fn import_ipc_does_not_report_unavailable_search_as_a_failure() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("search"), b"not a directory").unwrap();
+    let boundary = Boundary::at(data);
     let collection = boundary.create_collection("Stored without search");
     let path = boundary.write_file("note.txt", b"Readable without search.");
     let state = boundary._app.state::<AppState>();
-    tauri::async_runtime::block_on(state.index_worker.shutdown()).unwrap();
 
     assert_eq!(
         boundary.import(&collection, &[path]),
@@ -772,10 +775,9 @@ fn import_ipc_does_not_report_an_unavailable_index_writer_as_a_failure() {
     let content = boundary.extraction(&collection, &document_id);
     assert_eq!(content["markdown"], "Readable without search.\n");
     assert_eq!(boundary.import_failures(&collection), json!([]));
-    assert_eq!(
-        boundary.documents(&collection, false, "", 0, 10)["total"],
-        0
-    );
+    let page = boundary.documents(&collection, false, "", 0, 10);
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["version"], "unavailable");
     assert_eq!(
         boundary.collection_summary(&collection)["document_count"],
         0

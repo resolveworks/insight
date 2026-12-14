@@ -464,7 +464,7 @@ async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
     let reopened = App::at(temp.path()).await;
     // Inspect the persisted projection before startup verification can repair it.
     let results = insight_core::search::search_index(
-        reopened.state.index_worker.index().unwrap(),
+        reopened.state.search_index.reader().unwrap(),
         insight_core::search::SearchParams {
             query: "replacement",
             collection_id: &ns.to_string(),

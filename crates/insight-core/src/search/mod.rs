@@ -6,9 +6,9 @@
 //! revision, so the index never becomes a second source of truth. Rebuilding
 //! the index does not run an extractor.
 
-mod index_worker;
+mod local_index;
 
-pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
+pub use local_index::SearchIndex;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};

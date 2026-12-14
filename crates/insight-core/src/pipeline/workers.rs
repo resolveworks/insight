@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::research::summary_of;
-use crate::search::{self, CatalogDocument, DocumentBody, IndexWorkerHandle};
+use crate::search::{self, CatalogDocument, DocumentBody, SearchIndex};
 use crate::storage::{DocumentHead, ResultState, Storage};
 
 use super::coverage::Outcome;
@@ -21,10 +21,10 @@ const BODY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Start the sole consumer. Each batch reads current winners inside the same
 /// lane as the immediate membership updates. A later change gets another turn.
-pub fn spawn_index_worker(
+pub fn spawn_index_reconciler(
     queue: IndexQueue,
     storage: Arc<Storage>,
-    index_worker: IndexWorkerHandle,
+    search_index: SearchIndex,
     index_lane: Arc<Mutex<()>>,
     progress: ProgressTracker,
     cancel: CancellationToken,
@@ -40,7 +40,7 @@ pub fn spawn_index_worker(
                     .push(job.document_id.as_str());
             }
             for (namespace, ids) in groups {
-                reconcile(&storage, &index_worker, &progress, namespace, &ids, None).await;
+                reconcile(&storage, &search_index, &progress, namespace, &ids, None).await;
             }
         }
         queue.shutdown().await;
@@ -51,7 +51,7 @@ pub fn spawn_index_worker(
 /// any required body to the queue. Otherwise settle both stages here.
 pub(super) async fn reconcile(
     storage: &Storage,
-    writer: &IndexWorkerHandle,
+    search_index: &SearchIndex,
     progress: &ProgressTracker,
     namespace: NamespaceId,
     ids: &[&str],
@@ -63,7 +63,7 @@ pub(super) async fn reconcile(
         let mut outcomes = vec![Outcome::CatalogFailed; batch.len()];
         let result = project(
             storage,
-            writer,
+            search_index,
             progress,
             namespace,
             batch,
@@ -91,7 +91,7 @@ pub(super) async fn reconcile(
             let mut retried = vec![Outcome::CatalogFailed; retry.len()];
             let _ = project(
                 storage,
-                writer,
+                search_index,
                 progress,
                 namespace,
                 &retry,
@@ -121,7 +121,7 @@ pub(super) async fn reconcile(
 /// them; an evidence failure cannot undo that commit or hide other members.
 async fn project(
     storage: &Storage,
-    writer: &IndexWorkerHandle,
+    search_index: &SearchIndex,
     progress: &ProgressTracker,
     namespace: NamespaceId,
     ids: &[&str],
@@ -150,7 +150,10 @@ async fn project(
     }
     if !absent.is_empty() {
         let remove = absent.iter().map(|&i| ids[i].to_owned()).collect();
-        if let Ok(changed) = writer.delete_documents(collection.clone(), remove).await {
+        if let Ok(changed) = search_index
+            .delete_documents(collection.clone(), remove)
+            .await
+        {
             if changed {
                 progress.catalog_changed(&collection).await;
             }
@@ -162,7 +165,7 @@ async fn project(
     if members.is_empty() {
         return Ok(());
     }
-    let commit = writer.write_catalog(catalog).await?;
+    let commit = search_index.write_catalog(catalog).await?;
     if !commit.changed_collections.is_empty() {
         progress.catalog_changed(&collection).await;
     }
@@ -184,7 +187,7 @@ async fn project(
     // Confirm coverage even on error so only missing bodies need a retry.
     let write = write_bodies(
         storage,
-        writer,
+        search_index,
         progress,
         namespace,
         &collection,
@@ -195,7 +198,7 @@ async fn project(
     .await;
     // Read only revision and coverage flags, for both reused and new bodies.
     let indexed = search::extractions_index_coverage(
-        writer.index().expect("successful catalog commit"),
+        search_index.reader().expect("successful catalog commit"),
         &collection,
         searchable.iter().map(|(_, head, _)| {
             (
@@ -218,7 +221,7 @@ async fn project(
 
 async fn write_bodies<'a>(
     storage: &Storage,
-    writer: &IndexWorkerHandle,
+    search_index: &SearchIndex,
     progress: &ProgressTracker,
     namespace: NamespaceId,
     collection: &str,
@@ -238,13 +241,15 @@ async fn write_bodies<'a>(
             collection_id: collection.to_owned(),
         });
         if size >= BODY_BATCH_BYTES {
-            writer.index_bodies(std::mem::take(&mut bodies)).await?;
+            search_index
+                .index_bodies(std::mem::take(&mut bodies))
+                .await?;
             progress.catalog_changed(collection).await;
             size = 0;
         }
     }
     if !bodies.is_empty() {
-        writer.index_bodies(bodies).await?;
+        search_index.index_bodies(bodies).await?;
         progress.catalog_changed(collection).await;
     }
     Ok(())
@@ -286,7 +291,6 @@ async fn catalog_document(
 mod tests {
     use std::time::Duration;
 
-    use milli::update::IndexerConfig;
     use milli::Index;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -305,7 +309,7 @@ mod tests {
         storage: Arc<Storage>,
         namespace: NamespaceId,
         index: Arc<Index>,
-        writer: IndexWorkerHandle,
+        search_index: SearchIndex,
         progress: ProgressTracker,
         queue: IndexQueue,
         cancel: CancellationToken,
@@ -318,8 +322,9 @@ mod tests {
             let storage = Storage::open(&dir.path().join("iroh")).await.unwrap();
             let (namespace, _) = storage.create_collection("Reconciliation").await.unwrap();
             let storage = Arc::new(storage);
-            let index = Arc::new(search::open_index(&dir.path().join("search")).unwrap());
-            let writer = search::spawn_index_worker(index.clone(), IndexerConfig::default());
+            let index = search::open_index(&dir.path().join("search")).unwrap();
+            let search_index = SearchIndex::new(index);
+            let index = search_index.reader().unwrap().clone();
             let cancel = CancellationToken::new();
             let (tx, events) = mpsc::unbounded_channel();
             let progress = ProgressTracker::new(tx, cancel.child_token());
@@ -329,7 +334,7 @@ mod tests {
                 storage,
                 namespace,
                 index,
-                writer,
+                search_index,
                 progress,
                 queue,
                 cancel,
@@ -447,10 +452,10 @@ mod tests {
         }
 
         fn start(&self) -> JoinHandle<()> {
-            spawn_index_worker(
+            spawn_index_reconciler(
                 self.queue.clone(),
                 self.storage.clone(),
-                self.writer.clone(),
+                self.search_index.clone(),
                 Arc::default(),
                 self.progress.clone(),
                 self.cancel.child_token(),
@@ -461,7 +466,6 @@ mod tests {
             self.cancel.cancel();
             timeout(DEADLINE, worker).await.unwrap().unwrap();
             self.progress.shutdown().await.unwrap();
-            self.writer.shutdown().await.unwrap();
             self.storage.shutdown().await.unwrap();
         }
     }
@@ -538,7 +542,7 @@ mod tests {
             .unwrap();
         // Start with committed metadata but no indexed evidence, as after a
         // local action that enqueues a follow-up for the selected body.
-        test.writer
+        test.search_index
             .write_catalog(vec![CatalogDocument {
                 collection_id: collection.clone(),
                 summary,
@@ -824,7 +828,6 @@ mod tests {
         assert!(!test.is_active(test.namespace).await);
         assert_eq!(test.indexed_revision(&id), None);
         test.progress.shutdown().await.unwrap();
-        test.writer.shutdown().await.unwrap();
         test.storage.shutdown().await.unwrap();
     }
 }

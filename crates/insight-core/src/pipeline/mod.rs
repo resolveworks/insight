@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::SettingsFile;
-use crate::search::IndexWorkerHandle;
+use crate::search::SearchIndex;
 use crate::storage::Storage;
 use admission::LocalOperations;
 use imports::ImportAdmission;
@@ -61,7 +61,7 @@ pub struct Pipeline {
     storage: Arc<Storage>,
     settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
-    index_worker: IndexWorkerHandle,
+    search_index: SearchIndex,
     // Serializes observing storage and writing the result, not queue admission.
     index_lane: Arc<Mutex<()>>,
     watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
@@ -79,7 +79,7 @@ impl Pipeline {
     /// Start indexing and network-state observation.
     pub fn new(
         storage: Arc<Storage>,
-        index_worker: IndexWorkerHandle,
+        search_index: SearchIndex,
         settings: Arc<SettingsFile>,
     ) -> (Self, mpsc::UnboundedReceiver<AppEvent>) {
         let (events, events_rx) = mpsc::unbounded_channel();
@@ -91,10 +91,10 @@ impl Pipeline {
         let index_lane = Arc::new(Mutex::new(()));
         let relay =
             spawn_relay_watcher(storage.clone(), events.clone(), local_cancel.child_token());
-        let index = workers::spawn_index_worker(
+        let index = workers::spawn_index_reconciler(
             index_queue.clone(),
             storage.clone(),
-            index_worker.clone(),
+            search_index.clone(),
             index_lane.clone(),
             progress.clone(),
             cancel.child_token(),
@@ -104,7 +104,7 @@ impl Pipeline {
                 storage,
                 settings,
                 index_queue,
-                index_worker,
+                search_index,
                 index_lane,
                 watchers: RwLock::new(std::collections::HashMap::new()),
                 progress,
@@ -125,7 +125,7 @@ impl Pipeline {
         self.progress
             .update_search(&namespace.to_string(), |s| {
                 s.scanning = true;
-                s.unavailable = self.index_worker.index().is_none();
+                s.unavailable = self.search_index.reader().is_none();
             })
             .await;
     }
@@ -136,7 +136,7 @@ impl Pipeline {
 
     /// Subscribe before sync starts. Joining again also verifies existing rows.
     pub async fn watch(&self, namespace: NamespaceId) -> anyhow::Result<()> {
-        let ids = self.index_worker.index().and_then(|index| {
+        let ids = self.search_index.reader().and_then(|index| {
             crate::search::indexed_document_ids(index, &namespace.to_string()).ok()
         });
         self.watch_and_verify(namespace, ids).await
@@ -210,7 +210,7 @@ impl Pipeline {
         }
         // Scan results are identities only: a concurrent update cannot be
         // overwritten by an old snapshot, including when removing extra rows.
-        if self.index_worker.index().is_some() {
+        if self.search_index.reader().is_some() {
             for id in ids {
                 self.index_queue.enqueue(namespace, id).await;
             }
@@ -334,7 +334,7 @@ impl Pipeline {
         let _lane = self.index_lane.lock().await;
         workers::reconcile(
             &self.storage,
-            &self.index_worker,
+            &self.search_index,
             &self.progress,
             namespace_id,
             document_ids,

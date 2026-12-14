@@ -59,7 +59,7 @@ pub async fn get_documents(
     state: State<'_, AppState>,
 ) -> CommandResult<CatalogWindow> {
     let namespace = require_collection(&state, collection_id).await?;
-    let Some(index) = state.index_worker.index() else {
+    let Some(index) = state.search_index.reader() else {
         // The layout renders search unavailability instead of a listing.
         return Ok(CatalogWindow {
             offset: 0,
@@ -95,8 +95,8 @@ pub async fn get_matching_document_ids(
     }
     search::catalog_matching_ids(
         state
-            .index_worker
-            .index()
+            .search_index
+            .reader()
             .ok_or_else(|| CommandError::internal("Search unavailable"))?,
         &namespace.to_string(),
         include_trashed,
