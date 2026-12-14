@@ -608,7 +608,6 @@ fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2:
     Ok(Some(mmap))
 }
 
-#[allow(clippy::result_large_err)]
 fn index_documents(
     index: &Index,
     indexer_config: &IndexerConfig,
@@ -620,10 +619,6 @@ fn index_documents(
     }
     let replacements = stage_documents(replacements)?;
     let updates = stage_documents(updates)?;
-    let rtxn = index.read_txn()?;
-    let db_fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let mut new_fields_ids_map = db_fields_ids_map.clone();
-
     let mut operation = IndexOperations::new();
     if let Some(mmap) = &replacements {
         operation.replace_documents(mmap, MissingDocumentPolicy::Create)?;
@@ -632,8 +627,20 @@ fn index_documents(
         operation.update_documents(mmap, MissingDocumentPolicy::Create)?;
     }
 
+    commit_index_operations(index, indexer_config, operation)
+}
+
+fn commit_index_operations(
+    index: &Index,
+    indexer_config: &IndexerConfig,
+    operation: IndexOperations<'_>,
+) -> Result<()> {
+    let rtxn = index.read_txn()?;
+    let db_fields_ids_map = index.fields_ids_map(&rtxn)?;
+    let mut new_fields_ids_map = db_fields_ids_map.clone();
     let indexer_alloc = Bump::new();
     let must_stop = MustStopProcessing::default();
+    let progress = Progress::quiet();
     let (document_changes, operation_stats, primary_key) = operation.into_changes(
         &indexer_alloc,
         index,
@@ -641,7 +648,7 @@ fn index_documents(
         None,
         &mut new_fields_ids_map,
         &must_stop,
-        Progress::quiet(),
+        progress.clone(),
         None,
     )?;
 
@@ -650,30 +657,24 @@ fn index_documents(
     }
 
     let mut wtxn = index.write_txn()?;
-
-    indexer_config
-        .thread_pool
-        .install(|| {
-            indexer::index(
-                &mut wtxn,
-                index,
-                &indexer_config.thread_pool,
-                indexer_config.grenad_parameters(),
-                &db_fields_ids_map,
-                new_fields_ids_map,
-                primary_key,
-                &document_changes,
-                RuntimeEmbedders::default(), // no embedders: keyword-only index
-                &must_stop,
-                &Progress::quiet(),
-                &IpPolicy::danger_always_allow(),
-                &EmbedderStats::default(),
-            )
-        })
-        .map_err(|e| anyhow::anyhow!("Thread pool error: {}", e))??;
-
+    // milli schedules extraction on this pool itself. The caller must stay
+    // outside the pool to drain the extractor's output, even with one worker.
+    indexer::index(
+        &mut wtxn,
+        index,
+        &indexer_config.thread_pool,
+        indexer_config.grenad_parameters(),
+        &db_fields_ids_map,
+        new_fields_ids_map,
+        primary_key,
+        &document_changes,
+        RuntimeEmbedders::default(), // no embedders: keyword-only index
+        &must_stop,
+        &progress,
+        &IpPolicy::danger_always_allow(),
+        &EmbedderStats::default(),
+    )?;
     wtxn.commit()?;
-
     Ok(())
 }
 
@@ -1422,7 +1423,6 @@ pub fn get_collection_terms(
 }
 
 /// Delete documents by their external IDs.
-#[allow(clippy::result_large_err)]
 fn delete_documents_by_id(
     index: &Index,
     indexer_config: &IndexerConfig,
@@ -1433,56 +1433,9 @@ fn delete_documents_by_id(
     }
 
     let document_ids_refs: Vec<&str> = external_ids.iter().map(|s| s.as_str()).collect();
-
-    let rtxn = index.read_txn()?;
-    let db_fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let mut new_fields_ids_map = db_fields_ids_map.clone();
-
     let mut operation = IndexOperations::new();
     operation.delete_documents_by_external_ids(&document_ids_refs);
-
-    let indexer_alloc = Bump::new();
-    let must_stop = MustStopProcessing::default();
-    let (document_changes, operation_stats, primary_key) = operation.into_changes(
-        &indexer_alloc,
-        index,
-        &rtxn,
-        None,
-        &mut new_fields_ids_map,
-        &must_stop,
-        Progress::quiet(),
-        None,
-    )?;
-
-    if let Some(error) = operation_stats.into_iter().find_map(|stat| stat.error) {
-        anyhow::bail!("Document deletion error: {}", error);
-    }
-
-    let mut wtxn = index.write_txn()?;
-
-    indexer_config
-        .thread_pool
-        .install(|| {
-            indexer::index(
-                &mut wtxn,
-                index,
-                &indexer_config.thread_pool,
-                indexer_config.grenad_parameters(),
-                &db_fields_ids_map,
-                new_fields_ids_map,
-                primary_key,
-                &document_changes,
-                RuntimeEmbedders::default(),
-                &must_stop,
-                &Progress::quiet(),
-                &IpPolicy::danger_always_allow(),
-                &EmbedderStats::default(),
-            )
-        })
-        .map_err(|e| anyhow::anyhow!("Thread pool error: {}", e))??;
-
-    wtxn.commit()?;
-
+    commit_index_operations(index, indexer_config, operation)?;
     Ok(true)
 }
 
