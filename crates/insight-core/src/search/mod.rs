@@ -11,17 +11,18 @@ mod index_worker;
 pub use index_worker::{spawn_index_worker, IndexWorkerHandle};
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Write};
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use bumpalo::Bump;
 use fst::Streamer;
 
 use http_client::policy::IpPolicy;
 use milli::documents::sort::recursive_sort;
-use milli::heed::EnvOpenOptions;
+use milli::heed::{self, EnvOpenOptions, MdbError};
 use milli::progress::{EmbedderStats, Progress};
 use milli::score_details::ScoringStrategy;
 use milli::search::facet::ascending_facet_sort;
@@ -31,8 +32,9 @@ use milli::update::new::tokenizer_builder;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
 use milli::vector::RuntimeEmbedders;
 use milli::{
-    AscDesc, Condition, CreateOrOpen, FilterableAttributesRule, Index, IndexFilter,
-    IndexFilterCondition, MatcherBuilder, Member, MustStopProcessing, TermsMatchingStrategy, Token,
+    default_criteria, AscDesc, Condition, CreateOrOpen, Criterion, FilterableAttributesRule, Index,
+    IndexFilter, IndexFilterCondition, MatcherBuilder, Member, MustStopProcessing,
+    TermsMatchingStrategy, Token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -70,9 +72,16 @@ fn research_filter(collection_id: &str) -> IndexFilter {
     ]))
 }
 
+// Keep local opens out of the replacement window. LMDB's Unix locks are
+// process-owned, so they cannot exclude a concurrent open in this process.
+static INDEX_OPEN: Mutex<()> = Mutex::new(());
+const INDEX_DATA_FILE: &str = "data.mdb";
+const INDEX_LOCK_FILE: &str = "lock.mdb";
+
 /// Open or create the local search index.
 pub fn open_index(path: &Path) -> Result<Index> {
-    std::fs::create_dir_all(path)?;
+    let _opening = INDEX_OPEN.lock().expect("index open lock poisoned");
+    fs::create_dir_all(path)?;
 
     let mut env_options = EnvOpenOptions::new();
     env_options.map_size(DEFAULT_MAP_SIZE);
@@ -98,6 +107,153 @@ pub fn open_index(path: &Path) -> Result<Index> {
     Ok(index)
 }
 
+/// Open the disposable search index at startup, replacing damaged LMDB data
+/// with an empty index if it can be done without disturbing a live mapping.
+/// Ordinary I/O and locking failures are returned, not treated as damage.
+pub fn open_or_recover_index(path: &Path) -> Result<Index> {
+    // Never recover through a redirected index directory or environment file.
+    let open = || {
+        index_path_metadata(path, true)?;
+        let before = index_path_metadata(&path.join(INDEX_DATA_FILE), false)?;
+        index_path_metadata(&path.join(INDEX_LOCK_FILE), false)?;
+        match (open_index(path), before) {
+            (Err(error), Some(before)) if index_is_damaged(&error) => {
+                log::warn!("Search index is damaged; creating an empty index: {error:#}");
+                replace_damaged_index(path, &before)?;
+                open_index(path)
+            }
+            (result, _) => result,
+        }
+    };
+    open().with_context(|| format!("opening search index at {}", path.display()))
+}
+
+fn index_path_metadata(path: &Path, directory: bool) -> Result<Option<Metadata>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let expected_type = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    ensure!(expected_type, "unexpected file type at {}", path.display());
+    #[cfg(unix)]
+    if !directory {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(metadata.nlink() == 1, "hard link at {}", path.display());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "reparse point at {}",
+            path.display()
+        );
+    }
+    Ok(Some(metadata))
+}
+
+fn index_is_damaged(error: &anyhow::Error) -> bool {
+    use milli::{Error, InternalError, SerializationError, UserError};
+
+    let damaged_store = |code: &MdbError| {
+        matches!(
+            code,
+            MdbError::Invalid
+                | MdbError::Corrupted
+                | MdbError::PageNotFound
+                | MdbError::VersionMismatch
+        )
+    };
+    error.chain().any(|cause| {
+        match cause.downcast_ref::<Error>() {
+            Some(Error::UserError(UserError::InvalidStoreFile))
+            | Some(Error::InternalError(InternalError::Serialization(
+                SerializationError::Decoding { .. },
+            ))) => return true,
+            Some(Error::InternalError(InternalError::Store(code))) => return damaged_store(code),
+            _ => {}
+        }
+        match cause.downcast_ref::<heed::Error>() {
+            Some(heed::Error::Decoding(_)) => true,
+            Some(heed::Error::Mdb(code)) => damaged_store(code),
+            _ => false,
+        }
+    })
+}
+
+fn replace_damaged_index(path: &Path, before: &Metadata) -> Result<()> {
+    // Finish writing and unmap the replacement before changing anything in the
+    // old environment. In particular, running out of disk does not discard it.
+    let staging = tempfile::tempdir_in(path)?;
+    open_index(staging.path())?.prepare_for_closing().wait();
+
+    let _opening = INDEX_OPEN.lock().expect("index open lock poisoned");
+    index_path_metadata(path, true)?.context("index directory disappeared during recovery")?;
+    ensure!(
+        heed::env_closing_event(path.canonicalize()?).is_none(),
+        "search index is already open"
+    );
+    let lock_path = path.join(INDEX_LOCK_FILE);
+    index_path_metadata(&lock_path, false)?.context("index lock disappeared during recovery")?;
+    let lock_file = File::options().read(true).write(true).open(&lock_path)?;
+    lock_index_for_recovery(&lock_file).context("taking the exclusive LMDB environment lock")?;
+
+    let data_path = path.join(INDEX_DATA_FILE);
+    let current = index_path_metadata(&data_path, false)?
+        .context("index data disappeared during recovery")?;
+    // Another process may have recovered and closed the environment while we
+    // were staging. Only replace the same data file that failed to open.
+    ensure!(
+        before.len() == current.len() && before.modified()? == current.modified()?,
+        "index data changed during recovery"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            (before.dev(), before.ino()) == (current.dev(), current.ino()),
+            "index data changed during recovery"
+        );
+    }
+    // Keep the lock file: processes waiting to open the environment must all
+    // synchronize on the same lock inode, including after this rename.
+    fs::rename(staging.path().join(INDEX_DATA_FILE), data_path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lock_index_for_recovery(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn lockf(fd: c_int, op: c_int, len: i64) -> c_int;
+    }
+    const F_TLOCK: c_int = 2;
+    // LMDB locks byte 0 with fcntl. lockf uses the same POSIX locks, unlike
+    // File::try_lock (flock on Unix). The supported Unix targets have a
+    // 64-bit off_t. The file is freshly opened at offset zero; length zero
+    // covers the rest of the file. Closing the handle releases the lock.
+    // SAFETY: `file` keeps this descriptor live, and lockf takes no pointers.
+    if unsafe { lockf(file.as_raw_fd(), F_TLOCK, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn lock_index_for_recovery(file: &File) -> io::Result<()> {
+    // Both LMDB and File::try_lock use LockFileEx on Windows.
+    file.try_lock().map_err(Into::into)
+}
+
 /// The complete settings of a fresh or explicitly rebuilt catalog.
 fn configure_catalog<'i>(
     wtxn: &mut milli::heed::RwTxn<'i>,
@@ -118,6 +274,11 @@ fn configure_catalog<'i>(
             .into(),
     );
     settings.set_sortable_fields(SORTABLE_FIELDS.map(str::to_string).into());
+    // Keep milli's relevance order. A fixed sort after exactness settles only
+    // ties, and milli excludes sort details from its numeric relevance score.
+    let mut criteria = default_criteria();
+    criteria.push(Criterion::Asc("document_id".into()));
+    settings.set_criteria(criteria);
     settings.execute(
         &MustStopProcessing::default(),
         &Progress::quiet(),
@@ -1535,23 +1696,169 @@ mod tests {
     }
 
     #[test]
-    fn test_index_reopens() {
-        let temp_dir = tempfile::tempdir().unwrap();
+    fn startup_opens_missing_and_empty_indexes_and_preserves_a_readable_index() {
+        let temp = tempfile::tempdir().unwrap();
         let config = test_indexer_config();
+        let missing = temp.path().join("missing");
+        let empty = temp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
 
-        {
-            let index = open_index(temp_dir.path()).unwrap();
-            let document = make_document(
-                "doc1",
-                "test.pdf",
-                "This is a test document about climate change.",
-                "collection1",
+        for path in [missing, empty] {
+            {
+                let index = open_or_recover_index(&path).unwrap();
+                assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [0]);
+                let document = make_document("doc1", "test.pdf", "Climate change.", "docs");
+                index_documents_batch(&index, &config, vec![document]).unwrap();
+            }
+            let index = open_or_recover_index(&path).unwrap();
+            assert_eq!(
+                search(&index, "docs", "climate").hits[0].document_id,
+                "doc1"
             );
+        }
+    }
+
+    #[test]
+    fn startup_replaces_corrupt_data_without_touching_other_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let config = test_indexer_config();
+        {
+            let index = open_index(path).unwrap();
+            let document = make_document("old", "test.pdf", "Old climate evidence.", "docs");
             index_documents_batch(&index, &config, vec![document]).unwrap();
         }
+        fs::write(path.join(INDEX_DATA_FILE), b"truncated").unwrap();
+        fs::write(path.join("keep.txt"), b"not an index file").unwrap();
 
-        let index = open_index(temp_dir.path()).unwrap();
-        assert_eq!(search(&index, "collection1", "climate").hits.len(), 1);
+        let index = open_or_recover_index(path).unwrap();
+        assert!(search(&index, "docs", "climate").hits.is_empty());
+        assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [0]);
+        assert_eq!(
+            fs::read(path.join("keep.txt")).unwrap(),
+            b"not an index file"
+        );
+        let document = make_document("new", "test.pdf", "New climate evidence.", "docs");
+        index_documents_batch(&index, &config, vec![document]).unwrap();
+        assert_eq!(search(&index, "docs", "climate").hits[0].document_id, "new");
+    }
+
+    #[test]
+    fn startup_leaves_an_open_index_and_a_blocked_path_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("search");
+        let index = open_index(&path).unwrap();
+        let document = make_document("live", "test.pdf", "Climate evidence.", "docs");
+        index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
+
+        assert!(open_or_recover_index(&path).is_err());
+        assert_eq!(
+            search(&index, "docs", "climate").hits[0].document_id,
+            "live"
+        );
+
+        let blocked = temp.path().join("blocked");
+        fs::write(&blocked, b"not an index directory").unwrap();
+        assert!(open_or_recover_index(&blocked).is_err());
+        assert_eq!(fs::read(blocked).unwrap(), b"not an index directory");
+    }
+
+    #[test]
+    fn startup_refuses_recovery_while_another_process_has_a_mapping() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        const CHILD_PATH: &str = "INSIGHT_TEST_DAMAGED_INDEX_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            // Corrupt a milli setting through LMDB, without invalidating the
+            // mapping or making LMDB itself unable to open the environment.
+            let env = unsafe { EnvOpenOptions::new().max_dbs(64).open(path) }.unwrap();
+            let txn = env.write_txn().unwrap();
+            env.create_databases_and_commit(txn, |opener, txn| -> heed::Result<_> {
+                let main = opener
+                    .create_database::<heed::types::Str, heed::types::Bytes>(txn, Some("main"))?;
+                main.put(txn, "primary-key", &[0xff])?;
+                Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
+            })
+            .unwrap();
+            println!("mapping ready");
+            io::stdout().flush().unwrap();
+            io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+            drop(env);
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        drop(open_index(temp.path()).unwrap());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "search::tests::startup_refuses_recovery_while_another_process_has_a_mapping",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert!((&mut output)
+            .lines()
+            .any(|line| line.unwrap() == "mapping ready"));
+        let data = temp.path().join(INDEX_DATA_FILE);
+        let damaged = fs::read(&data).unwrap();
+        let refused = open_or_recover_index(temp.path()).is_err();
+        let data_after_startup = fs::read(&data).unwrap();
+        drop(child.stdin.take());
+        io::copy(&mut output, &mut io::sink()).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        assert!(refused);
+        assert_eq!(data_after_startup, damaged);
+        let index = open_or_recover_index(temp.path()).unwrap();
+        assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_does_not_follow_a_redirected_index_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("search");
+        fs::create_dir(&path).unwrap();
+        let unrelated = temp.path().join("keep.txt");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        let data = path.join(INDEX_DATA_FILE);
+        std::os::unix::fs::symlink(&unrelated, &data).unwrap();
+
+        assert!(open_or_recover_index(&path).is_err());
+        assert_eq!(fs::read_link(data).unwrap(), unrelated);
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn research_breaks_relevance_ties_by_document_id_across_insertion_orders() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_indexer_config();
+        for (dir, ids) in [("forward", ["b", "c", "z"]), ("reverse", ["z", "c", "b"])] {
+            let index = open_index(&temp.path().join(dir)).unwrap();
+            for id in ids {
+                let content = if id == "z" { "climate" } else { "climates" };
+                let document = make_document(id, "evidence.txt", content, "docs");
+                index_documents_batch(&index, &config, vec![document]).unwrap();
+            }
+            let hits = search(&index, "docs", "climate").hits;
+            assert_eq!(
+                hits.iter()
+                    .map(|hit| hit.document_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["z", "b", "c"]
+            );
+            assert!(compute_hit_score(&hits[0].scores) > compute_hit_score(&hits[1].scores));
+            assert_eq!(
+                compute_hit_score(&hits[1].scores),
+                compute_hit_score(&hits[2].scores)
+            );
+        }
     }
 
     #[test]
