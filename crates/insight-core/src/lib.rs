@@ -278,6 +278,11 @@ impl CollectionAdmin {
     }
 }
 
+/// Startup could not open or safely recover the local search index.
+#[derive(Debug, thiserror::Error)]
+#[error("could not open the local search index")]
+pub struct SearchIndexOpenError;
+
 /// Application state shared across Tauri commands.
 #[derive(Clone)]
 pub struct AppState {
@@ -312,21 +317,16 @@ impl AppState {
     pub async fn new(
         config: Config,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
-        let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
+        // A failed index open must not leave the storage and sync services running.
         let search_dir = config.search_dir.clone();
-        let opened = tokio::task::spawn_blocking(move || {
+        let search_index = tokio::task::spawn_blocking(move || {
             search::open_or_recover_index(&search_dir).map(SearchIndex::new)
         })
         .await
-        .context("search index open task failed")?;
-        let search_index = match opened {
-            Ok(index) => index,
-            Err(_) => {
-                log::error!("Search is unavailable; continuing with collection storage");
-                SearchIndex::unavailable()
-            }
-        };
+        .context("search index open task failed")?
+        .context(SearchIndexOpenError)?;
 
+        let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
         let memory = Arc::new(FileConversationMemory::new(
             config.conversations_dir.clone(),
         )?);

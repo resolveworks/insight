@@ -20,11 +20,7 @@ async fn app() -> (
     mpsc::UnboundedReceiver<AppEvent>,
 ) {
     let temp = tempfile::tempdir().unwrap();
-    let (state, events) = app_at(temp.path()).await;
-    (temp, state, events)
-}
-
-async fn app_at(dir: &std::path::Path) -> (AppState, mpsc::UnboundedReceiver<AppEvent>) {
+    let dir = temp.path();
     let config = Config {
         data_dir: dir.to_path_buf(),
         iroh_dir: dir.join("iroh"),
@@ -33,7 +29,8 @@ async fn app_at(dir: &std::path::Path) -> (AppState, mpsc::UnboundedReceiver<App
         settings_file: dir.join("settings.json"),
     };
     config.ensure_dirs().unwrap();
-    AppState::new(config).await.unwrap()
+    let (state, events) = AppState::new(config).await.unwrap();
+    (temp, state, events)
 }
 
 async fn collection(state: &AppState, name: &str) -> NamespaceId {

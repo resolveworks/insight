@@ -1,4 +1,4 @@
-//! Search failures leave authoritative storage and healthy projections usable.
+//! Startup requires a local index. Later failures are isolated to affected projections.
 
 mod xberg_support;
 
@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use insight_core::pipeline::SearchState;
 use insight_core::storage::{doc_key, DocumentRecord, Membership};
+use insight_core::{AppState, SearchIndexOpenError};
 use iroh_docs::NamespaceId;
 use tokio::time::{sleep, Instant};
 use xberg_support::{App, NOTE_TXT, WAIT};
@@ -26,6 +27,38 @@ async fn wait_for_coverage(app: &App, namespace: NamespaceId, state: SearchState
         );
         sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn blocked_index_stops_startup_and_a_fresh_start_recovers_stored_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = App::at(temp.path()).await;
+    let config = app.config.clone();
+    let notes = app.collection("Notes").await;
+    let id = app.import_ready(notes, "note.txt", NOTE_TXT).await;
+    let revision = app.commit_text(notes, &id, "Peregrine evidence").await;
+    app.stop().await;
+
+    // A non-directory is an access problem, not a damaged index we can replace.
+    std::fs::remove_dir_all(&config.search_dir).unwrap();
+    std::fs::write(&config.search_dir, b"not an index").unwrap();
+    let error = AppState::new(config.clone())
+        .await
+        .err()
+        .expect("startup must fail");
+    assert!(error.is::<SearchIndexOpenError>(), "{error:#}");
+    assert_eq!(std::fs::read(&config.search_dir).unwrap(), b"not an index");
+
+    std::fs::remove_file(&config.search_dir).unwrap();
+    let app = App::at(temp.path()).await;
+    app.state.restore_configs_from_settings().await.unwrap();
+    wait_for_coverage(&app, notes, SearchState::Ready).await;
+    let result = app.search(notes, "peregrine", 10).await;
+    assert!(
+        matches!(result.hits.as_slice(), [hit] if hit.document_id == id && hit.revision == revision)
+    );
+    assert_eq!(app.original(notes, &id).await.as_deref(), Some(NOTE_TXT));
+    app.stop().await;
 }
 
 async fn write_membership(app: &App, namespace: NamespaceId, id: &str, body: Vec<u8>) {
