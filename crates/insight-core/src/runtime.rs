@@ -3,9 +3,8 @@
 //! [`send_message`] drives a rig agent over the source tools
 //! ([`crate::tools`]) with [`crate::memory::FileConversationMemory`] persistence,
 //! streaming app-owned [`ChatEvent`]s built by [`RunTranscript`]. A conversation
-//! belongs to one collection, fixed at creation; that collection's name and
-//! most common terms are attached as run documents on every turn so the model
-//! knows what its tools cover.
+//! belongs to one collection, fixed at creation; its scope and search coverage
+//! are attached as run context, along with common terms when verified.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -21,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 #[cfg(test)]
 use crate::config::Settings;
+use crate::pipeline::{SearchCoverage, SearchState};
 use crate::providers;
+use crate::research::Research;
 use crate::search::TermFrequency;
 use crate::tools::{self, ToolState};
 use crate::AppState;
@@ -34,7 +35,7 @@ Your search, list_documents and read tools are filtered to the conversation's co
 
 Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
-Search for relevant documents and read further when you need more context. Say when a document is only partially indexed or its extraction failed. Note gaps or contradictions worth pursuing.
+Search for relevant documents and read further when you need more context. Use the latest coverage from `search` and `list_documents` to qualify your findings. If search is incomplete or unavailable, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
 Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search hit or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
@@ -45,9 +46,29 @@ const MAX_TURNS: usize = 100;
 const COLLECTION_TERMS_LIMIT: usize = 50;
 
 /// The text of the scope document attached to every agent run.
-fn format_scope_document(collection_name: &str) -> String {
+fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> String {
+    fn describe(state: SearchState) -> &'static str {
+        match state {
+            SearchState::Ready => "ready",
+            SearchState::Checking => "being checked (coverage not yet verified)",
+            SearchState::Updating => "updating (results may be incomplete)",
+            SearchState::Incomplete => "incomplete (some changes could not be indexed)",
+            SearchState::Unavailable => "unavailable",
+        }
+    }
+
+    let catalog = describe(coverage.catalog);
+    let evidence = describe(coverage.evidence);
+    let SearchCoverage {
+        unnamed,
+        waiting,
+        partial,
+        ..
+    } = coverage;
     format!(
-        "You are working in collection \"{collection_name}\". Your search, list and read tools only cover this collection."
+        "You are working in collection \"{collection_name}\". Your search, list and read tools only cover this collection.\n\n\
+         On this device, the document catalog is {catalog} and evidence search is {evidence}. Known counts: {unnamed} members awaiting a membership record, {waiting} active documents awaiting selected content, and {partial} active documents only partially indexed because of the search engine's token limit. Counts may be unknown or incomplete while coverage isn't ready; zero known does not rule out more. Content not yet synced and text beyond the index's limit won't be found by search.\n\n\
+         Use the latest tool coverage to qualify findings. Tool totals describe the local index snapshot, not the whole collection. If search is incomplete or unavailable, say so rather than concluding that evidence doesn't exist. Direct reads can still open known documents with locally available content."
     )
 }
 
@@ -94,7 +115,7 @@ fn format_collection_terms(terms: &[TermFrequency]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "The most common terms in the collection by source frequency, each count followed by the terms found in that many sources. Use them to judge what the collection covers; this is a sample, not the full index.\n\n{lines}"
+        "The most common indexed terms by source frequency, each count followed by the terms found in that many sources. Use them as search hints, not as evidence of what is or isn't in the collection.\n\n{lines}"
     )
 }
 
@@ -214,16 +235,22 @@ async fn send_message_with_model(
         native_images,
         base,
     )?;
-    let scope_document = Document {
+    let coverage = Research::for_app(state)
+        .search_coverage(collection_id)
+        .await;
+    let mut documents = vec![Document {
         id: "active_collection".to_string(),
-        text: format_scope_document(&collection_name),
+        text: format_scope_document(&collection_name, coverage),
         additional_props: Default::default(),
-    };
-    let terms_document = collection_terms_document(state, collection_id)?;
-    let mut stream = agent
-        .prompt(message.as_str())
-        .documents([scope_document, terms_document])
-        .stream();
+    }];
+    // Term frequencies are not rechecked against storage like hits are.
+    if coverage.catalog == SearchState::Ready && coverage.evidence == SearchState::Ready {
+        match collection_terms_document(state, collection_id) {
+            Ok(terms) => documents.push(terms),
+            Err(error) => log::warn!("Collection term context is unavailable: {error}"),
+        }
+    }
+    let mut stream = agent.prompt(message.as_str()).documents(documents).stream();
     let mut transcript = RunTranscript::new(&initial_history);
     let mut final_messages = None;
 
@@ -306,6 +333,7 @@ mod tests {
     use super::*;
     use crate::chat::{from_messages, CitationRange};
     use crate::memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
+    use crate::tools::SearchOutput;
     use rig::completion::message::AssistantContent;
     use rig::completion::Usage;
     use rig::message::{
@@ -577,7 +605,7 @@ mod tests {
         let sink = events.clone();
         let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn(),
-            text_stream_turn("The collection has no matching passages."),
+            text_stream_turn("Search returned no matches."),
         ]));
 
         send_message_with_model(
@@ -648,14 +676,16 @@ mod tests {
         assert_eq!(result.key, "2-0");
         assert_eq!(result.name, "search");
         assert!(!result.is_error);
-        assert!(!result.text.is_empty());
+        let output: SearchOutput = serde_json::from_str(&result.text).unwrap();
+        assert!(output.hits.is_empty());
+        assert_eq!(output.coverage.evidence, SearchState::Ready);
 
         let answer = run_finished
             .iter()
             .find(|item| item.kind == TranscriptKind::AssistantText)
             .expect("assistant answer");
         assert_eq!(answer.key, "3-0");
-        assert_eq!(answer.text, "The collection has no matching passages.");
+        assert_eq!(answer.text, "Search returned no matches.");
     }
 
     /// The run cites exact words from a search result and links unmatched
@@ -1262,6 +1292,9 @@ mod tests {
             scope.contains(name),
             "scope text names the conversation's collection: {scope}"
         );
+        assert!(scope.contains("evidence search is ready"));
+        assert!(scope.contains("0 active documents only partially indexed"));
+        assert!(scope.contains("Counts may be unknown or incomplete"));
     }
 
     #[tokio::test]
