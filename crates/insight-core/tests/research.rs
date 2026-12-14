@@ -799,18 +799,12 @@ async fn index_rebuild_uses_ready_evidence_without_extracting() {
     assert!(!indexed_document_ids(&app.state.search, &orphan)
         .unwrap()
         .is_empty());
-    let terms = app.state.index_worker.terms_cache();
-    terms
-        .lock()
-        .unwrap()
-        .insert(orphan.clone(), "cached terms".into());
 
     app.state.rebuild_search_index().await.unwrap();
 
     assert!(indexed_document_ids(&app.state.search, &orphan)
         .unwrap()
         .is_empty());
-    assert!(!terms.lock().unwrap().contains_key(&orphan));
     assert_eq!(app.search(other, "separate", 10).await.hits.len(), 1);
     let rebuilt = app.search(namespace, "known", 10).await;
     assert_eq!(rebuilt.hits.len(), 1);

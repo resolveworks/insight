@@ -702,15 +702,20 @@ mod tests {
             .await
             .unwrap();
         let collection = namespace.to_string();
-        state
-            .memory
-            .create(&collection, "chat", BASE_SYSTEM_PROMPT)
+        runtime::create_conversation(&state, namespace, "chat", BASE_SYSTEM_PROMPT)
             .await
+            .unwrap()
             .unwrap();
         state.index_worker.shutdown().await.unwrap();
 
         state.remove_collection(namespace).await.unwrap();
 
+        assert!(
+            runtime::create_conversation(&state, namespace, "new", BASE_SYSTEM_PROMPT)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(state
             .memory
             .list_summaries(&collection)

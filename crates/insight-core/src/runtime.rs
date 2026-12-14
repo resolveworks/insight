@@ -3,9 +3,8 @@
 //! [`send_message`] drives a rig agent over the source tools
 //! ([`crate::tools`]) with [`crate::memory::FileConversationMemory`] persistence,
 //! streaming app-owned [`ChatEvent`]s built by [`RunTranscript`]. A conversation
-//! belongs to one collection, fixed at creation; that collection's name and
-//! most common terms are attached as run documents on every turn so the model
-//! knows what its tools cover.
+//! belongs to one collection. Each run receives its current name and the terms
+//! sampled at conversation creation as context documents. Tools use live data.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -21,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
 #[cfg(test)]
 use crate::config::Settings;
+use crate::memory::ConversationMeta;
 use crate::providers;
 use crate::search::TermFrequency;
 use crate::tools::{self, ToolState};
@@ -31,6 +31,8 @@ use crate::AppState;
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
 
 Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
+
+The collection terms are a snapshot from the start of this conversation. Use them for orientation only, not as evidence or a limit on what to search. Your tools access the current collection.
 
 Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
@@ -51,31 +53,45 @@ fn format_scope_document(collection_name: &str) -> String {
     )
 }
 
-/// The collection's term context, re-derived only after its documents change.
-fn collection_terms_document(state: &AppState, collection_id: &str) -> Result<Document> {
-    let terms_cache = state.index_worker.terms_cache();
-    let mut cache = terms_cache.lock().expect("terms cache lock poisoned");
-    let text = match cache.get(collection_id) {
-        Some(text) => text.clone(),
-        None => {
-            // Refresh under the lock so a concurrent index write's invalidation
-            // cannot be followed by inserting the snapshot it just invalidated.
-            let terms = crate::search::get_collection_terms(
-                &state.search,
-                collection_id,
-                COLLECTION_TERMS_LIMIT,
-            )
-            .context("failed to read collection terms")?;
-            let text = format_collection_terms(&terms);
-            cache.insert(collection_id.to_string(), text.clone());
-            text
-        }
-    };
-    Ok(Document {
-        id: "collection_terms".to_string(),
-        text,
-        additional_props: Default::default(),
+/// Start an empty conversation with the current collection terms as saved context.
+/// Returns `None` if the collection is not stored locally.
+pub async fn create_conversation(
+    state: &AppState,
+    namespace: NamespaceId,
+    conversation_id: &str,
+    system_prompt: &str,
+) -> Result<Option<ConversationMeta>> {
+    // Removal must not delete the collection's conversations between checking
+    // membership and writing the private snapshot.
+    let _admin = state.collection_admin.enter().await?;
+    if !state
+        .storage
+        .read()
+        .await
+        .collection_exists(namespace)
+        .await?
+    {
+        return Ok(None);
+    }
+
+    // Computing frequencies scans the index vocabulary, even for a short sample.
+    let index = state.search.clone();
+    let terms = tokio::task::spawn_blocking(move || {
+        crate::search::get_collection_terms(&index, &namespace.to_string(), COLLECTION_TERMS_LIMIT)
     })
+    .await
+    .context("collection terms task failed")?
+    .context("failed to read collection terms")?;
+    let meta = state
+        .memory
+        .create(
+            &namespace.to_string(),
+            conversation_id,
+            system_prompt,
+            &format_collection_terms(&terms),
+        )
+        .await?;
+    Ok(Some(meta))
 }
 
 /// Term counts grouped like `count: term term`, most frequent group first.
@@ -219,7 +235,11 @@ async fn send_message_with_model(
         text: format_scope_document(&collection_name),
         additional_props: Default::default(),
     };
-    let terms_document = collection_terms_document(state, collection_id)?;
+    let terms_document = Document {
+        id: "collection_terms".to_string(),
+        text: meta.collection_terms,
+        additional_props: Default::default(),
+    };
     let mut stream = agent
         .prompt(message.as_str())
         .documents([scope_document, terms_document])
@@ -348,13 +368,11 @@ mod tests {
             .create_collection(collection_name)
             .await
             .unwrap();
-        let collection_id = namespace_id.to_string();
-        state
-            .memory
-            .create(&collection_id, conversation_id, system_prompt)
+        create_conversation(state, namespace_id, conversation_id, system_prompt)
             .await
+            .unwrap()
             .unwrap();
-        collection_id
+        namespace_id.to_string()
     }
 
     /// A streaming mock turn that answers with plain text.
@@ -658,6 +676,39 @@ mod tests {
         assert_eq!(answer.text, "The collection has no matching passages.");
     }
 
+    /// Import a source and wait for its content to be searchable.
+    async fn import_searchable(
+        state: &AppState,
+        namespace: NamespaceId,
+        path: std::path::PathBuf,
+        contents: &[u8],
+        query: &str,
+    ) -> String {
+        std::fs::write(&path, contents).unwrap();
+        let report = state.pipeline.import_files(namespace, vec![path]).await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let document_id = report.imported[0].document_id.clone();
+
+        let research = state.research();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                if !research
+                    .search(namespace, query, 10)
+                    .await
+                    .unwrap()
+                    .hits
+                    .is_empty()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the imported document never became searchable");
+        document_id
+    }
+
     /// The run cites exact words from a search result and links unmatched
     /// wording to its bounded passage. Both links survive reopening.
     #[tokio::test(flavor = "multi_thread")]
@@ -669,30 +720,15 @@ mod tests {
         let collection_id = setup_conversation(&state, id, "Documents", BASE_SYSTEM_PROMPT).await;
         let namespace: NamespaceId = collection_id.parse().unwrap();
 
-        let path = temp.path().join("text.pdf");
-        std::fs::write(&path, TEXT_PDF).unwrap();
-        let report = state.pipeline.import_files(namespace, vec![path]).await;
-        assert!(report.failed.is_empty(), "{:?}", report.failed);
-        let document_id = report.imported[0].document_id.clone();
-
+        let document_id = import_searchable(
+            &state,
+            namespace,
+            temp.path().join("text.pdf"),
+            TEXT_PDF,
+            "digital",
+        )
+        .await;
         let research = state.research();
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            loop {
-                if !research
-                    .search(namespace, "digital", 10)
-                    .await
-                    .unwrap()
-                    .hits
-                    .is_empty()
-                {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the imported document never became searchable");
-
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -1140,100 +1176,58 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
-    async fn run_seeds_terms_and_refreshes_them_after_indexing() {
-        let (_tmp, state) = test_state().await;
-        let id = "conv-terms";
-        let collection_id =
-            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conversations_keep_the_terms_present_at_creation_even_after_reopening() {
+        let (temp, mut state) = test_state().await;
+        let collection = setup_conversation(&state, "empty", "Reports", BASE_SYSTEM_PROMPT).await;
+        let namespace = collection.parse().unwrap();
+        import_searchable(
+            &state,
+            namespace,
+            temp.path().join("first.txt"),
+            b"climate",
+            "climate",
+        )
+        .await;
 
-        let empty = terms_sent(&state, &collection_id, id).await;
-        assert_eq!(empty, "The collection has no indexed terms yet.");
-
-        use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
-        use crate::search::{CatalogDocument, DocumentBody};
-
-        let catalog = |document_id: &str, membership: MembershipView| CatalogDocument {
-            collection_id: collection_id.clone(),
-            selected_revision: Some(format!("{document_id}-revision")),
-            summary: DocumentSummary {
-                id: document_id.to_string(),
-                name: Some(format!("{document_id}.pdf")),
-                membership: Some(membership),
-                imported_by: None,
-                imported_at: None,
-                status: DocumentStatus::Ready {
-                    mime: "text/plain".into(),
-                },
-                partially_indexed: None,
-            },
-        };
-        let body = |document_id: &str, content: &str| DocumentBody {
-            document_id: document_id.to_string(),
-            content: content.to_string(),
-            result_revision: format!("{document_id}-revision"),
-            collection_id: collection_id.clone(),
-        };
-        state
-            .index_worker
-            .write_catalog(vec![catalog("doc1", MembershipView::Active)])
-            .await
-            .unwrap();
-        state
-            .index_worker
-            .index_bodies(vec![body("doc1", "climate")])
-            .await
-            .unwrap();
-        let initial = terms_sent(&state, &collection_id, id).await;
-        let climate = initial
-            .lines()
-            .find(|line| line.split(' ').any(|term| term == "climate"))
-            .expect("climate seeded");
-        assert!(
-            climate.starts_with("1: "),
-            "term and document frequency seeded: {initial}"
-        );
-
-        state
-            .index_worker
-            .write_catalog(vec![catalog("doc2", MembershipView::Active)])
-            .await
-            .unwrap();
-        state
-            .index_worker
-            .index_bodies(vec![body("doc2", "climate budget")])
-            .await
-            .unwrap();
-        let refreshed = terms_sent(&state, &collection_id, id).await;
-        let climate = refreshed
-            .lines()
-            .find(|line| line.split(' ').any(|term| term == "climate"))
-            .expect("climate remains seeded");
-        let budget = refreshed
-            .lines()
-            .find(|line| line.split(' ').any(|term| term == "budget"))
-            .expect("new term seeded");
-        assert!(
-            climate.starts_with("2: ") && budget.starts_with("1: "),
-            "indexing invalidates the previous snapshot: {refreshed}"
-        );
-
-        state
-            .index_worker
-            .write_catalog(vec![catalog(
-                "doc2",
-                MembershipView::Trashed {
-                    by: "author".into(),
-                    at: "time".into(),
-                },
-            )])
-            .await
-            .unwrap();
-        let trashed = terms_sent(&state, &collection_id, id).await;
+        // The snapshot predates even the first question.
         assert_eq!(
-            trashed, initial,
-            "trashing invalidates the cached terms even without an evidence write"
+            terms_sent(&state, &collection, "empty").await,
+            "The collection has no indexed terms yet."
         );
+        create_conversation(&state, namespace, "first", BASE_SYSTEM_PROMPT)
+            .await
+            .unwrap()
+            .unwrap();
+        let initial = terms_sent(&state, &collection, "first").await;
+        assert!(initial
+            .lines()
+            .any(|line| line.starts_with("1: ") && line.contains("climate")));
+        assert!(!initial.contains("budget"));
+
+        import_searchable(
+            &state,
+            namespace,
+            temp.path().join("second.txt"),
+            b"climate budget",
+            "budget",
+        )
+        .await;
+        state.memory =
+            Arc::new(FileConversationMemory::new(state.config.conversations_dir.clone()).unwrap());
+        assert_eq!(terms_sent(&state, &collection, "first").await, initial);
+
+        create_conversation(&state, namespace, "both", BASE_SYSTEM_PROMPT)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = terms_sent(&state, &collection, "both").await;
+        assert!(fresh
+            .lines()
+            .any(|line| line.starts_with("2: ") && line.contains("climate")));
+        assert!(fresh
+            .lines()
+            .any(|line| line.starts_with("1: ") && line.contains("budget")));
     }
 
     #[tokio::test]
@@ -1284,18 +1278,16 @@ mod tests {
         let ticket: iroh_docs::DocTicket = invitation.parse().unwrap();
 
         let (_tmp, state) = test_state().await;
-        let collection_id = state
+        let namespace = state
             .storage
             .read()
             .await
             .register_collection(&ticket)
             .await
-            .unwrap()
-            .to_string();
-        state
-            .memory
-            .create(&collection_id, "conv-pending", BASE_SYSTEM_PROMPT)
+            .unwrap();
+        create_conversation(&state, namespace, "conv-pending", BASE_SYSTEM_PROMPT)
             .await
+            .unwrap()
             .unwrap();
         let settings = Settings {
             provider: Some(crate::providers::ProviderSettings {
@@ -1314,7 +1306,7 @@ mod tests {
         cancel.cancel();
         send_message(
             &state,
-            &collection_id,
+            &namespace.to_string(),
             "conv-pending",
             "hi".into(),
             |_| {},
@@ -1349,7 +1341,7 @@ mod tests {
         let id = "conv-orphan";
         state
             .memory
-            .create(&collection_id, id, BASE_SYSTEM_PROMPT)
+            .create(&collection_id, id, BASE_SYSTEM_PROMPT, "sample")
             .await
             .unwrap();
         let err = send_message(

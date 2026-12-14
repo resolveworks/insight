@@ -6,8 +6,8 @@
 //! LMDB (used by milli) only allows one writer at a time, so serializing
 //! writes through a single worker is both correct and efficient.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::thread;
 
 use anyhow::Context;
@@ -19,9 +19,6 @@ use super::{
     delete_documents, delete_documents_by_collection, index_bodies_batch, write_catalog_batch,
     CatalogCommit, CatalogDocument, DocumentBody,
 };
-
-/// Rendered collection-term context, cleared when a collection's documents change.
-pub type TermsCache = Arc<Mutex<HashMap<String, String>>>;
 
 /// Request to the index worker.
 enum IndexRequest {
@@ -61,7 +58,6 @@ enum IndexRequest {
 #[derive(Clone)]
 pub struct IndexWorkerHandle {
     worker: Arc<Worker>,
-    terms_cache: TermsCache,
 }
 
 /// The worker's channel and thread.
@@ -107,11 +103,6 @@ impl IndexWorkerHandle {
             .map_err(|_| anyhow::anyhow!("index worker thread panicked"))?;
         log::info!("Index worker shut down");
         Ok(())
-    }
-
-    /// The rendered term context cache invalidated by this worker's writes.
-    pub fn terms_cache(&self) -> TermsCache {
-        self.terms_cache.clone()
     }
 
     /// Commit catalog metadata independently of evidence.
@@ -221,8 +212,6 @@ impl IndexWorkerHandle {
 /// [`IndexWorkerHandle::shutdown`].
 pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> IndexWorkerHandle {
     let (tx, mut rx) = mpsc::channel::<IndexRequest>(64);
-    let terms_cache = TermsCache::default();
-    let worker_terms_cache = terms_cache.clone();
 
     let join = thread::Builder::new()
         .name("index-worker".into())
@@ -237,9 +226,7 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
                         let _ = response_tx.send(());
                         break;
                     }
-                    request => {
-                        process_request(&index, &indexer_config, &worker_terms_cache, request)
-                    }
+                    request => process_request(&index, &indexer_config, request),
                 }
             }
 
@@ -252,17 +239,11 @@ pub fn spawn_index_worker(index: Arc<Index>, indexer_config: IndexerConfig) -> I
             tx,
             join: tokio::sync::Mutex::new(Some(join)),
         }),
-        terms_cache,
     }
 }
 
 /// Process a single index request.
-fn process_request(
-    index: &Index,
-    indexer_config: &IndexerConfig,
-    terms_cache: &TermsCache,
-    request: IndexRequest,
-) {
+fn process_request(index: &Index, indexer_config: &IndexerConfig, request: IndexRequest) {
     match request {
         IndexRequest::Shutdown { .. } => {
             unreachable!("shutdown is handled by the worker's request loop")
@@ -271,14 +252,7 @@ fn process_request(
             documents,
             response_tx,
         } => {
-            let result = write_catalog_batch(index, indexer_config, documents).map(
-                |(commit, changed_terms)| {
-                    if !changed_terms.is_empty() {
-                        invalidate_terms(terms_cache, &changed_terms);
-                    }
-                    commit
-                },
-            );
+            let result = write_catalog_batch(index, indexer_config, documents);
             let _ = response_tx.send(result);
         }
         IndexRequest::IndexBodies {
@@ -289,10 +263,7 @@ fn process_request(
                 .iter()
                 .map(|document| document.collection_id.clone())
                 .collect();
-            let result = index_bodies_batch(index, indexer_config, documents).map(|()| {
-                invalidate_terms(terms_cache, &collections);
-                collections
-            });
+            let result = index_bodies_batch(index, indexer_config, documents).map(|()| collections);
             let _ = response_tx.send(result);
         }
 
@@ -302,14 +273,6 @@ fn process_request(
             response_tx,
         } => {
             let result = delete_documents(index, indexer_config, &collection_id, &document_ids);
-
-            if let Ok(true) = result {
-                terms_cache
-                    .lock()
-                    .expect("terms cache lock poisoned")
-                    .remove(&collection_id);
-            }
-
             let _ = response_tx.send(result);
         }
 
@@ -319,10 +282,6 @@ fn process_request(
                 ClearDocuments::new(&mut txn, index).execute()?;
                 super::configure_catalog(&mut txn, index, indexer_config)?;
                 txn.commit()?;
-                terms_cache
-                    .lock()
-                    .expect("terms cache lock poisoned")
-                    .clear();
                 Ok(())
             })();
             let _ = response_tx.send(result);
@@ -333,23 +292,8 @@ fn process_request(
             response_tx,
         } => {
             let result = delete_documents_by_collection(index, indexer_config, &collection_id);
-
-            if result.is_ok() {
-                terms_cache
-                    .lock()
-                    .expect("terms cache lock poisoned")
-                    .remove(&collection_id);
-            }
-
             let _ = response_tx.send(result);
         }
-    }
-}
-
-fn invalidate_terms(cache: &TermsCache, collections: &HashSet<String>) {
-    let mut cache = cache.lock().expect("terms cache lock poisoned");
-    for id in collections {
-        cache.remove(id);
     }
 }
 

@@ -230,9 +230,8 @@ fn write_catalog_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
     documents: Vec<CatalogDocument>,
-) -> Result<(CatalogCommit, HashSet<String>)> {
+) -> Result<CatalogCommit> {
     let mut changed_collections = HashSet::new();
-    let mut changed_terms = HashSet::new();
     let mut needs_body = Vec::with_capacity(documents.len());
     let mut replacements = Vec::new();
     let mut updates = Vec::new();
@@ -272,33 +271,22 @@ fn write_catalog_batch(
                 || (summary.name.is_some() && document.summary.name.is_none())
                 || (selected.is_some() && document.selected_revision.is_none())
             {
-                if was_ready {
-                    changed_terms.insert(document.collection_id.clone());
-                }
                 changed_collections.insert(document.collection_id.clone());
                 replacements.push(document.fields(id, false)?);
             } else if summary != document.summary
                 || selected != document.selected_revision
                 || was_ready != research_ready
             {
-                if was_ready != research_ready
-                    || (research_ready && summary.name != document.summary.name)
-                {
-                    changed_terms.insert(document.collection_id.clone());
-                }
                 changed_collections.insert(document.collection_id.clone());
                 updates.push(document.fields(id, research_ready)?);
             }
         }
     }
     index_documents(index, indexer_config, replacements, updates)?;
-    Ok((
-        CatalogCommit {
-            needs_body,
-            changed_collections,
-        },
-        changed_terms,
-    ))
+    Ok(CatalogCommit {
+        needs_body,
+        changed_collections,
+    })
 }
 
 /// Attach whole evidence bodies and enable Research in the same commit.
