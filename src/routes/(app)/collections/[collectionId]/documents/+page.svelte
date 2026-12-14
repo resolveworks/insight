@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { open } from '@tauri-apps/plugin-dialog';
 	import { SvelteSet } from 'svelte/reactivity';
+	import { untrack } from 'svelte';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -18,10 +19,14 @@
 		startImport,
 		trashDocument,
 	} from '#lib/api/document.js';
+	import { documentCountLabel } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { createDocumentSelection } from '#lib/document-selection.svelte.js';
 	import { documentName } from '#lib/format.js';
-	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
+	import {
+		isCatalogComplete,
+		pipelineProgressFor,
+	} from '#lib/pipeline.svelte.js';
 	import type { DocumentSummary } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 	import type { DocumentsView } from './+page';
@@ -56,6 +61,31 @@
 	);
 	const changingQuery = $derived(draftQuery !== query);
 	const searching = $derived(query.trim() !== '');
+	const progress = $derived(pipelineProgressFor(collectionId));
+	const search = $derived(progress?.search);
+	const catalogComplete = $derived(isCatalogComplete(search));
+	const hideRows = $derived(
+		search?.catalog === 'checking' || search?.catalog === 'unavailable',
+	);
+	const unnamed = $derived(search?.unnamed ?? 0);
+	const catalogNotices = {
+		checking: 'Checking the document list…',
+		updating: 'Updating the document list… Some documents may not appear yet.',
+		incomplete:
+			'The document list is incomplete. Some documents may be missing from the list or filename search.',
+		unavailable:
+			'The document list and filename search are unavailable right now.',
+	} as const;
+	const catalogNotice = $derived(
+		search && search.catalog !== 'ready'
+			? catalogNotices[search.catalog]
+			: null,
+	);
+
+	$effect.pre(() => {
+		if (!catalogComplete) untrack(() => selection.cancelMatching());
+	});
+
 	const scope = $derived(JSON.stringify([collectionId, view, query]));
 	const viewport = createDocumentViewport(
 		() => ({
@@ -66,20 +96,18 @@
 			listing: data.listing,
 		}),
 		() => ({ scroll: scrollElement, region, controls, entry }),
-		() => changingQuery || leavingScope === scope,
+		() => hideRows || changingQuery || leavingScope === scope,
 	);
 	snapshot({
 		capture: viewport.capture,
 		restore: (position) => void viewport.restore(position),
 		reset: viewport.reset,
 	});
-	const total = $derived(viewport.total);
+	const total = $derived(hideRows ? 0 : viewport.total);
 	const canImport = $derived(
 		collection.name !== null || collection.document_count > 0 || total > 0,
 	);
-	const processing = $derived(
-		pipelineProgressFor(collectionId)?.active ?? false,
-	);
+	const processing = $derived(progress?.active ?? false);
 
 	const totalLabel = $derived(
 		searching
@@ -172,7 +200,7 @@
 <Page bind:scrollElement>
 	<div bind:this={controls} class="flex flex-col gap-6">
 		{#if data.failures.length > 0}
-			{#key `${collectionId}:${pipelineProgressFor(collectionId)?.import?.id}`}
+			{#key `${collectionId}:${progress?.import?.id}`}
 				<ImportFailures failures={data.failures} />
 			{/key}
 		{/if}
@@ -217,6 +245,7 @@
 				type="search"
 				class="w-full max-w-md field"
 				value={draftQuery}
+				disabled={hideRows}
 				oninput={(event) => {
 					draftQuery = event.currentTarget.value;
 					go(view, draftQuery);
@@ -224,19 +253,33 @@
 			/>
 		</Field>
 
-		<p
-			role="status"
-			class="text-xs text-neutral-500"
-			class:sr-only={total === 0}
-		>
-			{searching || total > 0 ? totalLabel : ''}
-		</p>
+		{#if catalogNotice || unnamed > 0}
+			<Alert variant="warning">
+				{#if catalogNotice}<p>{catalogNotice}</p>{/if}
+				{#if unnamed > 0}
+					<p>
+						Waiting for filenames to sync for {documentCountLabel(unnamed)}.
+					</p>
+				{/if}
+			</Alert>
+		{/if}
+
+		{#if catalogComplete}
+			<p
+				role="status"
+				class="text-xs text-neutral-500"
+				class:sr-only={total === 0}
+			>
+				{searching || total > 0 ? totalLabel : ''}
+			</p>
+		{/if}
 
 		<DocumentBatchControls
 			{selection}
 			collectionName={collection.name ?? collectionId}
 			{total}
-			disabled={changingQuery}
+			disabled={changingQuery || hideRows}
+			selectAllDisabled={!catalogComplete}
 		/>
 	</div>
 
@@ -260,7 +303,7 @@
 			style:top={`${viewport.visible.start * DOCUMENT_ROW_PITCH}px`}
 			style:height={`${total ? (viewport.visible.end - viewport.visible.start) * DOCUMENT_ROW_PITCH : 1}px`}
 		></div>
-		{#if total === 0}
+		{#if total === 0 && catalogComplete}
 			{#if searching}
 				<EmptyState
 					title="No matching documents"
@@ -293,7 +336,7 @@
 					description="Documents you import or that arrive from colleagues syncing this collection will appear here as they become available."
 				/>
 			{/if}
-		{:else}
+		{:else if total > 0}
 			<p id="document-scroll-help" class="sr-only">
 				Use arrow keys or Page Up and Page Down to scroll. Tab to reach visible
 				document controls.
@@ -311,7 +354,7 @@
 						{document}
 						{collectionId}
 						{rank}
-						{total}
+						total={catalogComplete ? total : undefined}
 						style={`top: ${rank * DOCUMENT_ROW_PITCH}px; height: ${DOCUMENT_ROW_PITCH - 8}px`}
 						inert={rank < viewport.visible.start ||
 							rank >= viewport.visible.end}

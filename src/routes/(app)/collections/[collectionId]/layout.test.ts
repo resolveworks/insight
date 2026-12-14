@@ -1,3 +1,4 @@
+import { searchCoverage } from '../../../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
@@ -139,6 +140,7 @@ function importing(
 		collection_id: collectionId,
 		revision: 1,
 		listing_revision: 0,
+		search: searchCoverage(),
 		active: true,
 		import: {
 			id: 8,

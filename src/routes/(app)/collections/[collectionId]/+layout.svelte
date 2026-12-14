@@ -18,7 +18,7 @@
 	const activity = $derived(pipelineProgressFor(collectionId)?.import ?? null);
 	const completeUntil = $derived(importCompleteUntil(collectionId));
 
-	$effect(() => {
+	$effect.pre(() => {
 		const progress = data.progress;
 		untrack(() => observePipelineProgress(progress));
 	});
