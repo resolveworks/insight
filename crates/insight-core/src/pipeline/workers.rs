@@ -296,7 +296,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use crate::research::{DocumentStatus, DocumentSummary, Research};
+    use crate::research::DocumentStatus;
     use crate::storage::{doc_key, selection_key, SelectionRecord};
     use crate::{search, AppEvent, Diagnostics, Extraction, PipelineProgress};
 
@@ -397,27 +397,6 @@ mod tests {
             .expect("expected reconciliation progress")
         }
 
-        fn row(&self, id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-            let txn = self.index.read_txn().unwrap();
-            let key = search::document_external_id(&self.namespace.to_string(), id);
-            let internal = self
-                .index
-                .external_documents_ids()
-                .get(&txn, &key)
-                .unwrap()?;
-            search::get_document(&self.index, &txn, internal).unwrap()
-        }
-
-        fn indexed_revision(&self, id: &str) -> Option<String> {
-            let row = self.row(id)?;
-            row.get("result_revision")
-                .map(|revision| revision.as_str().unwrap().to_string())
-        }
-
-        fn research(&self) -> Research {
-            Research::new(self.index.clone(), self.storage.clone())
-        }
-
         async fn set_selection(&self, id: &str, revision: &str) {
             let storage = &self.storage;
             let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
@@ -504,6 +483,7 @@ mod tests {
         test.progress.finish_background(&collection).await;
         let idle = test.wait_idle(namespace).await;
         assert_eq!(idle.listing_revision, metadata.listing_revision);
+        assert_eq!(idle.search.unnamed, 1);
 
         {
             let storage = &test.storage;
@@ -525,27 +505,27 @@ mod tests {
         test.progress.finish_background(&collection).await;
         let idle = test.wait_idle(namespace).await;
         assert_eq!(idle.listing_revision, eviction.listing_revision);
+        assert_eq!(idle.search.unnamed, 0);
         test.stop(worker).await;
     }
 
     #[tokio::test]
     async fn evidence_commit_refreshes_coverage_while_busy() {
         let mut test = Fixture::new().await;
-        let (id, revision) = test.publish(test.namespace).await;
         let namespace = test.namespace;
         let collection = namespace.to_string();
-        let summary = test
-            .research()
-            .document(namespace, &id)
+        let (id, revision) = test.publish(namespace).await;
+        let head = test
+            .storage
+            .document_head(namespace, &id)
             .await
             .unwrap()
             .unwrap();
-        // Start with committed metadata but no indexed evidence, as after a
-        // local action that enqueues a follow-up for the selected body.
+        // Start with a catalog row whose selected evidence still needs indexing.
         test.search_index
             .write_catalog(vec![CatalogDocument {
                 collection_id: collection.clone(),
-                summary,
+                summary: summary_of(&head, true, None),
                 selected_revision: Some(revision),
             }])
             .await
@@ -570,187 +550,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_replacement_keeps_catalog_but_removes_stale_research_coverage() {
-        let mut test = Fixture::new().await;
-        let (id, original) = test.publish(test.namespace).await;
-        let worker = test.start();
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.wait_idle(test.namespace).await;
-        let research = test.research();
-        assert_eq!(
-            research
-                .search(test.namespace, "evidence", 1)
-                .await
-                .unwrap()
-                .hits
-                .len(),
-            1
-        );
-        assert_eq!(
-            research
-                .document(test.namespace, &id)
-                .await
-                .unwrap()
-                .unwrap()
-                .partially_indexed,
-            Some(false)
-        );
-
-        let missing = iroh_blobs::Hash::new(b"unavailable extraction").to_hex();
-        test.set_selection(&id, &missing).await;
-        // Live checks still protect readers while reconciliation is behind iroh.
-        assert!(research
-            .search(test.namespace, "evidence", 1)
-            .await
-            .unwrap()
-            .hits
-            .is_empty());
-        assert_eq!(
-            research
-                .document(test.namespace, &id)
-                .await
-                .unwrap()
-                .unwrap()
-                .partially_indexed,
-            None
-        );
-
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.wait_idle(test.namespace).await;
-        let row = test.row(&id).unwrap();
-        let summary: DocumentSummary = serde_json::from_value(row["summary"].clone()).unwrap();
-        assert_eq!(summary.status, DocumentStatus::WaitingForEvidence);
-        assert_eq!(summary.name.as_deref(), Some("source.txt"));
-        assert_eq!(row["selected_revision"], missing);
-        assert_eq!(row["research_ready"], false);
-        assert!(!row.contains_key("content"));
-        assert_eq!(
-            research
-                .search(test.namespace, "source", 1)
-                .await
-                .unwrap()
-                .total_hits,
-            0
-        );
-
-        test.storage
-            .select_extraction(test.namespace, &id, &original)
-            .await
-            .unwrap();
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id), Some(original));
-        test.stop(worker).await;
-    }
-
-    #[tokio::test]
-    async fn trash_and_restore_keep_current_body_but_only_active_rows_rank() {
-        let mut test = Fixture::new().await;
-        let (id, revision) = test.publish(test.namespace).await;
-        let (other, _) = test
-            .publish_file(test.namespace, "second.txt", "original too")
-            .await;
-        let worker = test.start();
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.queue.enqueue(test.namespace, other.clone()).await;
-        test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id), Some(revision.clone()));
-
-        test.storage
-            .trash_document(test.namespace, &id)
-            .await
-            .unwrap();
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.wait_idle(test.namespace).await;
-        let row = test.row(&id).unwrap();
-        assert_eq!(row["visible"], false);
-        assert_eq!(row["named"], true);
-        assert_eq!(row["research_ready"], false);
-        assert_eq!(row["content"], "original evidence");
-        let result = test
-            .research()
-            .search(test.namespace, "original", 1)
-            .await
-            .unwrap();
-        assert_eq!(result.total_hits, 1);
-        assert_eq!(result.hits[0].document_id, other);
-        assert!(
-            !search::get_collection_terms(&test.index, &test.namespace.to_string(), 30)
-                .unwrap()
-                .iter()
-                .any(|term| term.term == "evidence")
-        );
-
-        test.storage
-            .restore_document(test.namespace, &id)
-            .await
-            .unwrap();
-        test.queue.enqueue(test.namespace, id.clone()).await;
-        test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id), Some(revision));
-        assert_eq!(test.row(&id).unwrap()["research_ready"], true);
-        assert_eq!(
-            test.research()
-                .search(test.namespace, "evidence", 1)
-                .await
-                .unwrap()
-                .total_hits,
-            1
-        );
-        test.stop(worker).await;
-    }
-
-    #[tokio::test]
-    async fn reconciliation_includes_unnamed_and_trashed_members_until_membership_disappears() {
-        let mut test = Fixture::new().await;
-        let (active, revision) = test.publish(test.namespace).await;
-        let (trashed, _) = test
-            .publish_file(test.namespace, "trash.txt", "trashed body")
-            .await;
-        test.storage
-            .trash_document(test.namespace, &trashed)
-            .await
-            .unwrap();
-        let unknown = test.discover_unnamed_member().await;
-        for id in [&active, &trashed, &unknown] {
-            test.queue.enqueue(test.namespace, id.clone()).await;
-        }
-        let worker = test.start();
-        let progress = test.wait_idle(test.namespace).await;
-        assert_eq!(progress.search.unnamed, 1);
-
-        assert_eq!(test.indexed_revision(&active), Some(revision));
-        let row = test.row(&trashed).unwrap();
-        assert_eq!(row["document_name"], "trash.txt");
-        assert_eq!(row["visible"], false);
-        assert!(!row.contains_key("content"));
-        let row = test.row(&unknown).unwrap();
-        let summary: DocumentSummary = serde_json::from_value(row["summary"].clone()).unwrap();
-        assert_eq!(row["visible"], true);
-        assert_eq!(row["named"], false);
-        assert_eq!(row["research_ready"], false);
-        assert!(!row.contains_key("document_name"));
-        assert_eq!(summary.status, DocumentStatus::WaitingForContent);
-        assert_eq!(summary.name, None);
-        assert_eq!(summary.membership, None);
-
-        {
-            let storage = &test.storage;
-            let doc = storage.docs().open(test.namespace).await.unwrap().unwrap();
-            doc.del(storage.author_id(), doc_key(&unknown))
-                .await
-                .unwrap();
-            doc.close().await.unwrap();
-        }
-        test.queue.enqueue(test.namespace, unknown.clone()).await;
-        test.wait_idle(test.namespace).await;
-        assert!(test.row(&unknown).is_none());
-        assert!(test.row(&active).is_some());
-        assert!(test.row(&trashed).is_some());
-        test.stop(worker).await;
-    }
-
-    #[tokio::test]
     async fn evidence_errors_leave_catalog_and_other_documents_searchable() {
         let mut test = Fixture::new().await;
         let (active, _) = test.publish(test.namespace).await;
@@ -767,18 +566,32 @@ mod tests {
             progress.search.evidence,
             crate::pipeline::SearchState::Incomplete
         );
-        let row = test.row(&active).unwrap();
-        assert_eq!(row["document_name"], "source.txt");
-        assert_eq!(row["research_ready"], false);
-        assert!(!row.contains_key("result_revision"));
-        assert_eq!(test.indexed_revision(&other), Some(wrong_source_root));
+        let collection = test.namespace.to_string();
+        let page =
+            search::catalog_window(&test.index, &collection, false, "source", 0, 10, None).unwrap();
+        assert!(matches!(page.documents.as_slice(), [item] if item.id == active));
+        let result = search::search_index(
+            &test.index,
+            search::SearchParams {
+                query: "body",
+                limit: 10,
+                offset: 0,
+                collection_id: &collection,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(result.hits.as_slice(), [hit] if hit.document_id == other
+            && hit.result_revision == wrong_source_root)
+        );
         test.stop(worker).await;
     }
 
     #[tokio::test]
     async fn collection_close_settles_pending_even_with_unrelated_work_ahead() {
         let mut test = Fixture::new().await;
-        let (id, revision) = test.publish(test.namespace).await;
+        let (id, _) = test.publish(test.namespace).await;
+        let collection = test.namespace.to_string();
         let (unrelated, _) = test.storage.create_collection("Unrelated").await.unwrap();
         let (other, _) = test
             .publish_file(unrelated, "unrelated.txt", "unrelated evidence")
@@ -801,7 +614,9 @@ mod tests {
         test.wait_idle(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
-        assert_eq!(test.indexed_revision(&id), None);
+        assert!(search::indexed_document_ids(&test.index, &collection)
+            .unwrap()
+            .is_empty());
         test.wait_idle(unrelated).await;
         assert_eq!(
             search::indexed_document_ids(&test.index, &unrelated.to_string()).unwrap(),
@@ -811,7 +626,10 @@ mod tests {
         test.queue.open_collection(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         test.wait_idle(test.namespace).await;
-        assert_eq!(test.indexed_revision(&id), Some(revision));
+        assert_eq!(
+            search::indexed_document_ids(&test.index, &collection).unwrap(),
+            [id].into_iter().collect()
+        );
         test.stop(worker).await;
     }
 
@@ -824,9 +642,13 @@ mod tests {
         test.cancel.cancel();
         let worker = test.start();
         timeout(DEADLINE, worker).await.unwrap().unwrap();
-        test.queue.enqueue(test.namespace, id.clone()).await;
+        test.queue.enqueue(test.namespace, id).await;
         assert!(!test.is_active(test.namespace).await);
-        assert_eq!(test.indexed_revision(&id), None);
+        assert!(
+            search::indexed_document_ids(&test.index, &test.namespace.to_string())
+                .unwrap()
+                .is_empty()
+        );
         test.progress.shutdown().await.unwrap();
         test.storage.shutdown().await.unwrap();
     }

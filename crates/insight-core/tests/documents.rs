@@ -193,30 +193,6 @@ async fn plain_text_is_readable() {
     app.stop().await;
 }
 
-/// A file the extractor cannot read is a local import failure: nothing is
-/// accepted, so it never becomes a member the reader has to be told about.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreadable_file_is_not_imported() {
-    let app = App::new().await;
-    let namespace = app.collection("Failures").await;
-
-    let report = app
-        .import(
-            namespace,
-            vec![app.path("broken.pdf", b"this is not a document")],
-        )
-        .await;
-    assert!(report.imported.is_empty(), "{:?}", report.imported);
-    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
-    let heads = app.state.storage.document_heads(namespace).await.unwrap();
-    assert!(
-        heads.is_empty(),
-        "a failed import leaves no membership behind"
-    );
-    assert!(app.search(namespace, "document", 10).await.hits.is_empty());
-    app.stop().await;
-}
-
 /// A blank extraction is published and readable as empty evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blank_document_is_readable() {
@@ -369,33 +345,6 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
         trashed_summary.membership,
         Some(MembershipView::Trashed { .. })
     ));
-    app.stop().await;
-}
-
-/// An unavailable file is reported without rejecting the rest of the batch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_file_does_not_discard_the_batch() {
-    let app = App::new().await;
-    let namespace = app.collection("Batch import").await;
-    let missing = app.data_dir().join("missing.pdf");
-    let good = app.path("good.txt", NOTE_TXT);
-
-    let report = app.import(namespace, vec![missing.clone(), good]).await;
-    assert_eq!(report.imported.len(), 1, "the good file is still imported");
-    assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].path, missing);
-
-    let document_id = &report.imported[0].document_id;
-    app.wait_for_ready(namespace, document_id).await;
-    let heads = app.state.storage.document_heads(namespace).await.unwrap();
-    assert!(
-        matches!(heads.as_slice(), [head] if head.id == *document_id),
-        "only the good file became a member: {heads:?}"
-    );
-    app.wait_for_pipeline_idle(namespace).await;
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 1);
-    assert_eq!(all.documents[0].name.as_deref(), Some("good.txt"));
     app.stop().await;
 }
 

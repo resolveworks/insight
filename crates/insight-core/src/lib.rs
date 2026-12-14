@@ -731,40 +731,17 @@ mod tests {
         source.storage.remove_collection(collection).await.unwrap();
 
         let (_target_dir, target) = test_state().await;
-        let joined = target.join_collection(&invitation).await.unwrap();
-        assert_eq!(joined, collection);
-
         let storage = &target.storage;
-        assert!(storage.collection_exists(collection).await.unwrap());
-        let collections = storage.list_collections().await.unwrap();
-        assert_eq!(collections.len(), 1);
-        assert_eq!(collections[0].0, collection);
-        assert!(collections[0].1.is_none());
-
-        source.shutdown().await.unwrap();
-        target.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn rejoin_is_idempotent() {
-        let (_source_dir, source) = test_state().await;
-        let (collection, _) = source.storage.create_collection("Pending").await.unwrap();
-        let invitation = share(&source, collection).await;
-        source.storage.remove_collection(collection).await.unwrap();
-
-        let (_target_dir, target) = test_state().await;
-        assert_eq!(
-            target.join_collection(&invitation).await.unwrap(),
-            collection
-        );
-        assert_eq!(
-            target.join_collection(&invitation).await.unwrap(),
-            collection
-        );
-
-        let storage = &target.storage;
-        assert!(storage.collection_exists(collection).await.unwrap());
-        assert_eq!(storage.list_collections().await.unwrap().len(), 1);
+        for attempt in ["initial join", "retry"] {
+            let joined = target.join_collection(&invitation).await.unwrap();
+            assert_eq!(joined, collection, "{attempt}");
+            assert!(storage.collection_exists(collection).await.unwrap());
+            assert_eq!(
+                storage.list_collections().await.unwrap(),
+                [(collection, None)],
+                "{attempt}"
+            );
+        }
 
         source.shutdown().await.unwrap();
         target.shutdown().await.unwrap();
@@ -811,7 +788,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_then_rejoin_attaches_a_fresh_watcher() {
-        let (_source_dir, source) = test_state().await;
+        let (source_dir, source) = test_state().await;
         let (_target_dir, target) = test_state().await;
         let (collection, _) = source.storage.create_collection("Rejoined").await.unwrap();
         let invitation = share(&source, collection).await;
@@ -829,20 +806,23 @@ mod tests {
             collection
         );
 
-        let path = _source_dir.path().join("after-removal.txt");
+        let path = source_dir.path().join("after-removal.txt");
         std::fs::write(&path, b"written after rejoining").unwrap();
         let imported = source.pipeline.import_files(collection, vec![path]).await;
         assert!(imported.failed.is_empty(), "{:?}", imported.failed);
+        let id = &imported.imported[0].document_id;
 
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                let heads = target.storage.document_heads(collection).await.unwrap();
-                if let Some(head) = heads.first() {
-                    if let Some(record) = &head.record {
-                        if record.name == "after-removal.txt" {
-                            break;
-                        }
-                    }
+                if target
+                    .storage
+                    .document_head(collection, id)
+                    .await
+                    .unwrap()
+                    .and_then(|head| head.record)
+                    .is_some_and(|record| record.name == "after-removal.txt")
+                {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

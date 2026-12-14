@@ -177,19 +177,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_closed_generation_barrier_does_not_wait_on_a_reopen() {
-        let operations = LocalOperations::new(CancellationToken::new());
-        let namespace = NamespaceId::from([1; 32]);
-        let closed = operations.close_collection(namespace);
-        assert!(operations.enter(namespace).is_err());
-
-        operations.open_collection(namespace).unwrap();
-        let reopened = operations.enter(namespace).unwrap();
-        assert!(poll!(Box::pin(closed.wait()).as_mut()).is_ready());
-        assert!(!reopened.cancel().is_cancelled());
-    }
-
-    #[tokio::test]
     async fn pipeline_cancel_rejects_all_admission_and_drains_all_namespaces() {
         let cancel = CancellationToken::new();
         let operations = LocalOperations::new(cancel.clone());

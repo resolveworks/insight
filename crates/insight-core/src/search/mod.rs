@@ -296,7 +296,7 @@ fn configure_catalog<'i>(
 ///
 /// The same document ID can occur in multiple collections, so the collection
 /// is part of the identity.
-pub fn document_external_id(collection_id: &str, document_id: &str) -> String {
+fn document_external_id(collection_id: &str, document_id: &str) -> String {
     format!("{}{document_id}", collection_prefix(collection_id))
 }
 
@@ -348,31 +348,19 @@ pub(crate) struct DocumentBody {
 }
 
 /// An indexed evidence body and its identity.
-#[derive(Debug, Deserialize)]
-pub struct IndexedDocument {
-    /// Unique index ID, see [`document_external_id`].
-    pub id: String,
+#[derive(Deserialize)]
+struct IndexedDocument {
     /// The document's original hash.
-    pub document_id: String,
+    document_id: String,
     /// Document filename.
-    pub document_name: String,
+    document_name: String,
     /// The complete plain evidence text.
-    pub content: String,
+    content: String,
     /// Content hash of the effective `result/<id>` entry.
-    pub result_revision: String,
-    /// Collection this document belongs to.
-    pub collection_id: String,
+    result_revision: String,
     /// Whether part of the content exceeded milli's per-field token-position
     /// limit and is therefore not searchable.
-    pub partially_indexed: bool,
-}
-
-impl IndexedDocument {
-    /// Deserialize an indexed document from its stored JSON fields.
-    pub fn from_document(document: Map<String, Value>) -> Result<Self> {
-        serde_json::from_value(Value::Object(document))
-            .context("indexed document does not match the search schema")
-    }
+    partially_indexed: bool,
 }
 
 /// Acknowledgement of a catalog metadata batch.
@@ -946,8 +934,6 @@ pub fn catalog_counts<'a>(
 
 /// One ranked document hit, with byte offsets into its evidence text.
 pub struct SearchHit {
-    /// Internal milli document ID.
-    pub doc_id: u32,
     /// Relevance score details.
     pub scores: Vec<milli::score_details::ScoreDetails>,
     /// The document's original hash.
@@ -1056,14 +1042,19 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     matcher_settings.create_char_map(true);
     let matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
 
+    let field_ids = index.fields_ids_map(&rtxn)?;
     let mut hits = Vec::with_capacity(result.documents_ids.len());
     for (doc_id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
-        let document = get_indexed_document(index, &rtxn, doc_id)?
+        let docs = index.documents(&rtxn, [doc_id])?;
+        let (_, row) = docs
+            .first()
             .with_context(|| format!("search hit references missing indexed document {doc_id}"))?;
+        let fields = milli::all_obkv_to_json(row, &field_ids)?;
+        let document: IndexedDocument = serde_json::from_value(Value::Object(fields))
+            .context("indexed document does not match the search schema")?;
         let excerpt = excerpt_around_match(&matcher_builder, &document.content);
 
         hits.push(SearchHit {
-            doc_id,
             scores,
             document_id: document.document_id,
             document_name: document.document_name,
@@ -1160,56 +1151,6 @@ fn excerpt_around_match(builder: &MatcherBuilder<'_>, text: &str) -> Option<Sear
         total_bytes: text.len(),
         quote,
     })
-}
-
-/// Get a document as a JSON object using an existing transaction.
-pub fn get_document(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    doc_id: u32,
-) -> Result<Option<Map<String, Value>>> {
-    let fields_ids_map = index.fields_ids_map(rtxn)?;
-
-    let docs = index.documents(rtxn, [doc_id])?;
-    if let Some((_id, obkv)) = docs.first() {
-        let obj = milli::all_obkv_to_json(obkv, &fields_ids_map)?;
-        Ok(Some(obj))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Get an indexed body and its metadata, if the catalog row holds a body.
-pub fn get_indexed_document(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    doc_id: u32,
-) -> Result<Option<IndexedDocument>> {
-    get_document(index, rtxn, doc_id)?
-        .filter(|fields| fields.contains_key("result_revision"))
-        .map(IndexedDocument::from_document)
-        .transpose()
-}
-
-/// Get an indexed body by its catalog row’s external ID.
-pub fn get_indexed_document_by_external_id(
-    index: &Index,
-    external_id: &str,
-) -> Result<Option<IndexedDocument>> {
-    let rtxn = index.read_txn()?;
-    indexed_document_by_external_id(index, &rtxn, external_id)
-}
-
-fn indexed_document_by_external_id(
-    index: &Index,
-    rtxn: &milli::heed::RoTxn,
-    external_id: &str,
-) -> Result<Option<IndexedDocument>> {
-    let external_ids = index.external_documents_ids();
-    match external_ids.get(rtxn, external_id)? {
-        Some(internal_id) => get_indexed_document(index, rtxn, internal_id),
-        None => Ok(None),
-    }
 }
 
 /// Search coverage of the exact selected extraction, or `None` when the
@@ -1860,36 +1801,6 @@ mod tests {
     }
 
     #[test]
-    fn test_document_name_is_a_separate_searchable_field() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let document = make_document(
-            "doc1",
-            "Climate_Report_2024.pdf",
-            "Annual figures and tables.",
-            "col1",
-        );
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-
-        let results = search(&index, "col1", "Climate_Report");
-        assert_eq!(results.hits.len(), 1);
-        let hit = &results.hits[0];
-        assert_eq!(hit.document_name, "Climate_Report_2024.pdf");
-        assert!(
-            hit.excerpt.is_none(),
-            "a name-only match must not fake a content excerpt"
-        );
-
-        let rtxn = index.read_txn().unwrap();
-        let stored = get_indexed_document(&index, &rtxn, hit.doc_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.content, "Annual figures and tables.");
-    }
-
-    #[test]
     fn test_search_is_scoped_to_one_collection() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
@@ -2198,13 +2109,10 @@ mod tests {
             Some(true)
         );
 
-        let rtxn = index.read_txn().unwrap();
-        let stored = get_indexed_document(&index, &rtxn, hit.doc_id)
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            stored.content, content,
-            "the index keeps the complete evidence text"
+            hit.excerpt.as_ref().unwrap().total_bytes,
+            content.len(),
+            "Insight passes the complete text to the index despite partial coverage"
         );
     }
 

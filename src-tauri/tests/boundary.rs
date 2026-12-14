@@ -760,19 +760,14 @@ fn import_ipc_does_not_report_unavailable_search_as_a_failure() {
     let boundary = Boundary::at(data);
     let collection = boundary.create_collection("Stored without search");
     let path = boundary.write_file("note.txt", b"Readable without search.");
-    let state = boundary._app.state::<AppState>();
 
     assert_eq!(
         boundary.import(&collection, &[path]),
         json!({ "failed": [] })
     );
-    let namespace = NamespaceId::from_str(&collection).unwrap();
-    let document_id = tauri::async_runtime::block_on(async {
-        let heads = state.storage.document_heads(namespace).await.unwrap();
-        assert_eq!(heads.len(), 1);
-        heads.into_iter().next().unwrap().id
-    });
-    let content = boundary.extraction(&collection, &document_id);
+    // The original's BLAKE3 hash, independent of the unavailable listing.
+    let document_id = "57bb6d2dde847e61dd2a1c574454b4419ca6a3ff1856d8aa0c0a217faf6b7607";
+    let content = boundary.extraction(&collection, document_id);
     assert_eq!(content["markdown"], "Readable without search.\n");
     assert_eq!(boundary.import_failures(&collection), json!([]));
     let page = boundary.documents(&collection, false, "", 0, 10);

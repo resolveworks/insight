@@ -985,8 +985,7 @@ mod tests {
 
         let prior = load_history(&state, &collection_id, id).await.unwrap();
         let prior_items = from_messages(&prior, 0);
-        let base = prior.len();
-        assert_eq!(base, 2);
+        assert_eq!(prior_items.len(), 2);
 
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1027,16 +1026,13 @@ mod tests {
         let listed = state.memory.list_summaries(&collection_id).await.unwrap();
         assert_eq!(listed[0].title, "First question");
 
-        assert_eq!(run_finished.first().unwrap().key, format!("{base}-0"));
-        assert!(run_finished.iter().all(|item| {
-            item.key
-                .split_once('-')
-                .expect("transcript keys are message-block")
-                .0
-                .parse::<usize>()
-                .expect("message index is a number")
-                >= base
-        }));
+        assert!(!run_finished.is_empty());
+        assert!(
+            run_finished
+                .iter()
+                .all(|item| prior_items.iter().all(|prior| prior.key != item.key)),
+            "the second run must not reuse committed keys"
+        );
     }
 
     #[tokio::test]

@@ -12,11 +12,13 @@
 
 mod xberg_support;
 
+use insight_core::pipeline::SearchState;
 use insight_core::research::{
     Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
-use insight_core::search::{self, indexed_document_ids};
-use insight_core::MembershipView;
+use insight_core::runtime::create_conversation;
+use insight_core::search::indexed_document_ids;
+use insight_core::{MembershipView, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
 use xberg_support::{
@@ -377,15 +379,27 @@ async fn retained_citations_survive_selection_and_trash() {
     let old = app.extraction(namespace, &document_id).await;
     assert_eq!(old.figures.len(), 1);
 
-    // A re-extraction wins for current reads; the old root stays retained.
-    let new_revision = app
-        .commit_text(
+    // Select a replacement while reconciliation is stopped: current research
+    // must not return the old hit even though the index still has it.
+    app.state.pipeline.unwatch(&namespace).await.unwrap();
+    let storage = &app.state.storage;
+    let new_revision = storage
+        .publish_extraction(
             namespace,
             &document_id,
-            "replacement evidence for the reader",
+            text_extraction("replacement evidence for the reader"),
         )
-        .await;
+        .await
+        .unwrap();
+    storage
+        .select_extraction(namespace, &document_id, &new_revision)
+        .await
+        .unwrap();
     assert_ne!(old.revision, new_revision);
+    let stale = app.search(namespace, "figure", 10).await;
+    assert_eq!(stale.total_hits, 1, "the old revision is still indexed");
+    assert!(stale.hits.is_empty());
+    assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
     assert_eq!(
         full_text(&app, namespace, &document_id).await,
         "replacement evidence for the reader"
@@ -426,9 +440,9 @@ async fn retained_citations_survive_selection_and_trash() {
         Err(ResearchError::ArtifactNotFound { .. })
     ));
 
-    assert!(app.search(namespace, "figure", 10).await.hits.is_empty());
-
-    // The selection change indexes the replacement evidence.
+    // Reconciliation indexes the replacement evidence.
+    app.state.watch_namespace(namespace).await.unwrap();
+    app.wait_for_pipeline_idle(namespace).await;
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
     assert_eq!(
@@ -598,20 +612,10 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .trash_document(namespace, &document_id)
         .await
         .unwrap();
-    let candidates = search::search_index(
-        app.state.search_index.reader().unwrap(),
-        search::SearchParams {
-            query: "figure",
-            limit: 10,
-            offset: 0,
-            collection_id: &namespace.to_string(),
-        },
-    )
-    .unwrap();
-    assert_eq!(candidates.hits.len(), 1, "the stale body is still indexed");
-
+    let stale = app.search(namespace, "figure", 10).await;
+    assert_eq!(stale.total_hits, 1, "the stale body is still indexed");
     assert!(
-        app.search(namespace, "figure", 10).await.hits.is_empty(),
+        stale.hits.is_empty(),
         "a stale index record cannot disclose a trashed document"
     );
     assert!(matches!(
@@ -645,7 +649,8 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     assert_eq!(figure.mime, "image/jpeg");
     let cited = open_quote(&app, namespace, &quote).await;
     assert_eq!(cited.revision, extraction.revision);
-    app.wait_for_hits(namespace, "figure", 1).await;
+    let restored = app.wait_for_hits(namespace, "figure", 1).await;
+    assert_eq!(restored.hits[0].revision, extraction.revision);
 
     app.stop().await;
 }
@@ -771,6 +776,16 @@ async fn two_collections_scope_citations_and_figure_access() {
         .is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
     app.wait_for_hits(right, "figure", 1).await;
+
+    // New conversations sample terms from active evidence only.
+    app.wait_for_pipeline_idle(left).await;
+    let conversation = create_conversation(&app.state, left, "after-trash", BASE_SYSTEM_PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    let terms = conversation.collection_terms.unwrap();
+    assert!(terms.contains("second"));
+    assert!(!terms.contains("figure"));
 
     app.stop().await;
 }
@@ -980,11 +995,12 @@ async fn waiting_states_describe_missing_content() {
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));
-    assert!(app
-        .research()
-        .figure(namespace, &unknown_membership, "any-revision", 0)
-        .await
-        .is_err());
+    assert!(matches!(
+        app.research()
+            .figure(namespace, &unknown_membership, "any-revision", 0)
+            .await,
+        Err(ResearchError::WaitingForContent { .. })
+    ));
 
     app.stop().await;
 }
