@@ -5,6 +5,7 @@ mod xberg_support;
 use std::{fs, time::Duration};
 
 use insight_core::pipeline::SearchState;
+use insight_core::research::DocumentStatus;
 use insight_core::storage::{doc_key, DocumentRecord, Membership};
 use insight_core::{runtime::create_conversation, ResearchError, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
@@ -45,14 +46,23 @@ async fn blocked_search_leaves_storage_usable_and_recovers_on_restart() {
     fs::remove_file(temp.path().join("note.txt")).unwrap();
     wait_for_coverage(&app, notes, SearchState::Unavailable).await;
 
+    let research = app.research();
     assert!(matches!(
-        app.research().documents(notes, 10).await,
+        research.documents(notes, 10).await,
         Err(ResearchError::SearchUnavailable)
     ));
     assert!(matches!(
-        app.research().search(notes, "peregrine", 10).await,
+        research.search(notes, "peregrine", 10).await,
         Err(ResearchError::SearchUnavailable)
     ));
+    let summary = research.document(notes, &id).await.unwrap().unwrap();
+    assert!(matches!(summary.status, DocumentStatus::Ready { .. }));
+    assert_eq!(summary.partially_indexed, None);
+    let passage = research
+        .read(notes, &id, Some(&revision), 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(passage.text(), text);
     assert_eq!(app.original(notes, &id).await.as_deref(), Some(NOTE_TXT));
     let retained = app.extraction(notes, &id).await;
     assert_eq!(retained.revision, revision);
@@ -212,9 +222,13 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     };
     app.state.watch_namespace(left).await.unwrap();
     app.wait_for_pipeline_idle(left).await;
-    let before = app.search(left, "kestrel", 10).await;
-    assert!(before.hits.is_empty());
+    let before = app.search(left, "note", 10).await;
+    assert_eq!(before.total_hits, 0, "even a filename match needs evidence");
     assert_eq!(before.coverage.waiting, 1);
+    let page = app.research().documents(left, 10).await.unwrap();
+    assert!(
+        matches!(page.documents.as_slice(), [item] if item.name.as_deref() == Some("note.txt"))
+    );
     // Only the other collection publishes an entry. Its selection supplies
     // exactly the bytes missing from this device's shared blob store.
     app.state
