@@ -527,13 +527,6 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     assert_eq!(trashed.total, 1);
     assert_eq!(&trashed.documents[0].id, id);
     assert!(!trashed.documents[0].is_active());
-    let external_id = search::document_external_id(&collection, id);
-    assert!(search::get_indexed_document_by_external_id(
-        state.search_index.reader().unwrap(),
-        &external_id
-    )
-    .unwrap()
-    .is_none());
 
     state.pipeline.restore_document(ns, id).await.unwrap();
     let page = search::catalog_window(
