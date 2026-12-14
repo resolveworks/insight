@@ -261,6 +261,7 @@ describe('Filename search coverage', () => {
 		await publish({ catalog: 'checking' });
 		const rendered = render(Page, { props: { data: initial, params } });
 		expect(screen.getByText('Checking the document list…')).toBeVisible();
+		expect(screen.getByRole('searchbox')).toBeDisabled();
 		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
 		expect(screen.queryByText('1 matching document')).not.toBeInTheDocument();
 		expect(screen.queryByText('No matching documents')).not.toBeInTheDocument();
@@ -296,11 +297,6 @@ describe('Filename search coverage', () => {
 		expect(
 			screen.getByRole('checkbox', { name: 'Select report.pdf' }),
 		).not.toBeChecked();
-
-		await publish({ catalog: 'unavailable' });
-		expect(screen.getByText(/filename search are unavailable/)).toBeVisible();
-		expect(screen.getByRole('searchbox')).toBeDisabled();
-		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
 
 		await rendered.rerender({
 			data: pageData({ collection: target, query: 'other', documents: [] }),

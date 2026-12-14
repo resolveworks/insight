@@ -131,8 +131,7 @@ export interface ImportProgress {
 }
 
 /** How current the local filename listing or extracted text search is. */
-export type SearchState =
-	'ready' | 'checking' | 'updating' | 'incomplete' | 'unavailable';
+export type SearchState = 'ready' | 'checking' | 'updating' | 'incomplete';
 
 /** Search coverage for this collection on this device. */
 export interface SearchCoverage {

@@ -34,12 +34,11 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
         .into_iter()
         .map(|(id, metadata)| (id.to_string(), metadata))
         .collect();
-    let counts = match state.search_index.reader() {
-        Some(index) => search::catalog_counts(index, collections.iter().map(|(id, _)| id.as_str()))
-            .internal_err()?,
-        // Counts are not displayed without a verified catalog.
-        None => vec![0; collections.len()],
-    };
+    let counts = search::catalog_counts(
+        state.search_index.reader(),
+        collections.iter().map(|(id, _)| id.as_str()),
+    )
+    .internal_err()?;
 
     Ok(collections
         .into_iter()

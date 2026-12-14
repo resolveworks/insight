@@ -390,13 +390,13 @@ describe('Chat', () => {
 						'2-0',
 						'search',
 						{ hits: [{}] },
-						{ is_error: true, text: 'index unavailable' },
+						{ is_error: true, text: 'search query failed' },
 					),
 				],
 			},
 		);
 
-		const message = await screen.findByText('index unavailable');
+		const message = await screen.findByText('search query failed');
 		expect(message).toBeVisible();
 		expect(message.closest('details')).toHaveAttribute('open');
 		expect(screen.getByRole('img', { name: 'Failed' })).toBeVisible();

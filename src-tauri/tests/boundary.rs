@@ -36,10 +36,7 @@ struct Boundary {
 
 impl Boundary {
     fn new() -> Self {
-        Self::at(tempfile::tempdir().unwrap())
-    }
-
-    fn at(data: tempfile::TempDir) -> Self {
+        let data = tempfile::tempdir().unwrap();
         let config = Config {
             data_dir: data.path().to_path_buf(),
             iroh_dir: data.path().join("iroh"),
@@ -751,32 +748,6 @@ fn import_ipc_reports_only_failures_and_retains_them_per_collection() {
 
     let other = boundary.create_collection("Other collection");
     assert_eq!(boundary.import_failures(&other), json!([]));
-}
-
-#[test]
-fn import_ipc_does_not_report_unavailable_search_as_a_failure() {
-    let data = tempfile::tempdir().unwrap();
-    std::fs::write(data.path().join("search"), b"not a directory").unwrap();
-    let boundary = Boundary::at(data);
-    let collection = boundary.create_collection("Stored without search");
-    let path = boundary.write_file("note.txt", b"Readable without search.");
-
-    assert_eq!(
-        boundary.import(&collection, &[path]),
-        json!({ "failed": [] })
-    );
-    // The original's BLAKE3 hash, independent of the unavailable listing.
-    let document_id = "57bb6d2dde847e61dd2a1c574454b4419ca6a3ff1856d8aa0c0a217faf6b7607";
-    let content = boundary.extraction(&collection, document_id);
-    assert_eq!(content["markdown"], "Readable without search.\n");
-    assert_eq!(boundary.import_failures(&collection), json!([]));
-    let page = boundary.documents(&collection, false, "", 0, 10);
-    assert_eq!(page["total"], 0);
-    assert_eq!(page["version"], "unavailable");
-    assert_eq!(
-        boundary.collection_summary(&collection)["document_count"],
-        0
-    );
 }
 
 #[test]

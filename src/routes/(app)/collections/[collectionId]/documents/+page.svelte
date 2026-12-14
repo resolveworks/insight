@@ -64,17 +64,13 @@
 	const progress = $derived(pipelineProgressFor(collectionId));
 	const search = $derived(progress?.search);
 	const catalogComplete = $derived(isCatalogComplete(search));
-	const hideRows = $derived(
-		search?.catalog === 'checking' || search?.catalog === 'unavailable',
-	);
+	const hideRows = $derived(search?.catalog === 'checking');
 	const unnamed = $derived(search?.unnamed ?? 0);
 	const catalogNotices = {
 		checking: 'Checking the document list…',
 		updating: 'Updating the document list… Some documents may not appear yet.',
 		incomplete:
 			'The document list is incomplete. Some documents may be missing from the list or filename search.',
-		unavailable:
-			'The document list and filename search are unavailable right now.',
 	} as const;
 	const catalogNotice = $derived(
 		search && search.catalog !== 'ready'
