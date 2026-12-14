@@ -316,26 +316,32 @@ describe('Filename search coverage', () => {
 });
 
 describe('Collection documents page', () => {
-	it('shows the collection’s retained failures without interaction', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_import_failures') return failures;
-		});
+	it('loads and shows retained failures separately from the collection and filename listing', async () => {
+		mockIPC(
+			(cmd) => {
+				if (cmd === 'get_import_failures') return failures;
+			},
+			{ shouldMockEvents: true },
+		);
+		const depends = vi.fn();
 		const data = await loadLayout({
 			params,
-			depends: vi.fn(),
+			depends,
 		} as unknown as Parameters<typeof loadLayout>[0]);
 		renderPage(data);
 
+		expect(depends).toHaveBeenCalledExactlyOnceWith('app:import-failures:col1');
 		const list = screen.getByRole('list', { name: 'Import failures' });
 		expect(within(list).getByText('/tmp/bad.pdf: invalid PDF')).toBeVisible();
 	});
 
-	it('keeps large import reports bounded and lets the reader reach every failure', async () => {
-		const report = Array.from({ length: 11 }, (_, i) => ({
-			path: `scan-${i}.pdf`,
-			message: 'invalid PDF',
-		}));
-		renderPage({ failures: report });
+	it('paginates retained failures and lets the reader reach every failure', async () => {
+		renderPage({
+			failures: Array.from({ length: 11 }, (_, i) => ({
+				path: `scan-${i}.pdf`,
+				message: 'invalid PDF',
+			})),
+		});
 		const list = within(screen.getByRole('list', { name: 'Import failures' }));
 		const next = screen.getByRole('button', { name: 'Next failures' });
 		const previous = screen.getByRole('button', { name: 'Previous failures' });
@@ -724,9 +730,7 @@ describe('Collection documents page', () => {
 		mockIPC((cmd, args) => {
 			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'start_import') {
-				return new Promise((resolve) =>
-					requests.push({ args, finish: () => resolve({ failed: [] }) }),
-				);
+				return new Promise<void>((finish) => requests.push({ args, finish }));
 			}
 		});
 
@@ -767,7 +771,8 @@ describe('Collection documents page', () => {
 		renderPage();
 		await fireEvent.click(screen.getByRole('button', { name: 'Add files' }));
 
-		expect(await screen.findByText('disk full')).toBeInTheDocument();
+		expect(await screen.findByRole('alert')).toHaveTextContent('disk full');
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 
 	it('shows why a document action failed', async () => {

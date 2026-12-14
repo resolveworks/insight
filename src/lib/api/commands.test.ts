@@ -399,16 +399,12 @@ describe('Document commands', () => {
 	});
 
 	it('re-reads the collection and its documents after an import', async () => {
-		const report = {
-			failed: [{ path: '/tmp/bad.xyz', message: 'unsupported input' }],
-		};
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'start_import') return report;
 		});
 
-		expect(await startImport('col1', ['/tmp/report.pdf'])).toEqual(report);
+		await startImport('col1', ['/tmp/report.pdf']);
 		expect(invoked).toEqual([
 			{
 				cmd: 'start_import',
