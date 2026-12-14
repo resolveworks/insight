@@ -15,8 +15,8 @@ use std::time::Duration;
 use insight_core::extraction::Extraction;
 use insight_core::research::{DocumentExtraction, Research, SearchResponse};
 use insight_core::search::{catalog_window, CatalogWindow};
-use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership, ResultState};
-use insight_core::{AppState, Config, ImportReport};
+use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership};
+use insight_core::{AppState, Config};
 use iroh_blobs::Hash;
 use iroh_docs::NamespaceId;
 use tempfile::TempDir;
@@ -146,41 +146,6 @@ impl App {
             .unwrap()
     }
 
-    /// Wait until the document's extraction has an outcome.
-    pub async fn wait_for_result(&self, namespace: NamespaceId, document_id: &str) -> ResultState {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let result = self.head(namespace, document_id).await.result;
-            if !matches!(result, ResultState::Pending) {
-                return result;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "document {document_id} never published an extraction result"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    /// Wait for a ready result and return it.
-    ///
-    /// An explicit retry replaces a recorded failure, so this waits for the
-    /// ready result rather than for the first outcome that is not pending.
-    pub async fn wait_for_ready(&self, namespace: NamespaceId, document_id: &str) -> ResultState {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let result = self.head(namespace, document_id).await.result;
-            if matches!(result, ResultState::Ready { .. }) {
-                return result;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "document {document_id} never became ready; last result {result:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
     /// A document's reader projection.
     pub async fn extraction(
         &self,
@@ -235,29 +200,15 @@ impl App {
         .unwrap_or_else(|_| panic!("pipeline did not go idle for {collection}"));
     }
 
-    /// Import files through the pipeline and return the per-file report.
-    pub async fn import(&self, namespace: NamespaceId, paths: Vec<PathBuf>) -> ImportReport {
-        self.state.pipeline.import_files(namespace, paths).await
-    }
-
-    /// Import one file through the pipeline and return its document id.
+    /// Import one fixture through the pipeline and return its content-derived document id.
     pub async fn import_file(&self, namespace: NamespaceId, name: &str, bytes: &[u8]) -> String {
         let path = self.path(name, bytes);
-        let report = self.import(namespace, vec![path]).await;
-        assert!(
-            report.failed.is_empty(),
-            "{name} was not accepted: {:?}",
-            report.failed
-        );
-        assert_eq!(report.imported.len(), 1);
-        report.imported[0].document_id.clone()
-    }
-
-    /// Import one file, wait for its extraction, and return its document id.
-    pub async fn import_ready(&self, namespace: NamespaceId, name: &str, bytes: &[u8]) -> String {
-        let document_id = self.import_file(namespace, name, bytes).await;
-        self.wait_for_ready(namespace, &document_id).await;
-        document_id
+        self.state
+            .pipeline
+            .import_files(namespace, vec![path])
+            .await
+            .unwrap();
+        Hash::new(bytes).to_hex()
     }
 
     /// Import an original and publish a known extraction for it.

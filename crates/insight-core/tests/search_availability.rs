@@ -35,7 +35,7 @@ async fn blocked_index_stops_startup_and_a_fresh_start_recovers_stored_evidence(
     let app = App::at(temp.path()).await;
     let config = app.config.clone();
     let notes = app.collection("Notes").await;
-    let id = app.import_ready(notes, "note.txt", NOTE_TXT).await;
+    let id = app.import_file(notes, "note.txt", NOTE_TXT).await;
     let revision = app.commit_text(notes, &id, "Peregrine evidence").await;
     app.stop().await;
 
@@ -79,10 +79,10 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
         app.state.watch_namespace(namespace).await.unwrap();
     }
     let left_id = app
-        .import_ready(left, "left.txt", b"canary on the left")
+        .import_file(left, "left.txt", b"canary on the left")
         .await;
     let right_id = app
-        .import_ready(right, "right.txt", b"canary on the right")
+        .import_file(right, "right.txt", b"canary on the right")
         .await;
     for namespace in [left, right] {
         app.wait_for_hits(namespace, "canary", 1).await;
@@ -137,8 +137,8 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     let app = App::new().await;
     let left = app.collection("Waiting").await;
     let right = app.collection("Selecting").await;
-    let id = app.import_ready(left, "note.txt", NOTE_TXT).await;
-    app.import_ready(right, "note.txt", NOTE_TXT).await;
+    let id = app.import_file(left, "note.txt", NOTE_TXT).await;
+    app.import_file(right, "note.txt", NOTE_TXT).await;
     app.wait_for_pipeline_idle(left).await;
     let root = {
         let storage = &app.state.storage;

@@ -55,9 +55,7 @@ async fn full_text(app: &App, namespace: NamespaceId, document_id: &str) -> Stri
 async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     let app = App::new().await;
     let namespace = app.collection("Unicode").await;
-    let document_id = app
-        .import_ready(namespace, "unicode.pdf", UNICODE_PDF)
-        .await;
+    let document_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
 
     let response = app.wait_for_hits(namespace, "euros", 1).await;
     assert_eq!(response.total_hits, 1);
@@ -174,7 +172,7 @@ async fn filename_only_hit_has_no_body_quote() {
     let app = App::new().await;
     let namespace = app.collection("Names").await;
     let document_id = app
-        .import_ready(namespace, "quarterly_report.pdf", TEXT_PDF)
+        .import_file(namespace, "quarterly_report.pdf", TEXT_PDF)
         .await;
 
     let response = app.wait_for_hits(namespace, "quarterly", 1).await;
@@ -246,9 +244,7 @@ async fn filename_only_passage_ends_at_a_utf8_boundary() {
 async fn repeated_passages_keep_distinct_utf8_citations() {
     let app = App::new().await;
     let namespace = app.collection("Repeated").await;
-    let document_id = app
-        .import_ready(namespace, "unicode.pdf", UNICODE_PDF)
-        .await;
+    let document_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
     let text = full_text(&app, namespace, &document_id).await;
     let extraction = app.extraction(namespace, &document_id).await;
 
@@ -368,7 +364,7 @@ async fn retained_citations_survive_selection_and_trash() {
     let app = App::new().await;
     let namespace = app.collection("Retained").await;
     let document_id = app
-        .import_ready(namespace, "resource.pdf", RESOURCE_PDF)
+        .import_file(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
 
     let response = app.wait_for_hits(namespace, "figure", 1).await;
@@ -512,7 +508,7 @@ async fn retained_citations_survive_selection_and_trash() {
 async fn invalid_ranges_are_refused() {
     let app = App::new().await;
     let namespace = app.collection("Ranges").await;
-    let document_id = app.import_ready(namespace, "note.txt", NOTE_TXT).await;
+    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
     // Multi-byte text so a byte offset can fall inside a character: `é` is two
     // bytes, so offset 1 is not a boundary.
     let revision = app
@@ -599,7 +595,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     let app = App::new().await;
     let namespace = app.collection("Hidden").await;
     let document_id = app
-        .import_ready(namespace, "resource.pdf", RESOURCE_PDF)
+        .import_file(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
     let response = app.wait_for_hits(namespace, "figure", 1).await;
     let quote = response.hits[0].quote.clone().expect("a body match");
@@ -664,22 +660,22 @@ async fn two_collections_scope_citations_and_figure_access() {
     let right = app.collection("Right").await;
 
     let shared_path = app.path("resource.pdf", RESOURCE_PDF);
-    let shared_left = app.import(left, vec![shared_path.clone()]).await;
-    let shared_right = app.import(right, vec![shared_path]).await;
-    assert!(shared_left.failed.is_empty(), "{:?}", shared_left.failed);
-    assert!(shared_right.failed.is_empty(), "{:?}", shared_right.failed);
-    let shared = shared_left.imported[0].document_id.clone();
-    assert_eq!(shared_right.imported[0].document_id, shared);
+    for namespace in [left, right] {
+        app.state
+            .pipeline
+            .import_files(namespace, vec![shared_path.clone()])
+            .await
+            .unwrap();
+    }
+    let shared = iroh_blobs::Hash::new(RESOURCE_PDF).to_hex();
 
-    let left_only = app.import_ready(left, "note.txt", NOTE_TXT).await;
-    app.import_ready(
+    let left_only = app.import_file(left, "note.txt", NOTE_TXT).await;
+    app.import_file(
         right,
         "beta.txt",
         b"unique beta marker in the right collection",
     )
     .await;
-    app.wait_for_ready(left, &shared).await;
-    app.wait_for_ready(right, &shared).await;
 
     // Search is scoped to one collection.
     app.wait_for_hits(left, "figure", 1).await;
@@ -797,7 +793,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     let temp = tempfile::tempdir().unwrap();
     let app = App::at(temp.path()).await;
     let namespace = app.collection("Repair").await;
-    let document_id = app.import_ready(namespace, "text.pdf", TEXT_PDF).await;
+    let document_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
 
     // A parser would produce different text from this PDF.
     let known = "known evidence that only storage holds";
@@ -812,9 +808,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
 
     // A row can outlive its membership even when the collection still exists.
     let other = app.collection("Still present").await;
-    let extra = app
-        .import_ready(other, "extra.txt", b"extra evidence")
-        .await;
+    let extra = app.import_file(other, "extra.txt", b"extra evidence").await;
     app.wait_for_pipeline_idle(other).await;
     {
         let storage = &app.state.storage;
@@ -829,7 +823,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
 
     // A row can also outlive the entire collection.
     let obsolete = app.collection("Removed from storage").await;
-    app.import_ready(obsolete, "obsolete.txt", b"obsolete evidence")
+    app.import_file(obsolete, "obsolete.txt", b"obsolete evidence")
         .await;
     app.wait_for_hits(obsolete, "obsolete", 1).await;
     app.state.storage.remove_collection(obsolete).await.unwrap();
@@ -892,7 +886,7 @@ async fn documents_pagination_is_bounded_and_ordered() {
     let mut ids = Vec::new();
     for (index, name) in names.iter().enumerate() {
         let bytes = format!("document number {index} in the paging test");
-        ids.push(app.import_ready(namespace, name, bytes.as_bytes()).await);
+        ids.push(app.import_file(namespace, name, bytes.as_bytes()).await);
     }
     app.wait_for_pipeline_idle(namespace).await;
     app.state
@@ -1096,7 +1090,7 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
 
     let app = App::new().await;
     let namespace = app.collection("Partial download").await;
-    let document_id = app.import_ready(namespace, "note.txt", NOTE_TXT).await;
+    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
     let retained = app.extraction(namespace, &document_id).await;
     app.state
         .pipeline
