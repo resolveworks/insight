@@ -2,6 +2,10 @@ import { searchCoverage } from '../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
+import type {
+	DocumentExtraction,
+	DocumentMetadata,
+} from '#lib/types/documents.js';
 import type { OcrPreferences } from '#lib/types/ocr.js';
 import {
 	collectionDisplayName,
@@ -53,12 +57,16 @@ const sharingStatus = {
 	},
 };
 
-const documentSummary = {
-	id: 'doc1',
+const documentMetadata: DocumentMetadata = {
 	name: 'report.pdf',
 	membership: { state: 'active' },
 	imported_by: 'a1b2c3d4e5f6',
 	imported_at: '2024-01-15T10:30:00Z',
+};
+
+const documentSummary = {
+	id: 'doc1',
+	...documentMetadata,
 	status: {
 		status: 'ready',
 		mime: 'application/pdf',
@@ -73,16 +81,15 @@ const documentWindow = {
 	version: 'catalog-1',
 };
 
-const extraction = {
+const extraction: DocumentExtraction = {
 	document_id: 'doc1',
-	name: 'report.pdf',
+	document: documentMetadata,
 	revision: 'rev1',
 	current_revision: 'rev2',
-	mime: 'application/pdf',
+	created_at: '2024-01-16T10:30:00Z',
 	figures: [{ occurrence: 0, mime: 'image/png' }],
 	diagnostics: { method: 'native' },
 	markdown: '# Report\n\nCafé and 東京.',
-	partially_indexed: false,
 };
 
 const capabilities = {
@@ -239,20 +246,20 @@ describe('Document commands', () => {
 		]);
 	});
 
-	it('reads a summary and an immutable full extraction with multiple cited ranges', async () => {
+	it('reads metadata and an immutable full extraction with multiple cited ranges', async () => {
 		const ranges = [
 			{ start_byte: 10, end_byte: 15 },
 			{ start_byte: 20, end_byte: 26 },
 		];
 		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'get_document') return documentSummary;
+			if (cmd === 'get_document') return documentMetadata;
 			if (cmd === 'get_document_extraction') {
 				invoked.push(args);
 				return extraction;
 			}
 		});
-		expect(await getDocument('col1', 'doc1')).toEqual(documentSummary);
+		expect(await getDocument('col1', 'doc1')).toEqual(documentMetadata);
 		expect(await getDocumentExtraction('col1', 'doc1', 'rev1', ranges)).toEqual(
 			extraction,
 		);

@@ -5,7 +5,7 @@
 	import Button from '#lib/components/Button.svelte';
 	import { buttonClasses } from '#lib/components/button-classes.js';
 	import DocumentDiagnostics from '#lib/components/DocumentDiagnostics.svelte';
-	import { formatTimestamp, shortenId } from '#lib/format.js';
+	import { formatTimestamp } from '#lib/format.js';
 	import CanonicalMarkdown from '#lib/reading/CanonicalMarkdown.svelte';
 	import type { PageData } from './$types';
 
@@ -14,19 +14,13 @@
 		collectionId: string;
 		documentId: string;
 		readerHref: string;
-		active: boolean;
 		followDetailLink: (event: MouseEvent, href: string) => void;
 	}
 
-	let {
-		view,
-		collectionId,
-		documentId,
-		readerHref,
-		active,
-		followDetailLink,
-	}: Props = $props();
-	const { extraction, version } = $derived(view);
+	let { view, collectionId, documentId, readerHref, followDetailLink }: Props =
+		$props();
+	const { extraction } = $derived(view);
+	const active = $derived(extraction.document.membership.state === 'active');
 	const nonmain = $derived(extraction.revision !== extraction.current_revision);
 	const mainHref = $derived(
 		extraction.current_revision === null
@@ -35,10 +29,7 @@
 				? readerHref
 				: `${readerHref}?${new URLSearchParams({ rev: extraction.current_revision })}`,
 	);
-	const canMakeMain = $derived(
-		active && nonmain && version?.available === true && !version.current,
-	);
-	const createdAt = $derived(version?.created_at ?? null);
+	const canMakeMain = $derived(active && nonmain);
 
 	let selecting = $state(false);
 	let selectError = $state<string | null>(null);
@@ -62,13 +53,9 @@
 	>
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<p>
-				{#if createdAt !== null}
-					Reading extraction from <time datetime={createdAt}>
-						{formatTimestamp(createdAt)}
-					</time>
-				{:else}
-					Reading extraction {shortenId(extraction.revision)}
-				{/if}
+				Reading extraction from <time datetime={extraction.created_at}>
+					{formatTimestamp(extraction.created_at)}
+				</time>
 			</p>
 			{#if mainHref !== null || canMakeMain}
 				<div class="flex flex-wrap gap-2">
@@ -105,20 +92,15 @@
 	</div>
 {:else}
 	<p class="text-sm text-neutral-500">
-		Main extraction{#if createdAt !== null}
-			<span aria-hidden="true">·</span>
-			<time datetime={createdAt}>{formatTimestamp(createdAt)}</time>
-		{/if}
+		Main extraction
+		<span aria-hidden="true">·</span>
+		<time datetime={extraction.created_at}>
+			{formatTimestamp(extraction.created_at)}
+		</time>
 	</p>
 {/if}
 {#if selectError}<Alert>{selectError}</Alert>{/if}
 
-{#if extraction.partially_indexed}
-	<Alert variant="warning">
-		<p class="font-medium">Search covers only part of this document</p>
-		<p>The full extraction is shown here.</p>
-	</Alert>
-{/if}
 {#if extraction.markdown === ''}
 	<Alert variant="warning">
 		<p class="font-medium">No extractable text</p>

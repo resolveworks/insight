@@ -67,6 +67,14 @@ export interface DocumentSummary {
 	partially_indexed: boolean | null;
 }
 
+/** The collection's metadata for a known member. */
+export interface DocumentMetadata {
+	name: string;
+	imported_by: string;
+	imported_at: string;
+	membership: MembershipView;
+}
+
 /** One bounded, contiguous window in a collection's filename listing. */
 export interface DocumentWindow {
 	/** The zero-based rank of the first row in this window. */
@@ -97,18 +105,17 @@ export interface FigureHandle {
 	mime: string;
 }
 
-/** Complete reader data from a single retained extraction root. */
+/** A retained extraction and the collection's metadata for its document. */
 export interface DocumentExtraction {
 	document_id: string;
-	name: string;
+	document: DocumentMetadata;
 	revision: string;
 	current_revision: string | null;
-	mime: string;
+	/** When this exact extraction was created. */
+	created_at: string;
 	markdown: string;
 	figures: FigureHandle[];
 	diagnostics: Diagnostics;
-	/** Whether search coverage is partial for this document. */
-	partially_indexed: boolean | null;
 }
 
 /** One retained revision and the OCR settings requested when it was created. */
