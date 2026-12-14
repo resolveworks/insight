@@ -149,6 +149,7 @@ export interface SearchCoverage {
 export interface PipelineProgress {
 	collection_id: string;
 	revision: number;
+	/** Latest committed index change, or zero before any commits. */
 	listing_revision: number;
 	active: boolean;
 	import: ImportProgress | null;
@@ -165,9 +166,4 @@ export interface ImportCapabilities {
 export interface ImportFailure {
 	path: string;
 	message: string;
-}
-
-/** Failures attributable to one import request. */
-export interface ImportReport {
-	failed: ImportFailure[];
 }
