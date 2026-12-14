@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::extraction::extract_cancellable;
 use crate::ocr::OcrPreferences;
+use crate::storage::ImportOutcome;
 
 use super::admission::LocalOperation;
 use super::progress::ImportRequest;
@@ -28,17 +29,6 @@ const EXTRACTION_BYTES: u32 = 128 * 1024 * 1024;
 // ahead of another request on the fair Tokio semaphores.
 pub(super) const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
 
-/// One imported file or existing collection member.
-#[derive(Debug, Clone)]
-pub struct ImportedFile {
-    /// Imported path.
-    pub path: PathBuf,
-    /// Original content hash.
-    pub document_id: String,
-    /// Whether the source was already a collection member.
-    pub duplicate: bool,
-}
-
 /// One file that could not be imported.
 #[derive(Debug, Clone)]
 pub struct FailedFile {
@@ -46,15 +36,6 @@ pub struct FailedFile {
     pub path: PathBuf,
     /// Failure explanation.
     pub message: String,
-}
-
-/// Per-file completed import outcomes.
-#[derive(Debug, Clone, Default)]
-pub struct ImportReport {
-    /// Publications and existing members.
-    pub imported: Vec<ImportedFile>,
-    /// Failures attributable to this request only.
-    pub failed: Vec<FailedFile>,
 }
 
 type Key = (NamespaceId, String);
@@ -149,35 +130,20 @@ fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
 }
 
 impl Pipeline {
-    /// Import paths into storage and queue new publications for background indexing.
-    /// The request keeps running if its caller stops awaiting the report.
+    /// Import files and await their settlement, not background indexing.
+    ///
+    /// Admission and setup errors are returned; per-file failures are retained in
+    /// collection progress. Dropping this future does not cancel admitted work.
     pub async fn import_files(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
         paths: Vec<PathBuf>,
-    ) -> ImportReport {
+    ) -> anyhow::Result<()> {
         if paths.is_empty() {
-            return ImportReport::default();
+            return Ok(());
         }
-        let (operation, ocr) = match self
-            .operations
-            .enter(namespace_id)
-            .and_then(|operation| Ok((operation, self.ocr_preferences()?)))
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return ImportReport {
-                    imported: Vec::new(),
-                    failed: paths
-                        .into_iter()
-                        .map(|path| FailedFile {
-                            path,
-                            message: format!("{error:#}"),
-                        })
-                        .collect(),
-                }
-            }
-        };
+        let operation = self.operations.enter(namespace_id)?;
+        let ocr = self.ocr_preferences()?;
         let request = self
             .progress
             .begin_import(&namespace_id.to_string(), paths.len())
@@ -191,7 +157,8 @@ impl Pipeline {
                 .await
         })
         .await
-        .expect("import request task panicked")
+        .expect("import request task panicked");
+        Ok(())
     }
 
     async fn run_import(
@@ -201,39 +168,30 @@ impl Pipeline {
         request: ImportRequest,
         operation: LocalOperation,
         ocr: OcrPreferences,
-    ) -> ImportReport {
-        let mut report = ImportReport::default();
+    ) {
+        let total = paths.len();
         let files = stream::iter(paths)
             .map(|path| async {
-                let result = self
-                    .import_file(namespace_id, &path, &request, &ocr, operation.cancel())
-                    .await;
-                (path, result)
+                self.import_file(namespace_id, &path, &request, &ocr, operation.cancel())
+                    .await
+                    .err()
+                    .map(|error| FailedFile {
+                        path,
+                        message: error.to_string(),
+                    })
             })
             .buffer_unordered(LOOK_AHEAD);
         tokio::pin!(files);
-        while let Some((path, result)) = files.next().await {
-            let failure = match result {
-                Ok((document_id, duplicate)) => {
-                    report.imported.push(ImportedFile {
-                        path,
-                        document_id,
-                        duplicate,
-                    });
-                    None
-                }
-                Err(error) => Some(FailedFile {
-                    path,
-                    message: error.to_string(),
-                }),
-            };
-            if let Some(failure) = &failure {
-                report.failed.push(failure.clone());
-            }
+        let mut failed = 0;
+        while let Some(failure) = files.next().await {
+            failed += usize::from(failure.is_some());
             request.settle(failure).await;
         }
         self.index_queue.content_changed().await;
-        report
+        log::info!(
+            "Import finished: imported={}, failed={failed}",
+            total - failed
+        );
     }
 
     async fn import_file(
@@ -243,16 +201,16 @@ impl Pipeline {
         request: &ImportRequest,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<(String, bool)> {
+    ) -> anyhow::Result<()> {
         let prepared = {
             let _slot = acquire(&self.imports.store, 1, cancel).await?;
             check_cancelled(cancel)?;
             self.storage.prepare_import(namespace_id, path).await?
         };
-        let document_id = prepared.document_id.clone();
         if prepared.duplicate {
-            return Ok((document_id, true));
+            return Ok(());
         }
+        let document_id = prepared.document_id.clone();
 
         let candidate = self.imports.candidate(namespace_id, &document_id);
         let key = tokio::select! {
@@ -266,11 +224,11 @@ impl Pipeline {
             .has_document_member(namespace_id, &document_id)
             .await?
         {
-            return Ok((document_id, true));
+            return Ok(());
         }
         // Extraction and bulk publication share the same lane; no parsed
         // artifacts wait in a queue.
-        let duplicate = {
+        let outcome = {
             let _extraction = self.imports.extraction(prepared.size, cancel).await?;
             let extraction = {
                 let reading = request.reading(prepared.name.clone()).await;
@@ -290,17 +248,13 @@ impl Pipeline {
             self.storage
                 .publish_import(namespace_id, prepared, extraction)
                 .await?
-                .duplicate
         };
         drop(key);
         drop(candidate);
-        if duplicate {
-            return Ok((document_id, true));
+        if outcome == ImportOutcome::Published {
+            self.index_queue.enqueue(namespace_id, document_id).await;
         }
-        self.index_queue
-            .enqueue(namespace_id, document_id.clone())
-            .await;
-        Ok((document_id, false))
+        Ok(())
     }
 
     async fn original_bytes(

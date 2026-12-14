@@ -160,8 +160,6 @@ async fn acknowledged_import_survives_abrupt_exit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_trash_survives_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
-        // Unlike import, this write has no subsequent readback or indexing
-        // that could incidentally commit the pending replica transaction.
         let storage = &app.state.storage;
         let id = iroh_blobs::Hash::new(NOTE_TXT).to_hex();
         storage.trash_document(collection, &id).await.unwrap();
@@ -190,17 +188,15 @@ async fn acknowledged_trash_survives_abrupt_exit() {
 async fn startup_indexes_an_import_acknowledged_before_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
         let _writer = hold_search_writer(&app).await;
-        let id = app.import_file(collection, NOTE_NAME, NOTE_TXT).await;
-        let retained = app.extraction(collection, &id).await;
-        assert_eq!(app.documents(collection, true, 0, 10).total, 0);
-        acknowledge_revision(&retained.revision);
+        app.import_file(collection, NOTE_NAME, NOTE_TXT).await;
+        process::exit(ACKNOWLEDGED);
     }
 
     let temp = tempfile::tempdir().unwrap();
     let app = App::at(temp.path()).await;
     let collection = app.collection("Unindexed import").await;
     app.stop().await;
-    let stdout = run_child(
+    run_child(
         "startup_indexes_an_import_acknowledged_before_abrupt_exit",
         temp.path(),
         collection,
@@ -210,12 +206,8 @@ async fn startup_indexes_an_import_acknowledged_before_abrupt_exit() {
 
     let reopened = reopen_at_startup(temp.path()).await;
     let id = iroh_blobs::Hash::new(NOTE_TXT).to_hex();
-    let revision = acknowledged_revision(&stdout);
-    assert_eq!(
-        reopened.extraction(collection, &id).await.revision,
-        revision
-    );
-    assert_index_converges(&reopened, collection, &id, revision, "second").await;
+    let retained = reopened.extraction(collection, &id).await;
+    assert_index_converges(&reopened, collection, &id, &retained.revision, "second").await;
     reopened.stop().await;
 }
 

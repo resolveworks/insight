@@ -58,9 +58,14 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
-	it('refreshes Documents after commits, not on import completion while indexing is outstanding', () => {
+	it('refreshes the filename listing after commits, not on import completion while indexing is outstanding', async () => {
 		const progress = activeImport('col2');
 		observePipelineProgress(progress);
+		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+			'app:import-failures:col2',
+			true,
+		);
+		vi.mocked(invalidate).mockClear();
 		const finishedImport = {
 			...progress,
 			revision: 2,
@@ -76,23 +81,51 @@ describe('Backend invalidation signals', () => {
 		const committed = { ...finishedImport, revision: 3, listing_revision: 3 };
 		emit('pipeline-progress', committed);
 		observePipelineProgress(committed);
-		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
-			'app:listing:col2',
-			true,
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+				'app:listing:col2',
+				true,
+			),
 		);
 	});
 
-	it('shows retained failures during an ongoing import', () => {
+	it('refreshes only the failure details when a file fails or a new import clears the list', async () => {
 		const progress = activeImport('col-failures');
-		emit('pipeline-progress', progress);
+		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
+		const updates = [progress.import, failed, { ...progress.import, id: 2 }];
+		for (const [index, activity] of updates.entries()) {
+			emit('pipeline-progress', {
+				...progress,
+				revision: index + 1,
+				import: activity,
+			});
+			await vi.waitFor(() =>
+				expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+					'app:import-failures:col-failures',
+					true,
+				),
+			);
+			vi.mocked(invalidate).mockClear();
+		}
+	});
+
+	it('refreshes a new period with the same failure count alongside an index commit', async () => {
+		const progress = activeImport('col-replaced');
+		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
+		observePipelineProgress({ ...progress, import: failed });
+		vi.mocked(invalidate).mockClear();
+
+		// The snapshot that cleared the list was superseded before it reached us.
 		emit('pipeline-progress', {
 			...progress,
-			revision: 2,
-			listing_revision: 2,
-			import: { ...progress.import, done: 1, failed_to_import: 1 },
+			revision: 3,
+			listing_revision: 3,
+			import: { ...failed, id: 2 },
 		});
-		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
-			'app:listing:col-failures',
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+		expect(invalidate).toHaveBeenCalledWith('app:listing:col-replaced', true);
+		expect(invalidate).toHaveBeenCalledWith(
+			'app:import-failures:col-replaced',
 			true,
 		);
 	});
@@ -133,6 +166,7 @@ describe('Backend invalidation signals', () => {
 	it('refreshes collection counts once filename coverage is complete even if text is still updating', () => {
 		const progress = {
 			...activeImport('col-checking'),
+			import: null,
 			search: searchCoverage({ catalog: 'checking', evidence: 'updating' }),
 		};
 		emit('pipeline-progress', progress);
@@ -149,28 +183,33 @@ describe('Backend invalidation signals', () => {
 		);
 	});
 
-	it('waits for navigation to commit before refreshing and ignores stale idle events', async () => {
-		const progress = {
-			collection_id: 'col4',
-			listing_revision: 0,
-			search: searchCoverage(),
-			revision: 2,
-			active: true,
-			import: null,
+	it('waits for navigation to commit before refreshing failures and counts, and ignores stale events', async () => {
+		const progress = activeImport('col4');
+		emit('pipeline-progress', { ...progress, revision: 2, import: null });
+		const idleWithFailure = {
+			...progress,
+			active: false,
+			import: {
+				...progress.import,
+				total: 1,
+				done: 1,
+				failed_to_import: 1,
+				active: false,
+			},
 		};
-		emit('pipeline-progress', progress);
-		emit('pipeline-progress', { ...progress, revision: 1, active: false });
+		emit('pipeline-progress', idleWithFailure);
 		expect(invalidate).not.toHaveBeenCalled();
 
 		const navigation = Promise.withResolvers<void>();
 		navigating.complete = navigation.promise;
-		emit('pipeline-progress', { ...progress, revision: 3, active: false });
+		emit('pipeline-progress', { ...idleWithFailure, revision: 3 });
 		expect(invalidate).not.toHaveBeenCalled();
 		navigating.complete = null;
 		navigation.resolve();
-		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(3));
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col4', true);
+		expect(invalidate).toHaveBeenCalledWith('app:import-failures:col4', true);
 	});
 
 	it('refreshes peer changes on the destination instead of the departing page', async () => {

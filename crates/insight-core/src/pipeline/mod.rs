@@ -15,7 +15,7 @@ mod watcher;
 mod workers;
 
 pub use batches::BatchReport;
-pub use imports::{FailedFile, ImportReport, ImportedFile};
+pub use imports::FailedFile;
 pub use index_queue::IndexQueue;
 pub use progress::{
     ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage, SearchState,

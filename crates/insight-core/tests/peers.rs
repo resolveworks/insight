@@ -67,12 +67,13 @@ impl Peer {
         std::fs::write(&path, b"not an extractable source format").unwrap();
         let storage = &self.state.storage;
         let prepared = storage.prepare_import(ns, &path).await.unwrap();
-        let outcome = storage
+        let id = prepared.document_id.clone();
+        storage
             .publish_import(ns, prepared, extraction)
             .await
             .unwrap();
-        let root = outcome.document.revision().unwrap().to_string();
-        (outcome.document.id, root)
+        let root = self.selected(ns, &id).await.unwrap();
+        (id, root)
     }
 
     async fn selected(&self, ns: NamespaceId, id: &str) -> Option<String> {

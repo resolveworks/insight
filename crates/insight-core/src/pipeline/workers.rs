@@ -357,12 +357,17 @@ mod tests {
             std::fs::write(&path, filename).unwrap();
             let storage = &self.storage;
             let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-            let published = storage
+            let id = prepared.document_id.clone();
+            storage
                 .publish_import(namespace, prepared, extraction(body))
                 .await
                 .unwrap();
-            let revision = published.document.revision().unwrap().to_owned();
-            (published.document.id, revision)
+            let head = storage
+                .document_head(namespace, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            (id, head.revision().unwrap().to_owned())
         }
 
         async fn is_active(&self, namespace: NamespaceId) -> bool {

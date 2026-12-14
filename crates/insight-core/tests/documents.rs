@@ -3,7 +3,7 @@
 //! documents.
 //!
 //! Everything here goes through public app, storage, research and catalog
-//! operations and asserts what a caller observes: per-file import outcomes,
+//! operations and asserts what a caller observes: collection membership,
 //! original bytes, evidence a citation resolves to, and listing statuses.
 //! The fixtures are real Xberg inputs, so the expectations are what the pinned
 //! extractor produces rather than a mocked answer.
@@ -15,20 +15,16 @@ use insight_core::storage::{Membership, ResultState};
 use insight_core::MembershipView;
 use xberg_support::{text_extraction, App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF, WAIT};
 
-/// A trashed document is still recorded, so a duplicate import of its bytes
-/// reports the existing member without renaming it or restoring it.
+/// Importing the same bytes under a new name neither renames the existing
+/// document nor restores it from the trash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_identity_survives_renames_trash_and_duplicates() {
     let app = App::new().await;
     let namespace = app.collection("Documents").await;
 
-    let first = app.path("first-name.pdf", TEXT_PDF);
-    let report = app.import(namespace, vec![first]).await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 1);
-    assert!(!report.imported[0].duplicate);
-    let document_id = report.imported[0].document_id.clone();
-    let ready = app.wait_for_ready(namespace, &document_id).await;
+    let document_id = app.import_file(namespace, "first-name.pdf", TEXT_PDF).await;
+    let ready = app.head(namespace, &document_id).await.result;
+    assert!(matches!(ready, ResultState::Ready { .. }));
 
     // The original is byte-identical to what was imported.
     assert_eq!(
@@ -37,15 +33,8 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     );
 
     // The same bytes under another name are the same member.
-    let second = app.path("second-name.pdf", TEXT_PDF);
-    let report = app.import(namespace, vec![second]).await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 1);
-    assert!(
-        report.imported[0].duplicate,
-        "identical bytes are one member"
-    );
-    assert_eq!(report.imported[0].document_id, document_id);
+    app.import_file(namespace, "second-name.pdf", TEXT_PDF)
+        .await;
 
     app.wait_for_pipeline_idle(namespace).await;
     let page = app.documents(namespace, false, 0, 10);
@@ -60,11 +49,7 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
         .await
         .unwrap();
 
-    let third = app.path("third-name.pdf", TEXT_PDF);
-    let report = app.import(namespace, vec![third]).await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert!(report.imported[0].duplicate);
-    assert_eq!(report.imported[0].document_id, document_id);
+    app.import_file(namespace, "third-name.pdf", TEXT_PDF).await;
 
     let head = app.head(namespace, &document_id).await;
     assert!(
@@ -112,20 +97,14 @@ async fn same_original_in_two_collections_is_independent() {
     let right = app.collection("Right").await;
     let path = app.path("shared.pdf", TEXT_PDF);
 
-    let left_report = app.import(left, vec![path.clone()]).await;
-    let right_report = app.import(right, vec![path]).await;
-    assert!(left_report.failed.is_empty(), "{:?}", left_report.failed);
-    assert!(right_report.failed.is_empty(), "{:?}", right_report.failed);
-    assert!(!left_report.imported[0].duplicate);
-    assert!(
-        !right_report.imported[0].duplicate,
-        "a different collection records its own membership"
-    );
-    let document_id = left_report.imported[0].document_id.clone();
-    assert_eq!(right_report.imported[0].document_id, document_id);
-
-    app.wait_for_ready(left, &document_id).await;
-    app.wait_for_ready(right, &document_id).await;
+    for namespace in [left, right] {
+        app.state
+            .pipeline
+            .import_files(namespace, vec![path.clone()])
+            .await
+            .unwrap();
+    }
+    let document_id = iroh_blobs::Hash::new(TEXT_PDF).to_hex();
 
     let expected = "This is a test document with enough characters to count as digital\n";
     for namespace in [left, right] {
@@ -181,7 +160,7 @@ async fn same_original_in_two_collections_is_independent() {
 async fn plain_text_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Notes").await;
-    let document_id = app.import_ready(namespace, "note.txt", NOTE_TXT).await;
+    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
 
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.name, "note.txt");
@@ -198,7 +177,7 @@ async fn plain_text_is_readable() {
 async fn a_blank_document_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Outcomes").await;
-    let blank = app.import_ready(namespace, "blank.pdf", BLANK_PDF).await;
+    let blank = app.import_file(namespace, "blank.pdf", BLANK_PDF).await;
 
     let extraction = app.extraction(namespace, &blank).await;
     assert_eq!(extraction.markdown, "", "no text was invented");
@@ -216,9 +195,7 @@ async fn a_blank_document_is_readable() {
 async fn canonical_image_reference_resolves_to_a_figure() {
     let app = App::new().await;
     let namespace = app.collection("Figures").await;
-    let unicode = app
-        .import_ready(namespace, "unicode.pdf", UNICODE_PDF)
-        .await;
+    let unicode = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
 
     let markdown = app.full_text(namespace, &unicode).await;
     assert!(markdown.contains("![](image_0.jpeg)"));
@@ -240,7 +217,7 @@ async fn canonical_image_reference_resolves_to_a_figure() {
 async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     let app = App::new().await;
     let namespace = app.collection("Reversible").await;
-    let document_id = app.import_ready(namespace, "note.txt", NOTE_TXT).await;
+    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
 
     // Known evidence: an extraction would replace it with the real note text,
     // so the exact bytes prove that trash and restore never extract.
@@ -303,9 +280,9 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
     let app = App::new().await;
     let namespace = app.collection("Members").await;
 
-    let active = app.import_ready(namespace, "active.txt", NOTE_TXT).await;
+    let active = app.import_file(namespace, "active.txt", NOTE_TXT).await;
     let trashed = app
-        .import_ready(namespace, "trashed.txt", b"another note to be trashed")
+        .import_file(namespace, "trashed.txt", b"another note to be trashed")
         .await;
     app.wait_for_pipeline_idle(namespace).await;
     app.state
@@ -440,7 +417,7 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
 
     let app = App::at(&data).await;
     let namespace = app.collection("Concurrent shutdown").await;
-    let document_id = app.import_ready(namespace, "text.pdf", TEXT_PDF).await;
+    let document_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
 
     let state = app.state.clone();
     let (first, second) = tokio::join!(state.shutdown(), state.shutdown());

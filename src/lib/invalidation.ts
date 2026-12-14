@@ -25,6 +25,8 @@ export const dataKeys = {
 		`app:collection:${collectionId}`,
 	listing: (collectionId: string): `app:listing:${string}` =>
 		`app:listing:${collectionId}`,
+	importFailures: (collectionId: string): `app:import-failures:${string}` =>
+		`app:import-failures:${collectionId}`,
 	conversations: (collectionId: string): `app:conversations:${string}` =>
 		`app:conversations:${collectionId}`,
 } as const;
@@ -84,7 +86,7 @@ const pendingPipelineRefreshes = new Set<string>();
 let navigationReady = false;
 let refreshing = false;
 
-/** Refresh only the committed page. Coalesce arrivals while a slow listing read runs. */
+/** Refresh only the committed page. Coalesce arrivals while refreshes are in flight. */
 export async function flushPipelineRefreshes(): Promise<void> {
 	navigationReady = true;
 	if (refreshing) return;
@@ -120,8 +122,18 @@ export function observePipelineProgress(
 	} else if (
 		progress.listing_revision !== (change.previous?.listing_revision ?? 0)
 	) {
-		// Committed catalog changes and retained failures can show up while busy.
+		// Index commits can change the filename listing while the pipeline is busy.
 		pendingPipelineRefreshes.add(dataKeys.listing(id));
+	}
+
+	const previousImport = change.previous?.import;
+	// Failures append within a period. A new period replaces the list, even
+	// if both snapshots report zero: a detail read can see failures between them.
+	if (
+		progress.import?.id !== previousImport?.id ||
+		progress.import?.failed_to_import !== previousImport?.failed_to_import
+	) {
+		pendingPipelineRefreshes.add(dataKeys.importFailures(id));
 	}
 	if (navigationReady && pendingPipelineRefreshes.size > 0)
 		void flushPipelineRefreshes();

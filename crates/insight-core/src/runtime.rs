@@ -691,9 +691,12 @@ mod tests {
         query: &str,
     ) -> String {
         std::fs::write(&path, contents).unwrap();
-        let report = state.pipeline.import_files(namespace, vec![path]).await;
-        assert!(report.failed.is_empty(), "{:?}", report.failed);
-        let document_id = report.imported[0].document_id.clone();
+        state
+            .pipeline
+            .import_files(namespace, vec![path])
+            .await
+            .unwrap();
+        let document_id = iroh_blobs::Hash::new(contents).to_hex();
 
         let research = state.research();
         tokio::time::timeout(Duration::from_secs(120), async {

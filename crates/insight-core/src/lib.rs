@@ -60,7 +60,7 @@ pub use chat::{from_messages, ChatEvent, RunTranscript, TranscriptItem, Transcri
 pub use config::{Config, Settings, SettingsError, SettingsFile};
 pub use extraction::{Diagnostics, Extraction, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
-pub use pipeline::{AppEvent, ImportReport, Pipeline, PipelineProgress};
+pub use pipeline::{AppEvent, Pipeline, PipelineProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
     Citation, DocumentExtraction, DocumentPage, DocumentStatus, DocumentSummary, ExtractionRange,
@@ -798,16 +798,20 @@ mod tests {
         );
 
         let path = source_dir.path().join("after-removal.txt");
-        std::fs::write(&path, b"written after rejoining").unwrap();
-        let imported = source.pipeline.import_files(collection, vec![path]).await;
-        assert!(imported.failed.is_empty(), "{:?}", imported.failed);
-        let id = &imported.imported[0].document_id;
+        let contents = b"written after rejoining";
+        std::fs::write(&path, contents).unwrap();
+        source
+            .pipeline
+            .import_files(collection, vec![path])
+            .await
+            .unwrap();
+        let id = iroh_blobs::Hash::new(contents).to_hex();
 
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 if target
                     .storage
-                    .document_head(collection, id)
+                    .document_head(collection, &id)
                     .await
                     .unwrap()
                     .and_then(|head| head.record)

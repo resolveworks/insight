@@ -8,7 +8,6 @@ import type {
 	ExtractionHistoryEntry,
 	ImportCapabilities,
 	ImportFailure,
-	ImportReport,
 	PipelineProgress,
 	SourceRange,
 } from '#lib/types/documents.js';
@@ -186,16 +185,12 @@ export async function getImportCapabilities(): Promise<ImportCapabilities> {
 export async function startImport(
 	collectionId: string,
 	paths: string[],
-): Promise<ImportReport> {
-	const report = await invoke<ImportReport>('start_import', {
-		paths,
-		collectionId,
-	});
+): Promise<void> {
+	await invoke<void>('start_import', { paths, collectionId });
 	await refreshCollection(collectionId);
-	return report;
 }
 
-/** Read the failures retained for this collection's latest import. */
+/** Read the failures retained for this collection's latest import period. */
 export async function getImportFailures(
 	collectionId: string,
 ): Promise<ImportFailure[]> {
