@@ -53,8 +53,7 @@ pub struct PipelineProgress {
     pub collection_id: String,
     /// The order of this snapshot relative to other progress snapshots.
     pub revision: u64,
-    /// Latest background catalog commit, ordered across collections.
-    /// Zero until a catalog change commits.
+    /// Latest background index commit (catalog or evidence), or zero before the first.
     pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
     pub active: bool,
@@ -198,12 +197,6 @@ impl State {
         self.collections
             .get_mut(id)
             .unwrap_or_else(|| panic!("pipeline invariant violated: untracked collection {id}"))
-    }
-
-    fn advance_listing(&mut self, id: &str) {
-        // The next snapshot records this listing change.
-        let revision = self.revision + 1;
-        self.collection_mut(id).snapshot.listing_revision = revision;
     }
 
     fn flush(&mut self) -> bool {
@@ -379,7 +372,10 @@ impl ProgressTracker {
     /// Report a catalog change after a background index commit is acknowledged.
     pub(super) async fn catalog_changed(&self, collection_id: &str) {
         let mut state = self.state.lock().await;
-        state.advance_listing(collection_id);
+        state
+            .collection_mut(collection_id)
+            .snapshot
+            .listing_revision = state.revision + 1;
         self.changed(&mut state, collection_id, false);
     }
 

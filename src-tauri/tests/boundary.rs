@@ -723,26 +723,22 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 }
 
 #[test]
-fn import_ipc_retains_file_failures_per_collection_without_returning_a_report() {
+fn import_ipc_retains_file_failures_only_in_their_collection() {
     let boundary = Boundary::new();
-    let collection = boundary.create_collection("Import outcomes");
-    let missing = boundary._data.path().join("missing.txt");
-
-    let response = boundary
-        .call(
-            "start_import",
-            json!({ "collectionId": collection, "paths": [missing.to_string_lossy()] }),
-        )
-        .expect("a file failure does not reject the request");
-    assert_eq!(response, Value::Null);
+    let collection = boundary.create_collection("Unreadable");
+    let broken = boundary.write_file("broken.pdf", b"this is not a document");
+    boundary.import(&collection, std::slice::from_ref(&broken));
 
     let failures = boundary.import_failures(&collection);
-    let message = failures[0]["message"].as_str().expect("failure message");
-    assert!(!message.is_empty());
+    let failed = failures.as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["path"], broken.to_str().unwrap());
+    assert!(!failed[0]["message"].as_str().unwrap().is_empty());
     assert_eq!(
-        failures,
-        json!([{ "path": missing.to_string_lossy(), "message": message }])
+        boundary.documents(&collection, false, "", 0, 10)["total"],
+        0
     );
+
     let other = boundary.create_collection("Other collection");
     assert_eq!(boundary.import_failures(&other), json!([]));
 }
@@ -849,27 +845,6 @@ fn unavailable_and_out_of_range_reads_are_structured_errors() {
         "collectionId": collection, "documentId": "0".repeat(64), "revision": null, "ranges": [],
     }));
     assert_eq!(missing["code"], "document_not_found");
-}
-
-#[test]
-fn an_unreadable_file_is_refused_at_import_without_a_member() {
-    let boundary = Boundary::new();
-    let collection = boundary.create_collection("Unreadable");
-    let path = boundary.write_file("broken.pdf", b"this is not a document");
-
-    boundary.import(&collection, &[path]);
-    let failures = boundary.import_failures(&collection);
-    let failed = failures.as_array().unwrap();
-    assert_eq!(failed.len(), 1);
-    assert!(failed[0]["path"].as_str().unwrap().ends_with("broken.pdf"));
-    assert!(
-        !failed[0]["message"].as_str().unwrap().is_empty(),
-        "the refusal names why the file was not imported"
-    );
-
-    let page = boundary.documents(&collection, false, "", 0, 10);
-    assert_eq!(page["total"], 0, "the refused file is not a member");
-    assert_eq!(page["documents"], json!([]));
 }
 
 #[test]

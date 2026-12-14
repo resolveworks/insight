@@ -15,7 +15,7 @@ use std::time::Duration;
 use insight_core::extraction::Extraction;
 use insight_core::research::{DocumentExtraction, Research, SearchResponse};
 use insight_core::search::{catalog_window, CatalogWindow};
-use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, Membership};
+use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, ImportOutcome, Membership};
 use insight_core::{AppState, Config};
 use iroh_blobs::Hash;
 use iroh_docs::NamespaceId;
@@ -224,8 +224,6 @@ impl App {
         original: &[u8],
         extraction: Extraction,
     ) -> String {
-        use insight_core::storage::ImportOutcome;
-
         let path = self.path(name, original);
         let storage = &self.state.storage;
         let prepared = storage.prepare_import(namespace, &path).await.unwrap();

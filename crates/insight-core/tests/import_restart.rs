@@ -121,12 +121,7 @@ async fn assert_index_converges(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_import_survives_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
-        let path = app.path(NOTE_NAME, NOTE_TXT);
-        app.state
-            .pipeline
-            .import_files(collection, vec![path])
-            .await
-            .unwrap();
+        app.import_file(collection, NOTE_NAME, NOTE_TXT).await;
         process::exit(ACKNOWLEDGED);
     }
 
@@ -193,12 +188,7 @@ async fn acknowledged_trash_survives_abrupt_exit() {
 async fn startup_indexes_an_import_acknowledged_before_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
         let _writer = hold_search_writer(&app).await;
-        let path = app.path(NOTE_NAME, NOTE_TXT);
-        app.state
-            .pipeline
-            .import_files(collection, vec![path])
-            .await
-            .unwrap();
+        app.import_file(collection, NOTE_NAME, NOTE_TXT).await;
         process::exit(ACKNOWLEDGED);
     }
 

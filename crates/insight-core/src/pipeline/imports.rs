@@ -156,7 +156,8 @@ impl Pipeline {
                 .run_import(namespace_id, paths, request, operation, ocr)
                 .await
         })
-        .await?;
+        .await
+        .expect("import request task panicked");
         Ok(())
     }
 
@@ -168,34 +169,29 @@ impl Pipeline {
         operation: LocalOperation,
         ocr: OcrPreferences,
     ) {
-        let (mut imported, mut failed) = (0usize, 0usize);
+        let total = paths.len();
         let files = stream::iter(paths)
             .map(|path| async {
-                let result = self
-                    .import_file(namespace_id, &path, &request, &ocr, operation.cancel())
-                    .await;
-                (path, result)
-            })
-            .buffer_unordered(LOOK_AHEAD);
-        tokio::pin!(files);
-        while let Some((path, result)) = files.next().await {
-            let failure = match result {
-                Ok(()) => {
-                    imported += 1;
-                    None
-                }
-                Err(error) => {
-                    failed += 1;
-                    Some(FailedFile {
+                self.import_file(namespace_id, &path, &request, &ocr, operation.cancel())
+                    .await
+                    .err()
+                    .map(|error| FailedFile {
                         path,
                         message: error.to_string(),
                     })
-                }
-            };
+            })
+            .buffer_unordered(LOOK_AHEAD);
+        tokio::pin!(files);
+        let mut failed = 0;
+        while let Some(failure) = files.next().await {
+            failed += usize::from(failure.is_some());
             request.settle(failure).await;
         }
         self.index_queue.content_changed().await;
-        log::info!("Import finished: imported={}, failed={}", imported, failed);
+        log::info!(
+            "Import finished: imported={}, failed={failed}",
+            total - failed
+        );
     }
 
     async fn import_file(

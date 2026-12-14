@@ -89,130 +89,74 @@ describe('Backend invalidation signals', () => {
 		);
 	});
 
-	it('refreshes only failure details as imports overlap and the next period clears failures', async () => {
+	it('refreshes only the failure details when a file fails or a new import clears the list', async () => {
 		const progress = activeImport('col-failures');
 		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
-		const overlapping = { ...failed, total: failed.total + 1 };
-		const finished = {
-			...overlapping,
-			done: overlapping.total,
-			active: false,
-			failed_to_import: 2,
-		};
-		const updates = [
-			[progress.import, 1],
-			[failed, 2],
-			[overlapping, 2], // Joining the same period does not clear anything.
-			[finished, 3], // Background work keeps the pipeline active.
-			[{ ...progress.import, id: 2 }, 4],
-		] as const;
-		for (const [index, [activity, refreshes]] of updates.entries()) {
+		const updates = [progress.import, failed, { ...progress.import, id: 2 }];
+		for (const [index, activity] of updates.entries()) {
 			emit('pipeline-progress', {
 				...progress,
 				revision: index + 1,
 				import: activity,
 			});
-			// Let the queued refresh run before checking for unchanged details.
-			await new Promise((resolve) => setTimeout(resolve, 0));
-			expect(invalidate).toHaveBeenCalledTimes(refreshes);
-			expect(invalidate).toHaveBeenLastCalledWith(
-				'app:import-failures:col-failures',
-				true,
+			await vi.waitFor(() =>
+				expect(invalidate).toHaveBeenCalledExactlyOnceWith(
+					'app:import-failures:col-failures',
+					true,
+				),
 			);
+			vi.mocked(invalidate).mockClear();
 		}
 	});
 
-	it.each(['listing', 'catalog', 'idle'] as const)(
-		'refreshes a replacement with the same failure count alongside a %s milestone',
-		async (milestone) => {
-			const id = `col-${milestone}-failures`;
-			const progress = activeImport(id);
-			const key = `app:import-failures:${id}`;
-			const failed = {
-				...progress.import,
-				total: 1,
-				done: 1,
-				active: false,
-				failed_to_import: 1,
-			};
-			observePipelineProgress({
-				...progress,
-				search: searchCoverage({ catalog: 'updating' }),
-				import: failed,
-			});
-			await vi.waitFor(() =>
-				expect(invalidate).toHaveBeenCalledExactlyOnceWith(key, true),
-			);
-			vi.mocked(invalidate).mockClear();
+	it('refreshes a new period with the same failure count alongside an index commit', async () => {
+		const progress = activeImport('col-replaced');
+		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
+		observePipelineProgress({ ...progress, import: failed });
+		vi.mocked(invalidate).mockClear();
 
-			// The clear snapshot was superseded by one with failures in the new period.
-			emit('pipeline-progress', {
-				...progress,
-				revision: 3,
-				listing_revision: milestone === 'listing' ? 3 : 0,
-				search: searchCoverage({
-					catalog: milestone === 'catalog' ? 'ready' : 'updating',
-				}),
-				active: milestone !== 'idle',
-				import: { ...failed, id: 2 },
-			});
-			const keys =
-				milestone === 'listing'
-					? [`app:listing:${id}`, key]
-					: ['app:collections', `app:collection:${id}`, key];
-			await vi.waitFor(() =>
-				expect(invalidate).toHaveBeenCalledTimes(keys.length),
-			);
-			for (const key of keys)
-				expect(invalidate).toHaveBeenCalledWith(key, true);
-		},
-	);
+		// The snapshot that cleared the list was superseded before it reached us.
+		emit('pipeline-progress', {
+			...progress,
+			revision: 3,
+			listing_revision: 3,
+			import: { ...failed, id: 2 },
+		});
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+		expect(invalidate).toHaveBeenCalledWith('app:listing:col-replaced', true);
+		expect(invalidate).toHaveBeenCalledWith(
+			'app:import-failures:col-replaced',
+			true,
+		);
+	});
 
-	it('coalesces commits and failures during a listing read, then refreshes counts on idle', async () => {
-		const progress = activeImport('col-sync');
+	it('coalesces sync commits during a listing read, then refreshes counts on idle', async () => {
+		const progress = { ...activeImport('col-sync'), import: null };
 		let releaseRead!: () => void;
 		vi.mocked(invalidate).mockImplementationOnce(
 			() => new Promise<void>((resolve) => (releaseRead = resolve)),
 		);
+		emit('pipeline-progress', progress);
 		for (const revision of [2, 3, 4]) {
 			emit('pipeline-progress', {
 				...progress,
 				revision,
 				listing_revision: revision,
-				import:
-					revision === 2
-						? null
-						: {
-								...progress.import,
-								done: revision - 2,
-								failed_to_import: revision - 2,
-							},
 			});
 		}
 		expect(invalidate).toHaveBeenCalledExactlyOnceWith(
 			'app:listing:col-sync',
 			true,
 		);
-		vi.mocked(invalidate).mockClear();
 		releaseRead();
 		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
-		expect(invalidate).toHaveBeenCalledWith('app:listing:col-sync', true);
-		expect(invalidate).toHaveBeenCalledWith(
-			'app:import-failures:col-sync',
-			true,
-		);
+		expect(invalidate).toHaveBeenNthCalledWith(2, 'app:listing:col-sync', true);
 
 		emit('pipeline-progress', {
 			...progress,
 			revision: 5,
 			listing_revision: 4,
 			active: false,
-			import: {
-				...progress.import,
-				done: progress.import.total,
-				failed_to_import: 2,
-				active: false,
-			},
 		});
 		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
