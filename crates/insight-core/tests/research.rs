@@ -599,7 +599,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .await
         .unwrap();
     let candidates = search::search_index(
-        app.state.index_worker.index().unwrap(),
+        app.state.search_index.reader().unwrap(),
         search::SearchParams {
             query: "figure",
             limit: 10,
@@ -790,7 +790,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_pipeline_idle(namespace).await;
     assert!(app
         .state
-        .index_worker
+        .search_index
         .delete_documents(namespace.to_string(), vec![document_id.clone()])
         .await
         .unwrap());
@@ -820,7 +820,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.state.storage.remove_collection(obsolete).await.unwrap();
     let orphan = obsolete.to_string();
     assert!(
-        !indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+        !indexed_document_ids(app.state.search_index.reader().unwrap(), &orphan)
             .unwrap()
             .is_empty()
     );
@@ -832,7 +832,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_pipeline_idle(other).await;
 
     assert!(
-        indexed_document_ids(app.state.index_worker.index().unwrap(), &orphan)
+        indexed_document_ids(app.state.search_index.reader().unwrap(), &orphan)
             .unwrap()
             .is_empty()
     );

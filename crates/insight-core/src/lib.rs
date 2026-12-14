@@ -35,7 +35,6 @@ use futures::TryStreamExt;
 use tokio::sync::{watch, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use milli::update::IndexerConfig;
 use serde::{Deserialize, Serialize};
 
 /// Collection info - the canonical summary used across API responses and agent
@@ -69,7 +68,7 @@ pub use research::{
     TextSegment,
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
-pub use search::{spawn_index_worker, IndexWorkerHandle};
+pub use search::SearchIndex;
 pub use storage::Storage;
 
 /// One active chat run, as the lifecycle registry needs it.
@@ -288,8 +287,8 @@ pub struct AppState {
     pub settings: Arc<SettingsFile>,
     /// Storage - initialized in setup(), always available to commands.
     pub storage: Arc<Storage>,
-    /// Index worker handle for search write operations.
-    pub index_worker: IndexWorkerHandle,
+    /// Device-local catalog and research index.
+    pub search_index: SearchIndex,
     /// File-backed conversation memory (messages + metadata sidecars).
     pub memory: Arc<FileConversationMemory>,
     /// Import, extraction and indexing pipeline.
@@ -314,11 +313,17 @@ impl AppState {
         config: Config,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<AppEvent>)> {
         let storage = Arc::new(Storage::open(&config.iroh_dir).await?);
-        let index_worker = match search::open_or_recover_index(&config.search_dir) {
-            Ok(index) => spawn_index_worker(Arc::new(index), IndexerConfig::default()),
+        let search_dir = config.search_dir.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            search::open_or_recover_index(&search_dir).map(SearchIndex::new)
+        })
+        .await
+        .context("search index open task failed")?;
+        let search_index = match opened {
+            Ok(index) => index,
             Err(_) => {
                 log::error!("Search is unavailable; continuing with collection storage");
-                IndexWorkerHandle::unavailable()
+                SearchIndex::unavailable()
             }
         };
 
@@ -328,7 +333,7 @@ impl AppState {
 
         let settings = Arc::new(SettingsFile::new(config.settings_file.clone()));
         let (pipeline, events_rx) =
-            Pipeline::new(storage.clone(), index_worker.clone(), settings.clone());
+            Pipeline::new(storage.clone(), search_index.clone(), settings.clone());
 
         let mut namespaces = storage.docs().list().await?;
         while let Some((namespace, _)) = namespaces.try_next().await? {
@@ -340,7 +345,7 @@ impl AppState {
                 config,
                 settings,
                 storage,
-                index_worker,
+                search_index,
                 memory,
                 pipeline: Arc::new(pipeline),
                 chat_runs: ChatRuns::default(),
@@ -390,7 +395,7 @@ impl AppState {
     ///    the pipeline and stores,
     /// 2. settles in-flight publications, stops collection watchers and
     ///    acquisition, then drains all accepted indexing work,
-    /// 3. stops the search index writer and waits for its thread,
+    /// 3. waits for any remaining search index writes,
     /// 4. shuts storage down: the docs engine, gossip, the blob store and the
     ///    endpoint, in that order, which flushes the stores to disk and releases
     ///    the files they hold.
@@ -422,9 +427,9 @@ impl AppState {
         // Each stage joins its tasks even on error. Keep this order and let
         // the stores flush before returning the first teardown failure.
         let pipeline = self.pipeline.shutdown_and_join().await;
-        let writer = self.index_worker.shutdown().await;
+        self.search_index.drain().await;
         let storage = self.storage.shutdown().await;
-        pipeline.and(writer).and(storage)?;
+        pipeline.and(storage)?;
 
         shutdown.completed = true;
         log::info!("App shut down");
@@ -476,8 +481,8 @@ impl AppState {
             return;
         };
         let mut indexed = self
-            .index_worker
-            .index()
+            .search_index
+            .reader()
             .and_then(|index| search::catalog_ids(index).ok());
         for namespace_id in &collections {
             let ids = indexed
@@ -504,7 +509,7 @@ impl AppState {
             let ids: Vec<_> = ids.into_iter().collect();
             for chunk in ids.chunks(128) {
                 if self
-                    .index_worker
+                    .search_index
                     .delete_documents(collection.clone(), chunk.to_vec())
                     .await
                     .is_err()
@@ -588,7 +593,7 @@ impl AppState {
         // The namespace is gone. Always delete its private conversations, even
         // if the disposable index is unavailable.
         let (index, memory) = tokio::join!(
-            self.index_worker
+            self.search_index
                 .delete_collection_documents(collection_id.clone()),
             self.memory.delete_collection_conversations(&collection_id),
         );
@@ -614,17 +619,21 @@ mod tests {
     /// An AppState over a temporary data directory.
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            data_dir: temp_dir.path().to_path_buf(),
-            iroh_dir: temp_dir.path().join("iroh"),
-            search_dir: temp_dir.path().join("search"),
-            conversations_dir: temp_dir.path().join("conversations"),
-            settings_file: temp_dir.path().join("settings.json"),
-        };
-        std::fs::create_dir_all(&config.iroh_dir).unwrap();
-        std::fs::create_dir_all(&config.search_dir).unwrap();
-        let (state, _events) = AppState::new(config).await.unwrap();
+        let state = test_state_at(temp_dir.path()).await;
         (temp_dir, state)
+    }
+
+    async fn test_state_at(dir: &std::path::Path) -> AppState {
+        let config = Config {
+            data_dir: dir.to_path_buf(),
+            iroh_dir: dir.join("iroh"),
+            search_dir: dir.join("search"),
+            conversations_dir: dir.join("conversations"),
+            settings_file: dir.join("settings.json"),
+        };
+        config.ensure_dirs().unwrap();
+        let (state, _events) = AppState::new(config).await.unwrap();
+        state
     }
 
     async fn share(state: &AppState, collection: iroh_docs::NamespaceId) -> String {
@@ -666,7 +675,9 @@ mod tests {
 
     #[tokio::test]
     async fn removing_a_collection_deletes_conversations_even_if_search_is_unavailable() {
-        let (_dir, state) = test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("search"), b"not a directory").unwrap();
+        let state = test_state_at(dir.path()).await;
         let (namespace, _) = state
             .storage
             .create_collection("Remove private history")
@@ -677,7 +688,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        state.index_worker.shutdown().await.unwrap();
 
         state.remove_collection(namespace).await.unwrap();
 

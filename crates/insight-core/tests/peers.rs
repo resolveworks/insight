@@ -86,7 +86,7 @@ impl Peer {
 
     fn hits(&self, ns: NamespaceId, query: &str) -> usize {
         insight_core::search::search_index(
-            self.state.index_worker.index().unwrap(),
+            self.state.search_index.reader().unwrap(),
             insight_core::search::SearchParams {
                 query,
                 limit: 10,
@@ -101,7 +101,7 @@ impl Peer {
 
     fn page(&self, ns: NamespaceId, query: &str) -> CatalogWindow {
         catalog_window(
-            self.state.index_worker.index().unwrap(),
+            self.state.search_index.reader().unwrap(),
             &ns.to_string(),
             false,
             query,
@@ -417,7 +417,7 @@ async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rej
     target.state.pipeline.unwatch(&ns).await.unwrap();
     assert!(target
         .state
-        .index_worker
+        .search_index
         .delete_documents(ns.to_string(), vec![id.clone()])
         .await
         .unwrap());
@@ -431,7 +431,7 @@ async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rej
     // watched collection must verify it too, without a new peer publication.
     assert!(target
         .state
-        .index_worker
+        .search_index
         .delete_documents(ns.to_string(), vec![id.clone()])
         .await
         .unwrap());
