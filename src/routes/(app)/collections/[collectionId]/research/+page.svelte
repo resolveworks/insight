@@ -25,12 +25,10 @@
 	const activeId = $derived(chat.getActiveId());
 	const search = $derived(pipelineProgressFor(collectionId)?.search);
 	const evidenceNotices = {
-		checking: 'Checking document search… Results may be incomplete.',
+		checking: 'Checking document search… Results aren’t ready yet.',
 		updating: 'Updating document search… Results may be incomplete.',
 		incomplete:
 			'Document search is incomplete. Some available text couldn’t be made searchable.',
-		unavailable:
-			'Document search is unavailable. Answers may not use this collection.',
 	} as const;
 	const evidenceNotice = $derived(
 		search && search.evidence !== 'ready'
