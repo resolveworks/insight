@@ -110,25 +110,24 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     let good = temp.path().join("note.txt");
     let broken = temp.path().join("broken.pdf");
     let missing = temp.path().join("missing.txt");
-    std::fs::write(&good, b"published evidence").unwrap();
+    let good_bytes = b"published evidence";
+    std::fs::write(&good, good_bytes).unwrap();
     let broken_bytes = b"not a PDF";
     std::fs::write(&broken, broken_bytes).unwrap();
-    let report = state
+    state
         .pipeline
-        .import_files(ns, vec![broken.clone(), good.clone(), missing.clone()])
-        .await;
-    assert_eq!(report.failed.len(), 2);
+        .import_files(ns, vec![broken.clone(), good, missing.clone()])
+        .await
+        .unwrap();
+    let collection = ns.to_string();
+    let failures = state.pipeline.get_import_failures(&collection).await;
+    assert_eq!(failures.len(), 2);
     for path in [broken, missing] {
-        assert!(report
-            .failed
+        assert!(failures
             .iter()
             .any(|failure| failure.path == path && !failure.message.is_empty()));
     }
-    assert_eq!(report.imported.len(), 1);
-    assert_eq!(report.imported[0].path, good);
-    assert!(!report.imported[0].duplicate);
-    let id = &report.imported[0].document_id;
-    let progress = wait_for_idle(&mut events, &ns.to_string()).await;
+    let progress = wait_for_idle(&mut events, &collection).await;
     let hits = state
         .research()
         .search(ns, "evidence", 10)
@@ -140,7 +139,7 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
         1,
         "the published document is indexed in the background"
     );
-    assert_eq!(&hits[0].document_id, id);
+    assert_eq!(hits[0].document_id, Hash::new(good_bytes).to_hex());
 
     assert!(progress.listing_revision > 0);
     let import = progress.import.unwrap();
@@ -203,11 +202,12 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     let collection = ns.to_string();
     let left = temp.path().join("left.txt");
     let right = temp.path().join("right.txt");
+    let bytes = b"identical source bytes";
     for path in [&left, &right] {
-        std::fs::write(path, b"identical source bytes").unwrap();
+        std::fs::write(path, bytes).unwrap();
     }
 
-    let (left_report, right_report) = timeout(WAIT, async {
+    let (left, right) = timeout(WAIT, async {
         let left = state.pipeline.import_files(ns, vec![left]);
         let right = state.pipeline.import_files(ns, vec![right]);
         tokio::pin!(left, right);
@@ -225,30 +225,27 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     })
     .await
     .expect("both requests should settle");
-    assert!(left_report.failed.is_empty(), "{:?}", left_report.failed);
-    assert!(right_report.failed.is_empty(), "{:?}", right_report.failed);
-    assert_eq!(left_report.imported.len(), 1);
-    assert_eq!(right_report.imported.len(), 1);
-    let left_result = &left_report.imported[0];
-    let right_result = &right_report.imported[0];
-    assert_eq!(left_result.document_id, right_result.document_id);
-    assert_ne!(left_result.duplicate, right_result.duplicate);
-    // The publication winner is not required to be the first submission.
-    let winner = if left_result.duplicate {
-        right_result
-    } else {
-        left_result
-    };
-    let id = &winner.document_id;
-    let head = state.storage.document_head(ns, id).await.unwrap().unwrap();
+    left.unwrap();
+    right.unwrap();
+    let progress = state.pipeline.get_progress(&collection).await.unwrap();
+    let import = progress.import.unwrap();
+    assert!(!import.active);
     assert_eq!(
-        head.record.unwrap().name,
-        winner.path.file_name().unwrap().to_str().unwrap(),
+        (import.total, import.done, import.failed_to_import),
+        (2, 2, 0)
     );
+
+    let id = Hash::new(bytes).to_hex();
+    let head = state.storage.document_head(ns, &id).await.unwrap().unwrap();
+    // The publication winner is not required to be the first submission.
+    assert!(matches!(
+        head.record.unwrap().name.as_str(),
+        "left.txt" | "right.txt"
+    ));
     assert_eq!(
         state
             .storage
-            .extraction_history(ns, id)
+            .extraction_history(ns, &id)
             .await
             .unwrap()
             .len(),
@@ -265,19 +262,18 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     let ns = collection(&state, "Blocked search writer").await;
     let collection = ns.to_string();
     let path = temp.path().join("note.txt");
-    std::fs::write(&path, b"evidence before indexing").unwrap();
+    let bytes = b"evidence before indexing";
+    std::fs::write(&path, bytes).unwrap();
 
     let blocker = BlockedWriter::hold(&state).await;
-    let report = timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
+    timeout(WAIT, state.pipeline.import_files(ns, vec![path]))
         .await
-        .expect("the import must not wait for the writer");
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 1);
-    assert!(!report.imported[0].duplicate);
-    let id = &report.imported[0].document_id;
+        .expect("the import must not wait for the writer")
+        .unwrap();
+    let id = Hash::new(bytes).to_hex();
     let stored = state
         .research()
-        .extraction(ns, id, None, &[])
+        .extraction(ns, &id, None, &[])
         .await
         .unwrap();
     assert!(stored.markdown.contains("evidence before indexing"));
@@ -300,7 +296,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
-    assert_eq!(&hits[0].document_id, id);
+    assert_eq!(hits[0].document_id, id);
     assert_eq!(hits[0].revision, stored.revision);
     state.shutdown().await.unwrap();
 }
@@ -311,21 +307,20 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
     let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Import before shutdown").await;
     let collection = ns.to_string();
-    let paths = (0..COUNT)
+    let (paths, ids): (Vec<_>, BTreeSet<_>) = (0..COUNT)
         .map(|i| {
             let path = temp.path().join(format!("note-{i}.txt"));
-            std::fs::write(&path, format!("published evidence for note {i}")).unwrap();
-            path
+            let contents = format!("published evidence for note {i}");
+            std::fs::write(&path, &contents).unwrap();
+            (path, Hash::new(contents.as_bytes()).to_hex())
         })
-        .collect();
+        .unzip();
 
     let blocker = BlockedWriter::hold(&state).await;
-    let report = timeout(WAIT, state.pipeline.import_files(ns, paths))
+    timeout(WAIT, state.pipeline.import_files(ns, paths))
         .await
-        .expect("the import batch must be acknowledged while the writer is blocked");
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), COUNT);
-    assert!(report.imported.iter().all(|file| !file.duplicate));
+        .expect("the import batch must be acknowledged while the writer is blocked")
+        .unwrap();
 
     let config = state.config.clone();
     timeout(WAIT, async {
@@ -372,11 +367,6 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
         (COUNT, COUNT),
         "reopened catalog rows and body search hits must cover every acknowledged import"
     );
-    let ids: BTreeSet<_> = report
-        .imported
-        .into_iter()
-        .map(|file| file.document_id)
-        .collect();
     let catalog_ids: BTreeSet<_> = catalog.documents.into_iter().map(|row| row.id).collect();
     let hit_ids: BTreeSet<_> = result.hits.into_iter().map(|hit| hit.document_id).collect();
     assert_eq!(catalog_ids, ids);
@@ -388,9 +378,10 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     let (temp, state, mut events) = app().await;
     let ns = collection(&state, "Retained evidence").await;
     let path = temp.path().join("note.txt");
-    std::fs::write(&path, b"retained evidence").unwrap();
-    let report = state.pipeline.import_files(ns, vec![path]).await;
-    let id = &report.imported[0].document_id;
+    let bytes = b"retained evidence";
+    std::fs::write(&path, bytes).unwrap();
+    state.pipeline.import_files(ns, vec![path]).await.unwrap();
+    let id = &Hash::new(bytes).to_hex();
     let collection = ns.to_string();
     wait_for_idle(&mut events, &collection).await;
     let stored = state
@@ -452,17 +443,22 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     let collection = ns.to_string();
     let existing = temp.path().join("existing.txt");
     let pending = temp.path().join("pending.txt");
-    std::fs::write(&existing, b"existing evidence").unwrap();
+    let existing_bytes = b"existing evidence";
+    std::fs::write(&existing, existing_bytes).unwrap();
     std::fs::write(&pending, b"different evidence").unwrap();
-    let report = state.pipeline.import_files(ns, vec![existing]).await;
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(report.imported.len(), 1);
+    // An admitted import still publishes and indexes after the caller drops it.
+    tokio::task::unconstrained(async {
+        let request = state.pipeline.import_files(ns, vec![existing]);
+        tokio::pin!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+    })
+    .await;
     wait_for_idle(&mut events, &collection).await;
     let indexed = search::indexed_document_ids(state.search_index.reader(), &collection).unwrap();
     assert_eq!(indexed.len(), 1);
-    assert!(indexed.contains(&report.imported[0].document_id));
+    assert!(indexed.contains(&Hash::new(existing_bytes).to_hex()));
 
-    let (report, removed) = timeout(WAIT, async {
+    let (result, removed) = timeout(WAIT, async {
         let request = state.pipeline.import_files(ns, vec![pending.clone()]);
         let removal = state.remove_collection(ns);
         tokio::pin!(request, removal);
@@ -482,12 +478,25 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     })
     .await
     .expect("the cancelled request and removal must both settle");
-    assert!(report.imported.is_empty());
-    assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].path, pending);
-    assert!(report.failed[0].message.contains("cancelled"));
+    result.unwrap();
     removed.unwrap();
+    // Removal forgets retained progress, but the admitted request settles first.
+    let cancelled = wait_for_idle(&mut events, &collection)
+        .await
+        .import
+        .unwrap();
+    assert!(!cancelled.active);
+    assert_eq!(
+        (cancelled.done, cancelled.total, cancelled.failed_to_import),
+        (1, 1, 1)
+    );
 
+    assert!(state
+        .pipeline
+        .import_files(ns, vec![pending])
+        .await
+        .is_err());
+    assert!(state.pipeline.get_progress(&collection).await.is_none());
     assert!(!state.storage.collection_exists(ns).await.unwrap());
     assert!(
         search::indexed_document_ids(state.search_index.reader(), &collection)

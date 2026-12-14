@@ -53,8 +53,8 @@ pub struct PipelineProgress {
     pub collection_id: String,
     /// The order of this snapshot relative to other progress snapshots.
     pub revision: u64,
-    /// Latest background catalog change or change to retained failures, ordered across collections.
-    /// Zero until the listing changes.
+    /// Latest background catalog commit, ordered across collections.
+    /// Zero until a catalog change commits.
     pub listing_revision: u64,
     /// Whether import or background pipeline work is outstanding.
     pub active: bool,
@@ -325,7 +325,6 @@ impl ProgressTracker {
         let id = state.next_request;
         let collection = state.collection_or_insert(collection_id);
         let new_period = collection.outstanding.is_empty();
-        let cleared_failures = new_period && !collection.failures.is_empty();
         if new_period {
             collection.snapshot.import = Some(ImportProgress {
                 id,
@@ -345,9 +344,6 @@ impl ProgressTracker {
             .total += total;
         collection.outstanding.insert(id, total);
         collection.refresh_active();
-        if cleared_failures {
-            state.advance_listing(collection_id);
-        }
         self.changed(&mut state, collection_id, new_period);
         ImportRequest {
             tracker: self.clone(),
@@ -496,7 +492,6 @@ impl ImportRequest {
             .as_mut()
             .expect("import progress");
         import.done += 1;
-        let failed = failure.is_some();
         if let Some(failure) = failure {
             import.failed_to_import += 1;
             collection.failures.push(failure);
@@ -508,9 +503,6 @@ impl ImportRequest {
             import.reading = None;
         }
         collection.refresh_active();
-        if failed {
-            state.advance_listing(&self.collection_id);
-        }
         self.tracker
             .changed(&mut state, &self.collection_id, terminal);
     }
@@ -613,12 +605,7 @@ mod tests {
         let id = progress.get(COLLECTION).await.unwrap().import.unwrap().id;
         let second = progress.begin_import(COLLECTION, 1).await;
         first.settle(None).await;
-        let current = progress.get(COLLECTION).await.unwrap();
-        assert_eq!(
-            current.listing_revision, 0,
-            "settling a path without failure does not change the listing"
-        );
-        let import = current.import.unwrap();
+        let import = progress.get(COLLECTION).await.unwrap().import.unwrap();
         assert_eq!((import.id, import.done, import.total), (id, 1, 2));
         assert!(import.active);
 
@@ -632,32 +619,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adding_and_clearing_retained_failures_advances_the_listing_revision() {
+    async fn failures_are_retained_until_the_next_import_period_without_changing_the_listing() {
         let (progress, _) = tracker();
         let request = progress.begin_import(COLLECTION, 2).await;
-        let mut current = progress.get(COLLECTION).await.unwrap();
         for i in 0..2 {
             let path = format!("failed-{i}.pdf");
             request
                 .settle(Some(FailedFile {
-                    path: path.clone().into(),
+                    path: path.as_str().into(),
                     message: format!("failed {path}"),
                 }))
                 .await;
-            let next = progress.get(COLLECTION).await.unwrap();
-            assert!(next.listing_revision > current.listing_revision);
             let failures = progress.import_failures(COLLECTION).await;
             assert_eq!(failures.len(), i + 1);
             assert_eq!(failures[i].path.to_str(), Some(path.as_str()));
             assert_eq!(failures[i].message, format!("failed {path}"));
-            current = next;
         }
-        let import = current.import.unwrap();
-        assert_eq!(import.failed_to_import, 2);
+        let completed = progress.get(COLLECTION).await.unwrap();
+        assert_eq!(completed.listing_revision, 0);
+        assert_eq!(completed.import.unwrap().failed_to_import, 2);
 
         let _request = progress.begin_import(COLLECTION, 1).await;
         let next = progress.get(COLLECTION).await.unwrap();
-        assert!(next.listing_revision > current.listing_revision);
+        assert_eq!(next.listing_revision, completed.listing_revision);
+        assert_eq!(next.import.unwrap().failed_to_import, 0);
         assert!(progress.import_failures(COLLECTION).await.is_empty());
     }
 
