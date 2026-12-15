@@ -17,7 +17,9 @@ import {
 	within,
 } from '@testing-library/svelte';
 import { goto } from '$app/navigation';
+import type { Channel } from '@tauri-apps/api/core';
 import type {
+	ChatEvent,
 	Citation,
 	ConversationView,
 	TranscriptItem,
@@ -196,11 +198,12 @@ const readyProvider = {
 	status: { family: 'openai', model: 'test-model', error: null },
 } as const;
 
-it('can switch away from a running conversation and return to it', async () => {
+it('streams two conversations independently and cancels only the selected run', async () => {
 	const target = { ...collection, id: 'switching-chats' };
 	const started = { id: 'c2', title: 'Current research' };
 	const startedView = { ...started, collection_id: target.id, transcript: [] };
 	const start = Promise.withResolvers<ConversationView>();
+	const channels = new Map<string, Channel<ChatEvent>>();
 	const calls = vi.fn((cmd, args) => {
 		if (cmd === 'load_conversation') {
 			if ((args as { conversationId: string }).conversationId === started.id)
@@ -214,7 +217,13 @@ it('can switch away from a running conversation and return to it', async () => {
 			};
 		}
 		if (cmd === 'start_chat') return start.promise;
-		if (cmd === 'send_message' || cmd === 'cancel_generation') return null;
+		if (cmd === 'send_message') {
+			const { conversationId, onEvent } = args as {
+				conversationId: string;
+				onEvent: Channel<ChatEvent>;
+			};
+			channels.set(conversationId, onEvent);
+		}
 	});
 	mockIPC(calls);
 	const data = {
@@ -246,17 +255,41 @@ it('can switch away from a running conversation and return to it', async () => {
 	await fireEvent.click(screen.getByRole('button', { name: 'Local history' }));
 	expect(await screen.findByText('Earlier question')).toBeVisible();
 	expect(prompt()).toBeEnabled();
-	await fireEvent.input(prompt(), { target: { value: 'An unsent draft' } });
+	await fireEvent.input(prompt(), { target: { value: 'Follow up' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+	const first = channels.get(started.id)!;
+	const second = channels.get(conversations[0].id)!;
+	const reply = (text: string) =>
+		item({ key: '1-0', kind: 'assistant_text', text });
+	await act(() => {
+		first.onmessage({
+			type: 'item_upserted',
+			item: { ...reply('First answer'), provisional: true, streaming: true },
+		});
+		second.onmessage({
+			type: 'item_upserted',
+			item: { ...reply('Second answer'), provisional: true, streaming: true },
+		});
+	});
+	expect(await screen.findByText('Second answer')).toBeVisible();
+	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
 
 	await fireEvent.click(screen.getByRole('button', { name: started.title }));
 	await waitFor(() => expect(cancel()).toBeEnabled());
-	expect(screen.queryByText('Earlier question')).not.toBeInTheDocument();
+	expect(screen.getByText('First answer')).toBeVisible();
+	await act(() =>
+		second.onmessage({ type: 'run_finished', items: [reply('Final answer')] }),
+	);
+	expect(screen.queryByText('Final answer')).not.toBeInTheDocument();
 	expect(prompt()).toBeDisabled();
 	expect(prompt()).toHaveValue('');
 	await fireEvent.click(cancel());
 	expect(calls).toHaveBeenCalledWith('cancel_generation', {
 		conversationId: started.id,
 	});
+	await act(() => first.onmessage({ type: 'run_finished', items: [] }));
+	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
+	expect(prompt()).toBeEnabled();
 });
 
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {

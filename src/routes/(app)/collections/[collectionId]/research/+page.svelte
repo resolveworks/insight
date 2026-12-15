@@ -22,7 +22,6 @@
 	const conversations = $derived(data.conversations);
 	const providerReady = $derived(isProviderReady(data.provider));
 	const activeCollectionId = $derived(chat.getActiveCollectionId());
-	const activeId = $derived(chat.getActiveId());
 	const selected = $derived(chat.getSelected());
 	const search = $derived(pipelineProgressFor(collectionId)?.search);
 	const evidenceNotices = {
@@ -58,7 +57,7 @@
 
 	snapshot({
 		capture: () => ({
-			conversation: chat.getActiveId(),
+			conversation: selected?.id ?? null,
 			scrollTop: scrollElement?.scrollTop ?? 0,
 			openSteps: Array.from(activity())
 				.filter((step) => step.open)
@@ -66,8 +65,7 @@
 		}),
 		restore: ({ conversation, scrollTop, openSteps }) => {
 			void (async () => {
-				const collection = collectionId;
-				await chat.initialize(collection, conversations);
+				void chat.initialize(collectionId, conversations);
 				if (
 					conversation &&
 					conversations.some(({ id }) => id === conversation)
@@ -78,7 +76,7 @@
 				}
 				await tick();
 				const element = scrollElement;
-				if (!element) return;
+				if (!element || selected?.id !== conversation) return;
 				const open = new Set(openSteps);
 				for (const step of activity())
 					step.open = open.has(step.parentElement!.dataset.activityKey!);
@@ -146,7 +144,7 @@
 		{#if activeCollectionId === collectionId}
 			<ConversationSidebar
 				{conversations}
-				{activeId}
+				activeId={selected?.id ?? null}
 				onSelect={(id) => chat.selectConversation(id)}
 				onNew={() => chat.newConversation()}
 				onDelete={handleDelete}

@@ -133,7 +133,7 @@
 		</div>
 	{/if}
 
-	{#if providerReady}
+	{#if providerReady || isGenerating}
 		<!-- Composer -->
 		<div class="{column} shrink-0 pb-6">
 			<form class="flex items-center gap-2" onsubmit={handleSubmit}>

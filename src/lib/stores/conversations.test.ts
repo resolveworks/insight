@@ -82,23 +82,7 @@ function mockBackend() {
 			([args]) => args.conversationId === conversationId,
 		)?.[0];
 		if (!request) throw new Error(`No send for ${conversationId}`);
-		const id = request.onEvent.id;
-		const { runCallback } = (
-			window as unknown as {
-				__TAURI_INTERNALS__: {
-					runCallback: (id: number, data: unknown) => void;
-				};
-			}
-		).__TAURI_INTERNALS__;
-		let index = 0;
-		return {
-			id,
-			emit(event: ChatEvent) {
-				runCallback(id, { index: index++, message: event });
-				if (event.type !== 'item_upserted')
-					runCallback(id, { index, end: true });
-			},
-		};
+		return request.onEvent;
 	}
 
 	return { load, start, send, cancel, remove, channelFor };
@@ -132,20 +116,19 @@ describe('conversation ownership', () => {
 		expect(a.items).toEqual(history);
 		await a.sendMessage('Question A');
 		const aChannel = backend.channelFor('a');
-		aChannel.emit(upsert(item('1-0', 'Searching', { provisional: true })));
+		aChannel.onmessage(upsert(item('1-0', 'Searching', { provisional: true })));
 
 		await store.initialize('col2', [summary('b')]);
 		const b = store.getSelected()!;
 		await b.sendMessage('Question B');
 		const bChannel = backend.channelFor('b');
-		expect(aChannel.id).not.toBe(bChannel.id);
 		const bPartial = item('0-0', 'Reply B…', {
 			provisional: true,
 			streaming: true,
 		});
-		bChannel.emit(upsert(bPartial));
+		bChannel.onmessage(upsert(bPartial));
 		const aPartial = item('1-0', 'Searching papers…', { provisional: true });
-		aChannel.emit(upsert(aPartial));
+		aChannel.onmessage(upsert(aPartial));
 		expect(store.getSelected()?.items).toEqual([bPartial]);
 
 		await store.initialize('col1', [summary('a')]);
@@ -174,7 +157,7 @@ describe('conversation ownership', () => {
 			],
 		});
 		savedA = [...history, aTurn];
-		aChannel.emit(finish([aTurn]));
+		aChannel.onmessage(finish([aTurn]));
 		expect(a.items).toEqual(savedA);
 		expect(store.getSelected()).toBe(b);
 		expect(b.items).toEqual([bPartial]);
@@ -185,7 +168,7 @@ describe('conversation ownership', () => {
 		);
 
 		const bTurn = item('0-0', 'Reply B.');
-		bChannel.emit(finish([bTurn]));
+		bChannel.onmessage(finish([bTurn]));
 		expect(b.items).toEqual([bTurn]);
 		expect(b.isGenerating).toBe(false);
 		expect(b.canCancel).toBe(false);
@@ -220,7 +203,7 @@ describe('conversation ownership', () => {
 		expect(a.canCancel).toBe(true);
 		const partial = item('1-0', 'Partial answer', { provisional: true });
 		const channel = backend.channelFor('a');
-		channel.emit(upsert(partial));
+		channel.onmessage(upsert(partial));
 		await a.cancelGeneration();
 		expect(backend.cancel).toHaveBeenCalledExactlyOnceWith({
 			conversationId: 'a',
@@ -236,7 +219,7 @@ describe('conversation ownership', () => {
 		store.newConversation();
 		await store.selectConversation('a');
 		expect(store.getSelected()).toBe(a);
-		channel.emit(finish([]));
+		channel.onmessage(finish([]));
 		expect(a).toMatchObject({
 			isGenerating: false,
 			canCancel: false,
@@ -253,9 +236,11 @@ describe('conversation ownership', () => {
 		const a = store.getSelected()!;
 		await a.sendMessage('Question');
 		const channel = backend.channelFor('a');
-		channel.emit(upsert(item('0-0', 'Partial answer', { provisional: true })));
+		channel.onmessage(
+			upsert(item('0-0', 'Partial answer', { provisional: true })),
+		);
 		backend.load.mockReturnValueOnce(readback.promise);
-		channel.emit(fail('Could not update the title'));
+		channel.onmessage(fail('Could not update the title'));
 		expect(a).toMatchObject({
 			error: 'Could not update the title',
 			items: [],
@@ -276,7 +261,7 @@ describe('conversation ownership', () => {
 		);
 		await a.sendMessage('Next question');
 		expect(a.error).toBeNull();
-		backend.channelFor('a').emit(finish([item('1-0', 'Next answer')]));
+		backend.channelFor('a').onmessage(finish([item('1-0', 'Next answer')]));
 	});
 
 	it('does not reload or surface a background failure', async () => {
@@ -287,7 +272,7 @@ describe('conversation ownership', () => {
 		await a.sendMessage('Question');
 		await store.selectConversation('b');
 		const b = store.getSelected()!;
-		backend.channelFor('a').emit(fail('Provider failed'));
+		backend.channelFor('a').onmessage(fail('Provider failed'));
 		expect(backend.load).toHaveBeenCalledTimes(2);
 		expect(store.getSelected()).toBe(b);
 		expect(b.error).toBeNull();
@@ -325,7 +310,7 @@ describe('conversation ownership', () => {
 		creation.resolve(view('col1', 'new-chat'));
 		await sent;
 		expect(store.getSelected()).toBe(b);
-		expect(store.getActiveId()).toBe('b');
+		expect(store.getSelected()?.id).toBe('b');
 		expect(localStorage.getItem(remembered('col1'))).toBe('a');
 		expect(backend.send).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({
@@ -341,14 +326,16 @@ describe('conversation ownership', () => {
 		expect(draft.id).toBe('new-chat');
 
 		await store.initialize('col1', [summary('new-chat'), summary('a')]);
-		expect(store.getActiveId()).toBe('a');
+		expect(store.getSelected()?.id).toBe('a');
 		await store.selectConversation('new-chat');
 		expect(store.getSelected()).toBe(draft);
 		expect(backend.load).not.toHaveBeenCalledWith({
 			collectionId: 'col1',
 			conversationId: 'new-chat',
 		});
-		backend.channelFor('new-chat').emit(finish([item('0-0', 'First answer')]));
+		backend
+			.channelFor('new-chat')
+			.onmessage(finish([item('0-0', 'First answer')]));
 		refresh.resolve();
 	});
 
@@ -372,7 +359,7 @@ describe('conversation ownership', () => {
 		});
 		await draft.sendMessage('Try again');
 		expect(store.getSelected()).toBe(draft);
-		expect(store.getActiveId()).toBe('new-chat');
+		expect(store.getSelected()?.id).toBe('new-chat');
 		expect(localStorage.getItem(remembered('col1'))).toBe('new-chat');
 		expect(draft).toMatchObject({
 			error:
@@ -391,12 +378,12 @@ describe('conversation ownership', () => {
 		expect(store.getSelected()).toBeNull();
 		const first = store.initialize('col1', [summary('old')]);
 		await store.initialize('col2', [summary('b')]);
-		expect(store.getActiveId()).toBe('b');
+		expect(store.getSelected()?.id).toBe('b');
 		await store.initialize('col1', [summary('new')]);
 		stale.resolve(view('col1', 'old'));
 		await first;
 		expect(store.getActiveCollectionId()).toBe('col1');
-		expect(store.getActiveId()).toBe('new');
+		expect(store.getSelected()?.id).toBe('new');
 		expect(localStorage.getItem(remembered('col1'))).toBe('new');
 	});
 
@@ -411,7 +398,7 @@ describe('conversation ownership', () => {
 		await store.selectConversation('b');
 		slow.resolve(view('col1', 'slow'));
 		await opening;
-		expect(store.getActiveId()).toBe('b');
+		expect(store.getSelected()?.id).toBe('b');
 
 		backend.load.mockReturnValueOnce(missing.promise);
 		const failing = store.selectConversation('missing');
@@ -436,7 +423,7 @@ describe('conversation ownership', () => {
 		});
 		const store = await importStore();
 		await store.initialize('col1', [summary('recent'), summary('older')]);
-		expect(store.getActiveId()).toBe('older');
+		expect(store.getSelected()?.id).toBe('older');
 		await store.initialize('col2', [summary('b'), summary('missing')]);
 		expect(store.getSelected()).toMatchObject({ id: 'b', error: null });
 		const b = store.getSelected();
@@ -489,7 +476,7 @@ describe('conversation ownership', () => {
 		deletion.resolve();
 		expect(await removing).toBe(true);
 		expect(store.getActiveCollectionId()).toBe('col2');
-		expect(store.getActiveId()).toBe('b');
+		expect(store.getSelected()?.id).toBe('b');
 		expect(store.invalidate).toHaveBeenCalledWith(
 			'app:conversations:col1',
 			true,

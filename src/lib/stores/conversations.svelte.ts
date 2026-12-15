@@ -13,160 +13,132 @@ import type {
 	TranscriptItem,
 } from '#lib/types/chat.js';
 
-/** A reactive chat, including a draft before its first message creates it. */
-export interface Conversation {
-	readonly id: string | null;
-	readonly items: TranscriptItem[];
-	readonly error: string | null;
-	readonly isGenerating: boolean;
-	readonly canCancel: boolean;
-	sendMessage(text: string): Promise<void>;
-	cancelGeneration(): Promise<void>;
-}
-
-type Session = Conversation & { setError(message: string): void };
-
 let activeCollectionId = $state<string | null>(null);
-let selected = $state.raw<Session | null>(null);
+let selected = $state.raw<Conversation | null>(null);
 let pendingSelection: { id: string; done: Promise<void> } | null = null;
 
-// Only runs outlive their selection. Registry lookups are imperative.
+// Only running conversations need to be reachable after switching away.
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
-const running = new Map<string, Session>();
+const running = new Map<string, Conversation>();
 const runKey = (collectionId: string, id: string) => `${collectionId}:${id}`;
 
-function refreshSidebar(collectionId: string): void {
-	// A list refresh must not stall or report failure for an admitted send.
-	void refreshConversations(collectionId).catch(() => {});
-}
+/** A draft and the same conversation once its first message creates it. */
+class Conversation {
+	readonly collectionId: string;
+	id: string | null;
+	items: TranscriptItem[];
+	error = $state<string | null>(null);
+	#run = $state<{ canCancel: boolean } | null>(null);
 
-function createSession(collectionId: string, view?: ConversationView): Session {
-	let id = $state(view?.id ?? null);
-	let items = $state.raw<TranscriptItem[]>(view?.transcript ?? []);
-	let error = $state<string | null>(null);
-	let isGenerating = $state(false);
-	let canCancel = $state(false);
-	let currentChannel: Channel<ChatEvent> | null = null;
+	constructor(collectionId: string, view?: ConversationView) {
+		this.collectionId = collectionId;
+		this.id = $state(view?.id ?? null);
+		this.items = $state.raw(view?.transcript ?? []);
+	}
 
-	async function reconcileFailure(conversationId: string): Promise<void> {
+	get isGenerating() {
+		return this.#run !== null;
+	}
+
+	get canCancel() {
+		return this.#run?.canCancel ?? false;
+	}
+
+	async sendMessage(text: string) {
+		const message = text.trim();
+		if (!message || this.#run) return;
+		this.error = null;
+		this.#run = { canCancel: false };
+		const run = this.#run;
+		const { collectionId } = this;
+		const creating = this.id === null;
+		if (this.id === null) {
+			try {
+				const created = await startChat(collectionId);
+				this.id = created.id;
+				if (selected === this) persistSelection(collectionId, this.id);
+			} catch (e) {
+				this.error = `Failed to start chat: ${describeError(e)}`;
+				this.#run = null;
+				return;
+			}
+		}
+
+		const conversationId = this.id;
+		const key = runKey(collectionId, conversationId);
+		running.set(key, this);
+		// Rust finishes with the committed turn, not the provisional stream.
+		const history = this.items;
+		const onEvent = new Channel<ChatEvent>((event) => {
+			if (event.type === 'item_upserted') {
+				const index = this.items.findLastIndex(
+					(item) => item.key === event.item.key,
+				);
+				this.items =
+					index === -1
+						? [...this.items, event.item]
+						: this.items.with(index, event.item);
+				return;
+			}
+
+			running.delete(key);
+			this.#run = null;
+			if (event.type === 'run_finished') {
+				// Cancellation commits nothing.
+				this.items = [...history, ...event.items];
+				if (event.items.length) void refreshConversations(collectionId);
+			} else {
+				this.items = history;
+				this.error = event.message;
+				if (selected === this) void this.#recover(conversationId);
+			}
+		});
 		try {
-			// Rust may have saved messages before failing to record the turn.
-			items = (await loadConversation(collectionId, conversationId)).transcript;
-		} catch {
-			// Keep the committed prefix and the original run error.
-		} finally {
-			isGenerating = false;
-			refreshSidebar(collectionId);
+			const admission = invoke('send_message', {
+				collectionId,
+				conversationId,
+				message,
+				onEvent,
+			});
+			if (creating) void refreshConversations(collectionId);
+			await admission;
+			run.canCancel = true;
+		} catch (e) {
+			running.delete(key);
+			this.#run = null;
+			this.error = `Failed to send message: ${describeError(e)}`;
 		}
 	}
 
-	const conversation: Session = {
-		get id() {
-			return id;
-		},
-		get items() {
-			return items;
-		},
-		get error() {
-			return error;
-		},
-		get isGenerating() {
-			return isGenerating;
-		},
-		get canCancel() {
-			return canCancel;
-		},
-		setError(message) {
-			error = message;
-		},
-		async sendMessage(text) {
-			const message = text.trim();
-			if (!message || isGenerating) return;
-			isGenerating = true;
-			error = null;
+	// Rig may have saved messages before Insight failed to record the turn.
+	async #recover(id: string) {
+		this.#run = { canCancel: false };
+		try {
+			this.items = (await loadConversation(this.collectionId, id)).transcript;
+		} catch {
+			// Keep the committed prefix and the original run error.
+		} finally {
+			this.#run = null;
+			void refreshConversations(this.collectionId);
+		}
+	}
 
-			const creating = id === null;
-			if (id === null) {
-				try {
-					const created = await startChat(collectionId);
-					id = created.id;
-					items = created.transcript;
-					if (selected === conversation) persistSelection(collectionId, id);
-				} catch (e) {
-					error = `Failed to start chat: ${describeError(e)}`;
-					isGenerating = false;
-					return;
-				}
-			}
-
-			const conversationId = id;
-			const key = runKey(collectionId, conversationId);
-			function releaseRun() {
-				currentChannel = null;
-				canCancel = false;
-				running.delete(key);
-			}
-
-			const channel = new Channel<ChatEvent>((event) => {
-				if (currentChannel !== channel) return;
-				if (event.type === 'item_upserted') {
-					const index = items.findIndex((item) => item.key === event.item.key);
-					items =
-						index === -1
-							? [...items, event.item]
-							: items.with(index, event.item);
-					return;
-				}
-
-				releaseRun();
-				items = items.filter((item) => !item.provisional);
-				if (event.type === 'run_finished') {
-					// A cancelled run has no committed suffix.
-					items = [...items, ...event.items];
-					if (event.items.length) refreshSidebar(collectionId);
-				} else if (selected === conversation) {
-					error = event.message;
-					void reconcileFailure(conversationId);
-					return;
-				}
-				isGenerating = false;
-			});
-			currentChannel = channel;
-			running.set(key, conversation);
-
-			try {
-				const admission = invoke('send_message', {
-					collectionId,
-					conversationId,
-					message,
-					onEvent: channel,
-				});
-				if (creating) refreshSidebar(collectionId);
-				await admission;
-				if (currentChannel === channel) canCancel = true;
-			} catch (e) {
-				if (currentChannel !== channel) return;
-				releaseRun();
-				error = `Failed to send message: ${describeError(e)}`;
-				isGenerating = false;
-			}
-		},
-		async cancelGeneration() {
-			const channel = currentChannel;
-			if (!canCancel || !id || !channel) return;
-			canCancel = false;
-			try {
-				await invoke('cancel_generation', { conversationId: id });
-				// The channel's terminal event, not this acknowledgement, settles the run.
-			} catch (e) {
-				if (currentChannel !== channel) return;
-				error = `Failed to cancel generation: ${describeError(e)}`;
-				canCancel = true;
-			}
-		},
-	};
-	return conversation;
+	async cancelGeneration() {
+		const run = this.#run;
+		if (!run?.canCancel) return;
+		run.canCancel = false;
+		try {
+			// Only the terminal channel event settles the run.
+			await invoke('cancel_generation', { conversationId: this.id });
+		} catch (e) {
+			if (this.#run !== run) return;
+			this.error = `Failed to cancel generation: ${describeError(e)}`;
+			run.canCancel = true;
+		}
+	}
 }
+
+export type { Conversation };
 
 const storageKey = (collectionId: string) =>
 	`insight:activeConversationId:${collectionId}`;
@@ -188,14 +160,14 @@ function persistSelection(collectionId: string, id: string | null): void {
 	}
 }
 
-function choose(collectionId: string, conversation: Session): void {
+function choose(conversation: Conversation): void {
 	pendingSelection = null;
 	selected = conversation;
-	persistSelection(collectionId, conversation.id);
+	persistSelection(conversation.collectionId, conversation.id);
 }
 
 function chooseDraft(collectionId: string): void {
-	choose(collectionId, createSession(collectionId));
+	choose(new Conversation(collectionId));
 }
 
 function openConversation(
@@ -204,9 +176,9 @@ function openConversation(
 	onFailure: (error: unknown) => void | Promise<void>,
 ): Promise<void> {
 	const key = runKey(collectionId, id);
-	const session = running.get(key);
-	if (session) {
-		choose(collectionId, session);
+	const live = running.get(key);
+	if (live) {
+		choose(live);
 		return Promise.resolve();
 	}
 	if (pendingSelection?.id === id) return pendingSelection.done;
@@ -216,10 +188,7 @@ function openConversation(
 		done: loadConversation(collectionId, id).then(
 			(view) => {
 				if (pendingSelection === request)
-					choose(
-						collectionId,
-						running.get(key) ?? createSession(collectionId, view),
-					);
+					choose(running.get(key) ?? new Conversation(collectionId, view));
 			},
 			(e) => {
 				if (pendingSelection !== request) return;
@@ -271,8 +240,8 @@ export async function selectConversation(id: string): Promise<void> {
 		return;
 	}
 	await openConversation(collectionId, id, (e) => {
-		selected ??= createSession(collectionId);
-		selected.setError(`Failed to load conversation: ${describeError(e)}`);
+		selected ??= new Conversation(collectionId);
+		selected.error = `Failed to load conversation: ${describeError(e)}`;
 	});
 }
 
@@ -296,37 +265,31 @@ export async function deleteConversation(
 		await deleteConversationCommand(collectionId, id);
 	} catch (e) {
 		if (activeCollectionId === collectionId && selected === previous) {
-			selected ??= createSession(collectionId);
-			selected.setError(`Failed to delete conversation: ${describeError(e)}`);
+			selected ??= new Conversation(collectionId);
+			selected.error = `Failed to delete conversation: ${describeError(e)}`;
 		}
 		return false;
 	}
 
-	if (activeCollectionId === collectionId) {
-		const deletingPending = pendingSelection?.id === id;
-		if (deletingPending) pendingSelection = null;
-		if (selected?.id === id || (deletingPending && !selected)) {
-			selected = null;
-			persistSelection(collectionId, null);
-			const next = remainingConversations[0]?.id;
-			if (!pendingSelection) {
-				if (next)
-					await openConversation(collectionId, next, () =>
-						chooseDraft(collectionId),
-					);
-				else chooseDraft(collectionId);
-			}
-		}
+	if (activeCollectionId !== collectionId) return true;
+	if (pendingSelection?.id === id) pendingSelection = null;
+	if (selected && selected.id !== id) return true;
+
+	selected = null;
+	persistSelection(collectionId, null);
+	if (!pendingSelection) {
+		const next = remainingConversations[0]?.id;
+		if (next)
+			await openConversation(collectionId, next, () =>
+				chooseDraft(collectionId),
+			);
+		else chooseDraft(collectionId);
 	}
 	return true;
 }
 
 export function getActiveCollectionId(): string | null {
 	return activeCollectionId;
-}
-
-export function getActiveId(): string | null {
-	return selected?.id ?? null;
 }
 
 export function getSelected(): Conversation | null {

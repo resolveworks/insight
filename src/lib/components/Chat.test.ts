@@ -1,9 +1,18 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@testing-library/svelte';
+import {
+	act,
+	render,
+	screen,
+	cleanup,
+	fireEvent,
+	waitFor,
+} from '@testing-library/svelte';
+import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import Chat from './Chat.svelte';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
+	ChatEvent,
 	Citation,
 	ConversationSummary,
 	PassageRef,
@@ -475,6 +484,47 @@ describe('Chat', () => {
 		expect(screen.queryByText('Reasoning')).not.toBeInTheDocument();
 		expect(screen.getByRole('status', { name: 'Thinking' })).toBeVisible();
 		expect(label.closest('details')).not.toHaveAttribute('open');
+	});
+
+	it('follows a streaming answer only while reading at the bottom', async () => {
+		await renderChat(
+			'scrolled-up',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [userItem('Earlier question')],
+			},
+		);
+		let channel: Channel<ChatEvent>;
+		mockIPC((cmd, args) => {
+			if (cmd === 'send_message')
+				channel = (args as { onEvent: Channel<ChatEvent> }).onEvent;
+		});
+		const answer = (text: string) =>
+			act(() =>
+				channel.onmessage({
+					type: 'item_upserted',
+					item: item('1-0', 'assistant_text', {
+						text,
+						provisional: true,
+						streaming: true,
+					}),
+				}),
+			);
+		await fireEvent.input(screen.getByRole('textbox'), {
+			target: { value: 'Follow up' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+		const log = screen.getByRole('log');
+		// jsdom doesn't lay out the transcript.
+		Object.defineProperty(log, 'clientHeight', { value: 400 });
+		Object.defineProperty(log, 'scrollHeight', { value: 2000 });
+		log.scrollTop = 800;
+		await answer('Emissions fell');
+		expect(log.scrollTop).toBe(800);
+		log.scrollTop = 1600;
+		await answer('Emissions fell by 4%');
+		await waitFor(() => expect(log.scrollTop).toBe(2000));
 	});
 
 	it('previews completed reasoning on one line', async () => {
