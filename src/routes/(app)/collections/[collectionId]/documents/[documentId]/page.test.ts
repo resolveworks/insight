@@ -909,8 +909,8 @@ describe('Canonical Markdown in Read', () => {
 			'<iframe src="https://remote.test"></iframe><img src="https://remote.test/raw.png">',
 			'<!-- <script>bad()</script> -->',
 			'[unsafe](javascript:bad()) [safe](https://example.test/)',
-			'![retained](image_0.jpeg) ![repeat](image_0.jpeg) ![wrong suffix](image_0.png)',
-			'![svg](image_1.svg) ![html](image_2.png) ![unknown](image_9.jpeg)',
+			'![retained](charts/Sales) ![repeat](charts/Sales) ![wrong case](charts/sales)',
+			'![svg](image_1.svg) ![html](image_2.png) ![unknown](image_0.jpeg)',
 			'![remote](https://remote.test/image_0.jpeg) ![peer](//peer.test/image_0.jpeg) ![relative](other/image_0.jpeg) ![inline](data:image/png;base64,abc)',
 		].join('\n\n');
 		const calls = serve({
@@ -918,9 +918,9 @@ describe('Canonical Markdown in Read', () => {
 				extraction(markdown, {
 					revision: 'retained-root',
 					figures: [
-						{ occurrence: 0, mime: 'image/jpeg' },
-						{ occurrence: 1, mime: 'image/svg+xml' },
-						{ occurrence: 2, mime: 'text/html' },
+						{ occurrence: 0, href: 'charts/Sales', mime: 'image/jpeg' },
+						{ occurrence: 1, href: 'image_1.svg', mime: 'image/svg+xml' },
+						{ occurrence: 2, href: 'image_2.png', mime: 'text/html' },
 					],
 				}),
 			get_document_figure: () => new Uint8Array([0xff, 0xd8]).buffer,

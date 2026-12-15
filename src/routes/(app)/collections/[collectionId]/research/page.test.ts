@@ -723,7 +723,7 @@ describe('Research source preview', () => {
 		const calls = mockResearchIPC((cmd) => {
 			if (cmd === 'get_document_extraction')
 				return extraction(prefix + 'The cited sentence has context.', {
-					figures: [{ occurrence: 0, mime: 'image/png' }],
+					figures: [{ occurrence: 0, href: 'image_0.png', mime: 'image/png' }],
 				});
 			if (cmd === 'get_document_figure') return new Uint8Array([0]).buffer;
 		});
@@ -785,8 +785,9 @@ describe('Research source preview', () => {
 		const calls = mockResearchIPC(
 			(cmd) => {
 				if (cmd === 'get_document_extraction')
-					return extraction('![First](image_0.png)\n\n![Second](image_1.png)', {
-						figures: [0, 1].map((occurrence) => ({
+					return extraction('![First](image_1.png)\n\n![Second](diagram)', {
+						figures: ['image_1.png', 'diagram'].map((href, occurrence) => ({
+							href,
 							occurrence,
 							mime: 'image/png',
 						})),

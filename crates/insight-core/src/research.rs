@@ -51,18 +51,13 @@ pub struct TextSegment {
     pub highlight: bool,
 }
 
-/// A figure of an extraction revision, addressed by occurrence.
-///
-/// The occurrence is the extractor's image index: the canonical Markdown
-/// references the same image as `image_<occurrence>.<format>`. The format is
-/// the extractor's own (for example `jpeg`), which `mime` cannot reconstruct,
-/// so it is left where the canonical text carries it. Figures are addressed by
-/// occurrence because it is the one handle the stored evidence and the
-/// canonical text both carry.
+/// A figure in a retained extraction, shared by the reader and the read tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FigureHandle {
-    /// The figure's occurrence index within the document's evidence.
+    /// Zero-based index among figures in this revision, used for reads and citations.
     pub occurrence: usize,
+    /// Exact image destination in the canonical Markdown.
+    pub href: String,
     /// The figure's media type.
     pub mime: String,
 }
@@ -996,6 +991,7 @@ fn figure_handles(resources: &[ResourceRef]) -> Vec<FigureHandle> {
         .enumerate()
         .map(|(occurrence, figure)| FigureHandle {
             occurrence,
+            href: figure.metadata.href.clone(),
             mime: figure.metadata.mime.clone(),
         })
         .collect()

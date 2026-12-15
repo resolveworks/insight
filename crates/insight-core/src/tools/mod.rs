@@ -221,9 +221,8 @@ pub struct ReadArgs {
     pub offset: Option<usize>,
     /// Maximum bytes to return (default 4000, maximum 32000).
     pub max_bytes: Option<usize>,
-    /// Occurrence index of a figure to open instead of text, from a passage's
-    /// `figures`: the number in the canonical Markdown's
-    /// `image_<occurrence>.<format>` reference.
+    /// To open a figure instead of text, pass its zero-based `occurrence`
+    /// from the passage's `figures` list.
     pub figure: Option<usize>,
 }
 
@@ -274,7 +273,7 @@ impl Tool for Read {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. For a text read, pass the revision when you have it: offsets are never applied to a different extraction. Every passage lists figures by occurrence, the number in the canonical Markdown's image_<occurrence>.<format> reference.".to_string()
+        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. Pass the revision when you have it: offsets and figures belong to one extraction. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -355,7 +354,7 @@ impl Read {
                 revision,
                 occurrence,
             },
-            description: format!("Figure {occurrence} ({}). The canonical Markdown references it as image_{occurrence}.<format>. {note}", figure.mime),
+            description: format!("Figure {occurrence} ({}). {note}", figure.mime),
         };
         let value = serde_json::to_value(reference).map_err(ToolExecutionError::from_error)?;
         match media_type {
@@ -592,6 +591,9 @@ mod tests {
         assert_eq!(passage.figures.len(), 1);
         assert_eq!(passage.figures[0].occurrence, 0);
         assert_eq!(passage.figures[0].mime, "image/jpeg");
+        assert!(passage
+            .text()
+            .contains(&format!("]({})", passage.figures[0].href)));
 
         // An omitted revision still yields a reference to the exact extraction.
         let output = read(
