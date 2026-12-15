@@ -32,7 +32,7 @@ impl CollectionWatcher {
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             let acquire = tokio::spawn(acquisition::run(
-                namespace,
+                doc.clone(),
                 storage,
                 work.clone(),
                 index.clone(),
