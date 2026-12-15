@@ -23,10 +23,6 @@ import { load } from './+page';
 import DocumentPage from './+page@[collectionId].svelte';
 import type { PageProps } from './$types';
 
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async () => () => {}),
-}));
-
 const params = { collectionId: 'col1', documentId: 'doc1' };
 const readerPath = '/collections/col1/documents/doc1';
 const ocrSettings: OcrSettings = {

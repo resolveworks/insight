@@ -11,10 +11,6 @@ interface CollectionInvalidated {
 	collection_id: string;
 }
 
-interface SharingStatusChanged {
-	namespace: string | null;
-}
-
 /** The data dependencies loads declare and mutations refresh. */
 export const dataKeys = {
 	collections: 'app:collections',
@@ -55,9 +51,13 @@ export async function refreshDocuments(collectionId: string): Promise<void> {
 	await invalidateData(dataKeys.collection(collectionId));
 }
 
+function collectionKeys(collectionId: string): string[] {
+	return [dataKeys.collections, dataKeys.collection(collectionId)];
+}
+
 /** Re-read a collection and the collection list. */
 export async function refreshCollection(collectionId: string): Promise<void> {
-	await Promise.all([refreshCollections(), refreshDocuments(collectionId)]);
+	await Promise.all(collectionKeys(collectionId).map(invalidateData));
 }
 
 /** Re-read sharing status for every collection. */
@@ -82,19 +82,24 @@ export async function refreshOcr(): Promise<void> {
 	await invalidateData(dataKeys.ocr);
 }
 
-const pendingPipelineRefreshes = new Set<string>();
+const pendingRefreshes = new Set<string>();
 let navigationReady = false;
 let refreshing = false;
 
-/** Refresh only the committed page. Coalesce arrivals while refreshes are in flight. */
-export async function flushPipelineRefreshes(): Promise<void> {
+function queueRefresh(keys: string[]): void {
+	for (const key of keys) pendingRefreshes.add(key);
+	if (navigationReady && pendingRefreshes.size > 0) void flushRefreshes();
+}
+
+/** Kit has no page to invalidate until the first afterNavigate. */
+export async function flushRefreshes(): Promise<void> {
 	navigationReady = true;
 	if (refreshing) return;
 	refreshing = true;
 	try {
-		while (pendingPipelineRefreshes.size > 0) {
-			const keys = [...pendingPipelineRefreshes];
-			pendingPipelineRefreshes.clear();
+		while (pendingRefreshes.size > 0) {
+			const keys = [...pendingRefreshes];
+			pendingRefreshes.clear();
 			await Promise.all(keys.map(invalidateData));
 		}
 	} finally {
@@ -111,19 +116,19 @@ export function observePipelineProgress(
 	const change = mergePipelineProgress(progress);
 	if (!change) return;
 
+	const keys: string[] = [];
 	const id = progress.collection_id;
 	const catalogCompleted =
 		isCatalogComplete(progress.search) &&
 		!isCatalogComplete(change.previous?.search);
 	if (!progress.active || catalogCompleted) {
 		// The filename listing can be complete before text search catches up.
-		pendingPipelineRefreshes.add(dataKeys.collections);
-		pendingPipelineRefreshes.add(dataKeys.collection(id));
+		keys.push(...collectionKeys(id));
 	} else if (
 		progress.listing_revision !== (change.previous?.listing_revision ?? 0)
 	) {
 		// Index commits can change the filename listing while the pipeline is busy.
-		pendingPipelineRefreshes.add(dataKeys.listing(id));
+		keys.push(dataKeys.listing(id));
 	}
 
 	const previousImport = change.previous?.import;
@@ -133,30 +138,22 @@ export function observePipelineProgress(
 		progress.import?.id !== previousImport?.id ||
 		progress.import?.failed_to_import !== previousImport?.failed_to_import
 	) {
-		pendingPipelineRefreshes.add(dataKeys.importFailures(id));
+		keys.push(dataKeys.importFailures(id));
 	}
-	if (navigationReady && pendingPipelineRefreshes.size > 0)
-		void flushPipelineRefreshes();
-}
-
-let listenersReady: Promise<void> | undefined;
-
-/** Share one subscription between the app shell and initial collection reads. */
-export function startInvalidationListeners(): Promise<void> {
-	return (listenersReady ??= registerListeners());
+	queueRefresh(keys);
 }
 
 /** This module is the single consumer of backend invalidation signals. */
-async function registerListeners(): Promise<void> {
+export async function registerListeners(): Promise<void> {
 	await Promise.all([
 		listen<CollectionInvalidated>('collection-invalidated', (event) => {
-			void refreshCollection(event.payload.collection_id);
+			queueRefresh(collectionKeys(event.payload.collection_id));
 		}),
 		listen<PipelineProgress>('pipeline-progress', (event) => {
 			observePipelineProgress(event.payload);
 		}),
-		listen<SharingStatusChanged>('sharing-status-changed', () => {
-			void refreshSharing();
+		listen('sharing-status-changed', () => {
+			queueRefresh([dataKeys.sharing]);
 		}),
 	]);
 }
