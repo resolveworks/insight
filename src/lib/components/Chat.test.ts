@@ -1,28 +1,24 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import {
+	act,
 	render,
 	screen,
 	cleanup,
 	fireEvent,
 	waitFor,
 } from '@testing-library/svelte';
+import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { page } from '$app/state';
 import Chat from './Chat.svelte';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
+	ChatEvent,
 	Citation,
 	ConversationSummary,
 	PassageRef,
 	TranscriptItem,
 	TranscriptKind,
 } from '#lib/types/chat.js';
-
-/** jsdom lays out nothing: give the transcript a viewport shorter than its content. */
-function scrollableTranscript(transcript: HTMLElement) {
-	Object.defineProperty(transcript, 'clientHeight', { value: 400 });
-	Object.defineProperty(transcript, 'scrollHeight', { value: 2000 });
-}
 
 const collection = {
 	id: 'col1',
@@ -120,17 +116,12 @@ async function renderChat(
 				transcript: opts.transcript ?? [],
 			};
 		}
-		if (cmd === 'list_providers') return [];
 	});
 
 	await chat.initialize(collectionId, opts.conversations ?? []);
-	page.data = {
-		provider: {
-			current: null,
-			status: { family: null, model: null, error: null },
-		},
-	};
-	render(Chat, { props: { ...props, ...overrides } });
+	const conversation = chat.getSelected();
+	if (!conversation) throw new Error('Expected a selected conversation');
+	render(Chat, { props: { ...props, ...overrides, conversation } });
 }
 
 describe('Chat', () => {
@@ -452,61 +443,6 @@ describe('Chat', () => {
 		expect(link).toHaveTextContent('excerpt text');
 	});
 
-	it('shows evidence that streamed in and keeps it across the commit', async () => {
-		await renderChat(
-			'streamed-evidence',
-			{},
-			{
-				conversations: [{ id: 'c1', title: 'Existing chat' }],
-				transcript: [],
-			},
-		);
-
-		// Both streamed items belong to the in-flight run.
-		const call = {
-			...toolCall('0-0', 'search', { query: 'climate' }),
-			provisional: true,
-		};
-		const result = toolResult(
-			'1-0',
-			'search',
-			{ total_hits: 1 },
-			{
-				provisional: true,
-				evidence: [evidenceRef({}, 'the climate budget')],
-			},
-		);
-		chat.applyEvent({ type: 'item_upserted', item: call });
-		chat.applyEvent({ type: 'item_upserted', item: result });
-
-		const label = await screen.findByText('Search “climate”');
-		await fireEvent.click(label);
-		expect(screen.getByText('the climate budget')).toBeVisible();
-
-		// The committing run replaces its provisional items with the stored ones,
-		// and the reconciliation reload re-reads the same evidence.
-		const committed = [
-			{ ...call, provisional: false },
-			{ ...result, provisional: false },
-		];
-		mockIPC((cmd) => {
-			if (cmd === 'load_conversation') {
-				return {
-					id: 'c1',
-					collection_id: 'streamed-evidence',
-					title: 'Existing chat',
-					transcript: committed,
-				};
-			}
-			if (cmd === 'list_providers') return [];
-		});
-		chat.applyEvent({ type: 'run_finished', items: committed });
-
-		await waitFor(() => expect(chat.getItems()).toEqual(committed));
-		expect(screen.getAllByRole('link')).toHaveLength(1);
-		expect(screen.getByText('the climate budget')).toBeVisible();
-	});
-
 	it('renders an unknown tool from its name and parsed arguments', async () => {
 		await renderChat(
 			'unknown-tool',
@@ -550,7 +486,7 @@ describe('Chat', () => {
 		expect(label.closest('details')).not.toHaveAttribute('open');
 	});
 
-	it('follows new content only while the transcript is at its end', async () => {
+	it('follows a streaming answer only while reading at the bottom', async () => {
 		await renderChat(
 			'scrolled-up',
 			{},
@@ -559,33 +495,36 @@ describe('Chat', () => {
 				transcript: [userItem('Earlier question')],
 			},
 		);
-
-		const transcript = await screen.findByRole('log');
-		scrollableTranscript(transcript);
-
-		// Reader parks well above the end of the conversation.
-		transcript.scrollTop = 800;
-		chat.applyEvent({
-			type: 'item_upserted',
-			item: item('1-0', 'assistant_text', {
-				text: 'Emissions fell',
-				streaming: true,
-			}),
+		let channel: Channel<ChatEvent>;
+		mockIPC((cmd, args) => {
+			if (cmd === 'send_message')
+				channel = (args as { onEvent: Channel<ChatEvent> }).onEvent;
 		});
-		await screen.findByText('Emissions fell');
-		expect(transcript.scrollTop).toBe(800);
-
-		// Back at the end, the transcript follows the newest content again.
-		transcript.scrollTop = 1600;
-		chat.applyEvent({
-			type: 'item_upserted',
-			item: item('1-0', 'assistant_text', {
-				text: 'Emissions fell by 4%',
-				streaming: true,
-			}),
+		const answer = (text: string) =>
+			act(() =>
+				channel.onmessage({
+					type: 'item_upserted',
+					item: item('1-0', 'assistant_text', {
+						text,
+						provisional: true,
+						streaming: true,
+					}),
+				}),
+			);
+		await fireEvent.input(screen.getByRole('textbox'), {
+			target: { value: 'Follow up' },
 		});
-		await screen.findByText('Emissions fell by 4%');
-		await waitFor(() => expect(transcript.scrollTop).toBe(2000));
+		await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+		const log = screen.getByRole('log');
+		// jsdom doesn't lay out the transcript.
+		Object.defineProperty(log, 'clientHeight', { value: 400 });
+		Object.defineProperty(log, 'scrollHeight', { value: 2000 });
+		log.scrollTop = 800;
+		await answer('Emissions fell');
+		expect(log.scrollTop).toBe(800);
+		log.scrollTop = 1600;
+		await answer('Emissions fell by 4%');
+		await waitFor(() => expect(log.scrollTop).toBe(2000));
 	});
 
 	it('previews completed reasoning on one line', async () => {

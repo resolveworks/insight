@@ -1,12 +1,3 @@
-/**
- * Conversations store. Owns the active conversation's transcript and the
- * streaming chat run.
- *
- * Each send opens a Tauri Channel; the backend streams `ChatEvent`s carrying
- * app-owned `TranscriptItem`s, which the store applies to the active
- * transcript in place. After the run finishes or fails, the authoritative
- * history is re-read via `load_conversation`.
- */
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { refreshConversations } from '#lib/invalidation.js';
 import {
@@ -22,18 +13,137 @@ import type {
 	TranscriptItem,
 } from '#lib/types/chat.js';
 
-// =============================================================================
-// State
-// =============================================================================
+let activeCollectionId = $state<string | null>(null);
+let selected = $state.raw<Conversation | null>(null);
+let pendingSelection: { id: string; done: Promise<void> } | null = null;
 
-const STORAGE_KEY_PREFIX = 'insight:activeConversationId:';
+// Only running conversations need to be reachable after switching away.
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const running = new Map<string, Conversation>();
+const runKey = (collectionId: string, id: string) => `${collectionId}:${id}`;
 
-function storageKey(collectionId: string): string {
-	return `${STORAGE_KEY_PREFIX}${collectionId}`;
+/** A draft and the same conversation once its first message creates it. */
+class Conversation {
+	readonly collectionId: string;
+	id: string | null;
+	items: TranscriptItem[];
+	error = $state<string | null>(null);
+	#run = $state<{ canCancel: boolean } | null>(null);
+
+	constructor(collectionId: string, view?: ConversationView) {
+		this.collectionId = collectionId;
+		this.id = $state(view?.id ?? null);
+		this.items = $state.raw(view?.transcript ?? []);
+	}
+
+	get isGenerating() {
+		return this.#run !== null;
+	}
+
+	get canCancel() {
+		return this.#run?.canCancel ?? false;
+	}
+
+	async sendMessage(text: string) {
+		const message = text.trim();
+		if (!message || this.#run) return;
+		this.error = null;
+		this.#run = { canCancel: false };
+		const run = this.#run;
+		const { collectionId } = this;
+		const creating = this.id === null;
+		if (this.id === null) {
+			try {
+				const created = await startChat(collectionId);
+				this.id = created.id;
+				if (selected === this) persistSelection(collectionId, this.id);
+			} catch (e) {
+				this.error = `Failed to start chat: ${describeError(e)}`;
+				this.#run = null;
+				return;
+			}
+		}
+
+		const conversationId = this.id;
+		const key = runKey(collectionId, conversationId);
+		running.set(key, this);
+		// Rust finishes with the committed turn, not the provisional stream.
+		const history = this.items;
+		const onEvent = new Channel<ChatEvent>((event) => {
+			if (event.type === 'item_upserted') {
+				const index = this.items.findLastIndex(
+					(item) => item.key === event.item.key,
+				);
+				this.items =
+					index === -1
+						? [...this.items, event.item]
+						: this.items.with(index, event.item);
+				return;
+			}
+
+			running.delete(key);
+			this.#run = null;
+			if (event.type === 'run_finished') {
+				// Cancellation commits nothing.
+				this.items = [...history, ...event.items];
+				if (event.items.length) void refreshConversations(collectionId);
+			} else {
+				this.items = history;
+				this.error = event.message;
+				if (selected === this) void this.#recover(conversationId);
+			}
+		});
+		try {
+			const admission = invoke('send_message', {
+				collectionId,
+				conversationId,
+				message,
+				onEvent,
+			});
+			if (creating) void refreshConversations(collectionId);
+			await admission;
+			run.canCancel = true;
+		} catch (e) {
+			running.delete(key);
+			this.#run = null;
+			this.error = `Failed to send message: ${describeError(e)}`;
+		}
+	}
+
+	// Rig may have saved messages before Insight failed to record the turn.
+	async #recover(id: string) {
+		this.#run = { canCancel: false };
+		try {
+			this.items = (await loadConversation(this.collectionId, id)).transcript;
+		} catch {
+			// Keep the committed prefix and the original run error.
+		} finally {
+			this.#run = null;
+			void refreshConversations(this.collectionId);
+		}
+	}
+
+	async cancelGeneration() {
+		const run = this.#run;
+		if (!run?.canCancel) return;
+		run.canCancel = false;
+		try {
+			// Only the terminal channel event settles the run.
+			await invoke('cancel_generation', { conversationId: this.id });
+		} catch (e) {
+			if (this.#run !== run) return;
+			this.error = `Failed to cancel generation: ${describeError(e)}`;
+			run.canCancel = true;
+		}
+	}
 }
 
+export type { Conversation };
+
+const storageKey = (collectionId: string) =>
+	`insight:activeConversationId:${collectionId}`;
+
 function readStoredId(collectionId: string): string | null {
-	if (typeof window === 'undefined') return null;
 	try {
 		return localStorage.getItem(storageKey(collectionId));
 	} catch {
@@ -41,309 +151,147 @@ function readStoredId(collectionId: string): string | null {
 	}
 }
 
-let activeCollectionId = $state<string | null>(null);
-let activeId = $state<string | null>(null);
-let items = $state<TranscriptItem[]>([]);
-let isGenerating = $state(false);
-let error = $state<string | null>(null);
-
-let initPromise: Promise<void> | null = null;
-
-// =============================================================================
-// Internal helpers
-// =============================================================================
-
-function persistActiveId() {
-	if (typeof window === 'undefined' || !activeCollectionId) return;
+function persistSelection(collectionId: string, id: string | null): void {
 	try {
-		const key = storageKey(activeCollectionId);
-		if (activeId) {
-			localStorage.setItem(key, activeId);
-		} else {
-			localStorage.removeItem(key);
-		}
+		if (id) localStorage.setItem(storageKey(collectionId), id);
+		else localStorage.removeItem(storageKey(collectionId));
 	} catch {
-		// Storage unavailable (private mode / test environments): skip.
+		// Storage may be unavailable.
 	}
 }
 
-/** Drop the active conversation's state. */
-function resetActive() {
-	activeId = null;
-	items = [];
-	isGenerating = false;
+function choose(conversation: Conversation): void {
+	pendingSelection = null;
+	selected = conversation;
+	persistSelection(conversation.collectionId, conversation.id);
 }
 
-/** Drop the active conversation and land in the draft state (no IPC). */
-function clearActive() {
-	resetActive();
-	persistActiveId();
+function chooseDraft(collectionId: string): void {
+	choose(new Conversation(collectionId));
 }
 
-function adoptConversation(conv: ConversationView) {
-	activeId = conv.id;
-	items = conv.transcript;
-}
-
-/** Replace the item with the same key, or append it when absent. */
-function upsertItem(item: TranscriptItem): void {
-	const index = items.findIndex((existing) => existing.key === item.key);
-	if (index === -1) {
-		items = [...items, item];
-		return;
-	}
-	const next = items.slice();
-	next[index] = item;
-	items = next;
-}
-
-/** Re-read the active conversation after a run, then refresh the list. */
-function reconcile(): void {
-	const conversationId = activeId;
-	const collectionId = activeCollectionId;
-	if (!conversationId || !collectionId) {
-		throw new Error('Cannot reconcile a run without an active conversation');
-	}
-	void (async () => {
-		await loadById(conversationId, { silent: true });
-		await refreshConversations(collectionId);
-	})();
-}
-
-/** Apply one streamed event to the active transcript. */
-export function applyEvent(event: ChatEvent): void {
-	switch (event.type) {
-		case 'item_upserted':
-			upsertItem(event.item);
-			break;
-
-		case 'run_finished':
-			items = [...items.filter((item) => !item.provisional), ...event.items];
-			isGenerating = false;
-			reconcile();
-			break;
-
-		case 'run_failed':
-			items = items.filter((item) => !item.provisional);
-			error = event.message;
-			isGenerating = false;
-			reconcile();
-			break;
-	}
-}
-
-async function loadById(
+function openConversation(
+	collectionId: string,
 	id: string,
-	opts: { silent?: boolean } = {},
-): Promise<boolean> {
-	try {
-		if (!opts.silent) error = null;
-
-		const collectionId = activeCollectionId;
-		if (!collectionId) {
-			throw new Error('Cannot load a conversation without a collection');
-		}
-
-		const conv = await loadConversation(collectionId, id);
-
-		adoptConversation(conv);
-		persistActiveId();
-		return true;
-	} catch (e) {
-		if (!opts.silent) {
-			error = `Failed to load conversation: ${describeError(e)}`;
-		}
-		return false;
+	onFailure: (error: unknown) => void | Promise<void>,
+): Promise<void> {
+	const key = runKey(collectionId, id);
+	const live = running.get(key);
+	if (live) {
+		choose(live);
+		return Promise.resolve();
 	}
+	if (pendingSelection?.id === id) return pendingSelection.done;
+
+	const request = {
+		id,
+		done: loadConversation(collectionId, id).then(
+			(view) => {
+				if (pendingSelection === request)
+					choose(running.get(key) ?? new Conversation(collectionId, view));
+			},
+			(e) => {
+				if (pendingSelection !== request) return;
+				pendingSelection = null;
+				return onFailure(e);
+			},
+		),
+	};
+	pendingSelection = request;
+	return request.done;
 }
 
-async function createNew(): Promise<boolean> {
-	try {
-		error = null;
-
-		const collectionId = activeCollectionId;
-		if (!collectionId) {
-			throw new Error('Cannot start a chat without a collection');
-		}
-
-		const conv = await startChat(collectionId);
-
-		adoptConversation(conv);
-		persistActiveId();
-		return true;
-	} catch (e) {
-		error = `Failed to start chat: ${describeError(e)}`;
-		return false;
-	}
-}
-
-// =============================================================================
-// Public API
-// =============================================================================
-
-/**
- * Bind the store to a collection and open its initial conversation.
- * Idempotent per collection. Switching collections resets all per-conversation
- * state, then opens the stored conversation if it is still in the list, else
- * the most recent one, else the draft state (nothing is persisted until the
- * first message is sent).
- */
+/** Open a collection's remembered chat, most recent chat, or a fresh draft. */
 export async function initialize(
 	collectionId: string,
 	conversations: ConversationSummary[],
 ): Promise<void> {
 	if (activeCollectionId === collectionId) {
-		await initPromise;
+		await pendingSelection?.done;
 		return;
 	}
-	if (initPromise) {
-		await initPromise;
-		if (activeCollectionId === collectionId) return;
-	}
+	activeCollectionId = collectionId;
+	pendingSelection = null;
+	selected = null;
 
-	initPromise = (async () => {
-		resetActive();
-		activeCollectionId = collectionId;
-		error = null;
-
-		const stored = readStoredId(collectionId);
-		if (stored && conversations.some((c) => c.id === stored)) {
-			if (await loadById(stored, { silent: true })) return;
-		}
-		if (conversations.length > 0) {
-			await loadById(conversations[0].id, { silent: true });
-			return;
-		}
-		// Draft state: activeId stays null; the conversation is created on the
-		// first sendMessage.
-		persistActiveId();
-	})();
-
-	try {
-		await initPromise;
-	} finally {
-		initPromise = null;
+	const draft = () => chooseDraft(collectionId);
+	const recent = conversations[0]?.id;
+	const openRecent = () =>
+		recent ? openConversation(collectionId, recent, draft) : draft();
+	const stored = readStoredId(collectionId);
+	if (
+		stored &&
+		stored !== recent &&
+		conversations.some((c) => c.id === stored)
+	) {
+		await openConversation(collectionId, stored, openRecent);
+	} else {
+		await openRecent();
 	}
 }
 
-/** Load a conversation by ID (called when the user clicks a history item). */
+/** Select from history, reusing a running chat without loading its transcript. */
 export async function selectConversation(id: string): Promise<void> {
-	if (id === activeId) return;
-	await loadById(id);
+	const collectionId = activeCollectionId;
+	if (!collectionId)
+		throw new Error('Cannot select a chat without a collection');
+	if (selected?.id === id) {
+		pendingSelection = null;
+		return;
+	}
+	await openConversation(collectionId, id, (e) => {
+		selected ??= new Conversation(collectionId);
+		selected.error = `Failed to load conversation: ${describeError(e)}`;
+	});
 }
 
-/**
- * Start a new draft conversation (called by the "New Chat" button). Local
- * only: no IPC — the conversation is persisted on the first sendMessage.
- */
+/** Select a new draft without persisting it or interrupting the previous chat. */
 export function newConversation(): void {
-	clearActive();
+	if (!activeCollectionId)
+		throw new Error('Cannot start a chat without a collection');
+	chooseDraft(activeCollectionId);
 }
 
-/**
- * Delete a conversation. If it was active, open the next one in
- * `remainingConversations`, or enter the draft state if none remain.
- */
+/** Delete a chat, choosing the most recent remaining chat if needed. */
 export async function deleteConversation(
 	id: string,
 	remainingConversations: ConversationSummary[],
 ): Promise<boolean> {
 	const collectionId = activeCollectionId;
 	if (!collectionId) return false;
-
-	const wasActive = activeId === id;
+	const previous = selected;
 
 	try {
 		await deleteConversationCommand(collectionId, id);
 	} catch (e) {
-		error = `Failed to delete conversation: ${describeError(e)}`;
+		if (activeCollectionId === collectionId && selected === previous) {
+			selected ??= new Conversation(collectionId);
+			selected.error = `Failed to delete conversation: ${describeError(e)}`;
+		}
 		return false;
 	}
 
-	if (wasActive) {
-		clearActive();
-		if (remainingConversations.length > 0) {
-			await loadById(remainingConversations[0].id, { silent: true });
-		}
-		// Otherwise: stay in draft state (already set by clearActive).
+	if (activeCollectionId !== collectionId) return true;
+	if (pendingSelection?.id === id) pendingSelection = null;
+	if (selected && selected.id !== id) return true;
+
+	selected = null;
+	persistSelection(collectionId, null);
+	if (!pendingSelection) {
+		const next = remainingConversations[0]?.id;
+		if (next)
+			await openConversation(collectionId, next, () =>
+				chooseDraft(collectionId),
+			);
+		else chooseDraft(collectionId);
 	}
 	return true;
 }
-
-/** Send a user message to the active conversation. */
-export async function sendMessage(text: string): Promise<void> {
-	const trimmed = text.trim();
-	if (!trimmed || isGenerating) return;
-	const collectionId = activeCollectionId;
-	if (!collectionId) {
-		throw new Error('Cannot send a message without a collection');
-	}
-
-	// The run is marked from the moment the send lands, before the draft
-	// conversation exists; the run's own events clear it.
-	isGenerating = true;
-
-	// Draft state: persist the conversation in the active collection now.
-	if (!activeId) {
-		const created = await createNew();
-		if (!created) {
-			isGenerating = false;
-			return;
-		}
-	}
-
-	const convId = activeId!;
-	error = null;
-
-	const channel = new Channel<ChatEvent>();
-	channel.onmessage = (event) => {
-		if (convId !== activeId) return;
-		applyEvent(event);
-	};
-
-	try {
-		await invoke('send_message', {
-			collectionId,
-			conversationId: convId,
-			message: trimmed,
-			onEvent: channel,
-		});
-	} catch (e) {
-		error = `Failed to send message: ${describeError(e)}`;
-		isGenerating = false;
-	}
-}
-
-/** Cancel an in-flight generation. */
-export async function cancelGeneration(): Promise<void> {
-	if (!activeId) return;
-	try {
-		await invoke('cancel_generation', { conversationId: activeId });
-	} finally {
-		isGenerating = false;
-	}
-}
-
-// =============================================================================
-// Reactive getters
-// =============================================================================
 
 export function getActiveCollectionId(): string | null {
 	return activeCollectionId;
 }
 
-export function getActiveId(): string | null {
-	return activeId;
-}
-
-export function getItems(): TranscriptItem[] {
-	return items;
-}
-
-export function getIsGenerating(): boolean {
-	return isGenerating;
-}
-
-export function getError(): string | null {
-	return error;
+export function getSelected(): Conversation | null {
+	return selected;
 }

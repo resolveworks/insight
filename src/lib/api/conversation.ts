@@ -24,15 +24,9 @@ export function loadConversation(
 	});
 }
 
-/** Start a chat and re-read the collection's conversation list. */
-export async function startChat(
-	collectionId: string,
-): Promise<ConversationView> {
-	const conversation = await invoke<ConversationView>('start_chat', {
-		collectionId,
-	});
-	await refreshConversations(collectionId);
-	return conversation;
+/** Start a chat and return its ID before the conversation list is refreshed. */
+export function startChat(collectionId: string): Promise<ConversationView> {
+	return invoke<ConversationView>('start_chat', { collectionId });
 }
 
 /** Delete a conversation and re-read the collection's conversation list. */

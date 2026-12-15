@@ -8,19 +8,21 @@
 	import EmptyState from './EmptyState.svelte';
 	import ActivityStepView from './ActivityStep.svelte';
 	import Message from './Message.svelte';
-	import * as chat from '#lib/stores/conversations.svelte.js';
+	import type { Conversation } from '#lib/stores/conversations.svelte.js';
 	import { collectionDisplayName } from '#lib/api/collection.js';
 	import { transcriptBlocks, transcriptTurns } from '#lib/chat/activity.js';
 	import type { Collection } from '#lib/types/documents.js';
 
 	type Props = {
 		collection: Collection;
+		conversation: Conversation;
 		providerReady: boolean;
 		scrollElement?: HTMLElement;
 	};
 
 	let {
 		collection,
+		conversation,
 		providerReady,
 		scrollElement = $bindable(),
 	}: Props = $props();
@@ -28,18 +30,15 @@
 	const collectionName = $derived(collectionDisplayName(collection));
 	const column = 'mx-auto w-full max-w-2xl px-3 sm:px-6';
 
-	// Reactive reads from the conversations store
-	const transcript = $derived(chat.getItems());
+	const transcript = $derived(conversation.items);
 	const blocks = $derived(transcriptBlocks(transcript));
 	const turns = $derived(transcriptTurns(blocks));
-	const isGenerating = $derived(chat.getIsGenerating());
-	const error = $derived(chat.getError());
+	const isGenerating = $derived(conversation.isGenerating);
 
-	// View-local state
 	let inputValue = $state('');
 
 	const bottomSlack = 20;
-	let shownConversationId: string | null = null;
+	let initialScroll = true;
 
 	function atBottom(element: HTMLElement): boolean {
 		return (
@@ -54,35 +53,23 @@
 	// args all grow `text`, which is what re-runs the effect. Opening a
 	// conversation always starts at its end.
 	$effect.pre(() => {
-		const conversationId = chat.getActiveId();
-		const last = transcript[transcript.length - 1];
+		if (!transcript.at(-1)?.text) return;
+		if (!initialScroll && scrollElement && !atBottom(scrollElement)) return;
+		initialScroll = false;
 
-		const switched = conversationId !== shownConversationId;
-		shownConversationId = conversationId;
-
-		if (transcript.length === 0 || last.text.length === 0) return;
-		if (!switched && scrollElement && !atBottom(scrollElement)) return;
-
-		tick().then(() => {
+		void tick().then(() => {
 			if (scrollElement) {
 				scrollElement.scrollTop = scrollElement.scrollHeight;
 			}
 		});
 	});
 
-	async function sendMessage() {
-		const text = inputValue;
-		inputValue = '';
-		await chat.sendMessage(text);
-	}
-
-	async function cancelGeneration() {
-		await chat.cancelGeneration();
-	}
-
 	function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (!isGenerating && inputValue.trim()) void sendMessage();
+		if (isGenerating || !inputValue.trim()) return;
+		const text = inputValue;
+		inputValue = '';
+		void conversation.sendMessage(text);
 	}
 </script>
 
@@ -140,13 +127,13 @@
 	</div>
 
 	<!-- Error display -->
-	{#if error}
+	{#if conversation.error}
 		<div class="{column} pb-4">
-			<Alert>{error}</Alert>
+			<Alert>{conversation.error}</Alert>
 		</div>
 	{/if}
 
-	{#if providerReady}
+	{#if providerReady || isGenerating}
 		<!-- Composer -->
 		<div class="{column} shrink-0 pb-6">
 			<form class="flex items-center gap-2" onsubmit={handleSubmit}>
@@ -159,7 +146,13 @@
 					/>
 				</div>
 				{#if isGenerating}
-					<Button variant="outline" onclick={cancelGeneration}>Cancel</Button>
+					<Button
+						variant="outline"
+						disabled={!conversation.canCancel}
+						onclick={() => conversation.cancelGeneration()}
+					>
+						Cancel
+					</Button>
 				{:else}
 					<Button type="submit" variant="solid" disabled={!inputValue.trim()}>
 						Send

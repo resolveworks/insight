@@ -17,7 +17,13 @@ import {
 	within,
 } from '@testing-library/svelte';
 import { goto } from '$app/navigation';
-import type { Citation, TranscriptItem } from '#lib/types/chat.js';
+import type { Channel } from '@tauri-apps/api/core';
+import type {
+	ChatEvent,
+	Citation,
+	ConversationView,
+	TranscriptItem,
+} from '#lib/types/chat.js';
 import type { DocumentExtraction } from '#lib/types/documents.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
@@ -59,15 +65,7 @@ function mockDefaultIPC() {
 				collection_id: 'col1',
 				title: 'Local history',
 				transcript: [
-					{
-						key: '0-0',
-						kind: 'user_text',
-						name: '',
-						text: 'Earlier question',
-						provisional: false,
-						is_error: false,
-						streaming: false,
-					},
+					item({ key: '0-0', kind: 'user_text', text: 'Earlier question' }),
 				],
 			};
 		}
@@ -116,7 +114,7 @@ describe('Research conversations load', () => {
 });
 
 describe('Pending collection research workspace', () => {
-	it('names the collection after its id in the empty state', () => {
+	it('names the collection after its id in the empty state', async () => {
 		const pending = {
 			...collection,
 			id: 'pending1',
@@ -134,7 +132,7 @@ describe('Pending collection research workspace', () => {
 		});
 
 		expect(
-			screen.getByText('Ask questions about Shared collection pending1'),
+			await screen.findByText('Ask questions about Shared collection pending1'),
 		).toBeInTheDocument();
 	});
 });
@@ -151,7 +149,7 @@ describe('Research workspace without a chat provider', () => {
 			progress: undefined,
 		});
 
-		expect(screen.getByText('Local history')).toBeInTheDocument();
+		expect(await screen.findByText('Local history')).toBeInTheDocument();
 		expect(
 			screen.getByRole('button', { name: 'New Chat' }),
 		).toBeInTheDocument();
@@ -200,6 +198,100 @@ const readyProvider = {
 	status: { family: 'openai', model: 'test-model', error: null },
 } as const;
 
+it('streams two conversations independently and cancels only the selected run', async () => {
+	const target = { ...collection, id: 'switching-chats' };
+	const started = { id: 'c2', title: 'Current research' };
+	const startedView = { ...started, collection_id: target.id, transcript: [] };
+	const start = Promise.withResolvers<ConversationView>();
+	const channels = new Map<string, Channel<ChatEvent>>();
+	const calls = vi.fn((cmd, args) => {
+		if (cmd === 'load_conversation') {
+			if ((args as { conversationId: string }).conversationId === started.id)
+				return startedView;
+			return {
+				...conversations[0],
+				collection_id: target.id,
+				transcript: [
+					item({ key: '0-0', kind: 'user_text', text: 'Earlier question' }),
+				],
+			};
+		}
+		if (cmd === 'start_chat') return start.promise;
+		if (cmd === 'send_message') {
+			const { conversationId, onEvent } = args as {
+				conversationId: string;
+				onEvent: Channel<ChatEvent>;
+			};
+			channels.set(conversationId, onEvent);
+		}
+	});
+	mockIPC(calls);
+	const data = {
+		collections: [target],
+		collection: target,
+		conversations,
+		provider: readyProvider,
+		providerError: null,
+		source: null,
+		progress: undefined,
+	};
+	const { rerender } = renderPage(data);
+	await screen.findByText('Earlier question');
+	await fireEvent.click(screen.getByRole('button', { name: 'New Chat' }));
+	const log = screen.getByRole('log');
+	const prompt = () =>
+		screen.getByPlaceholderText('Ask about your documents...');
+	const cancel = () => screen.getByRole('button', { name: 'Cancel' });
+	await fireEvent.input(prompt(), { target: { value: 'A new question' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+	expect(cancel()).toBeDisabled();
+	await act(async () => start.resolve(startedView));
+	await waitFor(() => expect(cancel()).toBeEnabled());
+	await rerender({
+		data: { ...data, conversations: [started, ...conversations] },
+	});
+	expect(screen.getByRole('log')).toBe(log);
+
+	await fireEvent.click(screen.getByRole('button', { name: 'Local history' }));
+	expect(await screen.findByText('Earlier question')).toBeVisible();
+	expect(prompt()).toBeEnabled();
+	await fireEvent.input(prompt(), { target: { value: 'Follow up' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+	const first = channels.get(started.id)!;
+	const second = channels.get(conversations[0].id)!;
+	const reply = (text: string) =>
+		item({ key: '1-0', kind: 'assistant_text', text });
+	await act(() => {
+		first.onmessage({
+			type: 'item_upserted',
+			item: { ...reply('First answer'), provisional: true, streaming: true },
+		});
+		second.onmessage({
+			type: 'item_upserted',
+			item: { ...reply('Second answer'), provisional: true, streaming: true },
+		});
+	});
+	expect(await screen.findByText('Second answer')).toBeVisible();
+	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
+
+	await fireEvent.click(screen.getByRole('button', { name: started.title }));
+	await waitFor(() => expect(cancel()).toBeEnabled());
+	expect(screen.getByText('First answer')).toBeVisible();
+	await act(() =>
+		second.onmessage({ type: 'run_finished', items: [reply('Final answer')] }),
+	);
+	expect(screen.queryByText('Final answer')).not.toBeInTheDocument();
+	expect(prompt()).toBeDisabled();
+	expect(prompt()).toHaveValue('');
+	await fireEvent.click(cancel());
+	expect(calls).toHaveBeenCalledWith('cancel_generation', {
+		conversationId: started.id,
+	});
+	await act(() => first.onmessage({ type: 'run_finished', items: [] }));
+	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
+	expect(prompt()).toBeEnabled();
+});
+
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {
 	mockIPC(() => null, { shouldMockEvents: true });
 	await startInvalidationListeners();
@@ -224,13 +316,13 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 		progress: undefined,
 	});
 
+	expect(
+		await screen.findByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
 	const notice = screen.getByRole('status');
 	expect(notice).toHaveTextContent(
 		'Checking document search… Results aren’t ready yet.',
 	);
-	expect(
-		screen.getByPlaceholderText('Ask about your documents...'),
-	).toBeEnabled();
 
 	await act(() =>
 		emit('pipeline-progress', {
@@ -359,7 +451,13 @@ function mockResearchIPC(
 ) {
 	const calls = vi.fn((cmd, args) => {
 		if (cmd === 'list_conversations') return conversations;
-		if (cmd === 'load_conversation') return { ...conversations[0], transcript };
+		if (cmd === 'load_conversation') {
+			return {
+				...conversations[0],
+				collection_id: (args as { collectionId: string }).collectionId,
+				transcript,
+			};
+		}
 		return handler(cmd, args);
 	});
 	mockIPC(calls);
@@ -633,7 +731,7 @@ describe('Research source preview', () => {
 			`?source=doc-1&rev=retained-root&start=${citation.start_byte}&end=${citation.end_byte}`,
 		);
 		const scrollport = screen.getByRole('region', { name: 'Source content' });
-		const log = screen.getByRole('log');
+		const log = await screen.findByRole('log');
 		log.scrollTop = 123;
 		const article = await within(scrollport).findByRole('article');
 		const mark = within(article).getByText('The cited sentence');
