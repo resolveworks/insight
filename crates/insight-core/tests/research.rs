@@ -811,9 +811,12 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     {
         let storage = &app.state.storage;
         let doc = storage.docs().open(other).await.unwrap().unwrap();
-        doc.del(storage.author_id(), insight_core::storage::doc_key(&extra))
-            .await
-            .unwrap();
+        doc.del(
+            storage.docs().author_default().await.unwrap(),
+            insight_core::storage::doc_key(&extra),
+        )
+        .await
+        .unwrap();
         doc.close().await.unwrap();
     }
     assert!(app.maybe_head(other, &extra).await.is_none());
@@ -855,7 +858,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     assert_eq!(&cited.markdown[quote.start_byte..quote.end_byte], "known");
     assert_eq!(full_text(&app, namespace, &document_id).await, known);
     assert_eq!(
-        app.head(namespace, &document_id).await.revision(),
+        app.head(namespace, &document_id).await.selection.revision(),
         Some(revision.as_str()),
         "the selected extraction was not rewritten"
     );
@@ -1112,9 +1115,14 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
             Hash::new(b"selection still arriving"),
         ),
     ] {
-        doc.set_hash(storage.author_id(), key.into_bytes(), hash, 32)
-            .await
-            .unwrap();
+        doc.set_hash(
+            storage.docs().author_default().await.unwrap(),
+            key.into_bytes(),
+            hash,
+            32,
+        )
+        .await
+        .unwrap();
     }
     doc.close().await.unwrap();
 

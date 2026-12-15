@@ -50,7 +50,7 @@ use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 pub use records::{
     doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
     CollectionMetadata, DocumentHead, DocumentRecord, Evidence, ExtractionVersion, Membership,
-    ResourceRef, ResultState, SelectionRecord, COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX,
+    ResourceRef, Selection, SelectionRecord, COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX,
     SELECTION_PREFIX,
 };
 pub use sharing::{
@@ -155,9 +155,6 @@ pub struct Storage {
     docs: Docs,
     /// Commit the replica store before acknowledging local writes.
     docs_sync: SyncHandle,
-    /// Gossip protocol for pub/sub (used for P2P sync).
-    #[allow(dead_code)]
-    gossip: Gossip,
     /// Router for accepting incoming protocol connections.
     router: Router,
     /// Fetches content this peer is missing from other collection peers.
@@ -249,14 +246,13 @@ impl Storage {
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
 
-        let blobs_api = (*blobs).clone();
         // The protocol builder hides the engine's explicit commit handle.
         let downloader = blobs.downloader(&endpoint);
         let engine = Engine::spawn(
             endpoint.clone(),
             gossip.clone(),
             DocsStore::persistent(docs_path.join("docs.redb"))?,
-            blobs_api.clone(),
+            (*blobs).clone(),
             downloader.clone(),
             DefaultAuthorStorage::Persistent(docs_path.join("default-author")),
             None,
@@ -266,14 +262,14 @@ impl Storage {
         let docs_sync = engine.sync.clone();
         let docs = Docs::new(engine);
 
-        let blobs_protocol = BlobsProtocol::new(&blobs_api, None);
+        let blobs_protocol = BlobsProtocol::new(&blobs, None);
 
         // The router is what makes P2P sync work: without it peers can
         // discover this node but cannot establish protocol connections.
-        let router = Router::builder(endpoint.clone())
+        let router = Router::builder(endpoint)
             .accept(BLOBS_ALPN, blobs_protocol)
             .accept(DOCS_ALPN, docs.clone())
-            .accept(GOSSIP_ALPN, gossip.clone())
+            .accept(GOSSIP_ALPN, gossip)
             .spawn();
 
         let author_id = docs.author_default().await?;
@@ -284,7 +280,6 @@ impl Storage {
             blobs,
             docs,
             docs_sync,
-            gossip,
             router,
             downloader,
             author_id,
@@ -323,11 +318,6 @@ impl Storage {
         *closed = true;
         log::info!("Storage shut down");
         Ok(())
-    }
-
-    /// The default author ID for this node.
-    pub fn author_id(&self) -> AuthorId {
-        self.author_id
     }
 
     /// The underlying iroh docs API.
@@ -414,23 +404,10 @@ impl Storage {
 
     /// A blob's bytes, when its content is complete locally.
     pub(crate) async fn blob_by_hash(&self, hash: Hash) -> Result<Option<Vec<u8>>> {
-        match self.blob_size(hash).await? {
-            None => Ok(None),
-            Some(_) => Ok(Some(self.blobs.get_bytes(hash).await?.to_vec())),
+        if !self.blobs.has(hash).await? {
+            return Ok(None);
         }
-    }
-
-    /// Whether a blob's content is complete locally.
-    pub async fn blob_available(&self, hash_hex: &str) -> Result<bool> {
-        Ok(self.original_size(hash_hex).await?.is_some())
-    }
-
-    /// A streaming reader over a blob's bytes.
-    ///
-    /// Reads through the blob store instead of holding a copy, so a caller
-    /// serving an original never materializes a whole file.
-    fn blob_reader(&self, hash: Hash) -> BlobReader {
-        self.blobs.reader(hash)
+        Ok(Some(self.blobs.get_bytes(hash).await?.to_vec()))
     }
 
     // =========================================================================
@@ -585,17 +562,12 @@ impl Storage {
 
         let entry = doc
             .get_one(Query::single_latest_per_key().key_exact(COLLECTION_KEY))
-            .await?;
-        let metadata = match entry {
-            Some(entry) => match self.blob(&entry.content_hash().to_hex()).await? {
-                Some(data) => Some(serde_json::from_slice(&data)?),
-                None => None,
-            },
-            None => None,
-        };
-
+            .await;
         doc.close().await?;
-        Ok(metadata)
+        match entry? {
+            Some(entry) => self.read_record(entry.content_hash()).await,
+            None => Ok(None),
+        }
     }
 
     /// Open a collection, treating an unknown namespace as absent.
@@ -766,23 +738,16 @@ impl Storage {
             .await
     }
 
-    /// A document's membership record body, or `None` when it has not synced.
-    pub(crate) async fn read_document_record(&self, hash: Hash) -> Result<Option<DocumentRecord>> {
-        let Some(bytes) = self.blob_by_hash(hash).await? else {
+    /// A published JSON record, or `None` while its bytes are still syncing.
+    pub(crate) async fn read_record<T: serde::de::DeserializeOwned>(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<T>> {
+        if !self.blobs.has(hash).await? {
             return Ok(None);
-        };
-        let record = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid document record {}", hash.to_hex()))?;
-        Ok(Some(record))
-    }
-
-    /// A document's selection record body, or `None` when it has not synced.
-    async fn read_selection_record(&self, hash: Hash) -> Result<Option<SelectionRecord>> {
-        let Some(bytes) = self.blob_by_hash(hash).await? else {
-            return Ok(None);
-        };
-        let record: SelectionRecord = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid selection record {}", hash.to_hex()))?;
+        }
+        let record = serde_json::from_slice(&self.blobs.get_bytes(hash).await?)
+            .with_context(|| format!("invalid collection record {hash}"))?;
         Ok(Some(record))
     }
 
@@ -819,18 +784,17 @@ impl Storage {
             .context("Collection not found")?;
         let selection = self.selection_on(&doc, id).await;
         doc.close().await?;
-        Ok(selection?.map(|record| record.root))
+        Ok(selection?.revision().map(str::to_owned))
     }
 
-    pub(crate) async fn selection_on(
-        &self,
-        doc: &Doc,
-        id: &str,
-    ) -> Result<Option<SelectionRecord>> {
-        match entry_hash(doc, selection_key(id)).await? {
-            Some(hash) => self.read_selection_record(hash).await,
-            None => Ok(None),
-        }
+    pub(crate) async fn selection_on(&self, doc: &Doc, id: &str) -> Result<Selection> {
+        let Some(hash) = entry_hash(doc, selection_key(id)).await? else {
+            return Ok(Selection::Absent);
+        };
+        Ok(match self.read_record(hash).await? {
+            Some(record) => Selection::Known(record),
+            None => Selection::Waiting,
+        })
     }
 
     async fn extraction_entry(
@@ -846,9 +810,15 @@ impl Storage {
         else {
             return Ok(None);
         };
-        let root = parse_blob_hash(revision)?;
-        anyhow::ensure!(revision == root.to_hex(), "invalid extraction key {key}");
-        validate_extraction_entry(&entry, document_id, root).map(Some)
+        validate_extraction_entry(&entry, document_id, revision).map(Some)
+    }
+
+    /// Whether the member and all bytes of its selected extraction are local.
+    pub(crate) async fn evidence_available(&self, head: &DocumentHead) -> Result<bool> {
+        match head.selection.revision().filter(|_| head.record.is_some()) {
+            Some(revision) => self.artifact_complete(revision).await,
+            None => Ok(false),
+        }
     }
 
     /// A document's evidence, when its selected extraction is complete locally.
@@ -857,22 +827,20 @@ impl Storage {
         namespace_id: NamespaceId,
         head: &DocumentHead,
     ) -> Result<Option<Evidence>> {
-        let ResultState::Ready { revision, .. } = &head.result else {
+        let Some(revision) = head.selection.revision() else {
             return Ok(None);
         };
-        Ok(self
-            .artifact_evidence(namespace_id, &head.id, parse_blob_hash(revision)?)
-            .await?
-            .map(|(_, evidence)| evidence))
+        self.artifact_evidence(namespace_id, &head.id, parse_blob_hash(revision)?)
+            .await
     }
 
-    /// Read the creation timestamp and evidence of an already authorized root.
+    /// Read the evidence of an already authorized root.
     pub(crate) async fn artifact_evidence(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
         root: Hash,
-    ) -> Result<Option<(String, Evidence)>> {
+    ) -> Result<Option<Evidence>> {
         let Some(artifact) = self
             .source_artifact(namespace_id, document_id, root)
             .await?
@@ -882,14 +850,12 @@ impl Storage {
         let bytes = self.blobs.get_bytes(artifact.content).await?.to_vec();
         let text = String::from_utf8(bytes)
             .with_context(|| format!("extraction {root} content is not UTF-8"))?;
-        Ok(Some((
-            artifact.metadata.created_at,
-            Evidence {
-                text,
-                resources: resource_refs(artifact.resource_hashes, artifact.metadata.resources),
-                diagnostics: artifact.metadata.diagnostics,
-            },
-        )))
+        Ok(Some(Evidence {
+            created_at: artifact.metadata.created_at,
+            text,
+            resources: resource_refs(artifact.resource_hashes, artifact.metadata.resources),
+            diagnostics: artifact.metadata.diagnostics,
+        }))
     }
 
     /// Read the resource links of an authorized extraction without reading the Markdown.
@@ -1013,7 +979,7 @@ impl Storage {
 
     async fn member_record(&self, doc: &Doc, document_id: &str) -> Result<Option<DocumentRecord>> {
         match entry_hash(doc, doc_key(document_id)).await? {
-            Some(hash) => self.read_document_record(hash).await,
+            Some(hash) => self.read_record(hash).await,
             None => Ok(None),
         }
     }
@@ -1070,7 +1036,7 @@ impl Storage {
         Ok(self
             .blob_size(hash)
             .await?
-            .map(|len| (len, self.blob_reader(hash))))
+            .map(|len| (len, self.blobs.reader(hash))))
     }
 
     // =========================================================================
@@ -1345,8 +1311,7 @@ impl Storage {
             let entry = entry?;
             let key = std::str::from_utf8(entry.key()).context("extraction key is not UTF-8")?;
             let (_, revision) = extraction_key_parts(key).context("invalid extraction key")?;
-            let root = validate_extraction_entry(&entry, document_id, parse_blob_hash(revision)?)?;
-            anyhow::ensure!(revision == root.to_hex(), "invalid extraction key {key}");
+            let root = validate_extraction_entry(&entry, document_id, revision)?;
             let artifact = self
                 .source_artifact(namespace_id, document_id, root)
                 .await?;
@@ -1359,7 +1324,7 @@ impl Storage {
             });
             history.push(ExtractionVersion {
                 revision: revision.to_owned(),
-                current: selection.as_ref().is_some_and(|s| s.root == revision),
+                current: selection.revision() == Some(revision),
                 available,
                 created_at,
                 ocr,
@@ -1383,7 +1348,7 @@ impl Storage {
         let Some((source, revision)) = extraction_key_parts(key) else {
             return self.acquire_raw(hash, peers).await;
         };
-        let root = validate_extraction_entry(entry, source, parse_blob_hash(revision)?)?;
+        let root = validate_extraction_entry(entry, source, revision)?;
         let namespace = entry.namespace();
         // Retain even a cached root for this collection, and keep interrupted
         // transfers protected until the collection is removed.
@@ -1409,7 +1374,7 @@ impl Storage {
 
     /// Metadata bodies and extraction hash lists are both raw blobs.
     async fn acquire_raw(&self, hash: Hash, peers: &[EndpointId]) -> Result<bool> {
-        if self.blob_size(hash).await?.is_some() {
+        if self.blobs.has(hash).await? {
             return Ok(false);
         }
         anyhow::ensure!(!peers.is_empty(), "no peer can serve blob {hash}");
@@ -1420,7 +1385,7 @@ impl Storage {
             .await
             .with_context(|| format!("failed to download blob {hash}"))?;
         anyhow::ensure!(
-            self.blob_size(hash).await?.is_some(),
+            self.blobs.has(hash).await?,
             "blob {hash} is still incomplete after download"
         );
         Ok(true)
@@ -1439,12 +1404,13 @@ impl Storage {
         len: u64,
     ) -> Result<Option<PendingEntry>> {
         let root = body.hash();
-        let key = extraction_key(document_id, &root.to_hex());
+        let revision = root.to_hex();
+        let key = extraction_key(document_id, &revision);
         let existing = doc
             .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
             .await?;
         if let Some(entry) = &existing {
-            validate_extraction_entry(entry, document_id, root)?;
+            validate_extraction_entry(entry, document_id, &revision)?;
             anyhow::ensure!(
                 entry.content_len() == len,
                 "extraction entry {key} is {} bytes, but the root is {len} bytes",
@@ -1514,19 +1480,14 @@ fn parse_blob_hash(hash_hex: &str) -> Result<Hash> {
         .with_context(|| format!("{hash_hex} is not a blob hash"))
 }
 
-/// Check that an extraction entry names exactly the source and root its key
-/// says it does.
-///
-/// The entry's content is the root collection and its key names both the
-/// source and that root, so an entry whose content differs is a broken record:
-/// its bytes are not that root.
-fn validate_extraction_entry(entry: &Entry, source: &str, root: Hash) -> Result<Hash> {
+/// The revision in the key must match the HashSeq root the entry publishes.
+fn validate_extraction_entry(entry: &Entry, source: &str, revision: &str) -> Result<Hash> {
     parse_blob_hash(source).with_context(|| format!("extraction source {source} is not a hash"))?;
+    let root = entry.content_hash();
     anyhow::ensure!(
-        entry.content_hash() == root,
-        "extraction entry {} names {}, not {root}",
-        extraction_key(source, &root.to_hex()),
-        entry.content_hash()
+        root.to_hex() == revision,
+        "extraction entry {} names {root}, not {revision}",
+        extraction_key(source, revision),
     );
     Ok(root)
 }
@@ -1650,7 +1611,7 @@ mod tests {
             .unwrap()
             .unwrap();
         doc.set_hash(
-            test.storage.author_id(),
+            test.storage.docs().author_default().await.unwrap(),
             doc_key(&document_id).into_bytes(),
             Hash::new(body),
             body.len() as u64,
@@ -1736,7 +1697,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!head.is_active(), "late extraction must not restore");
-        assert_eq!(head.revision(), Some(root.as_str()));
+        assert_eq!(head.selection.revision(), Some(root.as_str()));
     }
 
     /// Identical extraction runs are independently retained.
@@ -1801,7 +1762,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let root = head.revision().expect("first selection");
+        let root = head.selection.revision().expect("first selection");
         test.storage
             .trash_document(test.namespace, &document_id)
             .await
@@ -1840,7 +1801,7 @@ mod tests {
             assert_eq!(record.name, "original.txt", "a duplicate does not rename");
             assert!(!record.is_active(), "a duplicate does not restore");
             assert_eq!(
-                head.revision(),
+                head.selection.revision(),
                 Some(root),
                 "a duplicate does not replace the selection"
             );

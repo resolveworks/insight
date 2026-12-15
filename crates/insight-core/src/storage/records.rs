@@ -20,10 +20,8 @@
 //! spanning keys. Independently completed runs have distinct roots; the
 //! mutable selection names exactly one of them.
 //!
-//! A root is referenced by a `set_hash` entry rather than by a hash written
-//! inside JSON, because only an entry asks iroh to sync the content. The key
-//! names both the source and the root, so reading one back validates the pair
-//! instead of trusting it.
+//! An extraction entry directly names the HashSeq root. Its key names both
+//! the source and the root so reads can validate the pair.
 
 use iroh_blobs::Hash;
 use iroh_docs::AuthorId;
@@ -165,6 +163,8 @@ pub struct ExtractionVersion {
 /// Canonical evidence without loading resource bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
+    /// When this extraction was created.
+    pub created_at: String,
     /// The document's text, verbatim.
     pub text: String,
     /// Linked blobs in occurrence order.
@@ -184,21 +184,23 @@ pub struct ResourceRef {
 
 /// What a collection knows about a document's selected extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResultState {
-    /// The document has no selection.
-    Pending,
-    /// A selection entry exists but its content has not arrived yet.
-    Unknown {
-        /// Content hash of the selection entry.
-        revision: String,
-    },
-    /// The document's selection names a complete extraction.
-    Ready {
-        /// Root hash of the selected extraction.
-        revision: String,
-        /// The MIME type the extractor detected for the original.
-        mime: String,
-    },
+pub enum Selection {
+    /// No selection entry has been published.
+    Absent,
+    /// The entry exists, but its record has not synced yet.
+    Waiting,
+    /// The chosen revision is known. Its evidence may still be syncing.
+    Known(SelectionRecord),
+}
+
+impl Selection {
+    /// Only a readable selection names an extraction revision.
+    pub fn revision(&self) -> Option<&str> {
+        match self {
+            Self::Known(record) => Some(&record.root),
+            Self::Absent | Self::Waiting => None,
+        }
+    }
 }
 
 /// A document as the collection currently records it.
@@ -212,21 +214,12 @@ pub struct DocumentHead {
     /// Name, import author and membership, once the record's content is local.
     pub record: Option<DocumentRecord>,
     /// The document's selected extraction.
-    pub result: ResultState,
+    pub selection: Selection,
 }
 
 impl DocumentHead {
     /// Active membership, when the record's content is local.
     pub fn is_active(&self) -> bool {
         self.record.as_ref().is_some_and(DocumentRecord::is_active)
-    }
-
-    /// The document's selected extraction root, when a selection is readable.
-    pub fn revision(&self) -> Option<&str> {
-        match &self.result {
-            ResultState::Pending => None,
-            ResultState::Unknown { revision } => Some(revision),
-            ResultState::Ready { revision, .. } => Some(revision),
-        }
     }
 }

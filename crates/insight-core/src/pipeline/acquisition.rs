@@ -163,7 +163,7 @@ async fn acquire(
         } else if let Some((id, root)) = extraction_key_parts(key) {
             // Alternatives are shared in full but never replace the indexed default.
             match storage.selection_on(doc, id).await {
-                Ok(Some(selection)) if selection.root == root => {
+                Ok(selection) if selection.revision() == Some(root) => {
                     index.enqueue(doc.id(), id.to_owned()).await;
                 }
                 Ok(_) => {}

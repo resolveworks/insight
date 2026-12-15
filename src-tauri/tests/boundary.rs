@@ -20,7 +20,7 @@ use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 use insight_lib::commands;
 use insight_lib::core::ocr::OcrPreferences;
 use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
-use insight_lib::core::{AppEvent, AppState, Config, Storage};
+use insight_lib::core::{AppEvent, AppState, Config};
 
 /// An app over a temporary data directory, with its invoke handler installed.
 struct Boundary {
@@ -217,18 +217,8 @@ impl Boundary {
 
     /// The author this app writes collection entries with.
     fn author(&self) -> iroh_docs::AuthorId {
-        self._app.state::<AppState>().storage.author_id()
-    }
-
-    /// The membership record a collection publishes for a document.
-    fn member_record(&self, name: &str) -> Vec<u8> {
-        serde_json::to_vec(&DocumentRecord {
-            name: name.to_string(),
-            imported_by: self.author(),
-            imported_at: "2024-01-01T00:00:00Z".to_string(),
-            membership: Membership::Active,
-        })
-        .expect("a membership record serializes")
+        let state = self._app.state::<AppState>();
+        tauri::async_runtime::block_on(state.storage.docs().author_default()).unwrap()
     }
 
     /// Write a membership independently of Insight's commands under a second
@@ -274,43 +264,11 @@ impl Boundary {
 
     /// Publish a durable membership entry for a document whose record content
     /// has not downloaded, as a peer's entry looks before its bytes arrive.
-    ///
-    /// The record is hashed into a scratch store, so the entry names real bytes
-    /// that this app's store does not have.
-    fn add_unknown_member(&self, collection: &str, document_id: &str, name: &str) {
-        let content = self.member_record(name);
-        let len = content.len() as u64;
-        let missing = {
-            let scratch = tempfile::tempdir().expect("a scratch directory");
-            tauri::async_runtime::block_on(async move {
-                let storage = Storage::open(&scratch.path().join("iroh"))
-                    .await
-                    .expect("a scratch store");
-                let (namespace, _) = storage
-                    .create_collection("scratch")
-                    .await
-                    .expect("a scratch collection");
-                let doc = storage
-                    .docs()
-                    .open(namespace)
-                    .await
-                    .expect("opening the scratch collection should succeed")
-                    .expect("the scratch collection is stored");
-                let hash = doc
-                    .set_bytes(storage.author_id(), b"record".to_vec(), content)
-                    .await
-                    .expect("writing the record should succeed");
-                doc.close()
-                    .await
-                    .expect("closing the replica should succeed");
-                hash
-            })
-        };
-
+    fn add_unknown_member(&self, collection: &str, document_id: &str) {
         let doc = self.collection_doc(collection);
         let author = self.author();
         tauri::async_runtime::block_on(async move {
-            doc.set_hash(author, doc_key(document_id).into_bytes(), missing, len)
+            doc.set_hash(author, doc_key(document_id), [0x42; 32].into(), 128)
                 .await
                 .expect("publishing the membership entry should succeed");
             doc.close()
@@ -673,7 +631,7 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 
     // A peer published the key; its record content has not downloaded.
     let arriving_id = "a".repeat(64);
-    boundary.add_unknown_member(&collection, &arriving_id, "arriving.txt");
+    boundary.add_unknown_member(&collection, &arriving_id);
 
     let page = eventually(
         || boundary.documents(&collection, false, "", 0, 10),
@@ -978,7 +936,7 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
     assert_eq!(matches(true, "--- ..."), json!([]));
 
     let unnamed = "a".repeat(64);
-    boundary.add_unknown_member(&collection, &unnamed, "Climate reply.txt");
+    boundary.add_unknown_member(&collection, &unnamed);
     eventually(
         || boundary.documents(&collection, true, "", 0, 10),
         |page| page["total"] == 4,
@@ -1012,7 +970,7 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
         "Original unavailable.txt",
         Membership::Active,
     );
-    boundary.add_unknown_member(&collection, &unreadable, "Missing membership.txt");
+    boundary.add_unknown_member(&collection, &unreadable);
 
     let ids = json!([id, id, remote, no_original, unreadable, missing]);
 

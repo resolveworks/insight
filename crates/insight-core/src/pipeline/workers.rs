@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::research::summary_of;
 use crate::search::{self, CatalogDocument, DocumentBody, SearchIndex};
-use crate::storage::{DocumentHead, ResultState, Storage};
+use crate::storage::{DocumentHead, Storage};
 
 use super::coverage::Outcome;
 use super::index_queue::IndexQueue;
@@ -203,7 +203,7 @@ async fn project(
         searchable.iter().map(|(_, head, _)| {
             (
                 head.id.as_str(),
-                head.revision().expect("readable selection"),
+                head.selection.revision().expect("readable selection"),
             )
         }),
     )?;
@@ -235,7 +235,11 @@ async fn write_bodies<'a>(
         };
         size += evidence.text.len();
         bodies.push(DocumentBody {
-            result_revision: head.revision().expect("readable selection").to_owned(),
+            result_revision: head
+                .selection
+                .revision()
+                .expect("readable selection")
+                .to_owned(),
             document_id: head.id.clone(),
             content: evidence.text,
             collection_id: collection.to_owned(),
@@ -260,14 +264,7 @@ async fn catalog_document(
     namespace: NamespaceId,
     head: &DocumentHead,
 ) -> (CatalogDocument, Outcome) {
-    let selected = match &head.result {
-        ResultState::Ready { revision, .. } => Some(revision.as_str()),
-        _ => None,
-    };
-    let complete = match selected.filter(|_| head.record.is_some()) {
-        Some(revision) => storage.artifact_complete(revision).await,
-        None => Ok(false),
-    };
+    let complete = storage.evidence_available(head).await;
     let outcome = if head.record.is_none() {
         Outcome::Unnamed
     } else if complete.is_err() {
@@ -281,7 +278,7 @@ async fn catalog_document(
         CatalogDocument {
             collection_id: namespace.to_string(),
             summary: summary_of(head, matches!(complete, Ok(true))),
-            selected_revision: selected.map(str::to_owned),
+            selected_revision: head.selection.revision().map(str::to_owned),
         },
         outcome,
     )
@@ -367,7 +364,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            (id, head.revision().unwrap().to_owned())
+            (id, head.selection.revision().unwrap().to_owned())
         }
 
         async fn is_active(&self, namespace: NamespaceId) -> bool {
@@ -406,7 +403,7 @@ mod tests {
             let storage = &self.storage;
             let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
             doc.set_bytes(
-                storage.author_id(),
+                storage.docs().author_default().await.unwrap(),
                 selection_key(id),
                 serde_json::to_vec(&SelectionRecord {
                     root: revision.to_string(),
@@ -424,7 +421,7 @@ mod tests {
             let doc = storage.docs().open(self.namespace).await.unwrap().unwrap();
             let id = iroh_blobs::Hash::new(b"unknown-source").to_hex();
             doc.set_hash(
-                storage.author_id(),
+                storage.docs().author_default().await.unwrap(),
                 doc_key(&id),
                 iroh_blobs::Hash::new(b"not here yet"),
                 12,
@@ -493,7 +490,9 @@ mod tests {
         {
             let storage = &test.storage;
             let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-            doc.del(storage.author_id(), doc_key(&id)).await.unwrap();
+            doc.del(storage.docs().author_default().await.unwrap(), doc_key(&id))
+                .await
+                .unwrap();
             doc.close().await.unwrap();
         }
         test.progress.add_background(&collection).await;

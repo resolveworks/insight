@@ -64,9 +64,13 @@ async fn blocked_index_stops_startup_and_a_fresh_start_recovers_stored_evidence(
 async fn write_membership(app: &App, namespace: NamespaceId, id: &str, body: Vec<u8>) {
     let storage = &app.state.storage;
     let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-    doc.set_bytes(storage.author_id(), doc_key(id), body)
-        .await
-        .unwrap();
+    doc.set_bytes(
+        storage.docs().author_default().await.unwrap(),
+        doc_key(id),
+        body,
+    )
+    .await
+    .unwrap();
     doc.close().await.unwrap();
 }
 
@@ -112,7 +116,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
 
     let record = DocumentRecord {
         name: "corrected.txt".into(),
-        imported_by: app.state.storage.author_id(),
+        imported_by: app.state.storage.docs().author_default().await.unwrap(),
         imported_at: "2026-01-01T00:00:00Z".into(),
         membership: Membership::Active,
     };
@@ -147,7 +151,7 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
             .await
             .unwrap();
         let doc = storage.docs().open(left).await.unwrap().unwrap();
-        let author = storage.author_id();
+        let author = storage.docs().author_default().await.unwrap();
         let len = storage.blob(&root).await.unwrap().unwrap().len();
         doc.set_hash(
             author,
