@@ -17,7 +17,7 @@ use crate::extraction::Diagnostics;
 use crate::pipeline::{Pipeline, SearchCoverage, SearchState};
 use crate::search::{self, SearchParams};
 use crate::storage::{
-    DocumentHead, DocumentRecord, Evidence, Membership, ResourceRef, ResultState, Storage,
+    DocumentHead, DocumentRecord, Evidence, Membership, ResourceRef, Selection, Storage,
 };
 use crate::AppState;
 
@@ -353,20 +353,6 @@ pub enum ResearchError {
     Storage(#[from] anyhow::Error),
 }
 
-impl ResearchError {
-    /// The document the failure is about, when it is about one.
-    pub fn document_id(&self) -> Option<&str> {
-        match self {
-            Self::NotFound { document_id }
-            | Self::NotExtracted { document_id, .. }
-            | Self::WaitingForContent { document_id }
-            | Self::StaleRevision { document_id, .. }
-            | Self::ArtifactNotFound { document_id, .. } => Some(document_id),
-            Self::SearchChecking | Self::InvalidRange { .. } | Self::Storage(_) => None,
-        }
-    }
-}
-
 /// The scoped operations over storage and its search projection.
 #[derive(Clone)]
 pub struct Research {
@@ -492,7 +478,7 @@ impl Research {
                 stale.push(row.id.as_str());
                 continue;
             };
-            let available = evidence_available(&self.storage, &head).await?;
+            let available = self.storage.evidence_available(&head).await?;
             let mut summary = summary_of(&head, available);
             let catalog_stale = summary.name != row.name
                 || summary.membership != row.membership
@@ -731,7 +717,7 @@ impl Research {
                 .await?;
             (record, root, Some(root.to_hex()))
         };
-        let (created_at, evidence) = self
+        let evidence = self
             .storage
             .artifact_evidence(collection, document_id, root)
             .await?
@@ -758,7 +744,7 @@ impl Research {
             document: record.into(),
             revision: root.to_hex(),
             current_revision,
-            created_at,
+            created_at: evidence.created_at,
             markdown: evidence.text,
             figures: figure_handles(&evidence.resources),
             diagnostics: evidence.diagnostics,
@@ -898,7 +884,7 @@ impl Research {
         }
         let record = self
             .storage
-            .read_document_record(member)
+            .read_record(member)
             .await?
             .ok_or_else(|| waiting(document_id))?;
         Ok((record, root))
@@ -920,31 +906,27 @@ impl Research {
             .document_head(collection, document_id)
             .await?
             .ok_or_else(missing)?;
-        let stale = revision.filter(|expected| head.revision() != Some(*expected));
         let record = head.record.ok_or_else(|| waiting(document_id))?;
         if !record.is_active() {
             return Err(missing());
         }
-        if let Some(expected) = stale {
+        let selection = match head.selection {
+            Selection::Absent => {
+                return Err(ResearchError::NotExtracted {
+                    document_id: document_id.to_string(),
+                    message: "no extraction has been selected for it".to_string(),
+                })
+            }
+            Selection::Waiting => return Err(waiting(document_id)),
+            Selection::Known(selection) => selection,
+        };
+        if let Some(expected) = revision.filter(|expected| *expected != selection.root) {
             return Err(ResearchError::StaleRevision {
                 document_id: document_id.to_string(),
                 revision: expected.to_string(),
             });
         }
-
-        match head.result {
-            // The collection knows the document but has no extraction for it:
-            // nothing was published, so there is no text to read.
-            ResultState::Pending => Err(ResearchError::NotExtracted {
-                document_id: document_id.to_string(),
-                message: "no extraction has been published for it".to_string(),
-            }),
-            // The extraction is named but its content has not arrived.
-            ResultState::Unknown { .. } => Err(waiting(document_id)),
-            ResultState::Ready { revision, .. } => {
-                Ok((record, revision.parse().map_err(anyhow::Error::from)?))
-            }
-        }
+        Ok((record, selection.root.parse().map_err(anyhow::Error::from)?))
     }
 
     /// Resolve an active document's current evidence.
@@ -957,7 +939,7 @@ impl Research {
         let (record, root) = self
             .checked_selection(collection, document_id, revision)
             .await?;
-        let (_, evidence) = self
+        let evidence = self
             .storage
             .artifact_evidence(collection, document_id, root)
             .await?
@@ -999,19 +981,7 @@ fn figure_handles(resources: &[ResourceRef]) -> Vec<FigureHandle> {
 
 /// The revision that can qualify for Research, subject to local availability.
 fn searchable_revision(head: &DocumentHead) -> Option<&str> {
-    match &head.result {
-        ResultState::Ready { revision, .. } if head.is_active() => Some(revision),
-        _ => None,
-    }
-}
-
-async fn evidence_available(storage: &Storage, head: &DocumentHead) -> Result<bool> {
-    match &head.result {
-        ResultState::Ready { revision, .. } if head.record.is_some() => {
-            storage.artifact_complete(revision).await
-        }
-        _ => Ok(false),
-    }
+    head.selection.revision().filter(|_| head.is_active())
 }
 
 /// Build one document's listing summary.
@@ -1024,20 +994,12 @@ pub(crate) fn summary_of(head: &DocumentHead, evidence_available: bool) -> Docum
         .as_ref()
         .map(|record| MembershipView::from(&record.membership));
 
-    let status = match (&head.record, &head.result) {
-        // A member whose membership record or extraction has not synced yet,
-        // and one with no published extraction at all, show no readable
-        // content: the listing says so instead of inventing a blank document.
-        (None, _) | (_, ResultState::Pending) | (_, ResultState::Unknown { .. }) => {
-            DocumentStatus::WaitingForContent
-        }
-        (_, ResultState::Ready { mime, .. }) => {
-            if evidence_available {
-                DocumentStatus::Ready { mime: mime.clone() }
-            } else {
-                DocumentStatus::WaitingForEvidence
-            }
-        }
+    let status = match (&head.record, &head.selection) {
+        (Some(_), Selection::Known(selection)) if evidence_available => DocumentStatus::Ready {
+            mime: selection.mime.clone(),
+        },
+        (Some(_), Selection::Known(_)) => DocumentStatus::WaitingForEvidence,
+        _ => DocumentStatus::WaitingForContent,
     };
 
     DocumentSummary {

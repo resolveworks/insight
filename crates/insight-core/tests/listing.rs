@@ -25,7 +25,7 @@ async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total
     {
         let storage = &app.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
-        let author = storage.author_id();
+        let author = storage.docs().author_default().await.unwrap();
         for number in (0..27).rev() {
             let id = Hash::new(number.to_string().as_bytes()).to_hex();
             let record = DocumentRecord {
@@ -79,7 +79,7 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
     let ns = app.collection("Waiting").await;
     let id = Hash::new(b"missing original").to_hex();
     let storage = &app.state.storage;
-    let author = storage.author_id();
+    let author = storage.docs().author_default().await.unwrap();
     let record = DocumentRecord {
         name: "arrived.txt".to_string(),
         imported_by: author,
@@ -162,7 +162,7 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
             mime: "text/plain".into(),
         };
         doc.set_bytes(
-            storage.author_id(),
+            storage.docs().author_default().await.unwrap(),
             selection_key(&id),
             serde_json::to_vec(&selection).unwrap(),
         )

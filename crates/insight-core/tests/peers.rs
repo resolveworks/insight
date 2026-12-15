@@ -11,6 +11,7 @@ use insight_core::{AppState, Config, Extraction};
 use iroh_blobs::{hashseq::HashSeq, Hash};
 use iroh_docs::{DocTicket, NamespaceId};
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
 
 struct Peer {
     temp: TempDir,
@@ -82,7 +83,7 @@ impl Peer {
             .document_head(ns, id)
             .await
             .unwrap()
-            .and_then(|head| head.revision().map(str::to_string))
+            .and_then(|head| head.selection.revision().map(str::to_string))
     }
 
     fn hits(&self, ns: NamespaceId, query: &str) -> usize {
@@ -140,7 +141,7 @@ fn extraction(text: &str, image: &[u8]) -> Extraction {
             metadata: ResourceMetadata {
                 role: "figure".into(),
                 mime: "image/png".into(),
-                href: "image_0.png".into(),
+                href: "charts/North".into(),
             },
         }],
         diagnostics: Default::default(),
@@ -160,17 +161,22 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
+async fn peers_forward_all_revisions_and_only_search_the_shared_default() {
     let source = Peer::new().await;
     let target = Peer::new().await;
     let ns = source.collection().await;
+    let markdown = "alpha naïve 東京\n\n![Map](charts/North)";
     let (id, first) = source
-        .publish(ns, extraction("alpha naïve 東京", b"first asset"))
+        .publish(ns, extraction(markdown, b"first asset"))
         .await;
     let second = source
         .state
         .storage
-        .publish_extraction(ns, &id, extraction("bravo alternative", b"second asset"))
+        .publish_extraction(
+            ns,
+            &id,
+            extraction("bravo alternative\n\n![Map](charts/North)", b"second asset"),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -203,13 +209,6 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
             && target.hits(ns, "alpha") == 0
     })
     .await;
-    assert!(target
-        .state
-        .storage
-        .artifact_complete(&first)
-        .await
-        .unwrap());
-
     source.state.pipeline.trash_document(ns, &id).await.unwrap();
     eventually("peer trash evicts search", || async {
         target.hits(ns, "bravo") == 0
@@ -227,26 +226,42 @@ async fn peers_acquire_all_alternatives_and_only_search_the_shared_default() {
     })
     .await;
 
+    // The restarted recipient is now the only peer that can serve the collection.
     source.stop().await;
     let target = Peer::open(target.stop().await).await;
-    assert!(target
-        .state
-        .storage
-        .artifact_complete(&first)
-        .await
-        .unwrap());
-    assert!(target
-        .state
-        .storage
-        .artifact_complete(&second)
-        .await
-        .unwrap());
-    assert_eq!(
-        target.state.storage.blob(&id).await.unwrap().unwrap(),
-        b"not an extractable source format"
-    );
     assert_eq!(target.hits(ns, "bravo"), 1);
+    let third = Peer::new().await;
+    third.join(&target.invitation(ns).await).await;
+    eventually("forwarded selection and retained revision", || async {
+        third.hits(ns, "bravo") == 1 && third.state.storage.artifact_complete(&first).await.unwrap()
+    })
+    .await;
     target.stop().await;
+
+    let research = third.state.research();
+    assert_eq!(third.hits(ns, "alpha"), 0);
+    let old = research
+        .extraction(ns, &id, Some(&first), &[])
+        .await
+        .unwrap();
+    assert_eq!(old.markdown, markdown);
+    assert_eq!(old.current_revision.as_deref(), Some(second.as_str()));
+    assert_eq!(old.figures[0].href, "charts/North");
+    for (revision, bytes) in [
+        (&first, b"first asset".as_slice()),
+        (&second, b"second asset"),
+    ] {
+        let figure = research
+            .extraction_figure(ns, &id, revision, 0)
+            .await
+            .unwrap();
+        assert_eq!(figure.bytes, bytes);
+    }
+    let mut original = research.original(ns, &id, Some(&first)).await.unwrap();
+    let mut bytes = Vec::new();
+    original.reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"not an extractable source format");
+    third.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -342,6 +357,7 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
         storage.register_collection(&ticket).await.unwrap();
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         let source_storage = &source.state.storage;
+        let author = storage.docs().author_default().await.unwrap();
         for entry in source_storage.catalog_entries(ns).await.unwrap() {
             if !entry.key().starts_with(b"extraction/") {
                 let bytes = source_storage
@@ -352,7 +368,7 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
                 storage.blobs.add_slice(bytes).await.unwrap();
             }
             doc.set_hash(
-                storage.author_id(),
+                author,
                 entry.key().to_vec(),
                 entry.content_hash(),
                 entry.content_len(),
@@ -363,7 +379,6 @@ async fn reopening_acquires_incomplete_catalog_publications_and_reconciles_the_i
         let bytes = source_storage.blob(&root).await.unwrap().unwrap();
         storage.blobs.add_slice(bytes).await.unwrap();
         doc.close().await.unwrap();
-        assert!(storage.blob_available(&root).await.unwrap());
         assert!(
             !storage.artifact_complete(&root).await.unwrap(),
             "a root alone is not a finished artifact"
@@ -493,7 +508,7 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
         let storage = &source.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         doc.set_hash(
-            storage.author_id(),
+            storage.docs().author_default().await.unwrap(),
             selection_key(&id).into_bytes(),
             replacement,
             bytes.len() as u64,
@@ -505,14 +520,22 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
     eventually(
         "the unreadable selection hides the old text but remains findable by filename",
         || async {
-            let named = target.selected(ns, &id).await;
-            named.as_deref() == Some(replacement.to_hex().as_str())
+            target.selected(ns, &id).await.is_none()
                 && target.hits(ns, "old") == 0
                 && target.page(ns, "original").total == 1
         },
     )
     .await;
     assert_eq!(target.hits(ns, "replacement"), 0);
+    // Until the selection is readable we cannot say a citation is stale.
+    assert!(matches!(
+        target
+            .state
+            .research()
+            .read(ns, &id, Some(&first), 0, 100)
+            .await,
+        Err(insight_core::ResearchError::WaitingForContent { .. })
+    ));
 
     // No new entry is inserted. Acquisition on rejoin makes the selection
     // usable and indexes the already-cached alternative.
@@ -549,7 +572,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     let id = Hash::new(b"remote-only original").to_hex();
     let bytes = {
         let storage = &source.state.storage;
-        let author = storage.author_id();
+        let author = storage.docs().author_default().await.unwrap();
         let record = DocumentRecord {
             name: "April invoices.pdf".into(),
             imported_by: author,
@@ -627,7 +650,7 @@ async fn during_insert_burst(action: Teardown) {
         let storage = &peer.state.storage;
         (
             storage.docs().open(ns).await.unwrap().unwrap(),
-            storage.author_id(),
+            storage.docs().author_default().await.unwrap(),
         )
     };
     // Local and remote inserts share the same bounded subscription. Queue

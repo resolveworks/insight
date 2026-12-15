@@ -245,7 +245,7 @@ impl App {
         // Publication already selected this revision; the pipeline call queues indexing.
         self.state
             .pipeline
-            .select_extraction(namespace, &id, head.revision().unwrap())
+            .select_extraction(namespace, &id, head.selection.revision().unwrap())
             .await
             .unwrap();
         id
@@ -350,9 +350,10 @@ impl App {
     /// said about its name or membership until the content arrives.
     pub async fn membership_without_content(&self, namespace: NamespaceId, name: &str) -> String {
         let original = format!("original bytes for {name}");
+        let author = self.state.storage.docs().author_default().await.unwrap();
         let record = DocumentRecord {
             name: name.to_string(),
-            imported_by: self.state.storage.author_id(),
+            imported_by: author,
             imported_at: chrono::Utc::now().to_rfc3339(),
             membership: Membership::Active,
         };
@@ -362,7 +363,7 @@ impl App {
         let document = self.open_replica(namespace).await;
         document
             .set_hash(
-                self.state.storage.author_id(),
+                author,
                 doc_key(&document_id).into_bytes(),
                 missing_hash,
                 record_bytes.len() as u64,

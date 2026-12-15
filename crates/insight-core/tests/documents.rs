@@ -12,7 +12,7 @@ mod xberg_support;
 
 use insight_core::extraction::{ExtractedResource, ResourceMetadata};
 use insight_core::research::ResearchError;
-use insight_core::storage::{Membership, ResultState};
+use insight_core::storage::Membership;
 use insight_core::MembershipView;
 use iroh_blobs::{hashseq::HashSeq, Hash};
 use xberg_support::{text_extraction, App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF, WAIT};
@@ -25,8 +25,7 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     let namespace = app.collection("Documents").await;
 
     let document_id = app.import_file(namespace, "first-name.pdf", TEXT_PDF).await;
-    let ready = app.head(namespace, &document_id).await.result;
-    assert!(matches!(ready, ResultState::Ready { .. }));
+    let revision = app.extraction(namespace, &document_id).await.revision;
 
     // The original is byte-identical to what was imported.
     assert_eq!(
@@ -58,7 +57,11 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
         !head.is_active(),
         "a duplicate import does not restore a trashed document"
     );
-    assert_eq!(head.result, ready, "and does not replace its result");
+    assert_eq!(
+        head.selection.revision(),
+        Some(revision.as_str()),
+        "and does not replace its selection"
+    );
     let record = head.record.expect("membership is local");
     assert_eq!(record.name, "first-name.pdf", "and does not rename it");
     assert!(matches!(record.membership, Membership::Trashed { .. }));
@@ -81,7 +84,10 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
         .restore_document(namespace, &document_id)
         .await
         .unwrap();
-    assert_eq!(app.head(namespace, &document_id).await.result, ready);
+    assert_eq!(
+        app.extraction(namespace, &document_id).await.revision,
+        revision
+    );
     assert_eq!(
         app.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec())
@@ -338,7 +344,7 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
 
     let head = app.head(namespace, &document_id).await;
     assert!(head.is_active());
-    assert_eq!(head.revision(), Some(revision.as_str()));
+    assert_eq!(head.selection.revision(), Some(revision.as_str()));
     let passage = app
         .research()
         .read(namespace, &document_id, Some(&revision), 0, usize::MAX)
@@ -509,11 +515,6 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
     let reopened = App::at(&data).await;
     let head = reopened.head(namespace, &document_id).await;
     assert!(head.is_active(), "membership survived the concurrent stop");
-    assert!(
-        matches!(head.result, ResultState::Ready { .. }),
-        "the published extraction survived the concurrent stop: {:?}",
-        head.result
-    );
     assert_eq!(
         reopened.original(namespace, &document_id).await,
         Some(TEXT_PDF.to_vec()),

@@ -11,7 +11,7 @@ use iroh_docs::NamespaceId;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
-use crate::extraction::extract_cancellable;
+use crate::extraction::extract;
 use crate::ocr::OcrPreferences;
 use crate::storage::ImportOutcome;
 
@@ -233,7 +233,7 @@ impl Pipeline {
             let extraction = {
                 let reading = request.reading(prepared.name.clone()).await;
                 let bytes = self.original_bytes(&document_id, cancel).await?;
-                extract_cancellable(
+                extract(
                     bytes,
                     &prepared.name,
                     ocr,
@@ -346,7 +346,7 @@ impl Pipeline {
         let Some(bytes) = self.storage.blob(document_id).await? else {
             return Ok(false);
         };
-        let extraction = extract_cancellable(bytes, &record.name, ocr, cancel, None).await?;
+        let extraction = extract(bytes, &record.name, ocr, cancel, None).await?;
         check_cancelled(cancel)?;
         self.storage
             .publish_extraction(namespace_id, document_id, extraction)

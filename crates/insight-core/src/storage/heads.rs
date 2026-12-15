@@ -6,7 +6,7 @@ use futures::{stream, StreamExt};
 use iroh_blobs::Hash;
 use iroh_docs::{api::Doc, store::Query, NamespaceId};
 
-use super::{doc_key, selection_key, DocumentHead, ResultState, Storage, READ_AHEAD};
+use super::{doc_key, DocumentHead, Storage, READ_AHEAD};
 
 impl Storage {
     /// One document's head, or `None` when the collection does not record it.
@@ -45,24 +45,12 @@ impl Storage {
         let Some(membership) = entry_hash(doc, doc_key(id)).await? else {
             return Ok(None);
         };
-        let selection = entry_hash(doc, selection_key(id)).await?;
-        let record = self.read_document_record(membership).await?;
-        let result = match selection {
-            None => ResultState::Pending,
-            Some(hash) => match self.read_selection_record(hash).await? {
-                Some(selection) => ResultState::Ready {
-                    revision: selection.root,
-                    mime: selection.mime,
-                },
-                None => ResultState::Unknown {
-                    revision: hash.to_hex(),
-                },
-            },
-        };
+        let selection = self.selection_on(doc, id).await?;
+        let record = self.read_record(membership).await?;
         Ok(Some(DocumentHead {
             id: id.to_owned(),
             record,
-            result,
+            selection,
         }))
     }
 }

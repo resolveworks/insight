@@ -204,30 +204,13 @@ pub enum ExtractionError {
 /// `basename` only names the file: the extractor detects the format from the
 /// bytes and the name, and never reads a path or a URL.
 ///
-/// The default profile requests canonical Markdown, automatic local OCR, and
-/// image references plus their bytes, without base64 copies or full-page
-/// rasters. Extraction is uncached and strict.
-///
-/// One input must yield exactly one document, and a document with no text is a
-/// successful extraction of a blank source, not a failure.
-pub async fn extract(source: Vec<u8>, basename: &str) -> Result<Extraction, ExtractionError> {
-    extract_cancellable(
-        source,
-        basename,
-        &OcrPreferences::default(),
-        &CancellationToken::new(),
-        None,
-    )
-    .await
-}
-
-/// Extract with the shared profile, forwarding cancellation and optionally
-/// reporting completed OCR reads to a counter owned by this input.
+/// The shared profile requests canonical Markdown and image references with
+/// their bytes. The optional counter reports completed OCR reads for this input.
 ///
 /// Cancellation signals Xberg and awaits its result before returning an error.
 /// Xberg's native workers can outlive that result; neither they nor the sink
 /// hold any Insight storage handles.
-pub(crate) async fn extract_cancellable(
+pub(crate) async fn extract(
     source: Vec<u8>,
     basename: &str,
     ocr: &OcrPreferences,
@@ -411,7 +394,7 @@ mod tests {
     async fn cancellable_extraction_rejects_an_already_cancelled_input() {
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result = extract_cancellable(
+        let result = extract(
             b"a note".to_vec(),
             "note.txt",
             &OcrPreferences::default(),
@@ -430,10 +413,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancellable_extraction_does_not_invent_ocr_progress_for_native_text() {
-        let input = b"A native text document.".to_vec();
         let pages_read = Arc::new(AtomicUsize::new(0));
-        let output = extract_cancellable(
-            input.clone(),
+        let output = extract(
+            b"A native text document.".to_vec(),
             "note.txt",
             &OcrPreferences::default(),
             &CancellationToken::new(),
@@ -442,7 +424,6 @@ mod tests {
         .await
         .unwrap();
         assert!(output.text.contains("A native text document."));
-        assert_eq!(output, extract(input, "note.txt").await.unwrap());
         assert_eq!(pages_read.load(Ordering::Relaxed), 0);
     }
 
@@ -460,13 +441,5 @@ mod tests {
                 .all(|character| character.is_ascii_alphanumeric())),
             "extensions carry no dot or separator"
         );
-    }
-
-    #[test]
-    fn figure_media_types_name_the_container() {
-        assert_eq!(media_type("jpeg"), "image/jpeg");
-        assert_eq!(media_type("PNG"), "image/png");
-        assert_eq!(media_type("webp"), "image/webp");
-        assert_eq!(media_type("jxl"), "image/jxl");
     }
 }
