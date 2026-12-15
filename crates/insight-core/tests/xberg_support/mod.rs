@@ -380,7 +380,7 @@ pub fn text_extraction(text: &str) -> Extraction {
         parser: Default::default(),
         mime: "text/plain".to_string(),
         text: text.to_string(),
-        figures: Vec::new(),
+        resources: Vec::new(),
         diagnostics: Default::default(),
     }
 }

@@ -59,13 +59,24 @@ pub fn supported_extensions() -> Vec<String> {
     extensions
 }
 
-/// One image the extractor returned, before it is stored as a blob.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedFigure {
-    /// The encoded image, exactly as the extractor produced it.
-    pub bytes: Vec<u8>,
-    /// The image's media type (for example `image/png`).
+/// One resource occurrence, in the order its blob is linked by the extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceMetadata {
+    /// What this resource represents, for example `figure`.
+    pub role: String,
+    /// Media type of the linked bytes.
     pub mime: String,
+    /// Local link target in the canonical Markdown, not a URL to fetch.
+    pub href: String,
+}
+
+/// One resource before its bytes have been stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedResource {
+    /// How the extraction refers to this occurrence.
+    pub metadata: ResourceMetadata,
+    /// Unmodified bytes from the extractor.
+    pub bytes: Vec<u8>,
 }
 
 /// A non-fatal warning raised while extracting.
@@ -118,29 +129,45 @@ pub struct Diagnostics {
     pub ocr_failures: Vec<OcrFailure>,
 }
 
-/// Parser identity and the OCR choices requested for one extraction, not a
-/// claim about which engine produced the text after fallback.
+impl Diagnostics {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.method.is_none() && self.warnings.is_empty() && self.ocr_failures.is_empty()
+    }
+}
+
+/// Describes how this run was requested, not which OCR engine ran after fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParserProvenance {
     /// Parser implementation.
-    pub identity: String,
+    pub name: String,
     /// Parser version linked into this build.
     pub version: String,
-    /// OCR preferences captured when the job started.
-    pub ocr: OcrPreferences,
+    /// Parser-specific settings are descriptive, never required to read evidence.
+    pub settings: serde_json::Value,
+}
+
+impl ParserProvenance {
+    fn xberg(ocr: &OcrPreferences) -> Self {
+        Self {
+            name: "xberg".to_owned(),
+            version: "1.5.5".to_owned(),
+            settings: serde_json::json!({"ocr": ocr}),
+        }
+    }
+
+    /// Only expose an OCR recipe to the UI when this build understands it.
+    pub(crate) fn requested_ocr(&self) -> Option<OcrPreferences> {
+        OcrPreferences::deserialize(self.settings.get("ocr")?).ok()
+    }
 }
 
 impl Default for ParserProvenance {
     fn default() -> Self {
-        Self {
-            identity: "xberg".to_owned(),
-            version: "1.5.5".to_owned(),
-            ocr: OcrPreferences::default(),
-        }
+        Self::xberg(&OcrPreferences::default())
     }
 }
 
-/// What one document's stored bytes yield, before the figures are stored.
+/// What one document's stored bytes yield, before the resources are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extraction {
     /// The parser and settings used for this run.
@@ -149,9 +176,8 @@ pub struct Extraction {
     pub mime: String,
     /// The canonical extracted Markdown, unchanged from the extractor.
     pub text: String,
-    /// The images the extractor returned, in occurrence order: bytes that
-    /// appear twice are two figures.
-    pub figures: Vec<ExtractedFigure>,
+    /// Ordered occurrences, even when two resources have identical bytes.
+    pub resources: Vec<ExtractedResource>,
     /// How the text was produced and what could not be read.
     pub diagnostics: Diagnostics,
 }
@@ -254,11 +280,7 @@ pub(crate) async fn extract_cancellable(
         1,
         "Xberg extract(Bytes) must return one document"
     );
-    let parser = ParserProvenance {
-        ocr: ocr.clone(),
-        ..ParserProvenance::default()
-    };
-    Ok(project(documents.remove(0), parser))
+    Ok(project(documents.remove(0), ParserProvenance::xberg(ocr)))
 }
 
 struct OcrProgress(Arc<AtomicUsize>);
@@ -301,7 +323,7 @@ fn profile(ocr: &OcrPreferences) -> ExtractionConfig {
 /// Project one extracted document onto the app-owned evidence.
 fn project(document: xberg::ExtractedDocument, parser: ParserProvenance) -> Extraction {
     let mime = document.mime_type.to_string();
-    let figures = figures(&document);
+    let resources = resources(&document);
     let diagnostics = Diagnostics {
         method: document.extraction_method.map(method),
         warnings: document
@@ -330,24 +352,26 @@ fn project(document: xberg::ExtractedDocument, parser: ParserProvenance) -> Extr
         parser,
         mime,
         text: document.content,
-        figures,
+        resources,
         diagnostics,
     }
 }
 
-/// The images the extractor returned, as ordered occurrences.
-///
-/// One entry per image the extractor returned, in the order it returned them:
-/// bytes that appear twice are two entries, not one.
-fn figures(document: &xberg::ExtractedDocument) -> Vec<ExtractedFigure> {
+/// Match Xberg's Markdown link targets, including the original format spelling.
+fn resources(document: &xberg::ExtractedDocument) -> Vec<ExtractedResource> {
     document
         .images
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(|image| ExtractedFigure {
+        .enumerate()
+        .map(|(index, image)| ExtractedResource {
+            metadata: ResourceMetadata {
+                role: "figure".into(),
+                mime: media_type(&image.format),
+                href: format!("image_{index}.{}", image.format),
+            },
             bytes: image.data.to_vec(),
-            mime: media_type(&image.format),
         })
         .collect()
 }

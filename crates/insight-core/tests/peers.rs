@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use insight_core::extraction::ExtractedFigure;
+use insight_core::extraction::{ExtractedResource, ResourceMetadata};
 use insight_core::search::{catalog_window, CatalogWindow};
 use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
 use insight_core::{AppState, Config, Extraction};
@@ -135,9 +135,13 @@ fn extraction(text: &str, image: &[u8]) -> Extraction {
         parser: Default::default(),
         mime: "application/octet-stream".into(),
         text: text.into(),
-        figures: vec![ExtractedFigure {
+        resources: vec![ExtractedResource {
             bytes: image.to_vec(),
-            mime: "image/png".into(),
+            metadata: ResourceMetadata {
+                role: "figure".into(),
+                mime: "image/png".into(),
+                href: "image_0.png".into(),
+            },
         }],
         diagnostics: Default::default(),
     }

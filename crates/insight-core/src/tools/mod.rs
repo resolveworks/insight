@@ -659,7 +659,7 @@ mod tests {
                     parser: Default::default(),
                     mime: "application/pdf".into(),
                     text: "completely different evidence".into(),
-                    figures: Vec::new(),
+                    resources: Vec::new(),
                     diagnostics: Default::default(),
                 },
             )

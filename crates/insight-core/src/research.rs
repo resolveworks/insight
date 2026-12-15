@@ -17,7 +17,7 @@ use crate::extraction::Diagnostics;
 use crate::pipeline::{Pipeline, SearchCoverage, SearchState};
 use crate::search::{self, SearchParams};
 use crate::storage::{
-    DocumentHead, DocumentRecord, Evidence, FigureRef, Membership, ResultState, Storage,
+    DocumentHead, DocumentRecord, Evidence, Membership, ResourceRef, ResultState, Storage,
 };
 use crate::AppState;
 
@@ -765,7 +765,7 @@ impl Research {
             current_revision,
             created_at,
             markdown: evidence.text,
-            figures: figure_handles(&evidence.figures),
+            figures: figure_handles(&evidence.resources),
             diagnostics: evidence.diagnostics,
         })
     }
@@ -849,27 +849,27 @@ impl Research {
         root: Hash,
         occurrence: usize,
     ) -> Result<FigurePayload, ResearchError> {
-        let figures = self
+        let resources = self
             .storage
-            .artifact_figures(collection, document_id, root)
+            .artifact_resources(collection, document_id, root)
             .await?
             .ok_or_else(|| waiting(document_id))?;
-        let Some(figure) = figures.get(occurrence) else {
+        let Some(figure) = figures(&resources).nth(occurrence) else {
             return Err(ResearchError::InvalidRange {
                 message: format!(
                     "document {document_id} has {} figure(s); occurrence {occurrence} is not one",
-                    figures.len()
+                    figures(&resources).count()
                 ),
             });
         };
 
         let bytes = self
             .storage
-            .blob(&figure.blob)
+            .blob_by_hash(figure.blob)
             .await?
             .ok_or_else(|| waiting(document_id))?;
         Ok(FigurePayload {
-            mime: figure.mime.clone(),
+            mime: figure.metadata.mime.clone(),
             bytes,
         })
     }
@@ -985,13 +985,18 @@ fn waiting(document_id: &str) -> ResearchError {
     }
 }
 
-fn figure_handles(figures: &[FigureRef]) -> Vec<FigureHandle> {
-    figures
+fn figures(resources: &[ResourceRef]) -> impl Iterator<Item = &ResourceRef> {
+    resources
         .iter()
+        .filter(|resource| resource.metadata.role == "figure")
+}
+
+fn figure_handles(resources: &[ResourceRef]) -> Vec<FigureHandle> {
+    figures(resources)
         .enumerate()
         .map(|(occurrence, figure)| FigureHandle {
             occurrence,
-            mime: figure.mime.clone(),
+            mime: figure.metadata.mime.clone(),
         })
         .collect()
 }
@@ -1131,6 +1136,6 @@ fn window(
         total_bytes: text.len(),
         has_more_before: start > 0,
         has_more_after: end < text.len(),
-        figures: figure_handles(&evidence.figures),
+        figures: figure_handles(&evidence.resources),
     })
 }

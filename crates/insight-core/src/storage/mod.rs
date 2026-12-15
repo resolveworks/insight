@@ -6,9 +6,8 @@
 //! document's original, evidence and figures. The key layout and the stored
 //! record shapes live in the `records` module.
 //!
-//! An extraction is an independently immutable iroh-blobs `Collection`: its
-//! root names the original bytes, the canonical content, the ordered figures
-//! and the app metadata that describes them. The collection's `extraction/`
+//! An extraction's `HashSeq` links its JSON metadata, source bytes, canonical
+//! Markdown and ordered resource blobs. The collection's `extraction/`
 //! entries are the catalog of roots a document has ever produced, and the
 //! mutable `selection/` entry names the one the reader presents. Bytes belong to
 //! the collection while its catalog entries and retained roots name them, and
@@ -20,7 +19,6 @@ mod heads;
 mod records;
 mod sharing;
 
-use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -29,11 +27,11 @@ use anyhow::{Context, Result};
 use futures::Stream;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
-use iroh_blobs::api::blobs::{AddPathOptions, BlobReader};
+use iroh_blobs::api::blobs::{AddBytesOptions, AddPathOptions, BlobReader};
 use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::api::proto::{BlobStatus, ImportMode};
 use iroh_blobs::api::TempTag;
-use iroh_blobs::format::collection::Collection;
+use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
@@ -51,17 +49,17 @@ use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
 pub use records::{
     doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
-    ArtifactMetadata, CollectionMetadata, DocumentHead, DocumentRecord, Evidence,
-    ExtractionVersion, FigureMeta, FigureRef, Membership, ResultState, SelectionRecord,
-    COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX, SELECTION_PREFIX,
+    CollectionMetadata, DocumentHead, DocumentRecord, Evidence, ExtractionVersion, Membership,
+    ResourceRef, ResultState, SelectionRecord, COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX,
+    SELECTION_PREFIX,
 };
 pub use sharing::{
     CollectionSharingStatus, LastSyncSummary, SharingNetwork, SharingStatusError, SharingTracker,
 };
 
-use crate::extraction::Extraction;
-
+use crate::extraction::{Extraction, ResourceMetadata};
 use heads::entry_hash;
+use records::ArtifactMetadata;
 
 // Bound concurrent membership and selection reads from the local stores.
 const READ_AHEAD: usize = 8;
@@ -70,17 +68,7 @@ const READ_AHEAD: usize = 8;
 // Artifact layout and retention
 // =============================================================================
 
-/// The extraction collection entry holding the original bytes.
-const ORIGINAL_NAME: &str = "original";
-
-/// The extraction collection entry holding the canonical content.
-const CONTENT_NAME: &str = "content";
-
-/// The extraction collection entry holding the app metadata.
-const METADATA_NAME: &str = "metadata";
-
-/// The prefix of extraction collection entries holding figures.
-const FIGURE_PREFIX: &str = "figure/";
+const EXTRACTION_VERSION: u32 = 1;
 
 /// The tag prefix that retains one namespace's extraction roots.
 ///
@@ -94,11 +82,6 @@ fn artifact_prefix(namespace_id: NamespaceId) -> String {
 /// The tag that retains one extraction root for its collection.
 fn artifact_tag(namespace_id: NamespaceId, root: Hash) -> String {
     format!("{}{}", artifact_prefix(namespace_id), root.to_hex())
-}
-
-/// The collection entry name of the figure at `occurrence`.
-fn figure_name(occurrence: usize) -> String {
-    format!("{FIGURE_PREFIX}{occurrence}")
 }
 
 // =============================================================================
@@ -142,85 +125,19 @@ struct PendingEntry {
     len: u64,
 }
 
-/// One extraction collection as this build reads it.
+/// A validated extraction, without loading the Markdown or resource bytes.
 struct Artifact {
-    collection: Collection,
     metadata: ArtifactMetadata,
+    content: Hash,
+    resource_hashes: HashSeq,
 }
 
-impl Artifact {
-    /// One named collection entry's hash.
-    fn hash(&self, name: &str) -> Result<Hash> {
-        self.collection
-            .iter()
-            .find(|(entry_name, _)| entry_name == name)
-            .map(|(_, hash)| *hash)
-            .with_context(|| format!("extraction collection has no {name} entry"))
-    }
-
-    /// The original bytes' hash.
-    fn original(&self) -> Result<Hash> {
-        self.hash(ORIGINAL_NAME)
-    }
-
-    /// The canonical content's hash.
-    fn content(&self) -> Result<Hash> {
-        self.hash(CONTENT_NAME)
-    }
-
-    /// Figure references in occurrence order.
-    fn figures(&self) -> Result<Vec<FigureRef>> {
-        self.metadata
-            .figures
-            .iter()
-            .map(|figure| {
-                Ok(FigureRef {
-                    blob: self.hash(&figure.name)?.to_hex(),
-                    mime: figure.mime.clone(),
-                })
-            })
-            .collect()
-    }
-
-    /// Check the collection is internally consistent and belongs to its source.
-    fn validate(&self) -> Result<()> {
-        let mut names = HashSet::new();
-        for (name, _) in self.collection.iter() {
-            anyhow::ensure!(
-                names.insert(name.as_str()),
-                "extraction collection has a duplicate {name} entry"
-            );
-        }
-        for required in [ORIGINAL_NAME, CONTENT_NAME, METADATA_NAME] {
-            self.hash(required)?;
-        }
-        anyhow::ensure!(
-            self.original()?.to_hex() == self.metadata.source,
-            "extraction metadata names source {}, but its original is {}",
-            self.metadata.source,
-            self.original()?.to_hex()
-        );
-        self.content()?;
-
-        let mut figures = HashSet::new();
-        for figure in &self.metadata.figures {
-            anyhow::ensure!(
-                figures.insert(figure.name.as_str()),
-                "extraction metadata names figure {} twice",
-                figure.name
-            );
-            self.hash(&figure.name)?;
-        }
-        for (name, _) in self.collection.iter() {
-            if let Some(occurrence) = name.strip_prefix(FIGURE_PREFIX) {
-                anyhow::ensure!(
-                    figures.contains(name.as_str()),
-                    "extraction collection has an unlisted figure {occurrence}"
-                );
-            }
-        }
-        Ok(())
-    }
+fn resource_refs(hashes: HashSeq, metadata: Vec<ResourceMetadata>) -> Vec<ResourceRef> {
+    hashes
+        .into_iter()
+        .zip(metadata)
+        .map(|(blob, metadata)| ResourceRef { blob, metadata })
+        .collect()
 }
 
 // =============================================================================
@@ -232,7 +149,7 @@ impl Artifact {
 /// Uses `iroh_docs::Engine` through the Docs protocol wrapper for native event
 /// subscriptions, so the collection watcher observes entries as they arrive.
 pub struct Storage {
-    /// Content-addressed blob storage (originals, extraction collections).
+    /// Content-addressed blob storage (originals, extractions and resources).
     pub blobs: FsStore,
     /// Docs protocol wrapper containing the Engine.
     docs: Docs,
@@ -496,7 +413,7 @@ impl Storage {
     }
 
     /// A blob's bytes, when its content is complete locally.
-    async fn blob_by_hash(&self, hash: Hash) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn blob_by_hash(&self, hash: Hash) -> Result<Option<Vec<u8>>> {
         match self.blob_size(hash).await? {
             None => Ok(None),
             Some(_) => Ok(Some(self.blobs.get_bytes(hash).await?.to_vec())),
@@ -517,15 +434,13 @@ impl Storage {
     }
 
     // =========================================================================
-    // Extraction collections
+    // Extraction artifacts
     // =========================================================================
 
-    /// Whether every byte of an extraction collection is local.
+    /// Whether every byte of an extraction is local.
     ///
     /// This is the whole-request completeness the blob store answers for a
-    /// `HashSeq`: root, metadata and every named child, not one status at a
-    /// time. A collection whose root is here but whose content is not is not
-    /// complete.
+    /// `HashSeq`: root and all linked blobs, not just the root.
     pub async fn artifact_complete(&self, root: &str) -> Result<bool> {
         let root = parse_blob_hash(root)?;
         let local = self
@@ -548,31 +463,47 @@ impl Storage {
         Ok(())
     }
 
-    /// Read and validate an extraction collection when all its content is
-    /// local.
-    async fn read_artifact(&self, root: Hash) -> Result<Option<Artifact>> {
+    /// The first three positions are fixed. Every remaining hash belongs to
+    /// exactly one metadata entry, even if the same blob occurs more than once.
+    async fn source_artifact(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        root: Hash,
+    ) -> Result<Option<Artifact>> {
         if !self.artifact_complete(&root.to_hex()).await? {
             return Ok(None);
         }
-        let collection = Collection::load(root, self.blobs.as_ref())
-            .await
-            .with_context(|| format!("invalid extraction collection {root}"))?;
-        let metadata_hash = collection
-            .iter()
-            .find(|(name, _)| name == METADATA_NAME)
-            .map(|(_, hash)| *hash)
-            .with_context(|| {
-                format!("extraction collection {root} has no {METADATA_NAME} entry")
-            })?;
-        let metadata_bytes = self.blobs.get_bytes(metadata_hash).await?;
-        let metadata: ArtifactMetadata = serde_json::from_slice(&metadata_bytes)
-            .with_context(|| format!("invalid extraction metadata in {root}"))?;
-        let artifact = Artifact {
-            collection,
-            metadata,
+        let mut links = HashSeq::try_from(self.blobs.get_bytes(root).await?)
+            .with_context(|| format!("invalid extraction HashSeq {root}"))?;
+        let (Some(metadata), Some(source), Some(content)) =
+            (links.pop_front(), links.pop_front(), links.pop_front())
+        else {
+            anyhow::bail!("extraction {root} must link metadata, source and Markdown");
         };
-        artifact.validate()?;
-        Ok(Some(artifact))
+        anyhow::ensure!(
+            source.to_hex() == document_id,
+            "extraction {root} belongs to {source}, not to {document_id} in collection {namespace_id}"
+        );
+        let bytes = self.blobs.get_bytes(metadata).await?;
+        let metadata: ArtifactMetadata = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid extraction metadata in {root}"))?;
+        anyhow::ensure!(
+            metadata.version == EXTRACTION_VERSION,
+            "unsupported extraction version {} in {root}",
+            metadata.version
+        );
+        anyhow::ensure!(
+            metadata.resources.len() == links.len(),
+            "extraction {root} describes {} resources but links {}",
+            metadata.resources.len(),
+            links.len()
+        );
+        Ok(Some(Artifact {
+            metadata,
+            content,
+            resource_hashes: links,
+        }))
     }
 
     /// The peers that can serve this collection's content right now.
@@ -950,52 +881,30 @@ impl Storage {
         else {
             return Ok(None);
         };
-        let content_hash = artifact.content()?;
-        let Some(bytes) = self.blob_by_hash(content_hash).await? else {
-            return Ok(None);
-        };
+        let bytes = self.blobs.get_bytes(artifact.content).await?.to_vec();
         let text = String::from_utf8(bytes)
             .with_context(|| format!("extraction {root} content is not UTF-8"))?;
-        let figures = artifact.figures()?;
         Ok(Some((
             artifact.metadata.created_at,
             Evidence {
                 text,
-                figures,
+                resources: resource_refs(artifact.resource_hashes, artifact.metadata.resources),
                 diagnostics: artifact.metadata.diagnostics,
             },
         )))
     }
 
-    /// Read figure references of an already authorized root, without loading
-    /// either the Markdown or the image bytes.
-    pub(crate) async fn artifact_figures(
+    /// Read the resource links of an authorized extraction without reading the Markdown.
+    pub(crate) async fn artifact_resources(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
         root: Hash,
-    ) -> Result<Option<Vec<FigureRef>>> {
-        self.source_artifact(namespace_id, document_id, root)
+    ) -> Result<Option<Vec<ResourceRef>>> {
+        Ok(self
+            .source_artifact(namespace_id, document_id, root)
             .await?
-            .map(|artifact| artifact.figures())
-            .transpose()
-    }
-
-    async fn source_artifact(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        root: Hash,
-    ) -> Result<Option<Artifact>> {
-        let Some(artifact) = self.read_artifact(root).await? else {
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            artifact.metadata.source == document_id,
-            "extraction {root} belongs to {}, not to {document_id} in collection {namespace_id}",
-            artifact.metadata.source,
-        );
-        Ok(Some(artifact))
+            .map(|artifact| resource_refs(artifact.resource_hashes, artifact.metadata.resources)))
     }
 
     // =========================================================================
@@ -1292,14 +1201,12 @@ impl Storage {
         result
     }
 
-    /// Publish one immutable extraction collection and catalog its root.
+    /// Publish one immutable extraction and catalog its root.
     ///
-    /// The collection names the original, the canonical content, the ordered
-    /// figures and one app metadata record. Publishing never touches membership
-    /// or selection: a late extraction of a trashed document stays stored
-    /// without making the document visible again.
+    /// Publishing never touches membership or selection: a late extraction
+    /// of a trashed document stays stored without making it visible again.
     ///
-    /// The returned root is the collection's `HashSeq` hash. Every completed
+    /// The returned root is the extraction's `HashSeq` hash. Every completed
     /// run is independently identifiable — even identical output from the same
     /// parser has its own completion time — so two runs leave two cataloged
     /// roots rather than being assumed to be the same artifact.
@@ -1339,50 +1246,39 @@ impl Storage {
             .await?
             .with_context(|| format!("original {document_id} is not complete locally"))?;
 
+        // Keep the child tags alive until the HashSeq itself is held.
+        let batch = self.blobs.batch().await?;
+        let content = batch.add_bytes(extraction.text).await?;
+        let mut resources = Vec::with_capacity(extraction.resources.len());
+        let mut blobs = Vec::with_capacity(extraction.resources.len());
+        for resource in extraction.resources {
+            resources.push(resource.metadata);
+            blobs.push(batch.add_bytes(resource.bytes).await?);
+        }
         let metadata = ArtifactMetadata {
-            source: document_id.to_string(),
+            version: EXTRACTION_VERSION,
             created_at: chrono::Utc::now().to_rfc3339(),
             parser: extraction.parser,
             mime: extraction.mime,
             diagnostics: extraction.diagnostics,
-            figures: extraction
-                .figures
-                .iter()
-                .enumerate()
-                .map(|(occurrence, figure)| FigureMeta {
-                    name: figure_name(occurrence),
-                    mime: figure.mime.clone(),
-                })
-                .collect(),
+            resources,
         };
-        let metadata_bytes = serde_json::to_vec(&metadata)?;
-
-        // Hold the children in one batch until the held HashSeq names them.
-        let batch = self.blobs.batch().await?;
-        let content = batch
-            .add_bytes(extraction.text.into_bytes())
+        let metadata = batch.add_bytes(serde_json::to_vec(&metadata)?).await?;
+        let links = [metadata.hash(), source, content.hash()]
+            .into_iter()
+            .chain(blobs.iter().map(TempTag::hash))
+            .collect::<HashSeq>();
+        let data = links.into_inner();
+        let len = data.len() as u64;
+        let root = self
+            .blobs
+            .add_bytes_with_opts(AddBytesOptions {
+                data,
+                format: BlobFormat::HashSeq,
+            })
             .temp_tag()
             .await?;
-        let mut figures = Vec::with_capacity(extraction.figures.len());
-        for figure in extraction.figures {
-            figures.push(batch.add_bytes(figure.bytes).temp_tag().await?);
-        }
-        let metadata_hold = batch.add_bytes(metadata_bytes).temp_tag().await?;
-
-        let mut collection = Collection::default();
-        collection.push(ORIGINAL_NAME.to_string(), source);
-        collection.push(CONTENT_NAME.to_string(), content.hash());
-        for (occurrence, figure) in figures.iter().enumerate() {
-            collection.push(figure_name(occurrence), figure.hash());
-        }
-        collection.push(METADATA_NAME.to_string(), metadata_hold.hash());
-
-        let root_hold = collection.store(self.blobs.as_ref()).await?;
-        let root_len = self
-            .blob_size(root_hold.hash())
-            .await?
-            .context("a freshly stored extraction root is complete")?;
-        Ok((root_hold, root_len))
+        Ok((root, len))
     }
 
     /// Select one cataloged extraction root as the document's current result.
@@ -1468,7 +1364,7 @@ impl Storage {
             let (created_at, ocr) = artifact.map_or((None, None), |artifact| {
                 (
                     Some(artifact.metadata.created_at),
-                    Some(artifact.metadata.parser.ocr),
+                    artifact.metadata.parser.requested_ocr(),
                 )
             });
             history.push(ExtractionVersion {
@@ -1490,8 +1386,8 @@ impl Storage {
 
     /// Acquire one catalog entry's content.
     ///
-    /// An extraction entry is a `HashSeq` root and is fetched as a whole
-    /// collection; every other entry is a small metadata body. Local
+    /// An extraction entry is fetched as a whole `HashSeq`; every other
+    /// entry is a small metadata body. Local
     /// completeness is checked before any peer is asked. Returns `true` if
     /// the content was incomplete at that check and is now available.
     pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<bool> {
@@ -1538,15 +1434,9 @@ impl Storage {
             );
         }
 
-        let artifact = self
-            .read_artifact(root)
+        self.source_artifact(namespace_id, document_id, root)
             .await?
             .with_context(|| format!("extraction {root} is not complete locally"))?;
-        anyhow::ensure!(
-            artifact.metadata.source == document_id,
-            "extraction {root} belongs to {}, not to {document_id}",
-            artifact.metadata.source
-        );
         self.retain_artifact(namespace_id, root).await?;
         Ok(was_incomplete)
     }
@@ -1715,7 +1605,7 @@ mod tests {
             parser: Default::default(),
             mime: mime.to_string(),
             text: text.to_string(),
-            figures: Vec::new(),
+            resources: Vec::new(),
             diagnostics: Diagnostics::default(),
         }
     }
