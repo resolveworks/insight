@@ -274,13 +274,18 @@ it('streams two conversations independently and cancels only the selected run', 
 	expect(await screen.findByText('Second answer')).toBeVisible();
 	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
 
-	await fireEvent.click(screen.getByRole('button', { name: started.title }));
+	expect(screen.getAllByLabelText('Running')).toHaveLength(2);
+	const runningChat = screen.getByRole('button', {
+		name: `Running ${started.title}`,
+	});
+	await fireEvent.click(runningChat);
 	await waitFor(() => expect(cancel()).toBeEnabled());
 	expect(screen.getByText('First answer')).toBeVisible();
 	await act(() =>
 		second.onmessage({ type: 'run_finished', items: [reply('Final answer')] }),
 	);
 	expect(screen.queryByText('Final answer')).not.toBeInTheDocument();
+	expect(runningChat).toContainElement(screen.getByLabelText('Running'));
 	expect(prompt()).toBeDisabled();
 	expect(prompt()).toHaveValue('');
 	await fireEvent.click(cancel());
@@ -289,6 +294,7 @@ it('streams two conversations independently and cancels only the selected run', 
 	});
 	await act(() => first.onmessage({ type: 'run_finished', items: [] }));
 	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
+	expect(screen.queryByLabelText('Running')).not.toBeInTheDocument();
 	expect(prompt()).toBeEnabled();
 });
 

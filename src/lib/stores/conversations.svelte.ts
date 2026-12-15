@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { SvelteMap } from 'svelte/reactivity';
 import { refreshConversations } from '#lib/invalidation.js';
 import {
 	deleteConversation as deleteConversationCommand,
@@ -18,8 +19,7 @@ let selected = $state.raw<Conversation | null>(null);
 let pendingSelection: { id: string; done: Promise<void> } | null = null;
 
 // Only running conversations need to be reachable after switching away.
-// eslint-disable-next-line svelte/prefer-svelte-reactivity
-const running = new Map<string, Conversation>();
+const running = new SvelteMap<string, Conversation>();
 const runKey = (collectionId: string, id: string) => `${collectionId}:${id}`;
 
 /** A draft and the same conversation once its first message creates it. */
@@ -290,6 +290,13 @@ export async function deleteConversation(
 
 export function getActiveCollectionId(): string | null {
 	return activeCollectionId;
+}
+
+/** Whether a conversation in the active collection is still running. */
+export function isRunning(id: string): boolean {
+	return (
+		activeCollectionId !== null && running.has(runKey(activeCollectionId, id))
+	);
 }
 
 export function getSelected(): Conversation | null {

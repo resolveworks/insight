@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isRunning } from '#lib/stores/conversations.svelte.js';
 	import type { ConversationSummary } from '#lib/types/chat.js';
 	import Button from './Button.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
@@ -47,6 +48,14 @@
 						active={activeId === conv.id}
 						onclick={() => onSelect(conv.id)}
 					>
+						{#if isRunning(conv.id)}
+							<span
+								class="mr-2 inline-block size-2 rounded-full bg-green-600 align-middle"
+								role="img"
+								aria-label="Running"
+								title="Running"
+							></span>
+						{/if}
 						{conv.title}
 						{#snippet actions()}
 							<Button
