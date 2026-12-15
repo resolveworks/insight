@@ -24,7 +24,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use futures::Stream;
+use futures::{Stream, TryStreamExt};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::api::blobs::{AddBytesOptions, AddPathOptions, BlobReader};
@@ -38,7 +38,7 @@ use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
 use iroh_docs::actor::SyncHandle;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
-use iroh_docs::api::DocsApi;
+use iroh_docs::api::{Doc, DocsApi};
 pub use iroh_docs::engine::LiveEvent;
 use iroh_docs::engine::{DefaultAuthorStorage, Engine};
 use iroh_docs::net::ALPN as DOCS_ALPN;
@@ -506,28 +506,28 @@ impl Storage {
         }))
     }
 
-    /// The peers that can serve this collection's content right now.
-    ///
-    /// These are the peers connected to the collection's live sync — the ones
-    /// whose content-ready announcements and sync bursts reach this node — plus
-    /// the peers iroh-docs remembers as useful for it across restarts.
-    pub async fn content_peers(&self, namespace_id: NamespaceId) -> Result<Vec<EndpointId>> {
-        let mut peers = self.sharing.connected_peers(namespace_id).await;
-
-        if let Some(doc) = self.open_collection(namespace_id).await? {
-            for bytes in doc.get_sync_peers().await?.unwrap_or_default() {
-                let Ok(peer) = EndpointId::from_bytes(&bytes) else {
-                    log::warn!("Ignoring a stored sync peer whose id is not a key");
-                    continue;
-                };
-                if !peers.contains(&peer) {
-                    peers.push(peer);
-                }
+    /// Use the watcher's open replica for the whole pass. A new neighbor or a
+    /// completed sync requests another pass with the updated provider set.
+    pub(crate) async fn content_peers(&self, doc: &Doc) -> Vec<EndpointId> {
+        let mut peers = self.sharing.connected_peers(doc.id()).await;
+        let known = match doc.get_sync_peers().await {
+            Ok(Some(known)) => known,
+            Ok(None) => return peers,
+            Err(_) => {
+                log::warn!("Cannot read stored sync peers");
+                return peers;
             }
-            doc.close().await?;
+        };
+        for bytes in known {
+            let Ok(peer) = EndpointId::from_bytes(&bytes) else {
+                log::warn!("Ignoring a stored sync peer whose id is not a key");
+                continue;
+            };
+            if !peers.contains(&peer) {
+                peers.push(peer);
+            }
         }
-
-        Ok(peers)
+        peers
     }
 
     // =========================================================================
@@ -604,10 +604,7 @@ impl Storage {
     /// sometimes `Ok(None)`, sometimes an error whose typed
     /// `OpenError::NotFound` does not survive the in-process RPC boundary and
     /// arrives as an opaque error carrying only the display string.
-    async fn open_collection(
-        &self,
-        namespace_id: NamespaceId,
-    ) -> Result<Option<iroh_docs::api::Doc>> {
+    async fn open_collection(&self, namespace_id: NamespaceId) -> Result<Option<Doc>> {
         match self.docs.api().open(namespace_id).await {
             Ok(doc) => Ok(doc),
             Err(e) if e.to_string() == "Replica not found" => Ok(None),
@@ -677,10 +674,12 @@ impl Storage {
             .api()
             .import_namespace(ticket.capability.clone())
             .await?;
-        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
-            .await?;
         let namespace_id = doc.id();
+        let policy = doc
+            .set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+            .await;
         doc.close().await?;
+        policy?;
         self.docs_sync.flush_store().await?;
 
         Ok(namespace_id)
@@ -695,13 +694,9 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
-        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
-            .await?;
-
-        doc.start_sync(ticket.nodes.clone()).await?;
+        let result = doc.start_sync(ticket.nodes.clone()).await;
         doc.close().await?;
-
-        Ok(())
+        result
     }
 
     /// Resume live sync for an existing collection with no initial peers.
@@ -712,12 +707,15 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
-        doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
-            .await?;
-        doc.start_sync(Vec::new()).await?;
+        let result = async {
+            // Registration may have been interrupted before the policy was set.
+            doc.set_download_policy(DownloadPolicy::NothingExcept(Vec::new()))
+                .await?;
+            doc.start_sync(Vec::new()).await
+        }
+        .await;
         doc.close().await?;
-
-        Ok(())
+        result
     }
 
     /// Subscribe to a collection's entry and content events.
@@ -728,7 +726,7 @@ impl Storage {
         &self,
         namespace_id: NamespaceId,
     ) -> Result<(
-        iroh_docs::api::Doc,
+        Doc,
         impl Stream<Item = Result<LiveEvent>> + Send + Unpin + 'static,
     )> {
         let doc = self
@@ -738,9 +736,13 @@ impl Storage {
             .await?
             .context("Collection not found")?;
 
-        let stream = doc.subscribe().await?;
-
-        Ok((doc, stream))
+        match doc.subscribe().await {
+            Ok(stream) => Ok((doc, stream)),
+            Err(error) => {
+                doc.close().await?;
+                Err(error)
+            }
+        }
     }
 
     // =========================================================================
@@ -748,24 +750,20 @@ impl Storage {
     // =========================================================================
 
     /// Every current entry of a collection, all keys and contexts.
-    ///
-    /// This is the acquisition worker's input: one lightweight scan names every
-    /// record body and extraction root the collection holds, and each entry is
-    /// then acquired on its own.
     pub async fn catalog_entries(&self, namespace_id: NamespaceId) -> Result<Vec<Entry>> {
-        use futures::StreamExt;
-
         let Some(doc) = self.open_collection(namespace_id).await? else {
             return Ok(Vec::new());
         };
-        let stream = doc.get_many(Query::single_latest_per_key()).await?;
-        tokio::pin!(stream);
-        let mut entries = Vec::new();
-        while let Some(entry) = stream.next().await {
-            entries.push(entry?);
-        }
+        let entries = Self::catalog_on(&doc).await;
         doc.close().await?;
-        Ok(entries)
+        entries
+    }
+
+    pub(crate) async fn catalog_on(doc: &Doc) -> Result<Vec<Entry>> {
+        doc.get_many(Query::single_latest_per_key())
+            .await?
+            .try_collect()
+            .await
     }
 
     /// A document's membership record body, or `None` when it has not synced.
@@ -824,9 +822,9 @@ impl Storage {
         Ok(selection?.map(|record| record.root))
     }
 
-    async fn selection_on(
+    pub(crate) async fn selection_on(
         &self,
-        doc: &iroh_docs::api::Doc,
+        doc: &Doc,
         id: &str,
     ) -> Result<Option<SelectionRecord>> {
         match entry_hash(doc, selection_key(id)).await? {
@@ -837,7 +835,7 @@ impl Storage {
 
     async fn extraction_entry(
         &self,
-        doc: &iroh_docs::api::Doc,
+        doc: &Doc,
         document_id: &str,
         revision: &str,
     ) -> Result<Option<Hash>> {
@@ -927,7 +925,7 @@ impl Storage {
         exists
     }
 
-    async fn has_membership_entry(doc: &iroh_docs::api::Doc, document_id: &str) -> Result<bool> {
+    async fn has_membership_entry(doc: &Doc, document_id: &str) -> Result<bool> {
         Ok(entry_hash(doc, doc_key(document_id)).await?.is_some())
     }
 
@@ -968,7 +966,7 @@ impl Storage {
         Ok(outcomes)
     }
 
-    async fn trash_member(&self, doc: &iroh_docs::api::Doc, document_id: &str) -> Result<bool> {
+    async fn trash_member(&self, doc: &Doc, document_id: &str) -> Result<bool> {
         let Some(mut record) = self.active_member(doc, document_id).await? else {
             return Ok(false);
         };
@@ -1013,22 +1011,14 @@ impl Storage {
         closed
     }
 
-    async fn member_record(
-        &self,
-        doc: &iroh_docs::api::Doc,
-        document_id: &str,
-    ) -> Result<Option<DocumentRecord>> {
+    async fn member_record(&self, doc: &Doc, document_id: &str) -> Result<Option<DocumentRecord>> {
         match entry_hash(doc, doc_key(document_id)).await? {
             Some(hash) => self.read_document_record(hash).await,
             None => Ok(None),
         }
     }
 
-    async fn active_member(
-        &self,
-        doc: &iroh_docs::api::Doc,
-        document_id: &str,
-    ) -> Result<Option<DocumentRecord>> {
+    async fn active_member(&self, doc: &Doc, document_id: &str) -> Result<Option<DocumentRecord>> {
         Ok(self
             .member_record(doc, document_id)
             .await?
@@ -1384,90 +1374,56 @@ impl Storage {
         Ok(history)
     }
 
-    /// Acquire one catalog entry's content.
-    ///
-    /// An extraction entry is fetched as a whole `HashSeq`; every other
-    /// entry is a small metadata body. Local
-    /// completeness is checked before any peer is asked. Returns `true` if
-    /// the content was incomplete at that check and is now available.
-    pub async fn acquire_entry(&self, namespace_id: NamespaceId, entry: Entry) -> Result<bool> {
-        let key = std::str::from_utf8(entry.key())
-            .with_context(|| format!("entry key {:?} is not UTF-8", entry.key()))?;
-        if let Some((source, root)) = extraction_key_parts(key) {
-            let root = parse_blob_hash(root)?;
-            anyhow::ensure!(
-                entry.content_hash() == root,
-                "extraction entry {key} names {}, not {root}",
-                entry.content_hash()
-            );
-            return self.acquire_root(namespace_id, source, root).await;
-        }
-        self.acquire_raw(namespace_id, entry.content_hash()).await
-    }
-
-    /// Download one extraction root as a whole and retain it.
-    async fn acquire_root(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        root: Hash,
-    ) -> Result<bool> {
-        let was_incomplete = !self.artifact_complete(&root.to_hex()).await?;
-        if was_incomplete {
-            // Retain before any transfer: a root this collection is acquiring
-            // belongs to it even if the download is interrupted.
-            self.retain_artifact(namespace_id, root).await?;
-            let peers = self.content_peers(namespace_id).await?;
-            anyhow::ensure!(
-                !peers.is_empty(),
-                "no peer can serve extraction {root} of {document_id}"
-            );
-            let batch = self.blobs.batch().await?;
-            let _hold = batch.temp_tag(HashAndFormat::hash_seq(root)).await?;
-            self.downloader
-                .download(HashAndFormat::hash_seq(root), peers)
-                .await
-                .with_context(|| format!("failed to download extraction {root}"))?;
-            anyhow::ensure!(
-                self.artifact_complete(&root.to_hex()).await?,
-                "extraction {root} is still incomplete after download"
-            );
-        }
-
-        self.source_artifact(namespace_id, document_id, root)
+    /// Fetch one entry, returning whether it gained content. An extraction's
+    /// root must be local *before* asking iroh for the sequence: only then can
+    /// its downloader omit source and resource bytes we already have.
+    pub(crate) async fn acquire_entry(&self, entry: &Entry, peers: &[EndpointId]) -> Result<bool> {
+        let key = std::str::from_utf8(entry.key())?;
+        let hash = entry.content_hash();
+        let Some((source, revision)) = extraction_key_parts(key) else {
+            return self.acquire_raw(hash, peers).await;
+        };
+        let root = validate_extraction_entry(entry, source, parse_blob_hash(revision)?)?;
+        let namespace = entry.namespace();
+        // Retain even a cached root for this collection, and keep interrupted
+        // transfers protected until the collection is removed.
+        self.retain_artifact(namespace, root).await?;
+        if self
+            .source_artifact(namespace, source, root)
             .await?
-            .with_context(|| format!("extraction {root} is not complete locally"))?;
-        self.retain_artifact(namespace_id, root).await?;
-        Ok(was_incomplete)
-    }
-
-    /// Fetch one raw metadata body from the collection's peers.
-    async fn acquire_raw(&self, namespace_id: NamespaceId, hash: Hash) -> Result<bool> {
-        if self.raw_complete(hash).await? {
+            .is_some()
+        {
             return Ok(false);
         }
-        let peers = self.content_peers(namespace_id).await?;
-        anyhow::ensure!(
-            !peers.is_empty(),
-            "no peer can serve metadata {hash} in {namespace_id}"
-        );
-        let batch = self.blobs.batch().await?;
-        let _hold = batch.temp_tag(HashAndFormat::raw(hash)).await?;
+        self.acquire_raw(root, peers).await?;
         self.downloader
-            .download(HashAndFormat::raw(hash), peers)
+            .download(HashAndFormat::hash_seq(root), peers.to_vec())
             .await
-            .with_context(|| format!("failed to download metadata {hash}"))?;
-        anyhow::ensure!(
-            self.raw_complete(hash).await?,
-            "metadata {hash} is still incomplete after download"
-        );
+            .with_context(|| format!("failed to download extraction {root}"))?;
+        // A provider can finish a response without sending every child.
+        self.source_artifact(namespace, source, root)
+            .await?
+            .with_context(|| format!("extraction {root} is still incomplete after download"))?;
         Ok(true)
     }
 
-    /// Whether one raw blob is complete locally.
-    async fn raw_complete(&self, hash: Hash) -> Result<bool> {
-        let local = self.blobs.remote().local(HashAndFormat::raw(hash)).await?;
-        Ok(local.is_complete())
+    /// Metadata bodies and extraction hash lists are both raw blobs.
+    async fn acquire_raw(&self, hash: Hash, peers: &[EndpointId]) -> Result<bool> {
+        if self.blob_size(hash).await?.is_some() {
+            return Ok(false);
+        }
+        anyhow::ensure!(!peers.is_empty(), "no peer can serve blob {hash}");
+        let batch = self.blobs.batch().await?;
+        let _hold = batch.temp_tag(hash).await?;
+        self.downloader
+            .download(hash, peers.to_vec())
+            .await
+            .with_context(|| format!("failed to download blob {hash}"))?;
+        anyhow::ensure!(
+            self.blob_size(hash).await?.is_some(),
+            "blob {hash} is still incomplete after download"
+        );
+        Ok(true)
     }
 
     // =========================================================================
@@ -1477,7 +1433,7 @@ impl Storage {
     /// Retain the root and prepare its catalog entry unless already present.
     async fn stage_artifact(
         &self,
-        doc: &iroh_docs::api::Doc,
+        doc: &Doc,
         document_id: &str,
         body: TempTag,
         len: u64,
@@ -1520,7 +1476,7 @@ impl Storage {
 
     async fn publish_record(
         &self,
-        doc: &iroh_docs::api::Doc,
+        doc: &Doc,
         key: impl Into<Vec<u8>>,
         record: &impl serde::Serialize,
     ) -> Result<()> {
@@ -1533,7 +1489,7 @@ impl Storage {
     /// before returning success. This orders the stores; it isn't atomic.
     async fn publish_entries(
         &self,
-        doc: &iroh_docs::api::Doc,
+        doc: &Doc,
         entries: impl IntoIterator<Item = PendingEntry>,
     ) -> Result<()> {
         self.blobs

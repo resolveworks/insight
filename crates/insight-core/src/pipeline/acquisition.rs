@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::{stream, StreamExt};
+use iroh::EndpointId;
 use iroh_blobs::Hash;
-use iroh_docs::{Entry, NamespaceId};
+use iroh_docs::{api::Doc, Entry};
 use tokio::sync::{mpsc, Notify};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{bytes::Bytes, sync::CancellationToken};
 
 use super::{AppEvent, IndexQueue};
 use crate::storage::{document_id_from_key, extraction_key_parts, Storage};
@@ -19,7 +20,7 @@ const CONCURRENT_ACQUISITIONS: usize = 4;
 struct Pending {
     scan: bool,
     initial: Option<Vec<Entry>>,
-    remote: HashMap<(Vec<u8>, Hash), Entry>,
+    remote: HashMap<(Bytes, Hash), Entry>,
 }
 
 /// One collection's transient acquisition requests, coalesced by key and hash.
@@ -50,20 +51,18 @@ impl AcquisitionQueue {
             .lock()
             .expect("acquisition queue poisoned")
             .remote
-            .insert((entry.key().to_vec(), entry.content_hash()), entry);
+            .insert((entry.id().key_bytes(), entry.content_hash()), entry);
         self.wake.notify_one();
     }
 
     async fn next(&self) -> Pending {
         loop {
-            let wake = self.wake.notified();
-            tokio::pin!(wake);
             let work =
                 std::mem::take(&mut *self.pending.lock().expect("acquisition queue poisoned"));
             if work.scan || work.initial.is_some() || !work.remote.is_empty() {
                 return work;
             }
-            wake.await;
+            self.wake.notified().await;
         }
     }
 }
@@ -71,23 +70,20 @@ impl AcquisitionQueue {
 /// Acquire catalog requests until cancelled. Reconnect/startup request the
 /// same pass; the library recognizes complete artifacts and resumes partials.
 pub(super) async fn run(
-    namespace: NamespaceId,
+    doc: Doc,
     storage: Arc<Storage>,
     queue: AcquisitionQueue,
     index: IndexQueue,
     events: mpsc::UnboundedSender<AppEvent>,
     cancel: CancellationToken,
 ) {
+    let namespace = doc.id();
     loop {
-        let work = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            work = queue.next() => work,
-        };
         let pass = async {
+            let work = queue.next().await;
             let mut scanned = work.initial.unwrap_or_default();
             if work.scan {
-                match storage.catalog_entries(namespace).await {
+                match Storage::catalog_on(&doc).await {
                     Ok(entries) => scanned = entries,
                     Err(_) => {
                         log::warn!("Catalog acquisition scan failed")
@@ -100,17 +96,38 @@ pub(super) async fn run(
                 scanned.retain(|entry| {
                     !work
                         .remote
-                        .contains_key(&(entry.key().to_vec(), entry.content_hash()))
+                        .contains_key(&(entry.id().key_bytes(), entry.content_hash()))
                 });
             }
             let entries = work
                 .remote
-                .into_values()
+                .values()
                 .map(|entry| (entry, true))
-                .chain(scanned.into_iter().map(|entry| (entry, false)));
-            stream::iter(entries)
-                .for_each_concurrent(CONCURRENT_ACQUISITIONS, |(entry, remote)| {
-                    acquire(namespace, &storage, &index, entry, remote)
+                .chain(scanned.iter().map(|entry| (entry, false)));
+            // Records are independent. Revisions of one source must not race
+            // to fetch the same original and resources. Passes never overlap.
+            let mut records = Vec::new();
+            let mut revisions: HashMap<_, Vec<_>> = HashMap::new();
+            for (entry, remote) in entries {
+                let Ok(key) = std::str::from_utf8(entry.key()) else {
+                    log::error!("Invalid catalog key");
+                    continue;
+                };
+                let item = (entry, remote, key);
+                if let Some((source, _)) = extraction_key_parts(key) {
+                    revisions.entry(source).or_default().push(item);
+                } else {
+                    records.push(item);
+                }
+            }
+            let peers = storage.content_peers(&doc).await;
+            let groups = records
+                .iter()
+                .map(std::slice::from_ref)
+                .chain(revisions.values().map(Vec::as_slice));
+            stream::iter(groups)
+                .for_each_concurrent(CONCURRENT_ACQUISITIONS, |group| {
+                    acquire(&doc, &storage, &index, &peers, group)
                 })
                 .await;
             index.content_changed().await;
@@ -125,39 +142,33 @@ pub(super) async fn run(
 }
 
 async fn acquire(
-    namespace: NamespaceId,
+    doc: &Doc,
     storage: &Storage,
     index: &IndexQueue,
-    entry: Entry,
-    remote: bool,
+    peers: &[EndpointId],
+    group: &[(&Entry, bool, &str)],
 ) {
-    let key = match std::str::from_utf8(entry.key()) {
-        Ok(key) => key.to_string(),
-        Err(_) => {
-            log::error!("Invalid catalog key");
-            return;
-        }
-    };
-    match storage.acquire_entry(namespace, entry).await {
-        Ok(acquired) if acquired || remote => {}
-        // Verification already covers cached entries; this path handles arrivals.
-        Ok(_) => return,
-        Err(_) => {
-            log::warn!("Published content acquisition failed");
-            return;
-        }
-    }
-
-    if let Some(id) = document_id_from_key(&key) {
-        index.enqueue(namespace, id.to_string()).await;
-    } else if let Some((id, root)) = extraction_key_parts(&key) {
-        // Alternatives are shared in full but never replace the indexed default.
-        match storage.document_head(namespace, id).await {
-            Ok(Some(head)) if head.revision() == Some(root) => {
-                index.enqueue(namespace, id.to_string()).await;
+    for &(entry, remote, key) in group {
+        match storage.acquire_entry(entry, peers).await {
+            Ok(acquired) if acquired || remote => {}
+            // Verification already covers cached entries; this path handles arrivals.
+            Ok(_) => continue,
+            Err(_) => {
+                log::warn!("Published content acquisition failed");
+                continue;
             }
-            Ok(_) => {}
-            Err(_) => log::warn!("Cannot read shared selection"),
+        }
+        if let Some(id) = document_id_from_key(key) {
+            index.enqueue(doc.id(), id.to_owned()).await;
+        } else if let Some((id, root)) = extraction_key_parts(key) {
+            // Alternatives are shared in full but never replace the indexed default.
+            match storage.selection_on(doc, id).await {
+                Ok(Some(selection)) if selection.root == root => {
+                    index.enqueue(doc.id(), id.to_owned()).await;
+                }
+                Ok(_) => {}
+                Err(_) => log::warn!("Cannot read shared selection"),
+            }
         }
     }
 }
