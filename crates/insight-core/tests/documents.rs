@@ -10,9 +10,11 @@
 
 mod xberg_support;
 
+use insight_core::extraction::{ExtractedResource, ResourceMetadata};
 use insight_core::research::ResearchError;
 use insight_core::storage::{Membership, ResultState};
 use insight_core::MembershipView;
+use iroh_blobs::{hashseq::HashSeq, Hash};
 use xberg_support::{text_extraction, App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF, WAIT};
 
 /// Importing the same bytes under a new name neither renames the existing
@@ -209,6 +211,78 @@ async fn canonical_image_reference_resolves_to_a_figure() {
         .unwrap();
     assert_eq!(revision, extraction.revision);
     assert!(!figure.bytes.is_empty());
+
+    // A peer can resolve the published evidence without knowing Xberg's naming scheme.
+    let storage = &app.state.storage;
+    let root = storage.blob(&revision).await.unwrap().unwrap();
+    let links = HashSeq::new(root.into()).unwrap();
+    let metadata = storage
+        .blob(&links.get(0).unwrap().to_hex())
+        .await
+        .unwrap()
+        .unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    assert_eq!(metadata["version"], 1);
+    assert_eq!(metadata["parser"]["name"], "xberg");
+    assert_eq!(links.get(1).unwrap().to_hex(), unicode);
+    assert_eq!(links.get(2), Some(Hash::new(markdown.as_bytes())));
+    let resource = &metadata["resources"][0];
+    assert_eq!(resource["href"], "image_0.jpeg");
+    assert_eq!(resource["role"], "figure");
+    assert_eq!(resource["mime"], figure.mime);
+    assert_eq!(links.get(3), Some(Hash::new(&figure.bytes)));
+    app.stop().await;
+}
+
+/// The same bytes can occur twice with different links, and non-figure
+/// resources must not shift the figure occurrences used in citations.
+#[tokio::test]
+async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() {
+    let app = App::new().await;
+    let ns = app.collection("Resources").await;
+    let mut run = text_extraction("![a](a.png) [note](note.txt) ![b](b.png)");
+    run.parser.settings = serde_json::json!({"ocr": {"engine": "another-engine"}});
+    let resource = |role: &str, mime: &str, href: &str, bytes: &[u8]| ExtractedResource {
+        bytes: bytes.to_vec(),
+        metadata: ResourceMetadata {
+            role: role.into(),
+            mime: mime.into(),
+            href: href.into(),
+        },
+    };
+    run.resources = vec![
+        resource("figure", "image/png", "a.png", b"picture"),
+        resource("attachment", "text/plain", "note.txt", b"note"),
+        resource("figure", "image/png", "b.png", b"picture"),
+    ];
+    let id = app.known_document(ns, "source.txt", b"source", run).await;
+    let storage = &app.state.storage;
+    let head = app.head(ns, &id).await;
+    let evidence = storage.evidence(ns, &head).await.unwrap().unwrap();
+    let links: Vec<_> = evidence
+        .resources
+        .iter()
+        .map(|r| (r.metadata.href.as_str(), r.blob))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("a.png", Hash::new(b"picture")),
+            ("note.txt", Hash::new(b"note")),
+            ("b.png", Hash::new(b"picture"))
+        ]
+    );
+    let history = storage.extraction_history(ns, &id).await.unwrap();
+    assert!(history[0].available);
+    assert_eq!(history[0].ocr, None);
+    let read = app.extraction(ns, &id).await;
+    assert_eq!(read.figures.len(), 2);
+    let (_, second) = app
+        .research()
+        .figure(ns, &id, Some(&read.revision), 1)
+        .await
+        .unwrap();
+    assert_eq!(second.bytes, b"picture");
     app.stop().await;
 }
 

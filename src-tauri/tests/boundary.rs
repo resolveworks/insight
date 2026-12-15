@@ -338,7 +338,7 @@ impl Boundary {
                         parser: Default::default(),
                         mime: "text/plain".into(),
                         text: text.into(),
-                        figures: vec![],
+                        resources: vec![],
                         diagnostics: Default::default(),
                     },
                 )

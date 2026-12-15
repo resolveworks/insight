@@ -7,12 +7,11 @@
 //! | --- | --- | --- |
 //! | `collection` | collection display metadata | collection editor |
 //! | `doc/<source>` | name, import author and time, and active/trashed membership | import, trash, restore |
-//! | `extraction/<source>/<root>` | a collection root, referenced directly by the entry | extraction |
+//! | `extraction/<source>/<root>` | a HashSeq root, referenced directly by the entry | extraction |
 //! | `selection/<source>` | the root this document presents | import, selection |
 //!
-//! A document's extraction is an independently immutable iroh-blobs
-//! `Collection`: its root names the original bytes, the canonical content,
-//! the ordered figures and the app metadata that describes them. The
+//! An extraction is an immutable `HashSeq`: JSON metadata, source bytes,
+//! canonical Markdown, then one blob per resource in metadata order. The
 //! `extraction/` entry is what retains a root and makes it discoverable to
 //! peers; the mutable `selection/` entry is what the reader presents.
 //!
@@ -26,10 +25,11 @@
 //! names both the source and the root, so reading one back validates the pair
 //! instead of trusting it.
 
+use iroh_blobs::Hash;
 use iroh_docs::AuthorId;
 use serde::{Deserialize, Serialize};
 
-use crate::extraction::{Diagnostics, ParserProvenance};
+use crate::extraction::{Diagnostics, ParserProvenance, ResourceMetadata};
 use crate::ocr::OcrPreferences;
 
 /// Key for the collection's display metadata.
@@ -125,42 +125,26 @@ impl DocumentRecord {
 
 /// A document's current extraction choice, stored under `selection/<id>`.
 ///
-/// The root names an immutable extraction collection; the media type is the one
-/// that collection's metadata records, carried here so a listing can report it
-/// without opening the collection.
+/// The root names an immutable extraction; the media type is also carried here so a
+/// listing can report it without opening the extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionRecord {
-    /// Hex hash of the selected extraction collection's root.
+    /// Hex hash of the selected extraction's root.
     pub root: String,
     /// The MIME type the extractor detected for the original.
     pub mime: String,
 }
 
-/// The app metadata stored inside an extraction collection.
-///
-/// It names the source the collection belongs to, the parser that produced it,
-/// and the ordered figures. The content itself lives beside it as named
-/// collection entries, not inside this record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactMetadata {
-    /// Hex hash of the original the extraction read.
-    pub source: String,
-    /// When this extraction run completed.
-    ///
-    /// Two runs with the same source, parser and output are still separate
-    /// artifacts: this timestamp makes each independently identifiable instead
-    /// of assuming a source/recipe identity.
+/// JSON at position 0. Only the HashSeq carries the blob hashes.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ArtifactMetadata {
+    pub version: u32,
     pub created_at: String,
-    /// The parser's identity, version and configuration.
-    pub parser: ParserProvenance,
-    /// The MIME type the extractor detected for the original.
     pub mime: String,
-    /// How the text was produced and what could not be read.
-    #[serde(default)]
+    pub parser: ParserProvenance,
+    #[serde(default, skip_serializing_if = "Diagnostics::is_empty")]
     pub diagnostics: Diagnostics,
-    /// Figures in occurrence order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub figures: Vec<FigureMeta>,
+    pub resources: Vec<ResourceMetadata>,
 }
 
 /// One cataloged revision and its metadata when the artifact is local.
@@ -174,43 +158,28 @@ pub struct ExtractionVersion {
     pub available: bool,
     /// Time the result was stored, or absent while syncing.
     pub created_at: Option<String>,
-    /// OCR settings requested by the run, or absent while syncing.
+    /// Requested OCR settings when available and understood by this build.
     pub ocr: Option<OcrPreferences>,
 }
 
-/// One figure's name and media type inside an extraction collection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FigureMeta {
-    /// The collection entry name holding the figure's bytes.
-    pub name: String,
-    /// The figure's media type.
-    pub mime: String,
-}
-
-/// The evidence projection read from an extraction collection.
-///
-/// This is what a reader needs and nothing more: the text verbatim, the
-/// figures it returned as blob references with their media types, and the
-/// diagnostics that describe the extraction. Image bytes are never stored in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Canonical evidence without loading resource bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
     /// The document's text, verbatim.
     pub text: String,
-    /// Figures in occurrence order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub figures: Vec<FigureRef>,
+    /// Linked blobs in occurrence order.
+    pub resources: Vec<ResourceRef>,
     /// How the text was produced and what could not be read.
-    #[serde(default)]
     pub diagnostics: Diagnostics,
 }
 
-/// One figure occurrence in an [`Evidence`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FigureRef {
-    /// Hex hash of the figure's blob.
-    pub blob: String,
-    /// The figure's media type.
-    pub mime: String,
+/// One occurrence of a blob in an extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRef {
+    /// Content hash of the resource's bytes.
+    pub blob: Hash,
+    /// Role, media type and local link for this occurrence.
+    pub metadata: ResourceMetadata,
 }
 
 /// What a collection knows about a document's selected extraction.
@@ -223,9 +192,9 @@ pub enum ResultState {
         /// Content hash of the selection entry.
         revision: String,
     },
-    /// The document's selection names a complete extraction collection.
+    /// The document's selection names a complete extraction.
     Ready {
-        /// Root hash of the selected extraction collection.
+        /// Root hash of the selected extraction.
         revision: String,
         /// The MIME type the extractor detected for the original.
         mime: String,

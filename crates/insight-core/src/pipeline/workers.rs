@@ -459,7 +459,7 @@ mod tests {
             parser: Default::default(),
             mime: "text/plain".to_string(),
             text: text.to_string(),
-            figures: Vec::new(),
+            resources: Vec::new(),
             diagnostics: Diagnostics::default(),
         }
     }
