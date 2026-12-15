@@ -7,3 +7,5 @@ export const invalidate = vi.fn<typeof import('$app/navigation').invalidate>(
 );
 
 export const snapshot = vi.fn();
+
+export const afterNavigate = vi.fn();

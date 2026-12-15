@@ -1,29 +1,16 @@
 import { searchCoverage } from '../tests/fixtures/pipeline';
-import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { emit } from '@tauri-apps/api/event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { trashDocument } from './api/document';
 import { invalidate } from '$app/navigation';
 import { navigating } from '$app/state';
 import {
-	flushPipelineRefreshes,
+	flushRefreshes,
 	observePipelineProgress,
-	startInvalidationListeners,
+	registerListeners,
 } from './invalidation';
 import type { PipelineProgress } from './types/documents';
-
-type EventListener = (event: { payload: unknown }) => void;
-const listeners = new Map<string, EventListener>();
-
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async (name: string, cb: EventListener) => {
-		listeners.set(name, cb);
-		return () => listeners.delete(name);
-	}),
-}));
-
-function emit(name: string, payload: unknown) {
-	listeners.get(name)!({ payload });
-}
 
 function activeImport(
 	collectionId: string,
@@ -45,14 +32,15 @@ function activeImport(
 	};
 }
 
-beforeAll(async () => {
-	await startInvalidationListeners();
-	await flushPipelineRefreshes();
+beforeEach(async () => {
+	mockIPC(() => null, { shouldMockEvents: true });
+	await registerListeners();
+	await flushRefreshes();
 });
 
 describe('Backend invalidation signals', () => {
-	it('re-reads a collection and the collection list after a peer change', () => {
-		emit('collection-invalidated', { collection_id: 'col1' });
+	it('re-reads a collection and the collection list after a peer change', async () => {
+		await emit('collection-invalidated', { collection_id: 'col1' });
 
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
@@ -75,11 +63,11 @@ describe('Backend invalidation signals', () => {
 				active: false,
 			},
 		};
-		emit('pipeline-progress', finishedImport);
+		await emit('pipeline-progress', finishedImport);
 		expect(invalidate).not.toHaveBeenCalled();
 
 		const committed = { ...finishedImport, revision: 3, listing_revision: 3 };
-		emit('pipeline-progress', committed);
+		await emit('pipeline-progress', committed);
 		observePipelineProgress(committed);
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledExactlyOnceWith(
@@ -94,7 +82,7 @@ describe('Backend invalidation signals', () => {
 		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
 		const updates = [progress.import, failed, { ...progress.import, id: 2 }];
 		for (const [index, activity] of updates.entries()) {
-			emit('pipeline-progress', {
+			await emit('pipeline-progress', {
 				...progress,
 				revision: index + 1,
 				import: activity,
@@ -116,7 +104,7 @@ describe('Backend invalidation signals', () => {
 		vi.mocked(invalidate).mockClear();
 
 		// The snapshot that cleared the list was superseded before it reached us.
-		emit('pipeline-progress', {
+		await emit('pipeline-progress', {
 			...progress,
 			revision: 3,
 			listing_revision: 3,
@@ -136,9 +124,9 @@ describe('Backend invalidation signals', () => {
 		vi.mocked(invalidate).mockImplementationOnce(
 			() => new Promise<void>((resolve) => (releaseRead = resolve)),
 		);
-		emit('pipeline-progress', progress);
+		await emit('pipeline-progress', progress);
 		for (const revision of [2, 3, 4]) {
-			emit('pipeline-progress', {
+			await emit('pipeline-progress', {
 				...progress,
 				revision,
 				listing_revision: revision,
@@ -152,7 +140,7 @@ describe('Backend invalidation signals', () => {
 		await vi.waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
 		expect(invalidate).toHaveBeenNthCalledWith(2, 'app:listing:col-sync', true);
 
-		emit('pipeline-progress', {
+		await emit('pipeline-progress', {
 			...progress,
 			revision: 5,
 			listing_revision: 4,
@@ -163,15 +151,15 @@ describe('Backend invalidation signals', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col-sync', true);
 	});
 
-	it('refreshes collection counts once filename coverage is complete even if text is still updating', () => {
+	it('refreshes collection counts once filename coverage is complete even if text is still updating', async () => {
 		const progress = {
 			...activeImport('col-checking'),
 			import: null,
 			search: searchCoverage({ catalog: 'checking', evidence: 'updating' }),
 		};
-		emit('pipeline-progress', progress);
+		await emit('pipeline-progress', progress);
 		expect(invalidate).not.toHaveBeenCalled();
-		emit('pipeline-progress', {
+		await emit('pipeline-progress', {
 			...progress,
 			revision: 2,
 			search: searchCoverage({ evidence: 'updating' }),
@@ -185,7 +173,7 @@ describe('Backend invalidation signals', () => {
 
 	it('waits for navigation to commit before refreshing failures and counts, and ignores stale events', async () => {
 		const progress = activeImport('col4');
-		emit('pipeline-progress', { ...progress, revision: 2, import: null });
+		await emit('pipeline-progress', { ...progress, revision: 2, import: null });
 		const idleWithFailure = {
 			...progress,
 			active: false,
@@ -197,12 +185,12 @@ describe('Backend invalidation signals', () => {
 				active: false,
 			},
 		};
-		emit('pipeline-progress', idleWithFailure);
+		await emit('pipeline-progress', idleWithFailure);
 		expect(invalidate).not.toHaveBeenCalled();
 
 		const navigation = Promise.withResolvers<void>();
 		navigating.complete = navigation.promise;
-		emit('pipeline-progress', { ...idleWithFailure, revision: 3 });
+		await emit('pipeline-progress', { ...idleWithFailure, revision: 3 });
 		expect(invalidate).not.toHaveBeenCalled();
 		navigating.complete = null;
 		navigation.resolve();
@@ -215,7 +203,7 @@ describe('Backend invalidation signals', () => {
 	it('refreshes peer changes on the destination instead of the departing page', async () => {
 		const navigation = Promise.withResolvers<void>();
 		navigating.complete = navigation.promise;
-		emit('collection-invalidated', { collection_id: 'col5' });
+		await emit('collection-invalidated', { collection_id: 'col5' });
 		expect(invalidate).not.toHaveBeenCalled();
 		navigating.complete = null;
 		navigation.resolve();
@@ -229,7 +217,6 @@ describe('Backend invalidation signals', () => {
 		const first = Promise.withResolvers<void>();
 		const second = Promise.withResolvers<void>();
 		navigating.complete = first.promise;
-		mockIPC(() => null);
 		const changed = trashDocument('col6', 'doc1');
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(invalidate).not.toHaveBeenCalled();
@@ -246,8 +233,8 @@ describe('Backend invalidation signals', () => {
 
 	it.each(['col1', null])(
 		're-reads sharing status for sharing change %s',
-		(namespace) => {
-			emit('sharing-status-changed', { namespace });
+		async (namespace) => {
+			await emit('sharing-status-changed', { namespace });
 
 			expect(invalidate).toHaveBeenCalledWith('app:sharing', true);
 		},

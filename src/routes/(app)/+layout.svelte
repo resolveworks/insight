@@ -1,21 +1,22 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { afterNavigate } from '$app/navigation';
-	import {
-		flushPipelineRefreshes,
-		startInvalidationListeners,
-	} from '#lib/invalidation.js';
+	import { listenerError } from '../../hooks.client';
+	import { flushRefreshes } from '#lib/invalidation.js';
 	import AppShell from '#lib/components/AppShell.svelte';
+	import ErrorScreen from '#lib/components/ErrorScreen.svelte';
 
 	let { children } = $props();
 
-	afterNavigate(flushPipelineRefreshes);
-
-	onMount(() => {
-		void startInvalidationListeners();
-	});
+	if (listenerError === null) afterNavigate(flushRefreshes);
 </script>
 
 <AppShell>
-	{@render children()}
+	{#if listenerError !== null}
+		<ErrorScreen
+			message="Could not start live updates: {listenerError}"
+			onRetry={() => location.reload()}
+		/>
+	{:else}
+		{@render children()}
+	{/if}
 </AppShell>

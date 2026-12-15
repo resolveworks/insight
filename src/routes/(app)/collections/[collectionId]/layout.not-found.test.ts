@@ -6,10 +6,6 @@ import { invalidate } from '$app/navigation';
 import ErrorPage from './+error.svelte';
 import { load } from './+layout';
 
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async () => () => {}),
-}));
-
 describe('Collection workspace load for an unknown collection', () => {
 	it('fails with 404 instead of rendering a generic collection title', async () => {
 		mockIPC(() => []);

@@ -1,6 +1,8 @@
 import { searchCoverage } from '../../../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/svelte';
+import { emit } from '@tauri-apps/api/event';
+import { registerListeners } from '#lib/invalidation.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { createRawSnippet } from 'svelte';
 import { page } from '$app/state';
@@ -12,21 +14,6 @@ import type {
 	PipelineProgress,
 } from '#lib/types/documents.js';
 import type { LayoutProps } from './$types';
-
-type EventListener = (event: { payload: unknown }) => void;
-const listeners = new Map<string, EventListener>();
-
-vi.mock('@tauri-apps/api/event', () => ({
-	listen: vi.fn(async (name: string, cb: EventListener) => {
-		await Promise.resolve();
-		listeners.set(name, cb);
-		return () => listeners.delete(name);
-	}),
-}));
-
-function emitProgress(payload: PipelineProgress) {
-	listeners.get('pipeline-progress')!({ payload });
-}
 
 const collection: Collection = {
 	id: 'col1',
@@ -107,16 +94,20 @@ describe('Collection workspace load', () => {
 	it('reads scoped progress and ignores a late snapshot superseded by an event', async () => {
 		const progress = importing(collection.id);
 		const depends = vi.fn();
-		mockIPC((cmd) => {
-			if (cmd === 'get_pipeline_progress') {
-				emitProgress({
-					...progress,
-					revision: 3,
-					import: { ...progress.import, done: 421 },
-				});
-				return [importing('other'), progress];
-			}
-		});
+		mockIPC(
+			async (cmd) => {
+				if (cmd === 'get_pipeline_progress') {
+					await emit('pipeline-progress', {
+						...progress,
+						revision: 3,
+						import: { ...progress.import, done: 421 },
+					});
+					return [importing('other'), progress];
+				}
+			},
+			{ shouldMockEvents: true },
+		);
+		await registerListeners();
 
 		const data = await loadWorkspace(collection, depends);
 		renderWorkspace('research', data);

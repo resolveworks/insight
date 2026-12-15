@@ -13,7 +13,7 @@ import { emit } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
-import { dataKeys, startInvalidationListeners } from '#lib/invalidation.js';
+import { dataKeys, registerListeners } from '#lib/invalidation.js';
 import {
 	pipelineProgress,
 	searchCoverage,
@@ -244,7 +244,7 @@ describe('Filename search coverage', () => {
 			if (cmd === 'get_matching_document_ids') return matches.promise;
 		});
 		mockIPC(ipc, { shouldMockEvents: true });
-		await startInvalidationListeners();
+		await registerListeners();
 
 		let revision = 0;
 		const publish = (search: Partial<SearchCoverage>) =>

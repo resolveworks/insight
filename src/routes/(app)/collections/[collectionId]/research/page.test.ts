@@ -27,7 +27,7 @@ import type {
 import type { DocumentExtraction } from '#lib/types/documents.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
-import { startInvalidationListeners } from '#lib/invalidation.js';
+import { registerListeners } from '#lib/invalidation.js';
 import {
 	pipelineProgress,
 	searchCoverage,
@@ -300,7 +300,7 @@ it('streams two conversations independently and cancels only the selected run', 
 
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {
 	mockIPC(() => null, { shouldMockEvents: true });
-	await startInvalidationListeners();
+	await registerListeners();
 	const target = { ...collection, id: 'coverage' };
 	const progress = pipelineProgress(target.id, {
 		search: searchCoverage({
