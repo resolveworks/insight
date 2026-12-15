@@ -23,6 +23,7 @@
 	const providerReady = $derived(isProviderReady(data.provider));
 	const activeCollectionId = $derived(chat.getActiveCollectionId());
 	const activeId = $derived(chat.getActiveId());
+	const selected = $derived(chat.getSelected());
 	const search = $derived(pipelineProgressFor(collectionId)?.search);
 	const evidenceNotices = {
 		checking: 'Checking document search… Results aren’t ready yet.',
@@ -185,13 +186,20 @@
 				</div>
 			{/if}
 			<!-- Chat points at Settings when no model is configured -->
-			{#if activeCollectionId !== collectionId || !collection}
+			{#if activeCollectionId !== collectionId || !selected}
 				<div class="flex h-full items-center justify-center text-neutral-400">
 					<LoadingSpinner size="lg" ariaLabel="Loading collection" />
 				</div>
 			{:else}
 				<div class="min-h-0 flex-1">
-					<Chat {collection} {providerReady} bind:scrollElement />
+					{#key selected}
+						<Chat
+							{collection}
+							conversation={selected}
+							{providerReady}
+							bind:scrollElement
+						/>
+					{/key}
 				</div>
 			{/if}
 		</div>
