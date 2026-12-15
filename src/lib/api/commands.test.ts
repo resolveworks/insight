@@ -506,14 +506,14 @@ describe('Conversation commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('re-reads the conversation list after starting a chat', async () => {
+	it('starts a chat without waiting on the conversation list', async () => {
 		mockIPC((cmd, args) => {
 			if (cmd === 'start_chat' && commandArgs(args).collectionId === 'col1')
 				return view;
 		});
 
 		expect(await startChat('col1')).toEqual(view);
-		expect(invalidate).toHaveBeenCalledWith('app:conversations:col1', true);
+		expect(invalidate).not.toHaveBeenCalled();
 	});
 
 	it('re-reads the conversation list after deleting a conversation', async () => {
