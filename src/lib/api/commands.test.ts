@@ -87,7 +87,7 @@ const extraction: DocumentExtraction = {
 	revision: 'rev1',
 	current_revision: 'rev2',
 	created_at: '2024-01-16T10:30:00Z',
-	figures: [{ occurrence: 0, mime: 'image/png' }],
+	figures: [{ occurrence: 0, href: 'plot', mime: 'image/png' }],
 	diagnostics: { method: 'native' },
 	markdown: '# Report\n\nCafé and 東京.',
 };

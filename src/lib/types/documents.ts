@@ -101,7 +101,10 @@ export interface SourceRange {
 
 /** A figure of one extraction, addressed by occurrence. */
 export interface FigureHandle {
+	/** Zero-based index in this revision's figures. */
 	occurrence: number;
+	/** Exact Markdown image destination, never a URL to fetch. */
+	href: string;
 	mime: string;
 }
 

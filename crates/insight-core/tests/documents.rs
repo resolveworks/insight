@@ -276,7 +276,12 @@ async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() 
     assert!(history[0].available);
     assert_eq!(history[0].ocr, None);
     let read = app.extraction(ns, &id).await;
-    assert_eq!(read.figures.len(), 2);
+    let figures: Vec<_> = read
+        .figures
+        .iter()
+        .map(|f| (f.occurrence, f.href.as_str()))
+        .collect();
+    assert_eq!(figures, [(0, "a.png"), (1, "b.png")]);
     let (_, second) = app
         .research()
         .figure(ns, &id, Some(&read.revision), 1)

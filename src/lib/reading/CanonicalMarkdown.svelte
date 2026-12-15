@@ -107,9 +107,6 @@
 		const node = article;
 		const images = node.querySelectorAll<HTMLImageElement>('img[data-figure]');
 		if (images.length === 0) return;
-		const mime = new Map(
-			figures.map((figure) => [figure.occurrence, figure.mime]),
-		);
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- scoped to this effect; the DOM gets the resolved URLs
 		const pending = new Map<number, Promise<string | null>>();
 		const urls: string[] = [];
@@ -125,7 +122,7 @@
 				);
 				if (!active) return null;
 				const url = URL.createObjectURL(
-					new Blob([bytes], { type: mime.get(occurrence) }),
+					new Blob([bytes], { type: figures[occurrence].mime }),
 				);
 				urls.push(url);
 				return url;

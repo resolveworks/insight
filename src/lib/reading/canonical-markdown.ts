@@ -2,20 +2,14 @@ import { Lexer, Parser, Renderer, type Tokens } from 'marked';
 import type { FigureHandle, SourceRange } from '#lib/types/documents.js';
 import { locateTokens, sourceRanges, type Source } from './markdown-source.js';
 
-// Xberg emits image_{index}.{format}. An href is never used as a URL; it
-// must name a retained occurrence with a matching, renderable raster MIME.
-const figureName = /^image_(0|[1-9][0-9]*)\.([a-z0-9]+)$/i;
-const rasterMime = new Map([
-	['jpeg', 'image/jpeg'],
-	['jpg', 'image/jpeg'],
-	['png', 'image/png'],
-	['gif', 'image/gif'],
-	['webp', 'image/webp'],
-	['bmp', 'image/bmp'],
-	['tif', 'image/tiff'],
-	['tiff', 'image/tiff'],
-	['jp2', 'image/jp2'],
-	['jpeg2000', 'image/jp2'],
+const rasterMime = new Set([
+	'image/jpeg',
+	'image/png',
+	'image/gif',
+	'image/webp',
+	'image/bmp',
+	'image/tiff',
+	'image/jp2',
 ]);
 
 const numericEntity = /&#(?:(\d{1,7})|[Xx]([\da-fA-F]{1,6}));/g;
@@ -146,9 +140,8 @@ export function renderCanonicalMarkdown(
 			? locateTokens(tokens, normalized, spans[0].start)
 			: { locations: null, anchor: undefined };
 	const highlight = highlighter(spans);
-	const retained = new Map(
-		figures.map((figure) => [figure.occurrence, figure.mime]),
-	);
+	// Match the exact destination within this revision. Never emit it as a URL.
+	const retained = new Map(figures.map((figure) => [figure.href, figure]));
 
 	class SafeRenderer extends Renderer {
 		override html(token: Tokens.HTML | Tokens.Tag) {
@@ -185,18 +178,16 @@ export function renderCanonicalMarkdown(
 		}
 
 		override image(token: Tokens.Image) {
-			const match = figureName.exec(token.href);
-			const occurrence = match ? Number(match[1]) : -1;
-			const mime = retained.get(occurrence);
-			const number = occurrence + 1;
+			const figure = retained.get(token.href);
 			const source = locations?.get(token);
-			if (!match || !mime || rasterMime.get(match[2].toLowerCase()) !== mime) {
+			if (!figure || !rasterMime.has(figure.mime)) {
 				return highlight.atom(
 					escape(token.text || '[Image not available]'),
 					source,
 				);
 			}
-			const alt = escape(token.text || `Figure ${number}`);
+			const { occurrence } = figure;
+			const alt = escape(token.text || `Figure ${occurrence + 1}`);
 			return highlight.atom(
 				`<img data-figure="${occurrence}" alt="${alt}" decoding="async">`,
 				source,
