@@ -20,7 +20,10 @@ let pendingSelection: { id: string; done: Promise<void> } | null = null;
 
 // Only running conversations need to be reachable after switching away.
 const running = new SvelteMap<string, Conversation>();
-const runKey = (collectionId: string, id: string) => `${collectionId}:${id}`;
+// Only unsent text lives here. Each collection has one unnamed draft until Send.
+const drafts = new SvelteMap<string, string>();
+const conversationKey = (collectionId: string, id: string | null) =>
+	`${collectionId}:${id ?? ''}`;
 
 /** A draft and the same conversation once its first message creates it. */
 class Conversation {
@@ -36,6 +39,16 @@ class Conversation {
 		this.items = $state.raw(view?.transcript ?? []);
 	}
 
+	get draft() {
+		return drafts.get(conversationKey(this.collectionId, this.id)) ?? '';
+	}
+
+	set draft(value: string) {
+		const key = conversationKey(this.collectionId, this.id);
+		if (value) drafts.set(key, value);
+		else drafts.delete(key);
+	}
+
 	get isGenerating() {
 		return this.#run !== null;
 	}
@@ -48,24 +61,30 @@ class Conversation {
 		const message = text.trim();
 		if (!message || this.#run) return;
 		this.error = null;
+		this.draft = '';
 		this.#run = { canCancel: false };
 		const run = this.#run;
 		const { collectionId } = this;
 		const creating = this.id === null;
 		if (this.id === null) {
+			const draftKey = conversationKey(collectionId, null);
+			running.set(draftKey, this);
 			try {
 				const created = await startChat(collectionId);
 				this.id = created.id;
 				if (selected === this) persistSelection(collectionId, this.id);
 			} catch (e) {
+				this.draft = text;
 				this.error = `Failed to start chat: ${describeError(e)}`;
 				this.#run = null;
 				return;
+			} finally {
+				running.delete(draftKey);
 			}
 		}
 
 		const conversationId = this.id;
-		const key = runKey(collectionId, conversationId);
+		const key = conversationKey(collectionId, conversationId);
 		running.set(key, this);
 		// Rust finishes with the committed turn, not the provisional stream.
 		const history = this.items;
@@ -87,10 +106,11 @@ class Conversation {
 				// Cancellation commits nothing.
 				this.items = [...history, ...event.items];
 				if (event.items.length) void refreshConversations(collectionId);
+				else this.draft = text;
 			} else {
 				this.items = history;
 				this.error = event.message;
-				if (selected === this) void this.#recover(conversationId);
+				if (selected === this) void this.#recover(conversationId, text);
 			}
 		});
 		try {
@@ -106,15 +126,19 @@ class Conversation {
 		} catch (e) {
 			running.delete(key);
 			this.#run = null;
+			this.draft = text;
 			this.error = `Failed to send message: ${describeError(e)}`;
 		}
 	}
 
 	// Rig may have saved messages before Insight failed to record the turn.
-	async #recover(id: string) {
+	async #recover(id: string, question: string) {
 		this.#run = { canCancel: false };
 		try {
-			this.items = (await loadConversation(this.collectionId, id)).transcript;
+			const { transcript } = await loadConversation(this.collectionId, id);
+			if (transcript.length === this.items.length && selected === this)
+				this.draft = question;
+			this.items = transcript;
 		} catch {
 			// Keep the committed prefix and the original run error.
 		} finally {
@@ -167,7 +191,10 @@ function choose(conversation: Conversation): void {
 }
 
 function chooseDraft(collectionId: string): void {
-	choose(new Conversation(collectionId));
+	choose(
+		running.get(conversationKey(collectionId, null)) ??
+			new Conversation(collectionId),
+	);
 }
 
 function openConversation(
@@ -175,7 +202,7 @@ function openConversation(
 	id: string,
 	onFailure: (error: unknown) => void | Promise<void>,
 ): Promise<void> {
-	const key = runKey(collectionId, id);
+	const key = conversationKey(collectionId, id);
 	const live = running.get(key);
 	if (live) {
 		choose(live);
@@ -219,7 +246,9 @@ export async function initialize(
 	const openRecent = () =>
 		recent ? openConversation(collectionId, recent, draft) : draft();
 	const stored = readStoredId(collectionId);
-	if (
+	if (!stored && drafts.has(conversationKey(collectionId, null))) {
+		draft();
+	} else if (
 		stored &&
 		stored !== recent &&
 		conversations.some((c) => c.id === stored)
@@ -263,6 +292,7 @@ export async function deleteConversation(
 
 	try {
 		await deleteConversationCommand(collectionId, id);
+		drafts.delete(conversationKey(collectionId, id));
 	} catch (e) {
 		if (activeCollectionId === collectionId && selected === previous) {
 			selected ??= new Conversation(collectionId);
@@ -288,6 +318,19 @@ export async function deleteConversation(
 	return true;
 }
 
+/** Forget local questions and selection when the collection is removed. */
+export function forgetCollection(collectionId: string): void {
+	for (const key of drafts.keys()) {
+		if (key.startsWith(`${collectionId}:`)) drafts.delete(key);
+	}
+	persistSelection(collectionId, null);
+	if (activeCollectionId === collectionId) {
+		activeCollectionId = null;
+		pendingSelection = null;
+		selected = null;
+	}
+}
+
 export function getActiveCollectionId(): string | null {
 	return activeCollectionId;
 }
@@ -295,7 +338,8 @@ export function getActiveCollectionId(): string | null {
 /** Whether a conversation in the active collection is still running. */
 export function isRunning(id: string): boolean {
 	return (
-		activeCollectionId !== null && running.has(runKey(activeCollectionId, id))
+		activeCollectionId !== null &&
+		running.has(conversationKey(activeCollectionId, id))
 	);
 }
 

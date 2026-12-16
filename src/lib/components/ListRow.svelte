@@ -36,11 +36,15 @@
 	const rowClasses = $derived(
 		variant === 'card'
 			? `justify-between gap-4 rounded-lg border px-4 py-3 has-[>a:hover]:border-neutral-400 has-[>a:hover]:shadow-sm ${selected ? 'border-neutral-400 bg-neutral-100' : 'border-neutral-200 bg-white'}`
-			: `rounded-md px-2 py-1.5 ${active ? 'bg-white text-neutral-800' : 'text-neutral-500 has-[>button:hover]:bg-neutral-100'}`,
+			: `gap-2 rounded-md px-2 py-1.5 ${active ? 'bg-neutral-300 text-neutral-900' : 'text-neutral-700 hover:bg-neutral-200'}`,
 	);
 </script>
 
-<li {...attributes} class="flex items-center transition-colors {rowClasses}">
+<li
+	{...attributes}
+	class="flex items-center transition-colors {rowClasses}"
+	class:nav-row={variant === 'nav'}
+>
 	{#if leading}
 		{@render leading()}
 	{/if}
@@ -60,9 +64,16 @@
 			type="button"
 			{onclick}
 			aria-current={active ? 'true' : undefined}
-			class="min-w-0 flex-1 truncate text-start text-sm focus-visible:focus-ring"
+			class="min-w-0 flex-1 text-start text-sm focus-visible:focus-ring {variant ===
+			'nav'
+				? 'self-stretch rounded-sm'
+				: 'truncate'}"
 		>
-			{@render children()}
+			{#if variant === 'nav'}
+				<span class="line-clamp-2 wrap-anywhere">{@render children()}</span>
+			{:else}
+				{@render children()}
+			{/if}
 		</button>
 	{:else}
 		<div class="min-w-0 flex-1">
@@ -70,8 +81,18 @@
 		</div>
 	{/if}
 	{#if actions}
-		<div class="shrink-0">
+		<div class="shrink-0" class:nav-actions={variant === 'nav'}>
 			{@render actions()}
 		</div>
 	{/if}
 </li>
+
+<style>
+	/* Reserve action space and keep it tabbable; show it by default on touch. */
+	@media (hover: hover) and (not (any-pointer: coarse)) {
+		.nav-row:not(:hover, :focus-within) > .nav-actions {
+			pointer-events: none;
+			opacity: 0;
+		}
+	}
+</style>

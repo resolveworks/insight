@@ -3,13 +3,16 @@
 	import { resolve } from '$app/paths';
 	import Button from './Button.svelte';
 	import ButtonLink from './ButtonLink.svelte';
-	import Input from './Input.svelte';
+	import Textarea from './Textarea.svelte';
 	import Alert from './Alert.svelte';
 	import EmptyState from './EmptyState.svelte';
 	import ActivityStepView from './ActivityStep.svelte';
 	import Message from './Message.svelte';
 	import type { Conversation } from '#lib/stores/conversations.svelte.js';
-	import { collectionDisplayName } from '#lib/api/collection.js';
+	import {
+		isCatalogComplete,
+		pipelineProgressFor,
+	} from '#lib/pipeline.svelte.js';
 	import { transcriptBlocks, transcriptTurns } from '#lib/chat/activity.js';
 	import type { Collection } from '#lib/types/documents.js';
 
@@ -18,6 +21,7 @@
 		conversation: Conversation;
 		providerReady: boolean;
 		scrollElement?: HTMLElement;
+		composer?: HTMLTextAreaElement;
 	};
 
 	let {
@@ -25,18 +29,23 @@
 		conversation,
 		providerReady,
 		scrollElement = $bindable(),
+		composer = $bindable(),
 	}: Props = $props();
 
-	const collectionName = $derived(collectionDisplayName(collection));
 	const column = 'mx-auto w-full max-w-2xl px-3 sm:px-6';
 
 	const transcript = $derived(conversation.items);
 	const blocks = $derived(transcriptBlocks(transcript));
 	const turns = $derived(transcriptTurns(blocks));
 	const isGenerating = $derived(conversation.isGenerating);
-	const showComposer = $derived(providerReady || isGenerating);
+	const starting = $derived(transcript.length === 0 && !isGenerating);
 
-	let inputValue = $state('');
+	const progress = $derived(pipelineProgressFor(collection.id));
+	const emptyCollection = $derived(
+		collection.document_count === 0 &&
+			!progress?.import?.active &&
+			isCatalogComplete(progress?.search),
+	);
 
 	const bottomSlack = 20;
 	let initialScroll = true;
@@ -67,10 +76,8 @@
 
 	function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		if (isGenerating || !inputValue.trim()) return;
-		const text = inputValue;
-		inputValue = '';
-		void conversation.sendMessage(text);
+		composer?.focus();
+		void conversation.sendMessage(conversation.draft);
 	}
 </script>
 
@@ -80,23 +87,16 @@
 	</ButtonLink>
 {/snippet}
 
-<div class="flex h-full flex-col bg-neutral-50">
+<div class="flex h-full flex-col overflow-y-auto bg-neutral-50">
 	<!-- Transcript -->
 	<div
 		bind:this={scrollElement}
 		role="log"
 		tabindex="-1"
-		class="flex-1 overflow-y-auto"
+		class={starting ? 'h-0' : 'flex-1 overflow-y-auto'}
 	>
-		<div class="{column} py-6">
-			{#if transcript.length === 0 && !showComposer}
-				<EmptyState
-					title="Choose a language model to start researching"
-					action={settingsLink}
-				/>
-			{:else if transcript.length === 0}
-				<EmptyState title={`Ask questions about ${collectionName}`} />
-			{:else}
+		{#if !starting}
+			<div class="{column} py-6">
 				<div class="flex flex-col gap-8">
 					<!-- One renderer over the transcript: blocks stay in place when a run
 					     commits. A question is its own turn, so a reply's activity and text
@@ -132,53 +132,92 @@
 						<div role="status" class="text-sm text-neutral-600">Thinking…</div>
 					{/if}
 				</div>
-			{/if}
-		</div>
+			</div>
+		{/if}
 	</div>
 
-	<!-- Error display -->
-	{#if conversation.error}
-		<div class="{column} pb-4">
-			<Alert>{conversation.error}</Alert>
-		</div>
-	{/if}
-
-	{#if showComposer}
-		<!-- Composer -->
-		<div class="{column} shrink-0 pb-6">
-			<form class="flex items-center gap-2" onsubmit={handleSubmit}>
+	<div class="{column} shrink-0 {starting ? 'my-auto' : 'pb-6'}">
+		{#if conversation.error}
+			<div class="mb-4"><Alert>{conversation.error}</Alert></div>
+		{/if}
+		{#if starting && emptyCollection}
+			<EmptyState
+				title={collection.name === null
+					? 'Waiting for collection data'
+					: 'Add files to start researching'}
+			>
+				{#snippet action()}
+					<ButtonLink
+						href={resolve(`collections/${collection.id}/documents`)}
+						variant="solid"
+					>
+						Open Documents
+					</ButtonLink>
+				{/snippet}
+			</EmptyState>
+		{:else if providerReady || isGenerating}
+			{#if starting}
+				<p class="mb-4 text-center text-neutral-800">
+					What would you like to know?
+				</p>
+			{/if}
+			<form class="flex items-end gap-2" onsubmit={handleSubmit}>
 				<div class="min-w-0 flex-1">
-					<Input
+					<Textarea
 						label="Ask about your documents"
 						hideLabel
-						bind:value={inputValue}
-						placeholder="Ask about your documents..."
-						disabled={isGenerating}
+						bind:element={composer}
+						bind:value={conversation.draft}
+						rows={1}
+						autoGrow
+						placeholder="Ask about your documents…"
+						readonly={isGenerating}
+						onkeydown={(event) => {
+							if (
+								event.key !== 'Enter' ||
+								event.shiftKey ||
+								event.isComposing ||
+								event.keyCode === 229
+							)
+								return;
+							event.preventDefault();
+							event.currentTarget.form!.requestSubmit();
+						}}
 					/>
 				</div>
 				{#if isGenerating}
 					<Button
 						variant="outline"
 						disabled={!conversation.canCancel}
-						onclick={() => conversation.cancelGeneration()}
+						onclick={() => {
+							composer?.focus();
+							void conversation.cancelGeneration();
+						}}
 					>
-						Cancel
+						Stop
 					</Button>
 				{:else}
-					<Button type="submit" variant="solid" disabled={!inputValue.trim()}>
+					<Button
+						type="submit"
+						variant="solid"
+						disabled={!conversation.draft.trim()}
+					>
 						Send
 					</Button>
 				{/if}
 			</form>
-		</div>
-	{:else if transcript.length > 0}
-		<div
-			class="{column} flex shrink-0 flex-wrap items-center justify-between gap-4 pb-6"
-		>
-			<p class="text-sm text-neutral-500">
-				Choose a language model to continue this conversation.
-			</p>
-			{@render settingsLink()}
-		</div>
-	{/if}
+		{:else if starting}
+			<EmptyState
+				title="Choose a language model to start researching"
+				action={settingsLink}
+			/>
+		{:else}
+			<div class="flex flex-wrap items-center justify-between gap-4">
+				<p class="text-sm text-neutral-500">
+					Choose a language model to continue this conversation.
+				</p>
+				{@render settingsLink()}
+			</div>
+		{/if}
+	</div>
 </div>

@@ -125,22 +125,15 @@ async function renderChat(
 }
 
 describe('Chat', () => {
-	it('invites questions even when the collection is empty', async () => {
+	it('directs an empty collection to Documents before model setup', async () => {
 		await renderChat('empty-state', {
 			collection: { ...collection, document_count: 0 },
+			providerReady: false,
 		});
-
 		expect(
-			screen.getByText('Ask questions about Climate Research'),
-		).toBeInTheDocument();
-		const prompt = screen.getByRole('textbox', {
-			name: 'Ask about your documents',
-		});
-		expect(prompt).toBeEnabled();
-		await fireEvent.input(prompt, {
-			target: { value: 'What can I research?' },
-		});
-		expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+			screen.getByRole('link', { name: 'Open Documents' }),
+		).toHaveAttribute('href', '/collections/col1/documents');
+		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 
 	it('offers model setup instead of an unusable prompt for an empty conversation', async () => {
@@ -152,7 +145,9 @@ describe('Chat', () => {
 			'href',
 			'/settings',
 		);
-		expect(screen.queryByText(/Ask questions about/)).not.toBeInTheDocument();
+		expect(
+			screen.queryByText('What would you like to know?'),
+		).not.toBeInTheDocument();
 		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 
@@ -176,9 +171,7 @@ describe('Chat', () => {
 			'href',
 			'/settings',
 		);
-		expect(
-			screen.queryByPlaceholderText('Ask about your documents...'),
-		).not.toBeInTheDocument();
+		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 		expect(
 			screen.queryByRole('button', { name: 'Send' }),
 		).not.toBeInTheDocument();

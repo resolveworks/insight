@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollections, refreshSharing } from '#lib/invalidation.js';
+import { forgetCollection } from '#lib/stores/conversations.svelte.js';
 import type { Collection } from '#lib/types/documents.js';
 import type { CollectionSharingStatus } from '#lib/types/sharing.js';
 
@@ -18,6 +19,7 @@ export async function createCollection(name: string): Promise<Collection> {
 /** Remove a collection from this device and re-read the collection list. */
 export async function removeCollection(collectionId: string): Promise<void> {
 	await invoke('remove_collection', { collectionId });
+	forgetCollection(collectionId);
 	await refreshCollections();
 }
 

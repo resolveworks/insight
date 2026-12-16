@@ -16,6 +16,7 @@ import {
 	waitFor,
 	within,
 } from '@testing-library/svelte';
+import userEvent from '@testing-library/user-event';
 import { goto } from '$app/navigation';
 import type { Channel } from '@tauri-apps/api/core';
 import type {
@@ -115,7 +116,7 @@ describe('Research conversations load', () => {
 });
 
 describe('Pending collection research workspace', () => {
-	it('names the collection after its id in the empty state', async () => {
+	it('distinguishes a pending collection from one that needs files', async () => {
 		const pending = {
 			...collection,
 			id: 'pending1',
@@ -133,7 +134,7 @@ describe('Pending collection research workspace', () => {
 		});
 
 		expect(
-			await screen.findByText('Ask questions about Shared collection pending1'),
+			await screen.findByText('Waiting for collection data'),
 		).toBeInTheDocument();
 	});
 });
@@ -152,14 +153,14 @@ describe('Research workspace without a chat provider', () => {
 
 		expect(await screen.findByText('Local history')).toBeInTheDocument();
 		expect(
-			screen.getByRole('button', { name: 'New Chat' }),
+			screen.getByRole('button', { name: 'New conversation' }),
 		).toBeInTheDocument();
 		expect(await screen.findByText('Earlier question')).toBeInTheDocument();
 		expect(
 			await screen.findByRole('link', { name: 'Open Settings' }),
 		).toHaveAttribute('href', '/settings');
 		expect(
-			screen.queryByPlaceholderText('Ask about your documents...'),
+			screen.queryByRole('textbox', { name: 'Ask about your documents' }),
 		).not.toBeInTheDocument();
 	});
 
@@ -189,7 +190,7 @@ describe('Research workspace without a chat provider', () => {
 			await screen.findByRole('link', { name: 'Open Settings' }),
 		).toHaveAttribute('href', '/settings');
 		expect(
-			screen.queryByPlaceholderText('Ask about your documents...'),
+			screen.queryByRole('textbox', { name: 'Ask about your documents' }),
 		).not.toBeInTheDocument();
 	});
 });
@@ -198,6 +199,76 @@ const readyProvider = {
 	current: null,
 	status: { family: 'openai', model: 'test-model', error: null },
 } as const;
+
+it('keeps unsent questions separate when switching between history and a new conversation', async () => {
+	const user = userEvent.setup();
+	const target = { ...collection, id: 'drafts' };
+	renderPage({
+		collections: [target],
+		collection: target,
+		conversations,
+		provider: readyProvider,
+		providerError: null,
+		source: null,
+		progress: undefined,
+	});
+	const field = () => screen.getByRole('textbox');
+	const start = () =>
+		user.click(screen.getByRole('button', { name: 'New conversation' }));
+	await screen.findByText('Earlier question');
+	await user.type(field(), 'Follow up');
+	await start();
+	expect(field()).toHaveFocus();
+	expect(field()).toHaveValue('');
+	await user.keyboard('Unsent question');
+	await user.click(screen.getByRole('button', { name: 'Local history' }));
+	await screen.findByText('Earlier question');
+	expect(field()).toHaveValue('Follow up');
+	await start();
+	expect(field()).toHaveValue('Unsent question');
+});
+
+it('sends multiline questions with Enter and retains the text when sending fails', async () => {
+	const user = userEvent.setup();
+	const target = { ...collection, id: 'multiline' };
+	const sent: string[] = [];
+	mockIPC((cmd, args) => {
+		if (cmd === 'start_chat')
+			return {
+				id: 'c2',
+				title: 'New',
+				collection_id: target.id,
+				transcript: [],
+			};
+		if (cmd === 'send_message') {
+			sent.push((args as { message: string }).message);
+			throw { message: 'Unavailable' };
+		}
+	});
+	renderPage({
+		collections: [target],
+		collection: target,
+		conversations: [],
+		provider: readyProvider,
+		providerError: null,
+		source: null,
+		progress: undefined,
+	});
+	expect(await screen.findByText('What would you like to know?')).toBeVisible();
+	const field = screen.getByRole('textbox');
+	await user.type(
+		field,
+		'Which projects?{Shift>}{Enter}{/Shift}Quote the minutes.',
+	);
+	await fireEvent.keyDown(field, { key: 'Enter', isComposing: true });
+	await fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 });
+	expect(sent).toEqual([]);
+	await user.keyboard('{Enter}');
+	expect(await screen.findByRole('alert')).toHaveTextContent('Unavailable');
+	expect(sent).toEqual(['Which projects?\nQuote the minutes.']);
+	expect(field).toHaveFocus();
+	expect(field).toHaveValue(sent[0]);
+});
 
 it('streams two conversations independently and cancels only the selected run', async () => {
 	const target = { ...collection, id: 'switching-chats' };
@@ -238,14 +309,20 @@ it('streams two conversations independently and cancels only the selected run', 
 	};
 	const { rerender } = renderPage(data);
 	await screen.findByText('Earlier question');
-	await fireEvent.click(screen.getByRole('button', { name: 'New Chat' }));
+	await fireEvent.click(
+		screen.getByRole('button', { name: 'New conversation' }),
+	);
 	const log = screen.getByRole('log');
 	const prompt = () =>
-		screen.getByPlaceholderText('Ask about your documents...');
-	const cancel = () => screen.getByRole('button', { name: 'Cancel' });
+		screen.getByRole('textbox', { name: 'Ask about your documents' });
+	const cancel = () => screen.getByRole('button', { name: 'Stop' });
 	await fireEvent.input(prompt(), { target: { value: 'A new question' } });
 	await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
 	expect(cancel()).toBeDisabled();
+	await fireEvent.click(
+		screen.getByRole('button', { name: 'New conversation' }),
+	);
+	expect(prompt()).toHaveAttribute('readonly');
 	await act(async () => start.resolve(startedView));
 	await waitFor(() => expect(cancel()).toBeEnabled());
 	await rerender({
@@ -287,7 +364,7 @@ it('streams two conversations independently and cancels only the selected run', 
 	);
 	expect(screen.queryByText('Final answer')).not.toBeInTheDocument();
 	expect(runningChat).toContainElement(screen.getByLabelText('Running'));
-	expect(prompt()).toBeDisabled();
+	expect(prompt()).toHaveAttribute('readonly');
 	expect(prompt()).toHaveValue('');
 	await fireEvent.click(cancel());
 	expect(calls).toHaveBeenCalledWith('cancel_generation', {
@@ -296,7 +373,9 @@ it('streams two conversations independently and cancels only the selected run', 
 	await act(() => first.onmessage({ type: 'run_finished', items: [] }));
 	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
 	expect(screen.queryByLabelText('Running')).not.toBeInTheDocument();
-	expect(prompt()).toBeEnabled();
+	expect(prompt()).not.toHaveAttribute('readonly');
+	expect(prompt()).toHaveValue('A new question');
+	expect(prompt()).toHaveFocus();
 });
 
 it('leaves routine search updates to the import bar but still warns about incomplete search', async () => {
@@ -318,7 +397,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 		progress: undefined,
 	});
 	expect(
-		await screen.findByPlaceholderText('Ask about your documents...'),
+		await screen.findByRole('textbox', { name: 'Ask about your documents' }),
 	).toBeEnabled();
 	expect(screen.queryByRole('status')).not.toBeInTheDocument();
 	await act(() =>
@@ -336,7 +415,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {
 	mockIPC(() => null, { shouldMockEvents: true });
 	await registerListeners();
-	const target = { ...collection, id: 'coverage' };
+	const target = { ...collection, id: 'coverage', document_count: 0 };
 	const progress = pipelineProgress(target.id, {
 		search: searchCoverage({
 			catalog: 'checking',
@@ -358,7 +437,7 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 	});
 
 	expect(
-		await screen.findByPlaceholderText('Ask about your documents...'),
+		await screen.findByRole('textbox', { name: 'Ask about your documents' }),
 	).toBeEnabled();
 	const notice = screen.getByRole('status');
 	expect(notice).toHaveTextContent(
@@ -640,7 +719,9 @@ describe('Research source preview', () => {
 		const quote = screen.getByRole('link', { name: '“café or 東京”' });
 		const external = screen.getByRole('link', { name: 'External link' });
 		const log = screen.getByRole('log');
-		const prompt = screen.getByPlaceholderText('Ask about your documents...');
+		const prompt = screen.getByRole('textbox', {
+			name: 'Ask about your documents',
+		});
 		log.scrollTop = 321;
 		await fireEvent.input(prompt, { target: { value: 'A pending question' } });
 

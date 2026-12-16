@@ -228,6 +228,16 @@ describe('conversation ownership', () => {
 		expect(backend.load).toHaveBeenCalledTimes(1);
 	});
 
+	it('returns an unsuccessful question to the composer when recovery finds no saved turn', async () => {
+		const backend = mockBackend();
+		const store = await importStore();
+		await store.initialize('col1', [summary('a')]);
+		const conversation = store.getSelected()!;
+		await conversation.sendMessage('Which contracts?');
+		backend.channelFor('a').onmessage(fail('Provider unavailable'));
+		await vi.waitFor(() => expect(conversation.draft).toBe('Which contracts?'));
+	});
+
 	it('reconciles persisted messages on a displayed channel failure before allowing another send', async () => {
 		const backend = mockBackend();
 		const readback = Promise.withResolvers<ConversationView>();
@@ -253,6 +263,7 @@ describe('conversation ownership', () => {
 		readback.resolve(view('col1', 'a', saved));
 		await vi.waitFor(() => expect(a.isGenerating).toBe(false));
 		expect(a.items).toEqual(saved);
+		expect(a.draft).toBe('');
 		expect(a.error).toBe('Could not update the title');
 		expect(backend.load).toHaveBeenCalledTimes(2);
 		expect(store.invalidate).toHaveBeenCalledWith(
@@ -436,6 +447,27 @@ describe('conversation ownership', () => {
 		);
 	});
 
+	it('isolates unfinished questions by collection and forgets them on removal', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'load_conversation') return view('col1', 'a');
+		});
+		const store = await importStore();
+		const { removeCollection } = await import('#lib/api/collection.js');
+		await store.initialize('col1', [summary('a')]);
+		store.newConversation();
+		store.getSelected()!.draft = 'First collection';
+		await store.initialize('col2', []);
+		expect(store.getSelected()?.draft).toBe('');
+		store.getSelected()!.draft = 'Second collection';
+		await store.initialize('col1', [summary('a')]);
+		expect(store.getSelected()?.draft).toBe('First collection');
+		await removeCollection('col1');
+		await store.initialize('col1', []);
+		expect(store.getSelected()?.draft).toBe('');
+		await store.initialize('col2', []);
+		expect(store.getSelected()?.draft).toBe('Second collection');
+	});
+
 	it('preserves the selection on a failed delete and opens a draft after deleting the last chat', async () => {
 		const backend = mockBackend();
 		backend.remove.mockImplementationOnce(() => {
@@ -443,10 +475,12 @@ describe('conversation ownership', () => {
 		});
 		const store = await importStore();
 		await store.initialize('col1', [summary('a')]);
+		store.getSelected()!.draft = 'Follow up';
 		expect(await store.deleteConversation('a', [])).toBe(false);
 		expect(store.getSelected()).toMatchObject({
 			id: 'a',
 			error: 'Failed to delete conversation: Disk is read-only',
+			draft: 'Follow up',
 		});
 		expect(await store.deleteConversation('a', [])).toBe(true);
 		expect(backend.remove).toHaveBeenLastCalledWith({

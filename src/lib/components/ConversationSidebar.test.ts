@@ -1,21 +1,21 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/svelte';
+import { render, screen, within } from '@testing-library/svelte';
+import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'svelte';
 import ConversationSidebar from './ConversationSidebar.svelte';
 
-const summary = (id: string, title: string) => ({ id, title });
-
 const conversations = [
-	summary('c1', 'Climate research'),
-	summary('c2', 'Budget analysis'),
+	{ id: 'c1', title: 'Climate research' },
+	{ id: 'c2', title: 'Budget analysis' },
 ];
 
-function renderSidebar(props: {
-	conversations: typeof conversations;
-	activeId: string | null;
-	onDelete?: (id: string) => void;
-}) {
+function renderSidebar(
+	props: Partial<ComponentProps<typeof ConversationSidebar>> = {},
+) {
 	return render(ConversationSidebar, {
 		props: {
+			conversations,
+			activeId: 'c1',
 			onSelect: vi.fn(),
 			onNew: vi.fn(),
 			onDelete: vi.fn(),
@@ -25,74 +25,84 @@ function renderSidebar(props: {
 }
 
 describe('ConversationSidebar', () => {
-	it('shows the conversations it is given', () => {
-		renderSidebar({ conversations, activeId: 'c1' });
+	it('marks the active conversation and lets the user select another', async () => {
+		const user = userEvent.setup();
+		const onSelect = vi.fn();
+		renderSidebar({ onSelect });
 
-		expect(screen.getByText('Climate research')).toBeInTheDocument();
-		expect(screen.getByText('Budget analysis')).toBeInTheDocument();
 		expect(
-			screen.getByRole('button', { name: 'New Chat' }),
-		).toBeInTheDocument();
+			screen.getByRole('button', { name: 'Climate research' }),
+		).toHaveAttribute('aria-current', 'true');
+		const budget = screen.getByRole('button', { name: 'Budget analysis' });
+		expect(budget).not.toHaveAttribute('aria-current');
+		await user.click(budget);
+		expect(onSelect).toHaveBeenCalledWith('c2');
 	});
 
-	it('marks the active conversation and keeps delete keyboard accessible', () => {
-		renderSidebar({ conversations, activeId: 'c1' });
+	it('offers a new conversation without placeholder text when history is empty', async () => {
+		const user = userEvent.setup();
+		const onNew = vi.fn();
+		renderSidebar({ conversations: [], activeId: null, onNew });
 
-		const active = screen.getByRole('button', {
-			name: 'Climate research',
-		});
-		expect(active).toHaveAttribute('aria-current', 'true');
-		expect(
-			screen.getByRole('button', { name: 'Budget analysis' }),
-		).not.toHaveAttribute('aria-current');
-		expect(screen.getAllByLabelText('Delete conversation')[0].tagName).toBe(
-			'BUTTON',
-		);
+		expect(screen.queryByText('No conversations yet')).not.toBeInTheDocument();
+		expect(screen.queryByRole('list')).not.toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'New conversation' }));
+		expect(onNew).toHaveBeenCalledOnce();
 	});
 
-	it('shows empty state when the list is empty', () => {
-		renderSidebar({ conversations: [], activeId: null });
-
-		expect(screen.getByText('No conversations yet')).toBeInTheDocument();
-	});
-
-	it('asks for confirmation before deleting a conversation', async () => {
+	it('lets keyboard users delete a conversation only after confirming', async () => {
+		const user = userEvent.setup();
+		const onSelect = vi.fn();
 		const onDelete = vi.fn();
-		renderSidebar({ conversations, activeId: 'c1', onDelete });
+		renderSidebar({ onSelect, onDelete });
 
-		screen.getAllByLabelText('Delete conversation')[0].click();
-		await waitFor(() => {
-			expect(
-				screen.getByRole('dialog', { name: 'Delete conversation' }),
-			).toBeInTheDocument();
-		});
+		await user.tab();
 		expect(
-			screen.getByText(/This conversation's history will be removed\./),
+			screen.getByRole('button', { name: 'New conversation' }),
+		).toHaveFocus();
+		await user.tab();
+		expect(
+			screen.getByRole('button', { name: 'Climate research' }),
+		).toHaveFocus();
+		await user.tab();
+		expect(
+			within(screen.getAllByRole('listitem')[0]).getByRole('button', {
+				name: 'Delete conversation',
+			}),
+		).toHaveFocus();
+		await user.keyboard('{Enter}');
+
+		const dialog = within(
+			await screen.findByRole('dialog', { name: 'Delete conversation' }),
+		);
+		expect(
+			dialog.getByText(
+				'Delete "Climate research"? This conversation\'s history will be removed.',
+			),
 		).toBeInTheDocument();
 		expect(onDelete).not.toHaveBeenCalled();
+		expect(onSelect).not.toHaveBeenCalled();
 
-		within(screen.getByRole('dialog'))
-			.getByRole('button', { name: 'Delete conversation' })
-			.click();
-
+		await user.click(
+			dialog.getByRole('button', { name: 'Delete conversation' }),
+		);
 		expect(onDelete).toHaveBeenCalledWith('c1');
 	});
 
 	it('cancels deletion without asking the parent to delete', async () => {
+		const user = userEvent.setup();
 		const onDelete = vi.fn();
-		renderSidebar({ conversations, activeId: 'c1', onDelete });
+		renderSidebar({ onDelete });
 
-		screen.getAllByLabelText('Delete conversation')[0].click();
-		await waitFor(() => {
-			expect(
-				screen.getByRole('button', { name: 'Cancel' }),
-			).toBeInTheDocument();
-		});
-		screen.getByRole('button', { name: 'Cancel' }).click();
+		await user.click(
+			screen.getAllByRole('button', { name: 'Delete conversation' })[0],
+		);
+		const dialog = within(
+			await screen.findByRole('dialog', { name: 'Delete conversation' }),
+		);
+		await user.click(dialog.getByRole('button', { name: 'Cancel' }));
 
-		await waitFor(() => {
-			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-		});
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(onDelete).not.toHaveBeenCalled();
 	});
 });

@@ -33,14 +33,12 @@
 	<div class="px-4 pt-4 pb-2">
 		<Button variant="outline" fullWidth onclick={() => onNew()}>
 			<Icon name="plus" size="sm" />
-			New Chat
+			New conversation
 		</Button>
 	</div>
 
-	<div class="flex-1 overflow-y-auto px-4 pb-4">
-		{#if conversations.length === 0}
-			<p class="px-2 py-1.5 text-sm text-neutral-500">No conversations yet</p>
-		{:else}
+	{#if conversations.length > 0}
+		<div class="flex-1 overflow-y-auto px-4 pb-4">
 			<List>
 				{#each conversations as conv (conv.id)}
 					<ListRow
@@ -56,7 +54,7 @@
 								title="Running"
 							></span>
 						{/if}
-						{conv.title}
+						<span title={conv.title}>{conv.title}</span>
 						{#snippet actions()}
 							<Button
 								size="icon"
@@ -75,8 +73,8 @@
 					</ListRow>
 				{/each}
 			</List>
-		{/if}
-	</div>
+		</div>
+	{/if}
 </div>
 
 {#if pendingDelete}

@@ -50,6 +50,13 @@
 	});
 
 	let scrollElement = $state<HTMLElement>();
+	let composer = $state<HTMLTextAreaElement>();
+
+	async function startConversation() {
+		chat.newConversation();
+		await tick();
+		composer?.focus();
+	}
 
 	function activity() {
 		return (
@@ -150,7 +157,7 @@
 				{conversations}
 				activeId={selected?.id ?? null}
 				onSelect={(id) => chat.selectConversation(id)}
-				onNew={() => chat.newConversation()}
+				onNew={startConversation}
 				onDelete={handleDelete}
 			/>
 		{:else}
@@ -200,6 +207,7 @@
 							conversation={selected}
 							{providerReady}
 							bind:scrollElement
+							bind:composer
 						/>
 					{/key}
 				</div>
