@@ -56,8 +56,8 @@
 	{:catch reason}
 		<Alert>Couldn’t load OCR settings: {describeError(reason)}</Alert>
 	{/await}
-	{#snippet footer()}
-		<Button variant="outline" onclick={onClose} autofocus>
+	{#snippet footer(close)}
+		<Button variant="outline" onclick={close} autofocus>
 			{pending ? 'Close' : 'Cancel'}
 		</Button>
 		{#await settings then loaded}

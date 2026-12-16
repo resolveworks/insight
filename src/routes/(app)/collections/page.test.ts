@@ -6,6 +6,7 @@ import {
 	waitFor,
 	within,
 } from '@testing-library/svelte';
+import userEvent from '@testing-library/user-event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { goto, invalidate } from '$app/navigation';
 import { page } from '$app/state';
@@ -115,7 +116,7 @@ describe('Joining a collection', () => {
 		const dialog = await openJoinDialog('invitation-123');
 		await clickJoin(dialog);
 		expect(
-			within(dialog).getByRole('button', { name: 'Joining...' }),
+			within(dialog).getByRole('button', { name: 'Joining…' }),
 		).toBeDisabled();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }));
@@ -167,9 +168,9 @@ describe('Collections landing page', () => {
 			screen.getByRole('button', { name: 'Join collection' }),
 		).toBeInTheDocument();
 		expect(
-			screen.getByRole('textbox', { name: 'Collection name' }),
-		).toBeInTheDocument();
-		expect(screen.getByRole('button', { name: 'Create' })).toBeInTheDocument();
+			screen.getByRole('button', { name: 'Create collection' }),
+		).toBeEnabled();
+		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 
 	it('opens the research workspace from a card', async () => {
@@ -261,7 +262,14 @@ describe('Collections landing page', () => {
 });
 
 describe('Collection creation', () => {
-	it('shows why creation failed and clears the alert when retried', async () => {
+	async function openCreateDialog() {
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Create collection' }),
+		);
+		return within(screen.getByRole('dialog', { name: 'Create collection' }));
+	}
+
+	it('keeps the name on failure and opens Documents after a successful retry', async () => {
 		const retry = Promise.withResolvers<Collection>();
 		let attempts = 0;
 		mockIPC((cmd) => {
@@ -272,45 +280,72 @@ describe('Collection creation', () => {
 			}
 		});
 
-		renderPage();
-		const field = screen.getByRole('textbox', { name: 'Collection name' });
-		const form = field.closest('form')!;
-		async function submit() {
-			await fireEvent.input(field, { target: { value: 'New research' } });
-			await fireEvent.submit(form);
-		}
-
-		await submit();
-		expect(await screen.findByRole('alert')).toHaveTextContent(
+		renderPage([]);
+		const user = userEvent.setup();
+		const dialog = await openCreateDialog();
+		const field = dialog.getByRole('textbox', { name: 'Collection name' });
+		const create = dialog.getByRole('button', { name: 'Create collection' });
+		expect(create).toBeDisabled();
+		await user.type(field, 'New research{Enter}');
+		expect(await dialog.findByRole('alert')).toHaveTextContent(
 			'Failed to create collection: Disk is full',
 		);
+		expect(field).toHaveValue('New research');
+		expect(create).toBeEnabled();
 		expect(goto).not.toHaveBeenCalled();
 
-		await submit();
-		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		await user.click(create);
+		expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+		expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled();
 		retry.resolve({ id: 'new1', name: 'New research', document_count: 0 });
-		await waitFor(() => expect(goto).toHaveBeenCalledWith('/collections/new1'));
+		await waitFor(() =>
+			expect(goto).toHaveBeenCalledWith('/collections/new1/documents'),
+		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
 
-	it('creates one collection when the form is submitted twice', async () => {
-		const created: string[] = [];
-		mockIPC((cmd, args) => {
-			if (cmd === 'create_collection') {
-				created.push((args as { name: string }).name);
-				return { ...collection, id: 'new1', document_count: 0 };
-			}
+	it('creates one collection on repeated Enter without interrupting a later dialog', async () => {
+		const created = Promise.withResolvers<Collection>();
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'create_collection') return created.promise;
 		});
-
+		mockIPC(ipc);
 		renderPage();
-		const field = screen.getByRole('textbox', { name: 'Collection name' });
-		const form = field.closest('form')!;
-
-		await fireEvent.input(field, {
-			target: { value: 'Machine Learning' },
+		const user = userEvent.setup();
+		const dialog = await openCreateDialog();
+		const field = dialog.getByRole('textbox', { name: 'Collection name' });
+		await user.type(field, '   ');
+		expect(
+			dialog.getByRole('button', { name: 'Create collection' }),
+		).toBeDisabled();
+		await user.type(field, 'City spending  {Enter}{Enter}');
+		expect(ipc).toHaveBeenCalledExactlyOnceWith('create_collection', {
+			name: 'City spending',
 		});
-		await fireEvent.submit(form);
-		await fireEvent.submit(form);
+		await user.click(dialog.getByRole('button', { name: 'Close' }));
+		await user.click(screen.getByRole('button', { name: 'Join collection' }));
+		created.resolve({ id: 'new1', name: 'City spending', document_count: 0 });
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('app:collections', true),
+		);
+		expect(goto).not.toHaveBeenCalled();
+		expect(
+			screen.getByRole('dialog', { name: 'Join collection' }),
+		).toBeVisible();
+	});
 
-		expect(created).toEqual(['Machine Learning']);
+	it('discards a cancelled name without creating a collection', async () => {
+		const ipc = vi.fn();
+		mockIPC(ipc);
+		renderPage();
+		const dialog = await openCreateDialog();
+		await fireEvent.input(dialog.getByRole('textbox'), {
+			target: { value: 'Draft' },
+		});
+		await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		const reopened = await openCreateDialog();
+		expect(reopened.getByRole('textbox')).toHaveValue('');
+		expect(ipc).not.toHaveBeenCalled();
 	});
 });

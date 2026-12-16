@@ -5,9 +5,9 @@
 
 	interface Props {
 		title?: string;
-		onClose?: () => void;
+		onClose: () => void;
 		children: Snippet;
-		footer?: Snippet;
+		footer?: Snippet<[close: () => void]>;
 	}
 
 	let { title, onClose, children, footer }: Props = $props();
@@ -16,9 +16,15 @@
 
 	let dialog: HTMLDialogElement | undefined = $state();
 
+	function close() {
+		// Close while connected so the browser returns focus to the opener.
+		dialog?.close();
+		onClose();
+	}
+
 	function handleCancel(event: Event) {
 		event.preventDefault();
-		onClose?.();
+		close();
 	}
 
 	function handleBackdropClick(event: MouseEvent) {
@@ -31,7 +37,7 @@
 			event.clientY >= rect.top &&
 			event.clientY <= rect.bottom;
 
-		if (!inside) onClose?.();
+		if (!inside) close();
 	}
 
 	$effect(() => {
@@ -57,12 +63,7 @@
 			<h2 id={titleId} class="text-base font-semibold text-neutral-800">
 				{title}
 			</h2>
-			<Button
-				size="icon"
-				variant="ghost"
-				label="Close dialog"
-				onclick={onClose}
-			>
+			<Button size="icon" variant="ghost" label="Close dialog" onclick={close}>
 				<Icon name="close" size="sm" />
 			</Button>
 		</div>
@@ -72,7 +73,7 @@
 	</div>
 	{#if footer}
 		<div class="mt-6 flex flex-wrap justify-end gap-2">
-			{@render footer()}
+			{@render footer(close)}
 		</div>
 	{/if}
 </dialog>
