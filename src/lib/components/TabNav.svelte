@@ -9,21 +9,36 @@
 		label: string;
 		items: Item[];
 		activeId: string;
+		variant?: 'tabs' | 'switch';
+		onNavigate?: (event: MouseEvent, href: string) => void;
 	}
 
-	let { label, items, activeId }: Props = $props();
+	let {
+		label,
+		items,
+		activeId,
+		variant = 'tabs',
+		onNavigate,
+	}: Props = $props();
 </script>
 
 <!-- Callers pass already-resolved paths. -->
 <!-- eslint-disable svelte/no-navigation-without-resolve -->
-<nav aria-label={label} class="flex gap-1">
+<nav
+	aria-label={label}
+	class="flex flex-wrap gap-1 {variant === 'switch'
+		? 'rounded-lg bg-neutral-200/70 p-1'
+		: ''}"
+>
 	{#each items as item (item.id)}
 		{@const active = item.id === activeId}
 		<a
 			href={item.href}
-			class="rounded-t-md border-b-2 px-4 py-2 text-sm font-medium transition-colors focus-visible:focus-ring {active
-				? 'border-neutral-800 text-neutral-800'
-				: 'border-transparent text-neutral-500 hover:text-neutral-800'}"
+			onclick={(event) => onNavigate?.(event, item.href)}
+			class="text-sm font-medium transition-colors focus-visible:focus-ring {variant ===
+			'switch'
+				? 'rounded-md px-3 py-1 text-neutral-600 hover:text-neutral-900 aria-[current=page]:bg-white aria-[current=page]:text-neutral-900 aria-[current=page]:shadow-sm'
+				: 'rounded-t-md border-b-2 border-transparent px-4 py-2 text-neutral-500 hover:text-neutral-800 aria-[current=page]:border-neutral-800 aria-[current=page]:text-neutral-800'}"
 			aria-current={active ? 'page' : undefined}
 		>
 			{item.label}

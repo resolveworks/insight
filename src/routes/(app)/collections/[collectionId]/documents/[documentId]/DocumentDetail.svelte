@@ -6,7 +6,8 @@
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
-	import { buttonClasses } from '#lib/components/button-classes.js';
+	import ButtonLink from '#lib/components/ButtonLink.svelte';
+	import TabNav from '#lib/components/TabNav.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import { documentName, formatTimestamp } from '#lib/format.js';
@@ -41,17 +42,17 @@
 	);
 	const tabs = $derived([
 		{
+			id: 'read',
 			label: 'Read',
 			href:
 				revision === null
 					? readerHref
 					: `${readerHref}?${new URLSearchParams({ rev: revision })}`,
-			current: !onExtractions,
 		},
 		{
+			id: 'extractions',
 			label: 'Extractions',
 			href: `${readerHref}?tab=extractions`,
-			current: onExtractions,
 		},
 	]);
 
@@ -97,25 +98,23 @@
 
 <Page measure="prose" bind:scrollElement>
 	<header>
-		<!-- Contextual origin paths are already resolved. -->
-		<!-- eslint-disable svelte/no-navigation-without-resolve -->
-		<a
-			href={documentListHref ?? listHref}
-			class={buttonClasses('ghost', 'sm')}
-			onclick={goBack}
-		>
-			<Icon name="arrow-left" size="sm" />
-			Back to documents
-		</a>
-		<!-- eslint-enable svelte/no-navigation-without-resolve -->
-		<div class="mt-3 flex flex-wrap items-start justify-between gap-3">
-			<div class="min-w-0">
+		<div class="flex items-start gap-2">
+			<ButtonLink
+				href={documentListHref ?? listHref}
+				label="Back to documents"
+				variant="ghost"
+				size="icon"
+				onclick={goBack}
+			>
+				<Icon name="arrow-left" />
+			</ButtonLink>
+			<div class="min-w-0 flex-1">
 				<h2 class="text-xl font-semibold wrap-break-word text-neutral-800">
 					{documentName(documentId, document?.name ?? null)}
 				</h2>
 				{#if document !== null}
 					<div
-						class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-neutral-500"
+						class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-neutral-500"
 					>
 						<span>Added {formatTimestamp(document.imported_at)}</span>
 						<span aria-hidden="true">·</span>
@@ -136,26 +135,14 @@
 		</div>
 
 		{#if active}
-			<!-- Like TabNav, these are links; list-origin navigation carries history state. -->
-			<nav
-				aria-label="Document views"
-				class="mt-4 flex gap-1 border-b border-neutral-200"
-			>
-				{#each tabs as tab (tab.label)}
-					<!-- eslint-disable svelte/no-navigation-without-resolve -->
-					<a
-						href={tab.href}
-						class="rounded-t-md border-b-2 px-4 py-2 text-sm font-medium transition-colors focus-visible:focus-ring {tab.current
-							? 'border-neutral-800 text-neutral-800'
-							: 'border-transparent text-neutral-500 hover:text-neutral-800'}"
-						aria-current={tab.current ? 'page' : undefined}
-						onclick={(event) => followDetailLink(event, tab.href)}
-					>
-						{tab.label}
-					</a>
-					<!-- eslint-enable svelte/no-navigation-without-resolve -->
-				{/each}
-			</nav>
+			<div class="mt-3 border-b border-neutral-200">
+				<TabNav
+					label="Document views"
+					items={tabs}
+					activeId={onExtractions ? 'extractions' : 'read'}
+					onNavigate={followDetailLink}
+				/>
+			</div>
 		{/if}
 	</header>
 

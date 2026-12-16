@@ -45,7 +45,7 @@
 		<Button variant="solid" onclick={save} disabled={saving || !draft}>
 			{saving ? 'Saving…' : 'Save OCR preferences'}
 		</Button>
-		<p role="status" class="text-sm text-neutral-600">
+		<p role="status" class="text-sm text-neutral-600 empty:sr-only">
 			{saved ? 'OCR preferences saved.' : ''}
 		</p>
 	</div>

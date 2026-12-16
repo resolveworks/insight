@@ -670,11 +670,11 @@ fn commit_index_operations(
 // Catalog reads
 // ============================================================================
 
-fn catalog_filter(collection_id: &str, include_trashed: bool, named_only: bool) -> IndexFilter {
-    let mut conditions = vec![indexed_field_equals("collection_id", collection_id)];
-    if !include_trashed {
-        conditions.push(indexed_field_equals("visible", "true"));
-    }
+fn catalog_filter(collection_id: &str, trashed: bool, named_only: bool) -> IndexFilter {
+    let mut conditions = vec![
+        indexed_field_equals("collection_id", collection_id),
+        indexed_field_equals("visible", if trashed { "false" } else { "true" }),
+    ];
     if named_only {
         conditions.push(indexed_field_equals("named", "true"));
     }
@@ -714,11 +714,11 @@ fn catalog_candidates(
     rtxn: &milli::heed::RoTxn,
     fields: &milli::FieldsIdsMap,
     collection_id: &str,
-    include_trashed: bool,
+    trashed: bool,
     query: &str,
 ) -> Result<CatalogCandidates> {
     let query = query.trim();
-    let filter = catalog_filter(collection_id, include_trashed, !query.is_empty());
+    let filter = catalog_filter(collection_id, trashed, !query.is_empty());
     if query.is_empty() {
         return Ok(filter.evaluate(rtxn, index, fields)?);
     }
@@ -750,13 +750,12 @@ fn catalog_candidates(
 pub fn catalog_matching_ids(
     index: &Index,
     collection_id: &str,
-    include_trashed: bool,
+    trashed: bool,
     query: &str,
 ) -> Result<Vec<String>> {
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
-    let candidates =
-        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
+    let candidates = catalog_candidates(index, &rtxn, &fields, collection_id, trashed, query)?;
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -788,6 +787,9 @@ pub struct CatalogWindow {
 
 /// Read an alphabetic catalog window from one local index snapshot.
 ///
+/// `trashed` selects only known trashed members. Otherwise the window includes
+/// active members and members whose record has not arrived.
+///
 /// Blank input browses the selected view, with unnamed members last. Nonblank
 /// input matches every keyword against known filenames only (prefixes and
 /// typos allowed by milli); input with no words matches nothing. A matching
@@ -796,7 +798,7 @@ pub struct CatalogWindow {
 pub fn catalog_window(
     index: &Index,
     collection_id: &str,
-    include_trashed: bool,
+    trashed: bool,
     query: &str,
     offset: usize,
     limit: usize,
@@ -804,8 +806,7 @@ pub fn catalog_window(
 ) -> Result<CatalogWindow> {
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
-    let candidates =
-        catalog_candidates(index, &rtxn, &fields, collection_id, include_trashed, query)?;
+    let candidates = catalog_candidates(index, &rtxn, &fields, collection_id, trashed, query)?;
     let version = rtxn.id().to_string();
     let total = candidates.len() as usize;
     let mut offset = offset.min(total.saturating_sub(1));
@@ -1472,15 +1473,16 @@ mod tests {
         assert_eq!(active.documents[0].partially_indexed, None);
         assert_eq!(active.documents[1].partially_indexed, Some(false));
 
-        let all = catalog_window(&index, "docs", true, "\"climate\" -rep", 1, 1, None).unwrap();
-        assert_eq!(all.total, 3);
-        assert_eq!(page_ids(&all), ["trash"]);
+        let trash = catalog_window(&index, "docs", true, "\"climate\" -rep", 1, 1, None).unwrap();
+        assert_eq!(trash.total, 1);
+        assert_eq!(trash.offset, 0);
+        assert_eq!(page_ids(&trash), ["trash"]);
         assert!(matches!(
-            all.documents[0].membership,
+            trash.documents[0].membership,
             Some(MembershipView::Trashed { .. })
         ));
         assert_eq!(
-            all.documents[0].partially_indexed, None,
+            trash.documents[0].partially_indexed, None,
             "retained bodies in trash are not searchable"
         );
 
@@ -1525,8 +1527,19 @@ mod tests {
         assert_eq!(page_ids(&page), ["z", "a", "b"]);
         assert_eq!(page.documents[1].name, None);
         assert_eq!(page.documents[1].membership, None);
+        let trash = catalog_window(&index, "docs", true, "", 1, 3, Some("a")).unwrap();
+        assert_eq!(trash.total, 0);
+        assert_eq!(trash.offset, 0);
+        assert!(trash.documents.is_empty());
 
         let order = ["c", "z", "a", "b"];
+        let mut ids = catalog_matching_ids(&index, "docs", false, "").unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b", "c", "z"]);
+        assert!(catalog_matching_ids(&index, "docs", true, "")
+            .unwrap()
+            .is_empty());
+
         let unanchored = catalog_window(&index, "docs", false, "", 0, 10, None).unwrap();
         for (rank, id) in order.iter().enumerate() {
             let anchored =

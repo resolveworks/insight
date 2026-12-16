@@ -2,41 +2,35 @@
 	import Field from './Field.svelte';
 
 	interface Props {
-		id?: string;
-		label?: string;
+		label: string;
+		hideLabel?: boolean;
 		hint?: string;
 		type?: 'text' | 'password';
 		placeholder?: string;
 		disabled?: boolean;
 		value?: string;
-		oninput?: (value: string) => void;
 	}
 
 	let {
-		id,
 		label,
+		hideLabel,
 		hint,
 		type = 'text',
 		placeholder,
 		disabled = false,
 		value = $bindable(''),
-		oninput,
 	}: Props = $props();
-
-	function handleInput(event: Event & { currentTarget: HTMLInputElement }) {
-		value = event.currentTarget.value;
-		oninput?.(value);
-	}
 </script>
 
-<Field {id} {label} {hint}>
-	<input
-		{id}
-		{type}
-		{placeholder}
-		{disabled}
-		bind:value
-		oninput={handleInput}
-		class="w-full field"
-	/>
+<Field {label} {hideLabel} {hint}>
+	{#snippet children(field)}
+		<input
+			{...field}
+			{type}
+			{placeholder}
+			{disabled}
+			bind:value
+			class="w-full field"
+		/>
+	{/snippet}
 </Field>

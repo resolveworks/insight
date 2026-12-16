@@ -14,6 +14,7 @@ import AppError from '../+error.svelte';
 import { load } from './+layout';
 import { load as loadCoverage } from './+page';
 import {
+	importing,
 	pipelineProgress,
 	searchCoverage,
 } from '../../../tests/fixtures/pipeline';
@@ -67,7 +68,7 @@ describe('Joining a collection', () => {
 		);
 		const dialog = screen.getByRole('dialog', { name: 'Join collection' });
 		await fireEvent.input(
-			within(dialog).getByPlaceholderText('Paste invitation here...'),
+			within(dialog).getByRole('textbox', { name: 'Invitation' }),
 			{
 				target: { value: invitation },
 			},
@@ -88,7 +89,9 @@ describe('Joining a collection', () => {
 
 		renderPage();
 		const dialog = await openJoinDialog('invitation-123');
-		expect(dialog).toHaveTextContent(
+		expect(
+			within(dialog).getByRole('textbox', { name: 'Invitation' }),
+		).toHaveAccessibleDescription(
 			'Both of you must be online for the first sync. If it fails, use the same invitation again.',
 		);
 		await clickJoin(dialog);
@@ -161,10 +164,10 @@ describe('Collections landing page', () => {
 
 		expect(screen.getByText('No collections yet')).toBeInTheDocument();
 		expect(
-			screen.getByText('Create one above to start organizing your documents.'),
+			screen.getByRole('button', { name: 'Join collection' }),
 		).toBeInTheDocument();
 		expect(
-			screen.getByPlaceholderText('New collection...'),
+			screen.getByRole('textbox', { name: 'Collection name' }),
 		).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Create' })).toBeInTheDocument();
 	});
@@ -180,6 +183,13 @@ describe('Collections landing page', () => {
 		});
 		expect(workspaceLink).toHaveAttribute('href', '/collections/col1');
 		expect(screen.getByText('2 documents')).toBeInTheDocument();
+	});
+
+	it('shows ongoing imports instead of a changing document count', () => {
+		const target = { ...collection, id: 'importing' };
+		renderPage([target], [importing(target.id)]);
+		expect(screen.getByText('Importing files…')).toBeVisible();
+		expect(screen.queryByText('2 documents')).not.toBeInTheDocument();
 	});
 
 	it('shows counts only for collections with a complete filename listing on first open', async () => {
@@ -263,7 +273,7 @@ describe('Collection creation', () => {
 		});
 
 		renderPage();
-		const field = screen.getByPlaceholderText('New collection...');
+		const field = screen.getByRole('textbox', { name: 'Collection name' });
 		const form = field.closest('form')!;
 		async function submit() {
 			await fireEvent.input(field, { target: { value: 'New research' } });
@@ -292,7 +302,7 @@ describe('Collection creation', () => {
 		});
 
 		renderPage();
-		const field = screen.getByPlaceholderText('New collection...');
+		const field = screen.getByRole('textbox', { name: 'Collection name' });
 		const form = field.closest('form')!;
 
 		await fireEvent.input(field, {

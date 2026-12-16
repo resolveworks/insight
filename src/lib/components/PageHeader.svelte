@@ -12,21 +12,27 @@
 	let { back, title, actions }: Props = $props();
 </script>
 
-<header class="border-b border-neutral-200 bg-white px-6 py-4">
-	{#if back}
-		<ButtonLink href={back.href} variant="outline" size="sm">
-			<Icon name="arrow-left" size="sm" />
-			{back.label}
-		</ButtonLink>
-	{/if}
-	<div class="flex items-center justify-between gap-4">
-		<h1 class="min-w-0 truncate text-xl font-semibold text-neutral-800">
+<header
+	class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-neutral-200 bg-white px-6 py-3"
+>
+	<div class="flex min-w-0 flex-1 basis-48 items-center gap-2">
+		{#if back}
+			<ButtonLink
+				href={back.href}
+				label={back.label}
+				variant="ghost"
+				size="icon"
+			>
+				<Icon name="arrow-left" />
+			</ButtonLink>
+		{/if}
+		<h1 class="truncate text-xl font-semibold text-neutral-800" {title}>
 			{title}
 		</h1>
-		{#if actions}
-			<div class="max-w-full shrink-0 overflow-x-auto">
-				{@render actions()}
-			</div>
-		{/if}
 	</div>
+	{#if actions}
+		<div class="max-w-full min-w-0">
+			{@render actions()}
+		</div>
+	{/if}
 </header>

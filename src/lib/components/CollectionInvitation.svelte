@@ -1,7 +1,6 @@
 <script lang="ts">
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
-	import LoadingSpinner from './LoadingSpinner.svelte';
 
 	type State =
 		| { status: 'loading' }
@@ -28,7 +27,7 @@
 				{copied ? 'Copied!' : 'Copy'}
 			</Button>
 		</div>
-		<p class="text-xs text-neutral-400">
+		<p class="text-xs text-neutral-600">
 			Anyone with this invitation can view and change all documents, including
 			those in Trash. Access cannot be revoked.
 		</p>
@@ -42,8 +41,5 @@
 {:else if state.status === 'error'}
 	<Alert>{state.message}</Alert>
 {:else}
-	<div class="flex items-center gap-2 text-sm text-neutral-400">
-		<LoadingSpinner size="sm" />
-		<span>Creating invitation...</span>
-	</div>
+	<p role="status" class="text-sm text-neutral-600">Creating invitation…</p>
 {/if}

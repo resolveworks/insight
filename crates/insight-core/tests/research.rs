@@ -627,6 +627,10 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     app.state.watch_namespace(namespace).await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
     assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
+    let research = app.research().documents(namespace, 10).await.unwrap();
+    assert_eq!(research.total, 0);
+    assert!(research.documents.is_empty());
+    assert_eq!(app.search(namespace, "figure", 10).await.total_hits, 0);
 
     app.state
         .pipeline
@@ -820,7 +824,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
         doc.close().await.unwrap();
     }
     assert!(app.maybe_head(other, &extra).await.is_none());
-    assert_eq!(app.documents(other, true, 0, 10).total, 1);
+    assert_eq!(app.documents(other, false, 0, 10).total, 1);
 
     // A row can also outlive the entire collection.
     let obsolete = app.collection("Removed from storage").await;
@@ -846,7 +850,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(app.documents(other, true, 0, 10).total, 0);
+    assert_eq!(app.documents(other, false, 0, 10).total, 0);
     let repaired = app.search(namespace, "known", 10).await;
     assert_eq!(repaired.hits.len(), 1);
     assert_eq!(
@@ -923,18 +927,12 @@ async fn documents_pagination_is_bounded_and_ordered() {
     assert_eq!(zero_limit.total, 4);
     assert!(zero_limit.documents.is_empty());
 
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 5);
-    assert_eq!(
-        all.documents
-            .iter()
-            .map(|summary| summary.name.as_deref().unwrap())
-            .collect::<Vec<_>>(),
-        names,
-        "all members, in name order"
-    );
+    let trash = app.documents(namespace, true, usize::MAX, 2);
+    assert_eq!(trash.total, 1);
+    assert_eq!(trash.offset, 0);
+    assert_eq!(trash.documents[0].name.as_deref(), Some("charlie.txt"));
     assert!(matches!(
-        all.documents[2].membership,
+        trash.documents[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
 
@@ -961,9 +959,9 @@ async fn waiting_states_describe_missing_content() {
     // Starting observation includes existing members, even unnamed ones.
     app.state.watch_namespace(namespace).await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 1);
-    let [summary] = all.documents.as_slice() else {
+    let documents = app.documents(namespace, false, 0, 10);
+    assert_eq!(documents.total, 1);
+    let [summary] = documents.documents.as_slice() else {
         panic!("the known member is listed");
     };
     assert_eq!(summary.id, unknown_membership);
@@ -974,9 +972,9 @@ async fn waiting_states_describe_missing_content() {
     assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
     assert_eq!(summary.partially_indexed, None);
     assert_eq!(
-        app.documents(namespace, false, 0, 10).total,
-        1,
-        "a known entry whose membership is still arriving is visible, not hidden as missing"
+        app.documents(namespace, true, 0, 10).total,
+        0,
+        "a known entry whose membership is still arriving is not in Trash"
     );
     let read = app
         .research()

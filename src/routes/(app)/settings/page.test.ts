@@ -61,6 +61,9 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 	);
 	const paddleModel = screen.getByLabelText('PaddleOCR fallback model');
 	expect(paddleModel).toHaveDisplayValue('PP-OCRv5 Server');
+	expect(paddleModel).toHaveAccessibleDescription(
+		/PP-OCRv6 Tiny supports fewer languages/,
+	);
 	expect(
 		within(paddleModel)
 			.getAllByRole('option')

@@ -9,6 +9,7 @@
 		'data-document-id'?: string;
 		variant?: 'card' | 'nav';
 		active?: boolean;
+		selected?: boolean;
 		/** Renders the row as a link. */
 		href?: string;
 		onlinkclick?: (event: MouseEvent) => void;
@@ -22,6 +23,7 @@
 	let {
 		variant = 'card',
 		active = false,
+		selected = false,
 		href,
 		onlinkclick,
 		onclick,
@@ -31,28 +33,14 @@
 		...attributes
 	}: Props = $props();
 
-	const variantClasses: Record<NonNullable<Props['variant']>, string> = {
-		card: 'flex items-center justify-between gap-4 rounded-lg border border-neutral-200 bg-white px-4 py-3',
-		nav: 'flex items-center rounded-md px-2 py-1.5 transition-colors',
-	};
-
-	const navStateClasses = $derived(
-		active
-			? 'bg-white text-neutral-800'
-			: 'text-neutral-500 hover:bg-neutral-100',
+	const rowClasses = $derived(
+		variant === 'card'
+			? `justify-between gap-4 rounded-lg border px-4 py-3 has-[>a:hover]:border-neutral-400 has-[>a:hover]:shadow-sm ${selected ? 'border-neutral-400 bg-neutral-100' : 'border-neutral-200 bg-white'}`
+			: `rounded-md px-2 py-1.5 ${active ? 'bg-white text-neutral-800' : 'text-neutral-500 has-[>button:hover]:bg-neutral-100'}`,
 	);
-
-	const actionable = $derived(href !== undefined || onclick !== undefined);
 </script>
 
-<li
-	{...attributes}
-	class="{variantClasses[variant]} {variant === 'nav'
-		? navStateClasses
-		: actionable
-			? 'transition-colors hover:border-neutral-400 hover:shadow-sm'
-			: ''}"
->
+<li {...attributes} class="flex items-center transition-colors {rowClasses}">
 	{#if leading}
 		{@render leading()}
 	{/if}
@@ -62,13 +50,14 @@
 		<a
 			{href}
 			onclick={onlinkclick}
-			class="block min-w-0 flex-1 focus-visible:focus-ring"
+			class="flex min-w-0 flex-1 flex-col justify-center self-stretch focus-visible:focus-ring"
 		>
 			{@render children()}
 		</a>
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 	{:else if onclick}
 		<button
+			type="button"
 			{onclick}
 			aria-current={active ? 'true' : undefined}
 			class="min-w-0 flex-1 truncate text-start text-sm focus-visible:focus-ring"

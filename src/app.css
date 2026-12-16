@@ -24,7 +24,7 @@
 }
 
 @utility field {
-	@apply rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-800 placeholder-neutral-400 focus:focus-ring disabled:opacity-50;
+	@apply rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-800 placeholder-neutral-500 focus:focus-ring disabled:cursor-not-allowed disabled:opacity-50;
 }
 
 @utility focus-ring {

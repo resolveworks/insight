@@ -4,14 +4,14 @@ import { describeError } from '#lib/api/provider.js';
 import type { DocumentWindow } from '#lib/types/documents.js';
 
 export const DOCUMENT_WINDOW_SIZE = 80;
-export const DOCUMENT_ROW_PITCH = 72;
+export const DOCUMENT_ROW_PITCH = 56;
 const OVERSCAN = 5;
 const WINDOW_STEP = 20;
 
 interface RouteListing {
 	scope: string;
 	collectionId: string;
-	includeTrashed: boolean;
+	trashed: boolean;
 	query: string;
 	listing: DocumentWindow;
 }
@@ -147,7 +147,7 @@ export function createDocumentViewport(
 		return listDocuments(
 			target.collectionId,
 			target.query.trim(),
-			target.includeTrashed,
+			target.trashed,
 			offset,
 			DOCUMENT_WINDOW_SIZE,
 			anchor,
@@ -383,8 +383,8 @@ export function createDocumentViewport(
 	}
 
 	return {
-		get total() {
-			return listing.total;
+		get listing() {
+			return listing;
 		},
 		get rows() {
 			return rows;

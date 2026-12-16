@@ -166,14 +166,14 @@ impl App {
     pub fn documents(
         &self,
         namespace: NamespaceId,
-        include_trashed: bool,
+        trashed: bool,
         offset: usize,
         limit: usize,
     ) -> CatalogWindow {
         catalog_window(
             self.state.search_index.reader(),
             &namespace.to_string(),
-            include_trashed,
+            trashed,
             "",
             offset,
             limit,

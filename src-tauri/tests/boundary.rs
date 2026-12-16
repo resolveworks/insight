@@ -59,6 +59,7 @@ impl Boundary {
                 commands::documents::get_documents,
                 commands::documents::get_matching_document_ids,
                 commands::documents::trash_documents,
+                commands::documents::restore_documents,
                 commands::documents::reextract_documents,
                 commands::documents::get_document,
                 commands::documents::get_document_extraction,
@@ -155,7 +156,7 @@ impl Boundary {
     fn documents(
         &self,
         collection: &str,
-        include_trashed: bool,
+        trashed: bool,
         query: &str,
         offset: usize,
         limit: usize,
@@ -163,7 +164,7 @@ impl Boundary {
         self.call(
             "get_documents",
             json!({
-                "collectionId": collection, "includeTrashed": include_trashed,
+                "collectionId": collection, "trashed": trashed,
                 "query": query, "offset": offset, "limit": limit,
             }),
         )
@@ -662,6 +663,9 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     );
     assert_eq!(arriving["name"], Value::Null, "no name is invented");
     assert_eq!(arriving["membership"], Value::Null, "no state is invented");
+    let trash = boundary.documents(&collection, true, "", 0, 10);
+    assert_eq!(trash["total"], 0);
+    assert_eq!(trash["documents"], json!([]));
 
     let metadata = boundary.call_err(
         "get_document",
@@ -916,35 +920,39 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
         )
         .unwrap();
 
-    let matches = |include_trashed: bool, query: &str| {
+    let matches = |trashed: bool, query: &str| {
         eventually(
             || {
-                boundary.call("get_matching_document_ids", json!({
-            "collectionId": collection, "includeTrashed": include_trashed, "query": query,
-        })).unwrap_or_else(|error| error)
+                boundary
+                    .call(
+                        "get_matching_document_ids",
+                        json!({"collectionId": collection, "trashed": trashed, "query": query}),
+                    )
+                    .unwrap_or_else(|error| error)
             },
             Value::is_array,
         )
     };
     assert_eq!(matches(false, " climate rep. "), json!([first]));
-    let ids = matches(true, r#""climate" -rep"#);
-    assert_eq!(ids.as_array().unwrap().len(), 2);
-    assert!(ids.as_array().unwrap().contains(first));
-    assert!(ids.as_array().unwrap().contains(second));
+    assert_eq!(matches(true, r#""climate" -rep"#), json!([second]));
     let visible = matches(false, " ");
-    assert_eq!(visible.as_array().unwrap().len(), 2);
+    let visible = visible.as_array().unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.contains(first));
+    assert!(!visible.contains(second));
+    assert_eq!(matches(true, " "), json!([second]));
     assert_eq!(matches(true, "--- ..."), json!([]));
 
     let unnamed = "a".repeat(64);
     boundary.add_unknown_member(&collection, &unnamed);
     eventually(
-        || boundary.documents(&collection, true, "", 0, 10),
-        |page| page["total"] == 4,
+        || boundary.documents(&collection, false, "", 0, 10),
+        |page| page["total"] == 3,
     );
     let error = boundary.call_err(
         "get_matching_document_ids",
         json!({
-            "collectionId": collection, "includeTrashed": true, "query": "climate",
+            "collectionId": collection, "trashed": true, "query": "climate",
         }),
     );
     assert_eq!(error["message"], "The document list is incomplete");
@@ -1001,26 +1009,17 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
         peer["membership"]["at"], stamp,
         "do not rewrite the winning trash record"
     );
-    let catalog = eventually(
+    eventually(
         || boundary.documents(&collection, true, "", 0, 10),
-        |page| {
-            page["total"] == 4
-                && page["documents"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|row| row["membership"]["state"] == "trashed")
-                    .count()
-                    == 3
-        },
+        |page| page["total"] == 3,
     );
+    let documents = eventually(
+        || boundary.documents(&collection, false, "", 0, 10),
+        |page| page["total"] == 1,
+    );
+    assert_eq!(documents["documents"][0]["id"], unreadable);
     assert_eq!(
-        catalog["documents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == unreadable)
-            .unwrap()["status"]["status"],
+        documents["documents"][0]["status"]["status"],
         "waiting_for_content"
     );
     let retained = boundary
@@ -1032,6 +1031,77 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
         )
         .unwrap();
     assert_eq!(retained["markdown"], "Retained evidence.\n");
+}
+
+#[test]
+fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Restore selection");
+    let first = boundary.write_file("Retained first.txt", b"Peregrine sighting.");
+    let second = boundary.write_file("Retained second.txt", b"Peregrine nest.");
+    let active = boundary.write_file("Other.txt", b"Unrelated evidence.");
+    boundary.import(&collection, &[first, second, active]);
+    let page = eventually(
+        || boundary.documents(&collection, false, "", 0, 10),
+        |page| page["total"] == 3,
+    );
+    let rows = page["documents"].as_array().unwrap();
+    let document_id = |name| {
+        rows.iter().find(|row| row["name"] == name).unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let first = document_id("Retained first.txt");
+    let second = document_id("Retained second.txt");
+    let active = document_id("Other.txt");
+    let revision = boundary.extraction(&collection, first)["revision"].clone();
+    let batch = |command, ids| {
+        boundary
+            .call(
+                command,
+                json!({"collectionId": collection, "documentIds": ids}),
+            )
+            .unwrap()
+    };
+    let state = boundary._app.state::<AppState>();
+    let namespace = NamespaceId::from_str(&collection).unwrap();
+    let search = || {
+        tauri::async_runtime::block_on(async {
+            state
+                .research()
+                .search(namespace, "peregrine", 10)
+                .await
+                .unwrap()
+        })
+    };
+    assert_eq!(
+        batch("trash_documents", json!([first, second])),
+        json!({"completed": 2, "skipped": 0, "failed": 0})
+    );
+    assert_eq!(
+        boundary.documents(&collection, false, "retained", 0, 10)["total"],
+        0
+    );
+    assert_eq!(search().total_hits, 0);
+
+    let unreadable = "3".repeat(64);
+    let missing = "4".repeat(64);
+    boundary.add_unknown_member(&collection, &unreadable);
+    let report = batch(
+        "restore_documents",
+        json!([first, first, second, active, active, missing, unreadable]),
+    );
+    assert_eq!(report, json!({"completed": 2, "skipped": 3, "failed": 0}));
+    assert_eq!(
+        boundary.documents(&collection, false, "retained", 0, 10)["total"],
+        2
+    );
+    let hits = search().hits;
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .any(|hit| hit.document_id == first && revision == hit.revision));
+    assert!(hits.iter().any(|hit| hit.document_id == second));
 }
 
 #[test]
@@ -1149,12 +1219,12 @@ fn listing_pages_are_bounded() {
 fn listing_window_tracks_an_anchor_across_catalog_versions() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Anchored listing");
-    let window = |anchor: Option<&str>, query: &str, include_trashed: bool, offset: usize| {
+    let window = |anchor: Option<&str>, query: &str, trashed: bool, offset: usize| {
         boundary
             .call(
                 "get_documents",
                 json!({
-                    "collectionId": collection, "includeTrashed": include_trashed,
+                    "collectionId": collection, "trashed": trashed,
                     "query": query, "offset": offset, "limit": 2, "anchorDocumentId": anchor,
                 }),
             )
@@ -1209,10 +1279,29 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
     assert_eq!(active["offset"], 0);
     assert_eq!(active["total"], 2);
     assert_eq!(active["documents"][0]["name"], "Alpha.txt");
-    let with_trash = window(Some(anchor), "", true, 0);
-    assert_eq!(with_trash["offset"], 1);
-    assert_eq!(with_trash["total"], 3);
-    assert_eq!(with_trash["documents"][0]["id"], anchor);
+    let alpha = active["documents"][0]["id"].as_str().unwrap();
+    let charlie = active["documents"][1]["id"].as_str().unwrap();
+    boundary
+        .call(
+            "trash_document",
+            json!({"collectionId": collection, "documentId": alpha}),
+        )
+        .unwrap();
+    let trash = window(Some(anchor), "", true, 0);
+    assert_eq!(trash["offset"], 1);
+    assert_eq!(trash["total"], 2);
+    assert_eq!(trash["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(trash["documents"][0]["id"], anchor);
+
+    let outside_trash = window(Some(charlie), "", true, 0);
+    assert_eq!(outside_trash["offset"], 0);
+    assert_eq!(outside_trash["total"], 2);
+    assert_eq!(outside_trash["documents"][0]["id"], alpha);
+
+    let filtered_trash = window(Some(anchor), "Alpha", true, usize::MAX);
+    assert_eq!(filtered_trash["offset"], 0);
+    assert_eq!(filtered_trash["total"], 1);
+    assert_eq!(filtered_trash["documents"][0]["id"], alpha);
 }
 
 #[test]
@@ -1234,7 +1323,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     let error = boundary.call_err(
         "get_documents",
         json!({
-            "collectionId": collection, "includeTrashed": true,
+            "collectionId": collection, "trashed": true,
             "query": "", "offset": 0, "limit": 10,
         }),
     );
@@ -1242,7 +1331,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     for (command, args) in [
         (
             "get_matching_document_ids",
-            json!({"collectionId": collection, "includeTrashed": true, "query": ""}),
+            json!({"collectionId": collection, "trashed": true, "query": ""}),
         ),
         (
             "trash_documents",

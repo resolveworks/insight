@@ -31,7 +31,7 @@
 
 <div class="flex h-full flex-col">
 	<div class="px-4 pt-4 pb-2">
-		<Button variant="ghost" fullWidth onclick={() => onNew()}>
+		<Button variant="outline" fullWidth onclick={() => onNew()}>
 			<Icon name="plus" size="sm" />
 			New Chat
 		</Button>

@@ -18,7 +18,6 @@
 	}
 
 	let { settings, preferences, disabled = false, onEdit }: Props = $props();
-	const id = $props.id();
 
 	const automatic = $derived(preferences.engine === 'automatic');
 	const paddleOnly = $derived(preferences.engine === 'paddleocr');
@@ -75,21 +74,17 @@
 <fieldset {disabled} class="flex flex-col gap-4">
 	<legend class="sr-only">OCR preferences</legend>
 	<Select
-		id={`${id}-engine`}
 		label="OCR engine"
+		hint={automatic
+			? 'Xberg uses Tesseract with PaddleOCR as a fallback.'
+			: undefined}
 		value={preferences.engine}
 		options={options(ocrEngineLabels)}
 		onchange={(value) => selectEngine(value as OcrPreferences['engine'])}
 	/>
-	{#if automatic}
-		<p class="text-sm text-neutral-500">
-			Xberg uses Tesseract with PaddleOCR as a fallback.
-		</p>
-	{/if}
 
 	{#if paddleOnly}
 		<Select
-			id={`${id}-language`}
 			label="OCR language"
 			value={preferences.languages[0] ?? ''}
 			options={[{ value: '', label: 'Default (English)' }, ...languageOptions]}
@@ -97,22 +92,24 @@
 		/>
 	{:else}
 		<div class="flex flex-col gap-2">
-			<Field id={`${id}-add-language`} label="Add an OCR language">
-				<select
-					id={`${id}-add-language`}
-					class="w-full cursor-pointer field"
-					onchange={addLanguage}
-					disabled={addableLanguages.length === 0}
-				>
-					<option value="">
-						{addableLanguages.length === 0
-							? 'No more languages to add'
-							: 'Choose a language…'}
-					</option>
-					{#each addableLanguages as { value, label } (value)}
-						<option {value}>{label}</option>
-					{/each}
-				</select>
+			<Field label="Add an OCR language">
+				{#snippet children(field)}
+					<select
+						{...field}
+						class="w-full cursor-pointer field"
+						onchange={addLanguage}
+						disabled={addableLanguages.length === 0}
+					>
+						<option value="">
+							{addableLanguages.length === 0
+								? 'No more languages to add'
+								: 'Choose a language…'}
+						</option>
+						{#each addableLanguages as { value, label } (value)}
+							<option {value}>{label}</option>
+						{/each}
+					</select>
+				{/snippet}
 			</Field>
 			{#if preferences.languages.length}
 				<ol
@@ -127,7 +124,7 @@
 								<div class="flex gap-1">
 									{#if index > 0}
 										<Button
-											variant="ghost"
+											variant="outline"
 											size="sm"
 											label={`Move ${label} up`}
 											onclick={() => moveLanguageUp(index)}
@@ -136,7 +133,7 @@
 										</Button>
 									{/if}
 									<Button
-										variant="ghost"
+										variant="outline"
 										size="sm"
 										label={`Remove ${label}`}
 										onclick={() =>
@@ -170,7 +167,6 @@
 
 	{#if !paddleOnly}
 		<Select
-			id={`${id}-tessdata`}
 			label="Tesseract language packs"
 			value={preferences.tessdata ?? 'default'}
 			options={options(ocrTessdataLabels)}
@@ -183,7 +179,6 @@
 	{/if}
 	{#if preferences.engine !== 'tesseract'}
 		<Select
-			id={`${id}-paddle-model`}
 			label={automatic ? 'PaddleOCR fallback model' : 'PaddleOCR model'}
 			hint="PP-OCRv6 Tiny supports fewer languages. Default lets Xberg choose the model."
 			value={preferences.paddle_model ?? 'default'}

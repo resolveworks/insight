@@ -34,6 +34,7 @@
 	const blocks = $derived(transcriptBlocks(transcript));
 	const turns = $derived(transcriptTurns(blocks));
 	const isGenerating = $derived(conversation.isGenerating);
+	const showComposer = $derived(providerReady || isGenerating);
 
 	let inputValue = $state('');
 
@@ -73,6 +74,12 @@
 	}
 </script>
 
+{#snippet settingsLink()}
+	<ButtonLink href={resolve('settings')} variant="solid">
+		Open Settings
+	</ButtonLink>
+{/snippet}
+
 <div class="flex h-full flex-col bg-neutral-50">
 	<!-- Transcript -->
 	<div
@@ -82,7 +89,12 @@
 		class="flex-1 overflow-y-auto"
 	>
 		<div class="{column} py-6">
-			{#if transcript.length === 0}
+			{#if transcript.length === 0 && !showComposer}
+				<EmptyState
+					title="Choose a language model to start researching"
+					action={settingsLink}
+				/>
+			{:else if transcript.length === 0}
 				<EmptyState title={`Ask questions about ${collectionName}`} />
 			{:else}
 				<div class="flex flex-col gap-8">
@@ -117,9 +129,7 @@
 
 					<!-- Placeholder for the gap between send and the first delta. -->
 					{#if isGenerating && !transcript.some((item) => item.provisional)}
-						<div class="animate-pulse text-sm text-neutral-500">
-							Thinking...
-						</div>
+						<div role="status" class="text-sm text-neutral-600">Thinking…</div>
 					{/if}
 				</div>
 			{/if}
@@ -133,13 +143,14 @@
 		</div>
 	{/if}
 
-	{#if providerReady || isGenerating}
+	{#if showComposer}
 		<!-- Composer -->
 		<div class="{column} shrink-0 pb-6">
 			<form class="flex items-center gap-2" onsubmit={handleSubmit}>
 				<div class="min-w-0 flex-1">
 					<Input
-						type="text"
+						label="Ask about your documents"
+						hideLabel
 						bind:value={inputValue}
 						placeholder="Ask about your documents..."
 						disabled={isGenerating}
@@ -160,17 +171,14 @@
 				{/if}
 			</form>
 		</div>
-	{:else}
-		<!-- The provider form lives in Settings; research only points at it. -->
+	{:else if transcript.length > 0}
 		<div
 			class="{column} flex shrink-0 flex-wrap items-center justify-between gap-4 pb-6"
 		>
 			<p class="text-sm text-neutral-500">
-				No language model configured. Research needs one.
+				Choose a language model to continue this conversation.
 			</p>
-			<ButtonLink href={resolve('settings')} variant="solid">
-				Open Settings
-			</ButtonLink>
+			{@render settingsLink()}
 		</div>
 	{/if}
 </div>

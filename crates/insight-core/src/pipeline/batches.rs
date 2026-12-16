@@ -10,12 +10,13 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::ocr::OcrPreferences;
+use crate::storage::MembershipChange;
 
 use super::{imports::LOOK_AHEAD, Pipeline};
 
 // A batch uses one replica handle and one catalog commit per chunk. Keep both
 // the storage mutation lock and the index lane available between chunks.
-const TRASH_CHUNK: usize = 128;
+const MEMBERSHIP_CHUNK: usize = 128;
 
 /// Outcomes for the distinct requested IDs, after execution settles.
 #[derive(Debug, Default, Serialize)]
@@ -55,31 +56,56 @@ impl Pipeline {
         namespace_id: NamespaceId,
         document_ids: Vec<String>,
     ) -> anyhow::Result<BatchReport> {
+        self.change_membership_batch(namespace_id, document_ids, MembershipChange::Trash)
+            .await
+    }
+
+    /// Restore currently trashed members and refresh their catalog rows without
+    /// extracting anything or changing the selected extraction.
+    pub async fn restore_documents(
+        self: &Arc<Self>,
+        namespace_id: NamespaceId,
+        document_ids: Vec<String>,
+    ) -> anyhow::Result<BatchReport> {
+        self.change_membership_batch(namespace_id, document_ids, MembershipChange::Restore)
+            .await
+    }
+
+    async fn change_membership_batch(
+        self: &Arc<Self>,
+        namespace_id: NamespaceId,
+        document_ids: Vec<String>,
+        change: MembershipChange,
+    ) -> anyhow::Result<BatchReport> {
         let operation = self.operations.enter(namespace_id)?;
         let pipeline = self.clone();
         Ok(tokio::spawn(async move {
             pipeline
-                .run_trash_batch(namespace_id, document_ids, operation.cancel())
+                .run_membership_batch(namespace_id, document_ids, change, operation.cancel())
                 .await
         })
         .await?)
     }
 
-    async fn run_trash_batch(
+    async fn run_membership_batch(
         &self,
         namespace_id: NamespaceId,
         document_ids: Vec<String>,
+        change: MembershipChange,
         cancel: &CancellationToken,
     ) -> BatchReport {
         let unique: HashSet<_> = document_ids.into_iter().collect();
         let ids: Vec<_> = unique.iter().map(String::as_str).collect();
         let mut report = BatchReport::default();
-        for chunk in ids.chunks(TRASH_CHUNK) {
+        for chunk in ids.chunks(MEMBERSHIP_CHUNK) {
             if cancel.is_cancelled() {
                 report.failed = ids.len() - report.completed - report.skipped;
                 break;
             }
-            let outcomes = self.storage.trash_members(namespace_id, chunk).await;
+            let outcomes = self
+                .storage
+                .change_members(namespace_id, chunk, change)
+                .await;
             match outcomes {
                 Ok(outcomes) => {
                     let mut changed = Vec::new();
@@ -95,7 +121,10 @@ impl Pipeline {
             }
         }
         self.index_queue.content_changed().await;
-        report.log_outcome("trash");
+        report.log_outcome(match change {
+            MembershipChange::Trash => "trash",
+            MembershipChange::Restore => "restore",
+        });
         report
     }
 

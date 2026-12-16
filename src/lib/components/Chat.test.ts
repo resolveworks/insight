@@ -133,12 +133,27 @@ describe('Chat', () => {
 		expect(
 			screen.getByText('Ask questions about Climate Research'),
 		).toBeInTheDocument();
-		const prompt = screen.getByPlaceholderText('Ask about your documents...');
+		const prompt = screen.getByRole('textbox', {
+			name: 'Ask about your documents',
+		});
 		expect(prompt).toBeEnabled();
 		await fireEvent.input(prompt, {
 			target: { value: 'What can I research?' },
 		});
 		expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+	});
+
+	it('offers model setup instead of an unusable prompt for an empty conversation', async () => {
+		await renderChat('setup', { providerReady: false });
+		expect(
+			screen.getByText('Choose a language model to start researching'),
+		).toBeVisible();
+		expect(screen.getByRole('link', { name: 'Open Settings' })).toHaveAttribute(
+			'href',
+			'/settings',
+		);
+		expect(screen.queryByText(/Ask questions about/)).not.toBeInTheDocument();
+		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 
 	it('shows a stored transcript with a link to Settings and no input', async () => {
@@ -153,7 +168,9 @@ describe('Chat', () => {
 
 		expect(await screen.findByText('Earlier question')).toBeInTheDocument();
 		expect(
-			screen.getByText('No language model configured. Research needs one.'),
+			screen.getByText(
+				'Choose a language model to continue this conversation.',
+			),
 		).toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Open Settings' })).toHaveAttribute(
 			'href',

@@ -23,7 +23,12 @@
 
 <form class="flex items-center gap-2" onsubmit={submit}>
 	<div class="w-48">
-		<Input placeholder="New collection..." bind:value={name} />
+		<Input
+			label="Collection name"
+			hideLabel
+			placeholder="New collection..."
+			bind:value={name}
+		/>
 	</div>
 	<Button type="submit" variant="solid" disabled={!name.trim()}>Create</Button>
 </form>

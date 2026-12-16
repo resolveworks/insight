@@ -48,6 +48,8 @@
 
 <Modal title="Join collection" {onClose}>
 	<Textarea
+		label="Invitation"
+		hideLabel
 		placeholder="Paste invitation here..."
 		bind:value={invitation}
 		rows={3}

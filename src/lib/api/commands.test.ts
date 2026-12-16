@@ -214,7 +214,7 @@ describe('Document commands', () => {
 				args: {
 					collectionId: 'col1',
 					query: '',
-					includeTrashed: false,
+					trashed: false,
 					offset: 0,
 					limit: 50,
 				},
@@ -237,7 +237,7 @@ describe('Document commands', () => {
 				args: {
 					collectionId: 'col1',
 					query: 'annual report',
-					includeTrashed: true,
+					trashed: true,
 					offset: 25,
 					limit: 10,
 					anchorDocumentId: 'doc1',

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import Button from './Button.svelte';
 	import Input from './Input.svelte';
 	import Select from './Select.svelte';
@@ -30,6 +30,8 @@
 	let baseUrl = $state('');
 	let models = $state<ModelChoice[]>([]);
 	let error = $state<string | null>(null);
+	let pending = $state<'save' | 'disable' | null>(null);
+	let feedback = $state('');
 
 	const canSave = $derived(!!family && !!model.trim());
 	const providerOptions = $derived(
@@ -58,27 +60,33 @@
 		model = listed[0]?.id ?? '';
 	}
 
-	async function save() {
-		if (!canSave) return;
+	async function update(action: 'save' | 'disable') {
+		const trigger = document.activeElement;
+		pending = action;
+		feedback = '';
 		error = null;
 		try {
-			await configureProvider({
-				family,
-				apiKey: apiKey.trim() || null,
-				baseUrl: baseUrl.trim() || null,
-				model: model.trim(),
-			});
+			if (action === 'save') {
+				await configureProvider({
+					family,
+					apiKey: apiKey.trim() || null,
+					baseUrl: baseUrl.trim() || null,
+					model: model.trim(),
+				});
+				feedback = 'Provider settings saved.';
+			} else {
+				await disableProvider();
+				feedback = 'Provider disabled.';
+			}
 		} catch (e) {
 			error = describeError(e);
+		} finally {
+			pending = null;
 		}
-	}
-
-	async function disable() {
-		error = null;
-		try {
-			await disableProvider();
-		} catch (e) {
-			error = describeError(e);
+		// Disabling the fieldset blurs the button. Don't interrupt someone who tabbed away.
+		if (error && trigger instanceof HTMLButtonElement) {
+			await tick();
+			if (document.activeElement === document.body) trigger.focus();
 		}
 	}
 
@@ -105,7 +113,12 @@
 	});
 </script>
 
-<div class="flex flex-col gap-4">
+<fieldset
+	class="flex min-w-0 flex-col gap-4"
+	disabled={pending !== null}
+	oninput={() => (feedback = '')}
+>
+	<legend class="sr-only">Language model</legend>
 	{#if providerError}
 		<Alert>{providerError}</Alert>
 	{:else if provider?.status.error}
@@ -114,14 +127,12 @@
 
 	<Select
 		label="Provider"
-		bind:value={family}
+		value={family}
 		options={providerOptions}
 		onchange={selectFamily}
-		id="provider-family-select"
 	/>
 
 	<Input
-		id="base-url-input"
 		type="text"
 		label="Base URL"
 		bind:value={baseUrl}
@@ -129,7 +140,6 @@
 	/>
 
 	<Input
-		id="api-key-input"
 		type="password"
 		label="API Key"
 		bind:value={apiKey}
@@ -138,19 +148,26 @@
 
 	<Select
 		label="Model"
-		bind:value={model}
+		value={model}
+		onchange={(value) => (model = value)}
 		options={modelOptions}
-		id="model-input"
 	/>
 
-	<div class="flex gap-2">
-		<Button variant="solid" onclick={save} disabled={!canSave}>Save</Button>
+	<div class="flex flex-wrap items-center gap-3">
+		<Button variant="solid" onclick={() => update('save')} disabled={!canSave}>
+			{pending === 'save' ? 'Saving…' : 'Save'}
+		</Button>
 		{#if current}
-			<Button variant="outline" onclick={disable}>Disable</Button>
+			<Button variant="outline" onclick={() => update('disable')}>
+				{pending === 'disable' ? 'Disabling…' : 'Disable'}
+			</Button>
 		{/if}
+		<p role="status" class="text-sm text-neutral-600 empty:sr-only">
+			{feedback}
+		</p>
 	</div>
 
 	{#if error}
 		<Alert>{error}</Alert>
 	{/if}
-</div>
+</fieldset>

@@ -3,7 +3,7 @@
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
-	import { buttonClasses } from '#lib/components/button-classes.js';
+	import ButtonLink from '#lib/components/ButtonLink.svelte';
 	import DocumentDiagnostics from '#lib/components/DocumentDiagnostics.svelte';
 	import { formatTimestamp } from '#lib/format.js';
 	import CanonicalMarkdown from '#lib/reading/CanonicalMarkdown.svelte';
@@ -61,15 +61,15 @@
 				<div class="flex flex-wrap gap-2">
 					{#if mainHref !== null}
 						{@const href = mainHref}
-						<!-- eslint-disable svelte/no-navigation-without-resolve -->
-						<a
+
+						<ButtonLink
 							{href}
-							class={buttonClasses('ghost', 'sm')}
+							variant="outline"
+							size="sm"
 							onclick={(event) => followDetailLink(event, href)}
 						>
 							Back to main
-						</a>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						</ButtonLink>
 					{/if}
 					{#if canMakeMain}
 						<Button
@@ -90,14 +90,6 @@
 			</p>
 		{/if}
 	</div>
-{:else}
-	<p class="text-sm text-neutral-500">
-		Main extraction
-		<span aria-hidden="true">·</span>
-		<time datetime={extraction.created_at}>
-			{formatTimestamp(extraction.created_at)}
-		</time>
-	</p>
 {/if}
 {#if selectError}<Alert>{selectError}</Alert>{/if}
 

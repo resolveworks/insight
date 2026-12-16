@@ -1,4 +1,4 @@
-import { searchCoverage } from '../../../../tests/fixtures/pipeline';
+import { importing } from '../../../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/svelte';
 import { emit } from '@tauri-apps/api/event';
@@ -8,11 +8,7 @@ import { createRawSnippet } from 'svelte';
 import { page } from '$app/state';
 import Layout from './+layout.svelte';
 import { load } from './+layout';
-import type {
-	Collection,
-	ImportProgress,
-	PipelineProgress,
-} from '#lib/types/documents.js';
+import type { Collection } from '#lib/types/documents.js';
 import type { LayoutProps } from './$types';
 
 const collection: Collection = {
@@ -124,26 +120,6 @@ describe('Collection workspace load', () => {
 	});
 });
 
-function importing(
-	collectionId: string,
-): PipelineProgress & { import: ImportProgress } {
-	return {
-		collection_id: collectionId,
-		revision: 1,
-		listing_revision: 0,
-		search: searchCoverage(),
-		active: true,
-		import: {
-			id: 8,
-			total: 1000,
-			done: 0,
-			active: true,
-			failed_to_import: 0,
-			reading: null,
-		},
-	};
-}
-
 type WorkspaceData = Pick<LayoutProps['data'], 'collection' | 'progress'>;
 
 async function loadWorkspace(collection: Collection, depends = vi.fn()) {
@@ -207,6 +183,9 @@ describe('Document import activity across collection pages', () => {
 
 		const status = screen.getByRole('status');
 		expect(status).toHaveTextContent(/^Importing files\.$/);
+		expect(
+			screen.getByText('New files may not appear in search yet.'),
+		).toBeVisible();
 
 		await workspace.rerender({
 			data: workspaceData({
@@ -215,6 +194,9 @@ describe('Document import activity across collection pages', () => {
 			}),
 		});
 		expect(status).toHaveTextContent('Import complete.');
+		expect(
+			screen.queryByText('New files may not appear in search yet.'),
+		).not.toBeInTheDocument();
 		expect(status).toBeVisible();
 
 		await act(() => {

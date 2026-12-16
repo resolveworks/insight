@@ -29,6 +29,7 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { registerListeners } from '#lib/invalidation.js';
 import {
+	importing,
 	pipelineProgress,
 	searchCoverage,
 } from '../../../../../tests/fixtures/pipeline';
@@ -125,7 +126,7 @@ describe('Pending collection research workspace', () => {
 			collections: [pending],
 			collection: pending,
 			conversations: [],
-			provider,
+			provider: readyProvider,
 			providerError: null,
 			source: null,
 			progress: undefined,
@@ -296,6 +297,40 @@ it('streams two conversations independently and cancels only the selected run', 
 	expect(screen.queryByText('First answer')).not.toBeInTheDocument();
 	expect(screen.queryByLabelText('Running')).not.toBeInTheDocument();
 	expect(prompt()).toBeEnabled();
+});
+
+it('leaves routine search updates to the import bar but still warns about incomplete search', async () => {
+	mockIPC(() => null, { shouldMockEvents: true });
+	await registerListeners();
+	const target = { ...collection, id: 'importing' };
+	const progress = importing(target.id);
+	await emit('pipeline-progress', {
+		...progress,
+		search: searchCoverage({ evidence: 'updating' }),
+	});
+	renderPage({
+		collections: [target],
+		collection: target,
+		conversations: [],
+		provider: readyProvider,
+		providerError: null,
+		source: null,
+		progress: undefined,
+	});
+	expect(
+		await screen.findByPlaceholderText('Ask about your documents...'),
+	).toBeEnabled();
+	expect(screen.queryByRole('status')).not.toBeInTheDocument();
+	await act(() =>
+		emit('pipeline-progress', {
+			...progress,
+			revision: 2,
+			search: searchCoverage({ evidence: 'incomplete' }),
+		}),
+	);
+	expect(screen.getByRole('status')).toHaveTextContent(
+		'Document search is incomplete.',
+	);
 });
 
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {

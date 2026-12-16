@@ -42,7 +42,16 @@
 	}
 </script>
 
-<Page>
+{#snippet collectionActions()}
+	<div class="flex flex-wrap items-center gap-2">
+		<NewCollectionForm onCreate={handleCreateCollection} />
+		<Button variant="outline" onclick={() => (showJoinModal = true)}>
+			Join collection
+		</Button>
+	</div>
+{/snippet}
+
+<Page compact>
 	{#snippet header()}
 		<PageHeader title="Collections">
 			{#snippet actions()}
@@ -53,24 +62,15 @@
 		</PageHeader>
 	{/snippet}
 
-	<div class="flex flex-wrap items-center gap-2">
-		<NewCollectionForm onCreate={handleCreateCollection} />
-		<Button variant="outline" onclick={() => (showJoinModal = true)}>
-			Join collection
-		</Button>
-	</div>
-
 	{#if createError}
 		<Alert>{createError}</Alert>
 	{/if}
 
 	<!-- Collections grid -->
 	{#if collectionList.length === 0}
-		<EmptyState
-			title="No collections yet"
-			description="Create one above to start organizing your documents."
-		/>
+		<EmptyState title="No collections yet" action={collectionActions} />
 	{:else}
+		{@render collectionActions()}
 		<CardGrid>
 			{#each collectionList as collection (collection.id)}
 				<CollectionCard

@@ -2,8 +2,8 @@
 	import Field from './Field.svelte';
 
 	interface Props {
-		id?: string;
-		label?: string;
+		label: string;
+		hideLabel?: boolean;
 		hint?: string;
 		rows?: number;
 		placeholder?: string;
@@ -12,8 +12,8 @@
 	}
 
 	let {
-		id,
 		label,
+		hideLabel,
 		hint,
 		rows,
 		placeholder,
@@ -22,12 +22,14 @@
 	}: Props = $props();
 </script>
 
-<Field {id} {label} {hint}>
-	<textarea
-		{id}
-		{rows}
-		{placeholder}
-		{disabled}
-		bind:value
-		class="w-full resize-none field"></textarea>
+<Field {label} {hideLabel} {hint}>
+	{#snippet children(field)}
+		<textarea
+			{...field}
+			{rows}
+			{placeholder}
+			{disabled}
+			bind:value
+			class="w-full resize-none field"></textarea>
+	{/snippet}
 </Field>

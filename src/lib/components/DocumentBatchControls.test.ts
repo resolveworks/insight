@@ -27,49 +27,38 @@ function listing({
 	collectionId = 'research',
 	collectionName = 'Research',
 	query = 'survey',
-	includeTrashed = false,
+	trashed = false,
 	ids = ['doc1', 'doc2'],
 } = {}) {
-	const selection = createDocumentSelection(
-		collectionId,
-		includeTrashed,
-		query,
-	);
+	const selection = createDocumentSelection(collectionId, trashed, query);
 	for (const id of ids) selection.set(id, true);
 	return {
 		selection,
 		collectionName,
 		total: ids.length,
+		summary: '2 matching documents',
 		disabled: false,
 		selectAllDisabled: false,
+		focusSearch: vi.fn(),
 	};
 }
 
-const reextract = () =>
-	screen.getByRole('button', { name: 'Re-extract selected…' });
-const trash = () => screen.getByRole('button', { name: 'Trash selected…' });
+const reextract = () => screen.getByRole('button', { name: 'Re-extract…' });
+const trash = () => screen.getByRole('button', { name: 'Move to Trash' });
 
-it('opens Trash immediately and cancels without calling the backend', async () => {
-	const ipc = vi.fn();
-	mockIPC(ipc);
-	render(DocumentBatchControls, { props: listing({ includeTrashed: true }) });
-	await fireEvent.click(trash());
-
-	const dialog = screen.getByRole('dialog', {
-		name: 'Trash selected documents',
+it('keeps the selection available for retry if bulk restore fails', async () => {
+	mockIPC((command) => {
+		if (command === 'restore_documents') throw new Error('not writable');
 	});
-	expect(dialog).toHaveTextContent('Trash 2 selected documents in “Research”?');
-	expect(dialog).toHaveTextContent('View: All · Filename search: “survey”');
-	expect(dialog).toHaveTextContent('You can restore them from All.');
-	expect(ipc).not.toHaveBeenCalled();
-
-	await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	render(DocumentBatchControls, { props: listing({ trashed: true }) });
+	const restore = screen.getByRole('button', { name: 'Restore' });
+	await fireEvent.click(restore);
+	expect(await screen.findByRole('alert')).toHaveTextContent('not writable');
+	expect(restore).toBeEnabled();
 	expect(screen.getByText('2 selected')).toBeVisible();
-	expect(ipc).not.toHaveBeenCalled();
 });
 
-it('can cancel while OCR settings load without a late response replacing another dialog', async () => {
+it('can cancel while OCR settings load without a late response reopening the dialog', async () => {
 	const settings = Promise.withResolvers<OcrSettings>();
 	const ipc = vi.fn((command) => {
 		if (command === 'get_ocr_settings') return settings.promise;
@@ -87,12 +76,9 @@ it('can cancel while OCR settings load without a late response replacing another
 	await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
 	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-	await fireEvent.click(trash());
-	const trashDialog = screen.getByRole('dialog', {
-		name: 'Trash selected documents',
-	});
 	await act(() => settings.resolve(ocr));
-	expect(screen.getByRole('dialog')).toBe(trashDialog);
+	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	expect(reextract()).toBeEnabled();
 	expect(ipc.mock.calls.map(([command]) => command)).toEqual([
 		'get_ocr_settings',
 	]);
@@ -142,7 +128,7 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 		listing({
 			collectionId: 'invoices',
 			collectionName: 'Invoices',
-			includeTrashed: true,
+			trashed: true,
 			query: 'notes',
 			ids: ['doc3'],
 		}),
@@ -152,7 +138,7 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 	expect(dialog).toHaveTextContent(
 		'Re-extract 2 selected documents in “Research”?',
 	);
-	expect(dialog).toHaveTextContent('View: Active · Filename search: “survey”');
+	expect(dialog).toHaveTextContent('Search: “survey”');
 	await fireEvent.click(
 		within(dialog).getByRole('button', { name: 'Re-extract' }),
 	);
@@ -163,7 +149,7 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 	});
 	expect(
 		await screen.findByText(
-			/Re-extraction in “Research”: 1 completed, 1 skipped, 0 failed/,
+			/Re-extraction in “Research”: 1 completed, 1 skipped/,
 		),
 	).toBeVisible();
 });
@@ -202,28 +188,20 @@ it('keeps a run and its report across unmounts without blocking another collecti
 		screen.queryByText(/Re-extracting in “Research”/),
 	).not.toBeInTheDocument();
 	await fireEvent.click(trash());
-	const otherDialog = await screen.findByRole('dialog', {
-		name: 'Trash selected documents',
-	});
-	await fireEvent.click(
-		within(otherDialog).getByRole('button', { name: 'Trash documents' }),
-	);
 	expect(ipc).toHaveBeenCalledWith('trash_documents', {
 		collectionId: 'independent',
 		documentIds: ['doc1', 'doc2'],
 	});
-	expect(
-		await screen.findByText(/Trash in “Other”: 1 completed/),
-	).toBeVisible();
+	expect(await screen.findByText(/1 document moved to Trash/)).toBeVisible();
 	returned.unmount();
 
 	await act(() => report.resolve({ completed: 1, skipped: 0, failed: 1 }));
 	render(DocumentBatchControls, { props: listing(research) });
 	expect(
 		await screen.findByText(
-			/Re-extraction in “Research”: 1 completed, 0 skipped, 1 failed/,
+			/Re-extraction in “Research”: 1 completed, 1 failed/,
 		),
 	).toBeVisible();
-	expect(screen.queryByText(/Trash in “Other”/)).not.toBeInTheDocument();
+	expect(screen.queryByText(/moved to Trash/)).not.toBeInTheDocument();
 	expect(reextract()).toBeEnabled();
 });

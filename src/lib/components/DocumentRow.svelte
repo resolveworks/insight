@@ -14,8 +14,7 @@
 	interface Props {
 		document: DocumentSummary;
 		collectionId: string;
-		onTrash: (document: DocumentSummary) => void;
-		onRestore: (document: DocumentSummary) => void;
+		onMove: () => void;
 		busy?: boolean;
 		selected: boolean;
 		selectionDisabled: boolean;
@@ -29,8 +28,7 @@
 	let {
 		document,
 		collectionId,
-		onTrash,
-		onRestore,
+		onMove,
 		busy = false,
 		selected,
 		selectionDisabled,
@@ -52,6 +50,7 @@
 </script>
 
 <ListRow
+	{selected}
 	{style}
 	{inert}
 	data-document-id={document.id}
@@ -72,7 +71,7 @@
 	{/snippet}
 	{#if document.membership?.state === 'trashed'}
 		<p class="truncate text-sm text-neutral-800" title={name}>{name}</p>
-		<p class="mt-1 truncate text-xs text-neutral-500">
+		<p class="truncate text-xs text-neutral-500">
 			Trashed by {shortenId(document.membership.by)} · {formatTimestamp(
 				document.membership.at,
 			)}
@@ -89,9 +88,9 @@
 				</span>
 			{/if}
 		</div>
-		<p class="mt-1 truncate text-xs text-neutral-500">
-			{document.status.status === 'ready' ? 'Extracted' : 'Waiting for content'}
-		</p>
+		{#if document.status.status !== 'ready'}
+			<p class="truncate text-xs text-neutral-500">Waiting for content</p>
+		{/if}
 	{/if}
 	{#snippet actions()}
 		{#if membership?.state === 'trashed'}
@@ -99,7 +98,8 @@
 				variant="outline"
 				size="sm"
 				disabled={busy}
-				onclick={() => onRestore(document)}
+				onclick={onMove}
+				label={`Restore ${name}`}
 			>
 				Restore
 			</Button>
@@ -107,9 +107,9 @@
 			<Button
 				size="icon"
 				variant="ghost"
-				label="Trash document"
+				label={`Move ${name} to Trash`}
 				disabled={busy}
-				onclick={() => onTrash(document)}
+				onclick={onMove}
 			>
 				<Icon name="trash" size="sm" />
 			</Button>

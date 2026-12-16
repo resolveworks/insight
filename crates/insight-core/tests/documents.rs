@@ -66,11 +66,11 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     assert_eq!(record.name, "first-name.pdf", "and does not rename it");
     assert!(matches!(record.membership, Membership::Trashed { .. }));
 
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 1);
-    assert_eq!(all.documents[0].name.as_deref(), Some("first-name.pdf"));
+    let trash = app.documents(namespace, true, 0, 10);
+    assert_eq!(trash.total, 1);
+    assert_eq!(trash.documents[0].name.as_deref(), Some("first-name.pdf"));
     assert!(matches!(
-        all.documents[0].membership,
+        trash.documents[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     assert!(
@@ -319,10 +319,10 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
         .unwrap();
 
     assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 1);
+    let trash = app.documents(namespace, true, 0, 10);
+    assert_eq!(trash.total, 1);
     assert!(matches!(
-        all.documents[0].membership,
+        trash.documents[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     assert!(matches!(
@@ -357,12 +357,13 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     );
 
     app.wait_for_hits(namespace, "survive", 1).await;
+    assert_eq!(app.documents(namespace, true, 0, 10).total, 0);
     app.stop().await;
 }
 
-/// `include_trashed` means *all* members, not only trashed ones.
+/// Documents and Trash are disjoint views of the collection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn listing_can_include_all_members_not_only_trashed_ones() {
+async fn listing_separates_active_and_trashed_members() {
     let app = App::new().await;
     let namespace = app.collection("Members").await;
 
@@ -377,35 +378,19 @@ async fn listing_can_include_all_members_not_only_trashed_ones() {
         .await
         .unwrap();
 
-    let active_only = app.documents(namespace, false, 0, 10);
-    assert_eq!(active_only.total, 1);
-    assert_eq!(active_only.documents[0].id, active);
-
-    let all = app.documents(namespace, true, 0, 10);
-    assert_eq!(all.total, 2, "all members, active and trashed");
-    let ids: Vec<&str> = all
-        .documents
-        .iter()
-        .map(|summary| summary.id.as_str())
-        .collect();
-    assert!(ids.contains(&active.as_str()));
-    assert!(ids.contains(&trashed.as_str()));
-    let active_summary = all
-        .documents
-        .iter()
-        .find(|summary| summary.id == active)
-        .unwrap();
+    let documents = app.documents(namespace, false, 0, 10);
+    assert_eq!(documents.total, 1);
+    assert_eq!(documents.documents[0].id, active);
     assert!(matches!(
-        active_summary.membership,
+        documents.documents[0].membership,
         Some(MembershipView::Active)
     ));
-    let trashed_summary = all
-        .documents
-        .iter()
-        .find(|summary| summary.id == trashed)
-        .unwrap();
+
+    let trash = app.documents(namespace, true, 0, 10);
+    assert_eq!(trash.total, 1);
+    assert_eq!(trash.documents[0].id, trashed);
     assert!(matches!(
-        trashed_summary.membership,
+        trash.documents[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     app.stop().await;

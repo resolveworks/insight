@@ -3,7 +3,7 @@
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
-	import { buttonClasses } from '#lib/components/button-classes.js';
+	import ButtonLink from '#lib/components/ButtonLink.svelte';
 	import ReextractDialog from '#lib/components/ReextractDialog.svelte';
 	import { formatTimestamp, shortenId } from '#lib/format.js';
 	import {
@@ -141,15 +141,14 @@
 							</p>
 						</div>
 						{#if entry.available}
-							<!-- eslint-disable svelte/no-navigation-without-resolve -->
-							<a
+							<ButtonLink
 								{href}
-								class={buttonClasses('outline', 'sm')}
+								variant="outline"
+								size="sm"
 								onclick={(event) => followDetailLink(event, href)}
 							>
 								Open
-							</a>
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							</ButtonLink>
 						{:else}
 							<Button variant="outline" size="sm" disabled>Open</Button>
 						{/if}

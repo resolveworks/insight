@@ -3,10 +3,10 @@
 
 	interface Props {
 		size?: Size;
-		ariaLabel?: string;
+		ariaLabel: string;
 	}
 
-	let { size = 'sm', ariaLabel = 'Loading' }: Props = $props();
+	let { size = 'sm', ariaLabel }: Props = $props();
 
 	const sizeClasses: Record<Size, string> = {
 		xs: 'h-3.5 w-3.5',
@@ -18,7 +18,7 @@
 <svg
 	role="status"
 	aria-label={ariaLabel}
-	class="animate-spin {sizeClasses[size]}"
+	class="motion-safe:animate-spin {sizeClasses[size]}"
 	fill="none"
 	viewBox="0 0 24 24"
 >

@@ -23,18 +23,22 @@
 	const providerReady = $derived(isProviderReady(data.provider));
 	const activeCollectionId = $derived(chat.getActiveCollectionId());
 	const selected = $derived(chat.getSelected());
-	const search = $derived(pipelineProgressFor(collectionId)?.search);
+	const progress = $derived(pipelineProgressFor(collectionId));
+	const search = $derived(progress?.search);
 	const evidenceNotices = {
 		checking: 'Checking document search… Results aren’t ready yet.',
-		updating: 'Updating document search… Results may be incomplete.',
 		incomplete:
 			'Document search is incomplete. Some available text couldn’t be made searchable.',
 	} as const;
-	const evidenceNotice = $derived(
-		search && search.evidence !== 'ready'
-			? evidenceNotices[search.evidence]
-			: null,
-	);
+	const evidenceNotice = $derived.by(() => {
+		if (!search || search.evidence === 'ready') return null;
+		// The shared import bar covers routine updates for the whole batch.
+		if (search.evidence === 'updating')
+			return progress?.import?.active
+				? null
+				: 'Updating document search… Results may be incomplete.';
+		return evidenceNotices[search.evidence];
+	});
 	const unnamed = $derived(search?.unnamed ?? 0);
 	const waiting = $derived(search?.waiting ?? 0);
 	const partial = $derived(search?.partial ?? 0);

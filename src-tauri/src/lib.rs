@@ -215,6 +215,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::documents::get_documents,
             commands::documents::get_matching_document_ids,
             commands::documents::trash_documents,
+            commands::documents::restore_documents,
             commands::documents::reextract_documents,
             commands::documents::get_document,
             commands::documents::get_document_extraction,

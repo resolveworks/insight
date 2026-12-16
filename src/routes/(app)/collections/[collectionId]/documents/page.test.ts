@@ -15,6 +15,7 @@ import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
 import { dataKeys, registerListeners } from '#lib/invalidation.js';
 import {
+	importing,
 	pipelineProgress,
 	searchCoverage,
 } from '../../../../../tests/fixtures/pipeline';
@@ -128,7 +129,8 @@ function pageData({
 		provider: { current: null, status: providerStatus },
 		providerError: null,
 		progress: undefined,
-		view: 'active',
+		view: 'documents',
+		trashOnly: false,
 		query: '',
 		listing: documentWindow(documents, total),
 		failures: [],
@@ -157,9 +159,9 @@ function loadPage(
 }
 
 it('opens a document with the searched view as the return destination', async () => {
-	const listUrl = '/collections/col1/documents?view=all&q=report';
+	const listUrl = '/collections/col1/documents?q=report';
 	page.url = new URL(listUrl, 'http://localhost');
-	renderPage({ view: 'all', query: 'report' });
+	renderPage({ query: 'report' });
 	await fireEvent.click(screen.getByRole('link', { name: /report.pdf/ }));
 	expect(goto).toHaveBeenCalledWith('/collections/col1/documents/doc1', {
 		state: { documentListHref: listUrl },
@@ -181,36 +183,37 @@ describe('Collection documents load', () => {
 		expect(ipc).toHaveBeenCalledExactlyOnceWith('get_documents', {
 			collectionId: 'col1',
 			query: '',
-			includeTrashed: false,
+			trashed: false,
 			offset: 0,
 			limit: 80,
 		});
 		expect(data).toEqual({
-			view: 'active',
+			view: 'documents',
+			trashOnly: false,
 			query: '',
 			listing: documentWindow(),
 		});
 	});
 
-	it('reads all-documents filename matches from the start without using a page parameter', async () => {
+	it('reads Trash filename matches from the start without using a page parameter', async () => {
 		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_documents') return documentWindow([trashed], 60);
 		});
 		mockIPC(ipc);
 
 		const data = await loadPage(
-			'http://localhost/collections/col1/documents?view=all&page=3&q=archived+%26+signed',
+			'http://localhost/collections/col1/documents?view=trash&page=3&q=archived+%26+signed',
 		);
 
 		expect(ipc).toHaveBeenCalledExactlyOnceWith('get_documents', {
 			collectionId: 'col1',
 			query: 'archived & signed',
-			includeTrashed: true,
+			trashed: true,
 			offset: 0,
 			limit: 80,
 		});
 		expect(data).toMatchObject({
-			view: 'all',
+			view: 'trash',
 			query: 'archived & signed',
 			listing: documentWindow([trashed], 60),
 		});
@@ -227,7 +230,7 @@ describe('Collection documents load', () => {
 		expect(ipc).toHaveBeenCalledWith('get_documents', {
 			collectionId: 'col1',
 			query: '',
-			includeTrashed: false,
+			trashed: false,
 			offset: 0,
 			limit: 80,
 		});
@@ -236,6 +239,40 @@ describe('Collection documents load', () => {
 });
 
 describe('Filename search coverage', () => {
+	it('keeps the same listing summary as each file is indexed during import', async () => {
+		const target = { ...collection, id: 'importing' };
+		mockIPC(() => null, { shouldMockEvents: true });
+		await registerListeners();
+		renderPage({ collection: target });
+		const updates = ['updating', 'ready', 'updating'] as const;
+		for (const [index, catalog] of updates.entries()) {
+			await act(() =>
+				emit('pipeline-progress', {
+					...importing(target.id),
+					revision: index + 1,
+					search: searchCoverage({ catalog }),
+				}),
+			);
+			expect(screen.getByText('1 shown')).toBeVisible();
+			expect(
+				screen.queryByText(/Updating the document list/),
+			).not.toBeInTheDocument();
+			expect(
+				screen.getByRole('checkbox', { name: 'Select all documents' }),
+			).toBeDisabled();
+			expect(
+				screen.getByRole('checkbox', { name: 'Select report.pdf' }),
+			).toBeEnabled();
+		}
+		await act(() =>
+			emit('pipeline-progress', pipelineProgress(target.id, { revision: 4 })),
+		);
+		expect(screen.getByText('1 document')).toBeVisible();
+		expect(
+			screen.getByRole('checkbox', { name: 'Select all documents' }),
+		).toBeEnabled();
+	});
+
 	it('keeps verified rows usable during lag, but does not claim incomplete results are exhaustive', async () => {
 		const target = { ...collection, id: 'coverage' };
 		const params = { collectionId: target.id };
@@ -268,7 +305,7 @@ describe('Filename search coverage', () => {
 
 		await publish({ catalog: 'updating' });
 		const selectAll = () =>
-			screen.getByRole('button', { name: 'Select all matching documents' });
+			screen.getByRole('checkbox', { name: 'Select all matching documents' });
 		expect(screen.getByText(/Updating the document list/)).toBeVisible();
 		expect(screen.getByRole('link', { name: /report.pdf/ })).toBeVisible();
 		expect(screen.queryByText('1 matching document')).not.toBeInTheDocument();
@@ -288,7 +325,7 @@ describe('Filename search coverage', () => {
 		expect(selectAll()).toBeEnabled();
 		await fireEvent.click(selectAll());
 		expect(
-			screen.getByRole('button', { name: 'Selecting matches…' }),
+			screen.getByRole('checkbox', { name: 'Select all matching documents' }),
 		).toBeDisabled();
 		await publish({ catalog: 'incomplete' });
 		await act(() => matches.resolve(['doc1']));
@@ -358,33 +395,41 @@ describe('Collection documents page', () => {
 		expect(list.getByText('scan-5.pdf: invalid PDF')).toBeVisible();
 	});
 
-	it('explains an empty All view and offers importing documents', () => {
+	it('offers one way to add files and a route to Trash in an empty collection', async () => {
+		mockIPC(() => documentWindow([]));
 		renderPage({
-			view: 'all',
-			documents: [],
-			total: 0,
+			...(await loadPage()),
 			collection: { ...collection, document_count: 0 },
 		});
-
-		expect(screen.getByText('No documents yet')).toBeInTheDocument();
+		expect(screen.getByText('No documents yet')).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
+		expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Trash' })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash',
+		);
 		expect(
-			screen.queryByRole('list', { name: 'Import failures' }),
+			screen.queryByRole('region', { name: 'Document selection' }),
 		).not.toBeInTheDocument();
+	});
+
+	it('keeps empty Trash separate from a new collection', () => {
+		renderPage({ view: 'trash', documents: [] });
+		expect(screen.getByText('Trash is empty')).toBeVisible();
 		expect(
-			screen.getByText(
-				'Documents you import or that arrive from colleagues syncing this collection will appear here as they become available.',
-			),
-		).toBeInTheDocument();
-		expect(
-			screen.getByRole('button', { name: 'Add files' }),
-		).toBeInTheDocument();
+			screen.queryByRole('button', { name: 'Add files' }),
+		).not.toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Documents' })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents',
+		);
 	});
 
 	it('shows no filename matches instead of an empty collection', () => {
 		renderPage({ query: 'missing.pdf', documents: [], total: 0 });
 
 		expect(screen.getByText('No matching documents')).toBeVisible();
-		expect(screen.queryByText('No active documents')).not.toBeInTheDocument();
+		expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();
 	});
 
 	it('waits for a pending collection’s data without offering local import', () => {
@@ -429,9 +474,9 @@ describe('Collection documents page', () => {
 
 		const link = screen.getByRole('link', { name: /report\.pdf/ });
 		expect(link).toHaveAttribute('href', '/collections/col1/documents/doc1');
-		expect(screen.getByText('Extracted')).toBeInTheDocument();
+		expect(screen.queryByText('Extracted')).not.toBeInTheDocument();
 		expect(
-			screen.getByRole('button', { name: 'Trash document' }),
+			screen.getByRole('button', { name: 'Move report.pdf to Trash' }),
 		).toBeInTheDocument();
 		expect(
 			screen.queryByText('Partial search coverage'),
@@ -454,9 +499,11 @@ describe('Collection documents page', () => {
 
 		expect(screen.getByText('Document doc9')).toBeInTheDocument();
 		expect(screen.getByText('Waiting for content')).toBeInTheDocument();
-		expect(screen.queryByRole('link')).not.toBeInTheDocument();
 		expect(
-			screen.queryByRole('button', { name: 'Trash document' }),
+			screen.queryByRole('link', { name: /Document doc9/ }),
+		).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole('button', { name: 'Move report.pdf to Trash' }),
 		).not.toBeInTheDocument();
 	});
 
@@ -472,20 +519,6 @@ describe('Collection documents page', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('explains that trashing is reversible and visible to peers', async () => {
-		renderPage();
-
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Trash document' }),
-		);
-
-		const dialog = screen.getByRole('dialog', { name: 'Trash document' });
-		expect(dialog).toHaveTextContent(
-			'Everyone syncing this collection will stop seeing it in the active list and search.',
-		);
-		expect(dialog).toHaveTextContent('You can restore it from All.');
-	});
-
 	it('trashes a document through the command and then re-reads the collection', async () => {
 		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
@@ -496,19 +529,24 @@ describe('Collection documents page', () => {
 		});
 
 		renderPage();
+		const checkbox = screen.getByRole('checkbox', {
+			name: 'Select report.pdf',
+		});
+		await fireEvent.click(checkbox);
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Trash document' }),
+			screen.getByRole('button', { name: 'Move report.pdf to Trash' }),
 		);
-		await fireEvent.click(
-			within(screen.getByRole('dialog')).getByRole('button', {
-				name: 'Trash document',
-			}),
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(await screen.findByText(/1 document moved to Trash/)).toBeVisible();
+		expect(screen.getByRole('link', { name: 'View Trash' })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash',
 		);
-
 		await waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
+		await waitFor(() => expect(checkbox).not.toBeChecked());
 		expect(invoked).toEqual([{ collectionId: 'col1', documentId: 'doc1' }]);
 	});
 
@@ -521,7 +559,7 @@ describe('Collection documents page', () => {
 			}
 		});
 
-		renderPage({ view: 'all', documents: [trashed], total: 1 });
+		renderPage({ view: 'trash', documents: [trashed], total: 1 });
 
 		expect(screen.getByText('archived.pdf')).toBeInTheDocument();
 		expect(screen.getByText(/Trashed by a1b2c3d4…/)).toHaveTextContent(
@@ -534,7 +572,10 @@ describe('Collection documents page', () => {
 			screen.queryByRole('link', { name: /archived\.pdf/ }),
 		).not.toBeInTheDocument();
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Restore archived.pdf' }),
+		);
+		expect(await screen.findByText('1 document restored.')).toBeVisible();
 		await waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
@@ -542,106 +583,106 @@ describe('Collection documents page', () => {
 	});
 
 	it('keeps each row action disabled until its own request finishes', async () => {
-		const trash = Promise.withResolvers<null>();
-		const restore = Promise.withResolvers<null>();
-		mockIPC((cmd) => {
-			if (cmd === 'trash_document') return trash.promise;
-			if (cmd === 'restore_document') return restore.promise;
+		const first = Promise.withResolvers<null>();
+		const second = Promise.withResolvers<null>();
+		mockIPC((cmd, args) => {
+			if (cmd === 'trash_document')
+				return (args as { documentId: string }).documentId === 'doc1'
+					? first.promise
+					: second.promise;
 		});
-
-		renderPage({ view: 'all', documents: [summary(), trashed] });
-		const trashButton = screen.getByRole('button', { name: 'Trash document' });
-		const restoreButton = screen.getByRole('button', { name: 'Restore' });
-		await fireEvent.click(trashButton);
-		await fireEvent.click(
-			within(screen.getByRole('dialog')).getByRole('button', {
-				name: 'Trash document',
-			}),
-		);
-		expect(trashButton).toBeDisabled();
-		expect(restoreButton).toBeEnabled();
-
-		await fireEvent.click(restoreButton);
-		expect(trashButton).toBeDisabled();
-		expect(restoreButton).toBeDisabled();
-
-		await act(() => restore.resolve(null));
-		await waitFor(() => expect(restoreButton).toBeEnabled());
-		expect(trashButton).toBeDisabled();
-
-		await act(() => trash.resolve(null));
-		await waitFor(() => expect(trashButton).toBeEnabled());
+		renderPage({
+			documents: [summary(), summary({ id: 'doc2', name: 'other.pdf' })],
+		});
+		const one = screen.getByRole('button', {
+			name: 'Move report.pdf to Trash',
+		});
+		const two = screen.getByRole('button', { name: 'Move other.pdf to Trash' });
+		await fireEvent.click(one);
+		expect(one).toBeDisabled();
+		expect(two).toBeEnabled();
+		await fireEvent.click(two);
+		expect(two).toBeDisabled();
+		await act(() => second.resolve(null));
+		await waitFor(() => expect(two).toBeEnabled());
+		expect(one).toBeDisabled();
+		await act(() => first.resolve(null));
+		await waitFor(() => expect(one).toBeEnabled());
 	});
 
-	it('offers import and All when the collection has no active documents', async () => {
+	it('explains how to restore files when every document is in Trash', async () => {
+		mockIPC((cmd, args) => {
+			if (cmd === 'get_documents')
+				return documentWindow(
+					(args as { trashed: boolean }).trashed ? [trashed] : [],
+				);
+		});
 		renderPage({
-			documents: [],
-			// The collection count excludes Trash.
+			...(await loadPage()),
 			collection: { ...collection, document_count: 0 },
 		});
 
-		expect(screen.getByText('No active documents')).toBeVisible();
-		expect(screen.getByText(/documents are in Trash/)).toBeVisible();
+		expect(screen.getByText('All documents are in Trash')).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'View all documents' }),
-		);
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&q=',
-			undefined,
+		expect(screen.getByRole('link', { name: 'Trash' })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash',
 		);
 	});
 
-	it('keeps the all-documents view reachable without collection metadata', async () => {
+	it('keeps Trash reachable without collection metadata', () => {
 		renderPage({
 			documents: [],
-			total: 0,
 			collection: { ...collection, name: null, document_count: 0 },
 		});
-
-		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&q=',
-			undefined,
+		expect(screen.getByRole('link', { name: 'Trash' })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash',
 		);
 	});
 
-	it('keeps the query when the membership filter changes', async () => {
-		renderPage({ query: 'report' });
-
-		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=all&q=report',
-			undefined,
+	it('preserves the current search in view links, including while typing', async () => {
+		const rendered = renderPage({ query: 'report' });
+		const documents = screen.getByRole('link', { name: 'Documents' });
+		const trash = screen.getByRole('link', { name: 'Trash' });
+		expect(documents).toHaveAttribute('aria-current', 'page');
+		expect(trash).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash&q=report',
 		);
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Active' }));
-		expect(goto).toHaveBeenCalledWith(
-			'/collections/col1/documents?view=active&q=report',
-			undefined,
-		);
-	});
-
-	it('keeps the typed filename when switching views before the search returns', async () => {
-		renderPage({ query: 'report' });
 		await fireEvent.input(screen.getByRole('searchbox'), {
-			target: { value: 'invoices' },
+			target: { value: 'notes & invoices' },
 		});
-		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
-		expect(goto).toHaveBeenLastCalledWith(
-			'/collections/col1/documents?view=all&q=invoices',
-			undefined,
+		expect(trash).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?view=trash&q=notes+%26+invoices',
 		);
+		await rendered.rerender({
+			params,
+			data: pageData({
+				query: 'notes & invoices',
+				view: 'trash',
+				documents: [],
+			}),
+		});
+		expect(trash).toHaveAttribute('aria-current', 'page');
+		expect(documents).toHaveAttribute(
+			'href',
+			'/collections/col1/documents?q=notes+%26+invoices',
+		);
+		expect(
+			screen.queryByRole('button', { name: 'Add files' }),
+		).not.toBeInTheDocument();
 	});
 
 	it('searches beyond the rendered window as the query changes and browses when it is cleared', async () => {
 		const matchName = 'Budget & notes.pdf';
-		const match = summary({ id: 'outside-window', name: matchName });
+		const match = { ...trashed, id: 'outside-window', name: matchName };
 		const ipc = vi.fn((cmd: string, args?: unknown) => {
 			if (cmd === 'get_documents') {
 				return (args as { query: string }).query === 'Budget & notes'
 					? documentWindow([match])
-					: documentWindow();
+					: documentWindow([trashed]);
 			}
 		});
 		mockIPC(ipc);
@@ -651,10 +692,10 @@ describe('Collection documents page', () => {
 		const rendered = render(Page, {
 			props: {
 				params,
-				data: pageData(await loadPage(`${listHref}?view=all`)),
+				data: pageData(await loadPage(`${listHref}?view=trash`)),
 			},
 		});
-		const input = screen.getByRole('searchbox', { name: 'Search by filename' });
+		const input = screen.getByRole('searchbox', { name: 'Search Trash' });
 		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
 		const searchOptions = { replace: true, reset: false };
 
@@ -662,7 +703,7 @@ describe('Collection documents page', () => {
 		await fireEvent.input(input, { target: { value: 'Budget & notes' } });
 		const [searchedHref] = vi.mocked(goto).mock.lastCall!;
 		expect(goto).toHaveBeenLastCalledWith(
-			`${listHref}?view=all&q=Budget+%26+notes`,
+			`${listHref}?view=trash&q=Budget+%26+notes`,
 			searchOptions,
 		);
 		await rendered.rerender({
@@ -672,18 +713,18 @@ describe('Collection documents page', () => {
 		expect(ipc).toHaveBeenCalledWith('get_documents', {
 			collectionId: 'col1',
 			query: 'Budget & notes',
-			includeTrashed: true,
+			trashed: true,
 			offset: 0,
 			limit: 80,
 		});
 		expect(screen.getByText(matchName)).toBeVisible();
-		expect(screen.queryByText('report.pdf')).not.toBeInTheDocument();
+		expect(screen.queryByText('archived.pdf')).not.toBeInTheDocument();
 
 		ipc.mockClear();
 		await fireEvent.input(input, { target: { value: '' } });
 		const [browseHref] = vi.mocked(goto).mock.lastCall!;
 		expect(goto).toHaveBeenLastCalledWith(
-			`${listHref}?view=all&q=`,
+			`${listHref}?view=trash`,
 			searchOptions,
 		);
 		await rendered.rerender({
@@ -693,11 +734,11 @@ describe('Collection documents page', () => {
 		expect(ipc).toHaveBeenCalledWith('get_documents', {
 			collectionId: 'col1',
 			query: '',
-			includeTrashed: true,
+			trashed: true,
 			offset: 0,
 			limit: 80,
 		});
-		expect(screen.getByText('report.pdf')).toBeVisible();
+		expect(screen.getByText('archived.pdf')).toBeVisible();
 		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
 	});
 
@@ -783,15 +824,8 @@ describe('Collection documents page', () => {
 		renderPage();
 
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Trash document' }),
+			screen.getByRole('button', { name: 'Move report.pdf to Trash' }),
 		);
-		await fireEvent.click(
-			within(screen.getByRole('dialog', { name: 'Trash document' })).getByRole(
-				'button',
-				{ name: 'Trash document' },
-			),
-		);
-
 		expect(await screen.findByText('not writable')).toBeInTheDocument();
 	});
 });
@@ -923,24 +957,14 @@ describe('Virtual document results', () => {
 		);
 		expect(screen.getByText('2 selected')).toBeVisible();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Trash selected…' }),
+			screen.getByRole('button', { name: 'Move to Trash' }),
 		);
-		const dialog = screen.getByRole('dialog', {
-			name: 'Trash selected documents',
-		});
-		expect(dialog).toHaveTextContent(
-			'Trash 2 selected documents in “Climate Research”?',
-		);
-		await fireEvent.click(
-			within(dialog).getByRole('button', { name: 'Trash documents' }),
-		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(ipc).toHaveBeenCalledWith('trash_documents', {
 			collectionId: 'col1',
 			documentIds: ['catalog-0', 'catalog-12345'],
 		});
-		expect(
-			await screen.findByText(/Trash in “Climate Research”: 2 completed/),
-		).toBeVisible();
+		expect(await screen.findByText(/2 documents moved to Trash/)).toBeVisible();
 	});
 
 	it('keeps native Tab and row actions while the list entry and rows can scroll by keyboard', async () => {
@@ -984,12 +1008,12 @@ describe('Virtual document results', () => {
 		const rendered = renderPage(await loadPage());
 		const viewport = layout();
 		await viewport.jump(5000);
-		await viewport.jump(10_000, 65);
+		await viewport.jump(10_000, 49);
 		const indicator = screen.getByText('Loading documents…');
 		expect(indicator).toBeVisible();
 		// The loading notice starts at the scrollport, not above it at the row boundary.
 		expect(indicator.parentElement).toHaveStyle({
-			top: `${viewport.position(10_000, 65) - viewport.position(0)}px`,
+			top: `${viewport.position(10_000, 49) - viewport.position(0)}px`,
 		});
 		const [older, newer] = pending;
 		await act(() =>
@@ -1004,7 +1028,7 @@ describe('Virtual document results', () => {
 		});
 		expect(screen.getByRole('link', catalogLink('v2', 10_000))).toBeVisible();
 		expect(indicator).not.toBeInTheDocument();
-		expect(viewport.scroll.scrollTop).toBe(viewport.position(10_000, 65));
+		expect(viewport.scroll.scrollTop).toBe(viewport.position(10_000, 49));
 		expect(pending).toHaveLength(2);
 
 		await viewport.jump(18_000);
@@ -1123,7 +1147,7 @@ describe('Virtual document results', () => {
 				expectedTop = viewport.position(8214, 24);
 				expectedLink = catalogLink('v2', 8201);
 			} else {
-				expectedTop = viewport.position(12_000, 65);
+				expectedTop = viewport.position(12_000, 49);
 				expectedLink = catalogLink('v2', 11_987);
 				// Simulate the read completing before the thumb movement's scroll event.
 				viewport.scroll.scrollTop = expectedTop;
@@ -1191,7 +1215,7 @@ describe('Virtual document results', () => {
 		});
 		renderPage(await loadPage());
 		const viewport = layout();
-		await viewport.jump(10_000, 65);
+		await viewport.jump(10_000, 49);
 		await act(() => deep.resolve());
 		await waitFor(() =>
 			expect(ipc).toHaveBeenCalledWith(
@@ -1199,7 +1223,9 @@ describe('Virtual document results', () => {
 				expect.objectContaining({ offset: 20 }),
 			),
 		);
-		expect(viewport.scroll.scrollTop).toBe(viewport.position(92, 24));
+		expect(viewport.scroll.scrollTop).toBe(
+			viewport.position(100) + 24 - viewport.scroll.clientHeight,
+		);
 		expect(viewport.list).toHaveAttribute('aria-busy', 'true');
 		await act(notifyResize);
 		await fireEvent.scroll(viewport.scroll);
@@ -1217,7 +1243,7 @@ describe('Virtual document results', () => {
 	it.each(['history', 'detail back'])(
 		'restores the document and intra-row position on %s',
 		async (path) => {
-			const listHref = '/collections/col1/documents?view=all&q=pdf';
+			const listHref = '/collections/col1/documents?q=pdf';
 			page.url = new URL(listHref, 'http://localhost');
 			let shift = 0;
 			const ipc = serveCatalog((args) =>
@@ -1273,7 +1299,7 @@ describe('Virtual document results', () => {
 				'get_documents',
 				expect.objectContaining({
 					query: 'pdf',
-					includeTrashed: true,
+					trashed: false,
 					offset: 5300,
 					anchorDocumentId: 'catalog-5300',
 				}),
@@ -1291,21 +1317,49 @@ describe('Bulk document actions', () => {
 		return screen.getByRole('checkbox', { name: `Select ${name}` });
 	}
 
+	it('shows batch actions only while documents are selected', async () => {
+		renderPage({ query: '  ' });
+		const bar = within(
+			screen.getByRole('region', { name: 'Document selection' }),
+		);
+		function expectBrowsing() {
+			expect(bar.getByText('1 document')).toBeVisible();
+			expect(
+				bar.getByRole('checkbox', { name: 'Select all documents' }),
+			).toBeEnabled();
+			expect(bar.queryByText('0 selected')).not.toBeInTheDocument();
+			expect(
+				bar.queryByRole('button', { name: /Trash|Re-extract|Clear/ }),
+			).not.toBeInTheDocument();
+		}
+		expectBrowsing();
+		await fireEvent.click(checkbox('report.pdf'));
+		expect(bar.getByText('1 selected')).toBeVisible();
+		expect(bar.getByRole('button', { name: 'Move to Trash' })).toBeEnabled();
+		expect(bar.getByRole('button', { name: 'Re-extract…' })).toBeEnabled();
+		await fireEvent.click(bar.getByRole('button', { name: 'Clear selection' }));
+		expectBrowsing();
+		expect(checkbox('report.pdf')).not.toBeChecked();
+	});
+
 	it('clears selection on query and view changes without applying a stale Select all response', async () => {
 		const matches = Promise.withResolvers<string[]>();
 		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_matching_document_ids') return matches.promise;
 		});
 		mockIPC(ipc);
-		const rendered = renderPage({ query: ' re ' });
+		const rendered = renderPage({
+			query: ' re ',
+			documents: [summary(), secondPageDocument],
+		});
 		await fireEvent.click(checkbox('report.pdf'));
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Select all matching documents' }),
+			screen.getByRole('checkbox', { name: 'Select all matching documents' }),
 		);
 		expect(ipc).toHaveBeenCalledWith('get_matching_document_ids', {
 			collectionId: 'col1',
 			query: 're',
-			includeTrashed: false,
+			trashed: false,
 		});
 		await fireEvent.input(screen.getByRole('searchbox'), {
 			target: { value: 'report' },
@@ -1315,19 +1369,42 @@ describe('Bulk document actions', () => {
 		const params = { collectionId: 'col1' };
 		await rendered.rerender({ params, data: pageData({ query: 'report' }) });
 		await act(() => matches.resolve(['doc1', 'doc26']));
-		expect(screen.getByText('0 selected')).toBeVisible();
+		expect(screen.queryByText('0 selected')).not.toBeInTheDocument();
 		expect(checkbox('report.pdf')).not.toBeChecked();
 		expect(
-			screen.getByRole('button', { name: 'Trash selected…' }),
-		).toBeDisabled();
+			screen.queryByRole('button', { name: 'Move to Trash' }),
+		).not.toBeInTheDocument();
 
 		await fireEvent.click(checkbox('report.pdf'));
-		await fireEvent.click(screen.getByRole('button', { name: 'All' }));
 		await rendered.rerender({
 			params,
-			data: pageData({ query: 'report', view: 'all' }),
+			data: pageData({ query: 'report', view: 'trash' }),
 		});
 		expect(checkbox('report.pdf')).not.toBeChecked();
+	});
+
+	it('drops trashed documents from selection without clearing a later selection', async () => {
+		const report = Promise.withResolvers<{
+			completed: number;
+			skipped: number;
+			failed: number;
+		}>();
+		mockIPC((cmd) => {
+			if (cmd === 'trash_documents') return report.promise;
+		});
+		renderPage({
+			documents: [summary(), summary({ id: 'later', name: 'later.pdf' })],
+		});
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Move to Trash' }),
+		);
+		await fireEvent.click(checkbox('later.pdf'));
+		await act(() => report.resolve({ completed: 1, skipped: 0, failed: 0 }));
+		expect(await screen.findByText(/1 document moved to Trash/)).toBeVisible();
+		expect(checkbox('report.pdf')).not.toBeChecked();
+		expect(checkbox('later.pdf')).toBeChecked();
+		expect(screen.getByText('1 selected')).toBeVisible();
 	});
 
 	it('trashes all selected matches in the original collection and reports skipped documents', async () => {
@@ -1339,50 +1416,24 @@ describe('Bulk document actions', () => {
 				return { completed: 1, skipped: 2, failed: 0 };
 		});
 		mockIPC(ipc);
-		const rendered = renderPage({
-			view: 'all',
-			documents: [summary(), secondPageDocument, unnamed],
-			total: ids.length,
-		});
+		renderPage({ documents: [summary(), secondPageDocument, unnamed] });
 		expect(checkbox('Document unnamed')).toBeDisabled();
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Select all matching documents' }),
+			screen.getByRole('checkbox', { name: 'Select all documents' }),
 		);
 		expect(await screen.findByText('3 selected')).toBeVisible();
 		expect(ipc).toHaveBeenCalledWith('get_matching_document_ids', {
 			collectionId: 'col1',
 			query: '',
-			includeTrashed: true,
+			trashed: false,
 		});
 		ipc.mockClear();
 
 		await fireEvent.click(
-			screen.getByRole('button', { name: 'Trash selected…' }),
-		);
-		const dialog = screen.getByRole('dialog', {
-			name: 'Trash selected documents',
-		});
-		expect(ipc).not.toHaveBeenCalled();
-
-		await rendered.rerender({
-			params: { collectionId: 'col2' },
-			data: pageData({
-				view: 'active',
-				collection: { ...collection, id: 'col2', name: 'Invoices' },
-			}),
-		});
-		expect(checkbox('report.pdf')).not.toBeChecked();
-		expect(dialog).toHaveTextContent(
-			'Trash 3 selected documents in “Climate Research”?',
-		);
-		expect(dialog).toHaveTextContent('View: All.');
-		await fireEvent.click(
-			within(dialog).getByRole('button', { name: 'Trash documents' }),
+			screen.getByRole('button', { name: 'Move to Trash' }),
 		);
 		expect(
-			await screen.findByText(
-				/Trash in “Climate Research”: 1 completed, 2 skipped, 0 failed/,
-			),
+			await screen.findByText(/1 document moved to Trash. 2 skipped/),
 		).toBeVisible();
 		expect(ipc).toHaveBeenCalledExactlyOnceWith('trash_documents', {
 			collectionId: 'col1',
@@ -1393,6 +1444,151 @@ describe('Bulk document actions', () => {
 			dataKeys.collection('col2'),
 			true,
 		);
+	});
+
+	it('selects all matching IDs in Trash, including offscreen matches, and restores them immediately', async () => {
+		const ids = Array.from({ length: 300 }, (_, i) => `doc${i}`);
+		const ipc = vi.fn((cmd) => {
+			if (cmd === 'get_matching_document_ids') return ids;
+			if (cmd === 'restore_documents')
+				return { completed: 298, skipped: 1, failed: 1 };
+		});
+		mockIPC(ipc);
+		const documents = ids
+			.slice(0, 80)
+			.map((id) => ({ ...trashed, id, name: `archived-${id}.pdf` }));
+		renderPage({
+			view: 'trash',
+			query: 'archived',
+			documents,
+			total: ids.length,
+		});
+		const master = checkbox('all matching documents');
+		expect(master).not.toBeChecked();
+		await fireEvent.click(checkbox('archived-doc0.pdf'));
+		expect(master).toBePartiallyChecked();
+		await fireEvent.click(master);
+		expect(await screen.findByText('300 selected')).toBeVisible();
+		expect(master).toBeChecked();
+		expect(ipc).toHaveBeenCalledWith('get_matching_document_ids', {
+			collectionId: 'col1',
+			query: 'archived',
+			trashed: true,
+		});
+		expect(
+			screen.queryByRole('button', {
+				name: /Re-extract|Move to Trash|Add files/,
+			}),
+		).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(ipc).toHaveBeenCalledWith('restore_documents', {
+			collectionId: 'col1',
+			documentIds: ids,
+		});
+		expect(
+			await screen.findByText(/298 documents restored. 1 skipped. 1 failed/),
+		).toBeVisible();
+		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
+		expect(master).not.toBeChecked();
+		expect(checkbox('archived-doc0.pdf')).not.toBeChecked();
+	});
+
+	it('clears with a checked master checkbox or Escape, except in a search field', async () => {
+		renderPage();
+		const row = checkbox('report.pdf');
+		const master = checkbox('all documents');
+		await fireEvent.click(row);
+		expect(master).toBeChecked();
+		await fireEvent.click(master);
+		expect(row).not.toBeChecked();
+		await fireEvent.click(row);
+		await fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Escape' });
+		expect(row).toBeChecked();
+		await fireEvent.keyDown(row, { key: 'Escape' });
+		expect(row).not.toBeChecked();
+		expect(master).not.toBeChecked();
+	});
+
+	it('keeps focus in the toolbar when an action removes its own button', async () => {
+		mockIPC((cmd) => {
+			if (cmd === 'trash_documents')
+				return { completed: 1, skipped: 0, failed: 0 };
+		});
+		renderPage({ documents: [summary(), secondPageDocument] });
+		const user = userEvent.setup();
+		await user.click(checkbox('report.pdf'));
+		await user.click(screen.getByRole('button', { name: 'Clear selection' }));
+		expect(checkbox('all documents')).toHaveFocus();
+		await user.click(checkbox('report.pdf'));
+		await user.click(screen.getByRole('button', { name: 'Move to Trash' }));
+		expect(await screen.findByText(/1 document moved to Trash/)).toBeVisible();
+		expect(checkbox('all documents')).toHaveFocus();
+	});
+
+	it('does not claim a peer’s replacement document is selected just because the count is unchanged', async () => {
+		const listing = documentWindow([secondPageDocument], 1, 0, 'v2');
+		mockIPC((cmd) => {
+			if (cmd === 'get_documents') return listing;
+		});
+		const rendered = renderPage();
+		await fireEvent.click(checkbox('report.pdf'));
+		expect(checkbox('all documents')).toBeChecked();
+		await rendered.rerender({ params, data: pageData({ listing }) });
+		await screen.findByText('notes.pdf');
+		expect(checkbox('all documents')).not.toBeChecked();
+		expect(checkbox('notes.pdf')).not.toBeChecked();
+		expect(screen.queryByText('1 selected')).not.toBeInTheDocument();
+	});
+
+	it('keeps only previously selected IDs across a changed multi-window catalog', async () => {
+		const ids = Array.from({ length: 300 }, (_, i) => `catalog-${i}`);
+		let matches = ids;
+		mockIPC((cmd) => {
+			if (cmd === 'get_matching_document_ids') return matches;
+		});
+		const documents = ids
+			.slice(0, 80)
+			.map((id) => summary({ id, name: `${id}.pdf` }));
+		const rendered = renderPage({ documents, total: 300 });
+		await fireEvent.click(checkbox('all documents'));
+		expect(await screen.findByText('300 selected')).toBeVisible();
+		matches = [...ids.slice(0, -1), 'replacement'];
+		await rendered.rerender({
+			params,
+			data: pageData({ listing: documentWindow(documents, 300, 0, 'v2') }),
+		});
+		expect(await screen.findByText('299 selected')).toBeVisible();
+		expect(checkbox('all documents')).toBePartiallyChecked();
+		expect(checkbox('catalog-0.pdf')).toBeChecked();
+	});
+
+	it('reports the original batch outcome after switching views mid-move', async () => {
+		const report = Promise.withResolvers<{
+			completed: number;
+			skipped: number;
+			failed: number;
+		}>();
+		mockIPC((cmd) => {
+			if (cmd === 'trash_documents') return report.promise;
+		});
+		const rendered = renderPage();
+		await fireEvent.click(checkbox('report.pdf'));
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Move to Trash' }),
+		);
+		await rendered.rerender({
+			params,
+			data: pageData({ view: 'trash', documents: [trashed] }),
+		});
+		expect(screen.getByText('Moving to Trash…')).toBeVisible();
+		await act(() => report.resolve({ completed: 0, failed: 1, skipped: 0 }));
+		expect(
+			await screen.findByText(/0 documents moved to Trash. 1 failed/),
+		).toBeVisible();
+		expect(
+			screen.queryByRole('link', { name: 'View Trash' }),
+		).not.toBeInTheDocument();
 	});
 
 	it('uses one edited OCR snapshot for the entire batch without saving defaults', async () => {
@@ -1416,12 +1612,12 @@ describe('Bulk document actions', () => {
 			if (cmd === 'reextract_documents') return report.promise;
 		});
 		mockIPC(ipc);
-		renderPage({ view: 'all', documents: [summary(), trashed] });
+		renderPage({
+			documents: [summary(), summary({ id: 'doc2', name: 'archived.pdf' })],
+		});
 		await fireEvent.click(checkbox('report.pdf'));
 		await fireEvent.click(checkbox('archived.pdf'));
-		await fireEvent.click(
-			screen.getByRole('button', { name: 'Re-extract selected…' }),
-		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Re-extract…' }));
 		const dialog = within(
 			await screen.findByRole('dialog', {
 				name: 'Re-extract selected documents',
@@ -1454,9 +1650,7 @@ describe('Bulk document actions', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
 		expect(invalidate).not.toHaveBeenCalled();
 		report.resolve({ completed: 1, skipped: 1, failed: 0 });
-		expect(
-			await screen.findByText(/1 completed, 1 skipped, 0 failed/),
-		).toBeVisible();
+		expect(await screen.findByText(/1 completed, 1 skipped/)).toBeVisible();
 		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
 	});
 });

@@ -2,32 +2,24 @@
 	import { goto, snapshot } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { open } from '@tauri-apps/plugin-dialog';
-	import { SvelteSet } from 'svelte/reactivity';
 	import { untrack } from 'svelte';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
-	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import TabNav from '#lib/components/TabNav.svelte';
 	import DocumentBatchControls from '#lib/components/DocumentBatchControls.svelte';
 	import DocumentRow from '#lib/components/DocumentRow.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
-	import Field from '#lib/components/Field.svelte';
+	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ImportFailures from './ImportFailures.svelte';
-	import {
-		getImportCapabilities,
-		restoreDocument,
-		startImport,
-		trashDocument,
-	} from '#lib/api/document.js';
+	import { getImportCapabilities, startImport } from '#lib/api/document.js';
 	import { documentCountLabel } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { createDocumentSelection } from '#lib/document-selection.svelte.js';
-	import { documentName } from '#lib/format.js';
 	import {
 		isCatalogComplete,
 		pipelineProgressFor,
 	} from '#lib/pipeline.svelte.js';
-	import type { DocumentSummary } from '#lib/types/documents.js';
 	import type { PageProps } from './$types';
 	import type { DocumentsView } from './+page';
 	import {
@@ -40,42 +32,36 @@
 	let scrollElement = $state<HTMLElement>();
 	let region = $state<HTMLElement>();
 	let entry = $state<HTMLElement>();
+	let searchField: HTMLInputElement;
 	let controls = $state<HTMLElement>();
 	let leavingScope: string | undefined;
 
 	let importError = $state<string | null>(null);
-	let actionError = $state<string | null>(null);
-	const busyRows = new SvelteSet<string>();
-	let trashing = $state.raw<{
-		collectionId: string;
-		document: DocumentSummary;
-	} | null>(null);
 
 	const collection = $derived(data.collection);
 	const collectionId = $derived(data.collection.id);
 	const view = $derived(data.view);
+	const trashed = $derived(view === 'trash');
 	const query = $derived(data.query);
 	let draftQuery = $derived(data.query);
 	const selection = $derived(
-		createDocumentSelection(collectionId, view === 'all', query),
+		createDocumentSelection(collectionId, trashed, query),
 	);
 	const changingQuery = $derived(draftQuery !== query);
+	const searchLabel = $derived(trashed ? 'Search Trash' : 'Search documents');
 	const searching = $derived(query.trim() !== '');
 	const progress = $derived(pipelineProgressFor(collectionId));
+	const importing = $derived(progress?.import?.active ?? false);
 	const search = $derived(progress?.search);
 	const catalogComplete = $derived(isCatalogComplete(search));
 	const hideRows = $derived(search?.catalog === 'checking');
 	const unnamed = $derived(search?.unnamed ?? 0);
-	const catalogNotices = {
-		checking: 'Checking the document list…',
-		updating: 'Updating the document list… Some documents may not appear yet.',
-		incomplete:
-			'The document list is incomplete. Some documents may be missing from the list or filename search.',
-	} as const;
 	const catalogNotice = $derived(
-		search && search.catalog !== 'ready'
-			? catalogNotices[search.catalog]
-			: null,
+		hideRows
+			? 'Checking the document list…'
+			: search?.catalog === 'incomplete'
+				? 'The document list is incomplete. Some documents may be missing from search results.'
+				: null,
 	);
 
 	$effect.pre(() => {
@@ -87,7 +73,7 @@
 		() => ({
 			scope,
 			collectionId,
-			includeTrashed: view === 'all',
+			trashed,
 			query,
 			listing: data.listing,
 		}),
@@ -99,35 +85,53 @@
 		restore: (position) => void viewport.restore(position),
 		reset: viewport.reset,
 	});
-	const total = $derived(hideRows ? 0 : viewport.total);
+	const total = $derived(hideRows ? 0 : viewport.listing.total);
+	const catalogVersion = $derived(viewport.listing.version);
+	$effect.pre(() => {
+		if (!catalogComplete || importing) return;
+		// Recheck only on a changed catalog, not on scrolling within it.
+		void catalogVersion;
+		untrack(() => selection.reconcile(viewport.listing));
+	});
 	const canImport = $derived(
 		collection.name !== null || collection.document_count > 0 || total > 0,
 	);
 	const processing = $derived(progress?.active ?? false);
 
-	const totalLabel = $derived(
-		searching
+	const summary = $derived.by(() => {
+		if (importing && (search?.catalog === 'updating' || catalogComplete)) {
+			return total > 0 ? `${total} shown` : '';
+		}
+		if (search?.catalog === 'updating') return 'Updating the document list…';
+		if (!catalogComplete || total === 0) return '';
+		return searching
 			? `${total} matching ${total === 1 ? 'document' : 'documents'}`
-			: view === 'active'
-				? `${total} active ${total === 1 ? 'document' : 'documents'}`
-				: `${total} ${total === 1 ? 'document' : 'documents'}, including those in Trash`,
-	);
+			: documentCountLabel(total);
+	});
 
 	let navigation: symbol | undefined;
 
-	async function go(nextView: DocumentsView, nextQuery?: string) {
-		const filename = nextQuery ?? draftQuery;
-		if (nextView !== view || filename !== query) selection.clear();
+	function listingHref(target: DocumentsView, filename: string) {
+		const params = new URLSearchParams({
+			...(target === 'trash' && { view: target }),
+			...(filename && { q: filename }),
+		});
+		return resolve(
+			`collections/${collectionId}/documents${params.size ? `?${params}` : ''}`,
+		);
+	}
+
+	async function searchFiles(filename: string) {
+		draftQuery = filename;
+		if (filename !== query) selection.clear();
 		viewport.cancel();
 		leavingScope = scope;
 		const intent = (navigation = Symbol());
-		const params = new URLSearchParams({ view: nextView, q: filename });
 		// Typing updates the listing without moving focus or adding history entries.
 		try {
-			await goto(
-				resolve(`collections/${collectionId}/documents?${params}`),
-				nextQuery === undefined ? undefined : { replace: true, reset: false },
-			);
+			// listingHref resolves the route.
+			// eslint-disable-next-line svelte/no-navigation-without-resolve
+			await goto(listingHref(view, filename), { replace: true, reset: false });
 		} finally {
 			if (navigation === intent) {
 				leavingScope = undefined;
@@ -139,7 +143,6 @@
 	async function importDocuments() {
 		const target = collectionId;
 		importError = null;
-		actionError = null;
 		try {
 			const { extensions } = await getImportCapabilities();
 			const files = await open({
@@ -159,95 +162,93 @@
 		}
 	}
 
-	function requestTrash(document: DocumentSummary) {
-		actionError = null;
-		trashing = { collectionId, document };
-	}
-
-	function confirmTrash() {
-		if (!trashing) return;
-		const { document, collectionId: target } = trashing;
-		trashing = null;
-		void runAction(target, document.id, trashDocument);
-	}
-
-	function restore(document: DocumentSummary) {
-		void runAction(collectionId, document.id, restoreDocument);
-	}
-
-	async function runAction(
-		target: string,
-		documentId: string,
-		action: (collectionId: string, documentId: string) => Promise<void>,
-	) {
-		const key = `${target}:${documentId}`;
-		actionError = null;
-		busyRows.add(key);
-		try {
-			await action(target, documentId);
-		} catch (e) {
-			actionError = describeError(e);
-		} finally {
-			busyRows.delete(key);
-		}
+	function clearOnEscape(event: KeyboardEvent) {
+		if (
+			event.key !== 'Escape' ||
+			event.defaultPrevented ||
+			event.isComposing ||
+			!(selection.count || selection.matching)
+		)
+			return;
+		const target = event.target;
+		if (
+			target instanceof Element &&
+			target.closest('dialog, input[type="search"]')
+		)
+			return;
+		selection.clear();
 	}
 </script>
 
-<Page bind:scrollElement>
-	<div bind:this={controls} class="flex flex-col gap-6">
-		{#if data.failures.length > 0}
+<svelte:window onkeydown={clearOnEscape} />
+
+<Page compact bind:scrollElement>
+	{#snippet header()}
+		<div class="flex max-h-[60%] flex-col gap-3 overflow-y-auto px-6 pt-5 pb-1">
+			<div class="flex flex-wrap items-center gap-3">
+				<div class="relative min-w-0 flex-1 basis-48 sm:max-w-md">
+					<span
+						class="pointer-events-none absolute inset-y-0 left-3 flex items-center text-neutral-500"
+					>
+						<Icon name="search" />
+					</span>
+					<input
+						type="search"
+						bind:this={searchField}
+						aria-label={searchLabel}
+						placeholder={searchLabel}
+						class="w-full field pl-9"
+						value={draftQuery}
+						disabled={hideRows}
+						oninput={(event) => searchFiles(event.currentTarget.value)}
+					/>
+				</div>
+				<TabNav
+					label="Document views"
+					variant="switch"
+					activeId={view}
+					items={[
+						{
+							id: 'documents',
+							label: 'Documents',
+							href: listingHref('documents', draftQuery),
+						},
+						{
+							id: 'trash',
+							label: 'Trash',
+							href: listingHref('trash', draftQuery),
+						},
+					]}
+				/>
+				{#if !trashed && canImport}
+					<div class="ml-auto">
+						<Button variant="solid" onclick={importDocuments}>
+							<Icon name="plus" /> Add files
+						</Button>
+					</div>
+				{/if}
+			</div>
+			<DocumentBatchControls
+				focusSearch={() => searchField?.focus()}
+				{selection}
+				{summary}
+				collectionName={collection.name ?? collectionId}
+				{total}
+				disabled={changingQuery || hideRows}
+				selectAllDisabled={!catalogComplete || importing}
+			/>
+		</div>
+	{/snippet}
+	<div bind:this={controls} class="flex flex-col gap-3 not-has-[>*]:hidden">
+		{#if !trashed && data.failures.length > 0}
 			{#key `${collectionId}:${progress?.import?.id}`}
 				<ImportFailures failures={data.failures} />
 			{/key}
 		{/if}
 
-		{#if importError}
+		{#if !trashed && importError}
 			<Alert>{importError}</Alert>
 		{/if}
-
-		{#if actionError}
-			<Alert>{actionError}</Alert>
-		{/if}
-
-		<div class="flex flex-wrap items-center justify-between gap-3">
-			<div
-				class="flex items-center gap-2"
-				role="group"
-				aria-label="Document filter"
-			>
-				<Button
-					variant={view === 'active' ? 'solid' : 'outline'}
-					size="sm"
-					onclick={() => go('active')}
-				>
-					Active
-				</Button>
-				<Button
-					variant={view === 'all' ? 'solid' : 'outline'}
-					size="sm"
-					onclick={() => go('all')}
-				>
-					All
-				</Button>
-			</div>
-			{#if canImport}
-				<Button variant="solid" onclick={importDocuments}>Add files</Button>
-			{/if}
-		</div>
-
-		<Field id="filename-search" label="Search by filename">
-			<input
-				id="filename-search"
-				type="search"
-				class="w-full max-w-md field"
-				value={draftQuery}
-				disabled={hideRows}
-				oninput={(event) => {
-					draftQuery = event.currentTarget.value;
-					go(view, draftQuery);
-				}}
-			/>
-		</Field>
 
 		{#if catalogNotice || unnamed > 0}
 			<Alert variant="warning">
@@ -259,24 +260,6 @@
 				{/if}
 			</Alert>
 		{/if}
-
-		{#if catalogComplete}
-			<p
-				role="status"
-				class="text-xs text-neutral-500"
-				class:sr-only={total === 0}
-			>
-				{searching || total > 0 ? totalLabel : ''}
-			</p>
-		{/if}
-
-		<DocumentBatchControls
-			{selection}
-			collectionName={collection.name ?? collectionId}
-			{total}
-			disabled={changingQuery || hideRows}
-			selectAllDisabled={!catalogComplete}
-		/>
 	</div>
 
 	<!-- Scrolling keys work on the list entry and its row controls. -->
@@ -299,38 +282,27 @@
 			style:top={`${viewport.visible.start * DOCUMENT_ROW_PITCH}px`}
 			style:height={`${total ? (viewport.visible.end - viewport.visible.start) * DOCUMENT_ROW_PITCH : 1}px`}
 		></div>
-		{#if total === 0 && catalogComplete}
+		{#if total === 0 && catalogComplete && (!importing || trashed)}
 			{#if searching}
 				<EmptyState
 					title="No matching documents"
-					description="Try a different filename or clear the search to browse documents."
+					description="Try a different search or clear the search box."
 				/>
 			{:else if collection.name === null && !processing}
 				<EmptyState
 					title="Waiting for collection data"
 					description="If the first sync fails, join again with the same invitation while you’re both online."
 				/>
+			{:else if trashed}
+				<EmptyState title="Trash is empty" />
 			{:else if processing}
-				<EmptyState
-					title="Processing documents…"
-					description="Documents will appear here as they finish importing."
-				/>
-			{:else if view === 'active'}
-				<EmptyState
-					title="No active documents"
-					description="Use Add files to import documents. If any documents are in Trash, you can find them under All."
-				>
-					{#snippet action()}
-						<Button variant="outline" onclick={() => go('all')}>
-							View all documents
-						</Button>
-					{/snippet}
-				</EmptyState>
+				<p role="status" class="text-sm text-neutral-600">
+					Processing documents…
+				</p>
+			{:else if data.trashOnly}
+				<EmptyState title="All documents are in Trash" />
 			{:else}
-				<EmptyState
-					title="No documents yet"
-					description="Documents you import or that arrive from colleagues syncing this collection will appear here as they become available."
-				/>
+				<EmptyState title="No documents yet" />
 			{/if}
 		{:else if total > 0}
 			<p id="document-scroll-help" class="sr-only">
@@ -338,7 +310,7 @@
 				document controls.
 			</p>
 			<ul
-				aria-label="Documents"
+				aria-label={trashed ? 'Trash' : 'Documents'}
 				aria-busy={viewport.loading}
 				role="list"
 				class="document-list relative list-none"
@@ -354,9 +326,8 @@
 						style={`top: ${rank * DOCUMENT_ROW_PITCH}px; height: ${DOCUMENT_ROW_PITCH - 8}px`}
 						inert={rank < viewport.visible.start ||
 							rank >= viewport.visible.end}
-						busy={busyRows.has(`${collectionId}:${document.id}`)}
-						onTrash={requestTrash}
-						onRestore={restore}
+						busy={changingQuery || selection.busy(document.id)}
+						onMove={() => selection.move(document.id)}
 						selected={selection.has(document.id)}
 						selectionDisabled={changingQuery || selection.matching}
 						onSelect={(selected) => selection.set(document.id, selected)}
@@ -398,21 +369,10 @@
 	</section>
 </Page>
 
-{#if trashing}
-	{@const { document } = trashing}
-	<ConfirmDialog
-		title="Trash document"
-		confirmLabel="Trash document"
-		message={`Move "${documentName(document.id, document.name)}" to the trash? Everyone syncing this collection will stop seeing it in the active list and search. You can restore it from All.`}
-		onConfirm={confirmTrash}
-		onCancel={() => (trashing = null)}
-	/>
-{/if}
-
 <style>
 	.document-list > :global(li) {
 		position: absolute;
 		inset-inline: 0;
-		padding-block: 0.5rem;
+		padding-block: 0.25rem;
 	}
 </style>

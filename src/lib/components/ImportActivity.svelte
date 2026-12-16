@@ -34,30 +34,38 @@
 
 <div
 	class={activity?.active || hasFailures || complete
-		? 'shrink-0 border-b border-neutral-200 bg-neutral-50 px-6 py-3 text-sm text-neutral-800'
+		? 'shrink-0 border-b border-neutral-200 bg-white px-6 py-2 text-sm text-neutral-800'
 		: ''}
 >
 	{#if activity?.active}
-		<p class="font-medium">
-			Importing files · {activity.done.toLocaleString()} of {activity.total.toLocaleString()}
-		</p>
-		<progress
-			aria-label="Files finished"
-			value={activity.done}
-			max={activity.total}
-			class="my-1.5 block h-2 w-full max-w-xl accent-neutral-800"
-		></progress>
+		<div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+			<p class="shrink-0 font-medium tabular-nums">
+				Importing files · {activity.done.toLocaleString()} of {activity.total.toLocaleString()}
+			</p>
+			<progress
+				aria-label="Files finished"
+				value={activity.done}
+				max={activity.total}
+				class="h-1.5 max-w-48 min-w-12 flex-1 accent-neutral-800"
+			></progress>
+			<p
+				class="min-w-0 flex-1 truncate text-sm text-neutral-600"
+				title={activity.reading?.name}
+			>
+				{#if activity.reading}
+					Reading {activity.reading.name} · {activity.reading.pages_read.toLocaleString()}
+					{activity.reading.pages_read === 1 ? 'page' : 'pages'} read
+				{/if}
+			</p>
+			<p class="w-full text-xs text-neutral-600 md:w-auto">
+				New files may not appear in search yet.
+			</p>
+		</div>
 	{/if}
 	<!-- Keep the live region mounted, with milestone text but no ticking counts. -->
 	<p role="status" class:sr-only={!complete} class:font-medium={complete}>
 		{milestone}
 	</p>
-	{#if activity?.active && activity.reading}
-		<p class="text-neutral-600">
-			Reading {activity.reading.name} · {activity.reading.pages_read.toLocaleString()}
-			{activity.reading.pages_read === 1 ? 'page' : 'pages'} read
-		</p>
-	{/if}
 	{#if hasFailures}
 		<p class="font-medium">
 			{importCount.toLocaleString()}

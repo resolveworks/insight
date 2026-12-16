@@ -2,27 +2,27 @@
 	import type { Snippet } from 'svelte';
 
 	interface Props {
-		id?: string | null;
-		label?: string;
+		label: string;
+		hideLabel?: boolean;
 		hint?: string;
-		children: Snippet;
+		children: Snippet<[{ id: string; 'aria-describedby'?: string }]>;
 	}
 
-	let { id, label, hint, children }: Props = $props();
+	let { label, hideLabel, hint, children }: Props = $props();
+	const id = $props.id();
+	const hintId = $derived(hint ? `${id}-hint` : undefined);
 </script>
 
-{#if label || hint}
-	<div class="flex flex-col gap-2">
-		{#if label}
-			<label for={id} class="text-sm font-medium text-neutral-800"
-				>{label}</label
-			>
-		{/if}
-		{@render children()}
-		{#if hint}
-			<p class="text-xs text-neutral-500">{hint}</p>
-		{/if}
-	</div>
-{:else}
-	{@render children()}
-{/if}
+<div class="flex min-w-0 flex-col gap-2">
+	<label
+		for={id}
+		class="text-sm font-medium text-neutral-800"
+		class:sr-only={hideLabel}
+	>
+		{label}
+	</label>
+	{@render children({ id, 'aria-describedby': hintId })}
+	{#if hint}
+		<p id={hintId} class="text-xs text-neutral-600">{hint}</p>
+	{/if}
+</div>

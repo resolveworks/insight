@@ -16,6 +16,7 @@
 	}
 
 	let { collection, href }: Props = $props();
+	const progress = $derived(pipelineProgressFor(collection.id));
 </script>
 
 <Card {href} padding="sm">
@@ -24,7 +25,9 @@
 	</h3>
 	{#if collection.name === null}
 		<p class="mt-1 text-sm text-neutral-500">Waiting for first sync</p>
-	{:else if isCatalogComplete(pipelineProgressFor(collection.id)?.search)}
+	{:else if progress?.import?.active}
+		<p class="mt-1 text-sm text-neutral-500">Importing files…</p>
+	{:else if isCatalogComplete(progress?.search)}
 		<p class="mt-1 text-sm text-neutral-500">
 			{documentCountLabel(collection.document_count)}
 		</p>

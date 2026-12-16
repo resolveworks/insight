@@ -172,9 +172,10 @@ describe('Read', () => {
 			screen.getByText(`Added ${formatTimestamp(metadata.imported_at)}`),
 		).toBeVisible();
 		expect(screen.getByText('Reporter')).toBeVisible();
-		expect(screen.getByText(/Main extraction/)).toHaveTextContent(
-			formatTimestamp(currentEntry.created_at),
-		);
+		expect(screen.queryByText(/Main extraction/)).not.toBeInTheDocument();
+		expect(
+			screen.queryByText(/Reading extraction from/),
+		).not.toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute(
 			'aria-current',
 			'page',
@@ -210,7 +211,7 @@ describe('Read', () => {
 	});
 
 	it('returns through history to the filtered list after the collection refreshes', async () => {
-		const listHref = '/collections/col1/documents?view=all&q=notes';
+		const listHref = '/collections/col1/documents?q=notes';
 		page.state = { documentListHref: listHref };
 		let name = metadata.name;
 		serve({
@@ -442,7 +443,7 @@ describe('Extractions', () => {
 						})
 					: extraction(),
 		});
-		const listHref = '/collections/col1/documents?view=all&q=notes';
+		const listHref = '/collections/col1/documents?q=notes';
 		page.state = {
 			documentListHref: listHref,
 		};
@@ -810,9 +811,10 @@ describe('Make main', () => {
 		expect(screen.getByRole('heading', { name: 'Named extraction' })).toBe(
 			heading,
 		);
-		expect(screen.getByText(/Main extraction/)).toHaveTextContent(
-			formatTimestamp(newEntry.created_at),
-		);
+		expect(screen.queryByText(/Main extraction/)).not.toBeInTheDocument();
+		expect(
+			screen.queryByText(/Reading extraction from/),
+		).not.toBeInTheDocument();
 		expect(
 			screen.queryByRole('link', { name: 'Back to main' }),
 		).not.toBeInTheDocument();

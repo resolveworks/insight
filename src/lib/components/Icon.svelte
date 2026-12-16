@@ -3,6 +3,7 @@
 		| 'arrow-left'
 		| 'chevron-left'
 		| 'chevron-right'
+		| 'search'
 		| 'plus'
 		| 'trash'
 		| 'close'
@@ -41,6 +42,13 @@
 		'chevron-right': {
 			viewBox: '0 0 24 24',
 			shapes: [{ tag: 'path', d: 'M9 18l6-6-6-6' }],
+		},
+		search: {
+			viewBox: '0 0 24 24',
+			shapes: [
+				{ tag: 'circle', cx: 10, cy: 10, r: 7 },
+				{ tag: 'path', d: 'M15 15l6 6' },
+			],
 		},
 		plus: {
 			viewBox: '0 0 24 24',

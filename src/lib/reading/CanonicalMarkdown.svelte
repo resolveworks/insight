@@ -264,4 +264,7 @@
 	.reader-markdown :global(img[data-selected-figure]) {
 		outline: 2px solid var(--color-yellow-500);
 	}
+	.reader-markdown > :global(:first-child) {
+		margin-block-start: 0;
+	}
 </style>

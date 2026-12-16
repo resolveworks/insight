@@ -46,13 +46,14 @@ pub struct CollectionInvalidated {
 
 /// One alphabetic window of the local document catalog, filtered by filename.
 ///
-/// A matching anchor starts the window at that document's current rank.
-/// Listing reads no document data from storage; only the collection's local
-/// existence is checked there.
+/// `trashed` selects Trash instead of Documents. A matching anchor starts
+/// the window at that document's current rank in the selected view. Listing
+/// reads no document data from storage; only the collection's local existence
+/// is checked there.
 #[tauri::command]
 pub async fn get_documents(
     collection_id: CollectionId,
-    include_trashed: bool,
+    trashed: bool,
     query: String,
     offset: usize,
     limit: usize,
@@ -63,7 +64,7 @@ pub async fn get_documents(
     search::catalog_window(
         state.search_index.reader(),
         &namespace.to_string(),
-        include_trashed,
+        trashed,
         &query,
         offset,
         limit.min(MAX_DOCUMENT_PAGE),
@@ -72,11 +73,11 @@ pub async fn get_documents(
     .internal_err()
 }
 
-/// All source IDs matching the filename query and trash view, without paging.
+/// All source IDs matching the filename query in Documents or Trash, without paging.
 #[tauri::command]
 pub async fn get_matching_document_ids(
     collection_id: CollectionId,
-    include_trashed: bool,
+    trashed: bool,
     query: String,
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<String>> {
@@ -88,7 +89,7 @@ pub async fn get_matching_document_ids(
     search::catalog_matching_ids(
         state.search_index.reader(),
         &namespace.to_string(),
-        include_trashed,
+        trashed,
         &query,
     )
     .internal_err()
@@ -515,6 +516,20 @@ pub async fn trash_documents(
     Ok(state
         .pipeline
         .trash_documents(namespace, document_ids)
+        .await?)
+}
+
+/// Restore distinct selected members that are still trashed in the collection.
+#[tauri::command]
+pub async fn restore_documents(
+    collection_id: CollectionId,
+    document_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> CommandResult<BatchReport> {
+    let namespace = require_collection(&state, collection_id).await?;
+    Ok(state
+        .pipeline
+        .restore_documents(namespace, document_ids)
         .await?)
 }
 

@@ -4,7 +4,7 @@ import { DOCUMENT_WINDOW_SIZE } from './document-viewport.svelte.js';
 import type { PageLoad } from './$types';
 
 /** Which membership view a listing shows. */
-export type DocumentsView = 'active' | 'all';
+export type DocumentsView = 'documents' | 'trash';
 
 /** Read the initial filename window. */
 export const load = (async ({ params, url, depends }) => {
@@ -12,15 +12,22 @@ export const load = (async ({ params, url, depends }) => {
 	depends(dataKeys.listing(params.collectionId));
 
 	const view: DocumentsView =
-		url.searchParams.get('view') === 'all' ? 'all' : 'active';
+		url.searchParams.get('view') === 'trash' ? 'trash' : 'documents';
 	const query = url.searchParams.get('q') ?? '';
 	const listing = await listDocuments(
 		params.collectionId,
 		query.trim(),
-		view === 'all',
+		view === 'trash',
 		0,
 		DOCUMENT_WINDOW_SIZE,
 	);
 
-	return { view, query, listing };
+	// Only an empty, unfiltered default view is ambiguous: all files may be in Trash.
+	const trashOnly =
+		view === 'documents' &&
+		!query.trim() &&
+		listing.total === 0 &&
+		(await listDocuments(params.collectionId, '', true, 0, 0)).total > 0;
+
+	return { view, query, listing, trashOnly };
 }) satisfies PageLoad;

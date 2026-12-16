@@ -144,6 +144,15 @@ fn resource_refs(hashes: HashSeq, metadata: Vec<ResourceMetadata>) -> Vec<Resour
 // Storage
 // =============================================================================
 
+/// A transition for a document's membership record.
+#[derive(Clone, Copy)]
+pub(crate) enum MembershipChange {
+    /// Move an active member to trash.
+    Trash,
+    /// Make a trashed member active again.
+    Restore,
+}
+
 /// Storage layer using iroh for P2P content-addressed storage.
 ///
 /// Uses `iroh_docs::Engine` through the Docs protocol wrapper for native event
@@ -900,7 +909,9 @@ impl Storage {
     /// Only the membership record changes; the original and every extraction
     /// root stay in the collection. Trash is reversible, not secure erasure.
     pub async fn trash_document(&self, namespace_id: NamespaceId, document_id: &str) -> Result<()> {
-        let outcomes = self.trash_members(namespace_id, &[document_id]).await?;
+        let outcomes = self
+            .change_members(namespace_id, &[document_id], MembershipChange::Trash)
+            .await?;
         anyhow::ensure!(
             outcomes.into_iter().next().expect("one trash outcome")?,
             "Document {document_id} is not an active member"
@@ -908,12 +919,13 @@ impl Storage {
         Ok(())
     }
 
-    /// Check and trash members on one replica handle, without consulting the
+    /// Change eligible members on one replica handle, without consulting the
     /// catalog. The caller limits the batch size to yield between lock holds.
-    pub(crate) async fn trash_members(
+    pub(crate) async fn change_members(
         &self,
         namespace_id: NamespaceId,
         document_ids: &[&str],
+        change: MembershipChange,
     ) -> Result<Vec<Result<bool>>> {
         let _mutation = self.mutations.lock().await;
         let doc = self
@@ -924,21 +936,33 @@ impl Storage {
         for &id in document_ids {
             // Read the winning record immediately before writing. The lock
             // excludes other local mutations, but not remote inserts.
-            outcomes.push(self.trash_member(&doc, id).await);
+            let outcome = match self.member_record(&doc, id).await {
+                Ok(Some(record)) => self.change_member(&doc, id, record, change).await,
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
+            outcomes.push(outcome);
         }
-        if doc.close().await.is_err() {
-            log::error!("Closing collection after trashing members failed");
+        if let Err(error) = doc.close().await {
+            log::error!("Closing collection after changing membership failed: {error:#}");
         }
         Ok(outcomes)
     }
 
-    async fn trash_member(&self, doc: &Doc, document_id: &str) -> Result<bool> {
-        let Some(mut record) = self.active_member(doc, document_id).await? else {
-            return Ok(false);
-        };
-        record.membership = Membership::Trashed {
-            by: self.author_id,
-            at: chrono::Utc::now().to_rfc3339(),
+    async fn change_member(
+        &self,
+        doc: &Doc,
+        document_id: &str,
+        mut record: DocumentRecord,
+        change: MembershipChange,
+    ) -> Result<bool> {
+        record.membership = match (change, record.membership) {
+            (MembershipChange::Trash, Membership::Active) => Membership::Trashed {
+                by: self.author_id,
+                at: chrono::Utc::now().to_rfc3339(),
+            },
+            (MembershipChange::Restore, Membership::Trashed { .. }) => Membership::Active,
+            _ => return Ok(false),
         };
         self.publish_record(doc, doc_key(document_id), &record)
             .await?;
@@ -958,17 +982,15 @@ impl Storage {
             .await?
             .context("Collection not found")?;
         let result = async {
-            let mut record = self
+            let record = self
                 .member_record(&doc, document_id)
                 .await?
                 .with_context(|| format!("Document {document_id} has no readable membership"))?;
             anyhow::ensure!(
-                matches!(record.membership, Membership::Trashed { .. }),
+                self.change_member(&doc, document_id, record, MembershipChange::Restore)
+                    .await?,
                 "Document {document_id} is not trashed"
             );
-            record.membership = Membership::Active;
-            self.publish_record(&doc, doc_key(document_id), &record)
-                .await?;
             Ok(())
         }
         .await;

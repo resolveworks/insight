@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import Icon from './Icon.svelte';
 
 	type Variant = 'error' | 'warning';
 
@@ -14,12 +15,20 @@
 
 <div
 	role={variant === 'error' ? 'alert' : 'status'}
-	class="rounded-lg border border-neutral-300 bg-neutral-100 p-4 text-sm text-neutral-800"
+	class="flex items-start gap-2 rounded-lg border p-3 text-sm text-neutral-800 {variant ===
+	'error'
+		? 'border-red-200 bg-red-50'
+		: 'border-neutral-300 bg-neutral-100'}"
 >
-	{@render children()}
-	{#if action}
-		<div class="mt-4">
-			{@render action()}
-		</div>
+	{#if variant === 'error'}
+		<span class="mt-0.5 shrink-0 text-red-700"><Icon name="warning" /></span>
 	{/if}
+	<div class="min-w-0 wrap-anywhere">
+		{@render children()}
+		{#if action}
+			<div class="mt-3">
+				{@render action()}
+			</div>
+		{/if}
+	</div>
 </div>

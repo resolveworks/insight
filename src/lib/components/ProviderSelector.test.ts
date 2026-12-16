@@ -191,13 +191,14 @@ describe('ProviderSelector', () => {
 	});
 
 	it('invokes configure_provider on save and refreshes the provider load', async () => {
+		const saving = Promise.withResolvers<void>();
 		const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			calls.push({ cmd, args: args as Record<string, unknown> });
 			if (cmd === 'list_providers') return SELECTIONS;
 			if (cmd === 'list_provider_models')
 				return MODELS[(args as { family: string }).family];
-			return null;
+			if (cmd === 'configure_provider') return saving.promise;
 		});
 		renderSelector(null);
 
@@ -219,7 +220,18 @@ describe('ProviderSelector', () => {
 				'gpt-4o',
 			);
 		});
-		screen.getByRole('button', { name: 'Save' }).click();
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
+		expect(provider).toBeDisabled();
+		saving.resolve();
+		expect(await screen.findByText('Provider settings saved.')).toBeVisible();
+		expect(provider).toBeEnabled();
+		await fireEvent.input(screen.getByLabelText('Base URL'), {
+			target: { value: 'https://example.com' },
+		});
+		expect(
+			screen.queryByText('Provider settings saved.'),
+		).not.toBeInTheDocument();
 
 		await waitFor(() => {
 			const call = calls.find((c) => c.cmd === 'configure_provider');
@@ -265,14 +277,15 @@ describe('ProviderSelector', () => {
 		screen.getByRole('button', { name: 'Save' }).click();
 
 		expect(await screen.findByText(reason)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
 		expect(screen.queryByText(/\[object Object\]/)).not.toBeInTheDocument();
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
 	it('disables the configured provider and refreshes the provider load', async () => {
-		const calls: string[] = [];
+		const disabling = Promise.withResolvers<void>();
 		mockIPC((cmd) => {
-			calls.push(cmd);
+			if (cmd === 'disable_provider') return disabling.promise;
 			if (cmd === 'list_providers') return SELECTIONS;
 			if (cmd === 'list_provider_models') return MODELS['openai/openai'];
 			return null;
@@ -287,9 +300,11 @@ describe('ProviderSelector', () => {
 			{ family: 'openai/openai', model: 'gpt-4o', error: null },
 		);
 
-		screen.getByRole('button', { name: 'Disable' }).click();
-
-		await waitFor(() => expect(calls).toContain('disable_provider'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+		expect(screen.getByRole('button', { name: 'Disabling…' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		disabling.resolve();
+		expect(await screen.findByText('Provider disabled.')).toBeVisible();
 		await waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('app:provider', true),
 		);

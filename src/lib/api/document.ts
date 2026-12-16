@@ -17,7 +17,7 @@ import type { OcrPreferences } from '#lib/types/ocr.js';
 export async function listDocuments(
 	collectionId: string,
 	query: string,
-	includeTrashed = false,
+	trashed = false,
 	offset = 0,
 	limit = 50,
 	anchorDocumentId?: string | null,
@@ -25,7 +25,7 @@ export async function listDocuments(
 	return invoke<DocumentWindow>('get_documents', {
 		collectionId,
 		query,
-		includeTrashed,
+		trashed,
 		offset,
 		limit,
 		...(anchorDocumentId !== undefined && { anchorDocumentId }),
@@ -36,12 +36,12 @@ export async function listDocuments(
 export function getMatchingDocumentIds(
 	collectionId: string,
 	query: string,
-	includeTrashed: boolean,
+	trashed: boolean,
 ): Promise<string[]> {
 	return invoke('get_matching_document_ids', {
 		collectionId,
 		query,
-		includeTrashed,
+		trashed,
 	});
 }
 
@@ -51,6 +51,19 @@ export async function trashDocuments(
 	documentIds: string[],
 ): Promise<DocumentBatchReport> {
 	const report = await invoke<DocumentBatchReport>('trash_documents', {
+		collectionId,
+		documentIds,
+	});
+	await refreshCollection(collectionId);
+	return report;
+}
+
+/** Restore selected documents, then re-read the collection and its listing. */
+export async function restoreDocuments(
+	collectionId: string,
+	documentIds: string[],
+): Promise<DocumentBatchReport> {
+	const report = await invoke<DocumentBatchReport>('restore_documents', {
 		collectionId,
 		documentIds,
 	});
