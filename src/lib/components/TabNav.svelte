@@ -27,7 +27,7 @@
 <nav
 	aria-label={label}
 	class="flex flex-wrap gap-1 {variant === 'switch'
-		? 'rounded-lg bg-neutral-200/70 p-1'
+		? 'rounded-lg border border-neutral-300 bg-neutral-200/70 p-0.5'
 		: ''}"
 >
 	{#each items as item (item.id)}
@@ -37,7 +37,7 @@
 			onclick={(event) => onNavigate?.(event, item.href)}
 			class="text-sm font-medium transition-colors focus-visible:focus-ring {variant ===
 			'switch'
-				? 'rounded-md px-3 py-1 text-neutral-600 hover:text-neutral-900 aria-[current=page]:bg-white aria-[current=page]:text-neutral-900 aria-[current=page]:shadow-sm'
+				? 'rounded-md px-3 py-1.5 text-neutral-600 hover:text-neutral-900 aria-[current=page]:bg-white aria-[current=page]:text-neutral-900 aria-[current=page]:shadow-sm'
 				: 'rounded-t-md border-b-2 border-transparent px-4 py-2 text-neutral-500 hover:text-neutral-800 aria-[current=page]:border-neutral-800 aria-[current=page]:text-neutral-800'}"
 			aria-current={active ? 'page' : undefined}
 		>
