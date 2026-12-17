@@ -2,9 +2,8 @@
 //!
 //! The index is disposable and local. Catalog metadata is keyed by collection
 //! and document and stored separately from optional evidence and its revision.
-//! Exact quotes, citations and passages are served from storage against that
-//! revision, so the index never becomes a second source of truth. Rebuilding
-//! the index does not run an extractor.
+//! Search previews and matches cite the indexed revision. Direct reads open
+//! that revision in storage. Rebuilding the index does not run an extractor.
 
 mod local_index;
 
@@ -41,7 +40,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+use crate::research::{
+    window, DocumentStatus, DocumentSummary, MembershipView, Passage, SearchHit, FIND_LIMIT,
+};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
@@ -66,11 +67,15 @@ fn indexed_field_equals(field: &str, value: &str) -> IndexFilterCondition {
 }
 
 /// Only active members whose selected, locally readable body has been indexed.
-fn research_filter(collection_id: &str) -> IndexFilter {
-    IndexFilter::from(IndexFilterCondition::And(vec![
+fn research_filter(collection_id: &str, document_id: Option<&str>) -> IndexFilter {
+    let mut conditions = vec![
         indexed_field_equals("collection_id", collection_id),
         indexed_field_equals("research_ready", "true"),
-    ]))
+    ];
+    if let Some(id) = document_id {
+        conditions.push(indexed_field_equals("document_id", id));
+    }
+    IndexFilter::from(IndexFilterCondition::And(conditions))
 }
 
 // Keep local opens out of the replacement window. LMDB's Unix locks are
@@ -357,7 +362,7 @@ struct IndexedDocument {
     document_name: String,
     /// The complete plain evidence text.
     content: String,
-    /// Content hash of the effective `result/<id>` entry.
+    /// The indexed extraction revision.
     result_revision: String,
     /// Whether part of the content exceeded milli's per-field token-position
     /// limit and is therefore not searchable.
@@ -398,8 +403,7 @@ fn write_catalog_batch(
                 replacements.push(document.fields(id, false)?);
                 continue;
             };
-            let rows = index.documents(&txn, [internal_id])?;
-            let (_, row) = rows.first().context("missing catalog row")?;
+            let row = index.document(&txn, internal_id)?;
             let field = |name| fields.id(name).and_then(|id| row.get(id));
             // The body and its revision were committed atomically. Check their
             // presence and identity, never parse the evidence just to verify it.
@@ -459,8 +463,7 @@ fn index_bodies_batch(
             let internal_id = external_ids
                 .get(&txn, &id)?
                 .with_context(|| format!("missing catalog row for {id}"))?;
-            let rows = index.documents(&txn, [internal_id])?;
-            let (_, row) = rows.first().context("missing catalog row")?;
+            let row = index.document(&txn, internal_id)?;
             let field = |name| fields.id(name).and_then(|id| row.get(id));
             let summary: DocumentSummary =
                 serde_json::from_slice(field("summary").context("catalog row has no summary")?)?;
@@ -474,7 +477,7 @@ fn index_bodies_batch(
                 "catalog row for {id} is not ready for body {}",
                 body.result_revision
             );
-            let partial = exceeds_position_limit(index, &txn, &body.content)?;
+            let partial = exceeds_position_limit(&body.content);
             updates.push(Map::from_iter([
                 ("id".into(), id.into()),
                 ("content".into(), body.content.into()),
@@ -495,25 +498,9 @@ fn index_bodies_batch(
 /// position progression below mirrors milli's document tokenizer for one
 /// string field: hard separators advance by eight positions, other token
 /// transitions by one, and the first word starts at zero.
-fn exceeds_position_limit(index: &Index, rtxn: &milli::heed::RoTxn, text: &str) -> Result<bool> {
-    let stop_words = index.stop_words(rtxn)?;
-    let separators = index.allowed_separators(rtxn)?;
-    let separators: Option<Vec<_>> = separators
-        .as_ref()
-        .map(|separators| separators.iter().map(String::as_str).collect());
-    let dictionary = index.dictionary(rtxn)?;
-    let dictionary: Option<Vec<_>> = dictionary
-        .as_ref()
-        .map(|dictionary| dictionary.iter().map(String::as_str).collect());
-
-    let mut builder = tokenizer_builder(
-        stop_words.as_ref(),
-        separators.as_deref(),
-        dictionary.as_deref(),
-    );
-    let tokenizer = builder.build();
-
-    Ok(token_positions_overflow(tokenizer.tokenize(text)))
+fn exceeds_position_limit(text: &str) -> bool {
+    let mut builder = tokenizer_builder(None, None, None);
+    token_positions_overflow(builder.build().tokenize(text))
 }
 
 /// Whether an indexable word at or beyond the position limit appears in the
@@ -934,33 +921,23 @@ pub fn catalog_counts<'a>(
 // Search
 // ============================================================================
 
-/// One ranked document hit, with byte offsets into its evidence text.
-pub struct SearchHit {
-    /// Relevance score details.
-    pub scores: Vec<milli::score_details::ScoreDetails>,
-    /// The document's original hash.
-    pub document_id: String,
-    /// Document filename.
-    pub document_name: String,
-    /// Content hash of the result record this text came from.
-    pub result_revision: String,
-    /// Whether part of the content is outside the search index's coverage.
-    pub partially_indexed: bool,
-    /// Number of body matches, not a count of distinct passages.
-    pub match_count: usize,
-    /// Best body preview, absent for a filename-only hit.
-    pub excerpt: Option<SearchExcerpt>,
-}
-
-/// A match and its surrounding context in an indexed document's evidence text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchExcerpt {
-    /// Start byte of the excerpt (inclusive).
-    pub start_byte: usize,
-    /// End byte of the excerpt (exclusive).
-    pub end_byte: usize,
-    /// Exact UTF-8 byte range of the visible part of the match.
-    pub quote: Range<usize>,
+impl IndexedDocument {
+    fn passage(
+        &self,
+        collection_id: &str,
+        range: Range<usize>,
+        quote: Option<Range<usize>>,
+    ) -> Result<Passage> {
+        Ok(window(
+            &self.content,
+            &self.document_name,
+            collection_id,
+            &self.document_id,
+            &self.result_revision,
+            range,
+            quote,
+        )?)
+    }
 }
 
 /// Search results with pagination info.
@@ -981,109 +958,184 @@ pub struct SearchParams<'a> {
     pub collection_id: &'a str,
 }
 
-/// Maximum bytes in a collection preview, including filename-only openings.
-pub const EXCERPT_BYTES: usize = 1_600;
-/// Ask milli for a compact window of words before applying the byte ceiling.
+/// Target word count for milli's preview of a ranked document.
 const PREVIEW_WORDS: usize = 160;
 
-/// The global score of a list of score details.
-pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
-    milli::score_details::ScoreDetails::global_score(scores.iter())
-}
-
-/// Execute a keyword search against the milli index.
-///
-/// Returns one ranked entry per document, with a preview of the best matching interval.
-/// All offsets are UTF-8 byte offsets into the indexed evidence text.
+/// Execute a ranked search, returning one citable preview per document.
 pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchResults> {
-    let SearchParams {
-        query,
-        limit,
-        offset,
-        collection_id,
-    } = params;
-
     let rtxn = index.read_txn()?;
-    let result = execute_search(index, &rtxn, query, limit, offset, collection_id)?;
+    let collection = params.collection_id;
+    let fields = index.fields_ids_map(&rtxn)?;
+    let result = execute_search(index, &rtxn, &fields, &params, None)?;
     let total_hits = result.candidates.len() as usize;
-
-    let stop_words = index.stop_words(&rtxn)?;
-    let separators = index.allowed_separators(&rtxn)?;
-    let separators: Option<Vec<_>> = separators
-        .as_ref()
-        .map(|separators| separators.iter().map(String::as_str).collect());
-    let dictionary = index.dictionary(&rtxn)?;
-    let dictionary: Option<Vec<_>> = dictionary
-        .as_ref()
-        .map(|dictionary| dictionary.iter().map(String::as_str).collect());
-    // The matcher owns the tokenizer it analyzes the text with. A tokenizer
-    // that records each token's char map makes milli measure a match's length
-    // in the stored text's own bytes: with a char map it sums the original
-    // bytes of the matched characters instead of the normalized lemma's.
-    let mut matcher_settings = tokenizer_builder(
-        stop_words.as_ref(),
-        separators.as_deref(),
-        dictionary.as_deref(),
-    );
-    matcher_settings.create_char_map(true);
-    let mut matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
-    // Without markers or highlighting milli returns a slice of the original text.
-    matcher_builder.crop_marker(String::new());
-
-    let field_ids = index.fields_ids_map(&rtxn)?;
+    let (builder, preview_words) = matcher_builder(result.matching_words, params.query);
     let mut hits = Vec::with_capacity(result.documents_ids.len());
-    for (doc_id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
-        let docs = index.documents(&rtxn, [doc_id])?;
-        let (_, row) = docs
-            .first()
-            .with_context(|| format!("search hit references missing indexed document {doc_id}"))?;
-        let fields = milli::all_obkv_to_json(row, &field_ids)?;
-        let document: IndexedDocument = serde_json::from_value(Value::Object(fields))
-            .context("indexed document does not match the search schema")?;
-        let (match_count, excerpt) = preview(&matcher_builder, &document.content)?;
+    for (id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
+        let document = indexed_document(index, &rtxn, &fields, id)?;
+        let mut matcher = builder.build(&document.content, None);
+        let matches = matcher.matches(&[]);
+        let crop = matcher.format(FormatOptions {
+            highlight: false,
+            crop: Some(preview_words),
+        });
+        // A filename-only hit gets the opening (possibly empty). For a body
+        // hit use the actual slice: identical words may occur at other offsets.
+        let (preview, quote) = if matches.is_empty() {
+            (0..crop.len(), None)
+        } else {
+            let range = document
+                .content
+                .substr_range(&crop)
+                .context("milli preview is not a slice of the indexed text")?;
+            let quote = matches
+                .iter()
+                .find_map(|bounds| {
+                    let end = match_end(&document.content, bounds.start, bounds.length)?;
+                    (range.contains(&bounds.start) && end <= range.end).then_some(bounds.start..end)
+                })
+                .context("milli preview contains no mappable body match")?;
+            (range.into(), Some(quote))
+        };
 
+        let passage = document.passage(collection, preview, quote)?;
         hits.push(SearchHit {
-            scores,
+            score: milli::score_details::ScoreDetails::global_score(scores.iter()),
             document_id: document.document_id,
             document_name: document.document_name,
-            result_revision: document.result_revision,
+            revision: document.result_revision,
             partially_indexed: document.partially_indexed,
-            match_count,
-            excerpt,
+            match_count: matches.len(),
+            passage,
         });
     }
-
     Ok(SearchResults { hits, total_hits })
 }
 
-/// Execute a milli search, returning its raw result set.
+/// The indexed revision and its body matches, even when this page is empty.
+pub(crate) struct DocumentMatches {
+    pub revision: String,
+    pub partially_indexed: bool,
+    pub passages: Vec<Passage>,
+    pub next_offset: Option<usize>,
+}
+
+/// Search one indexed document. The document offset is always zero; the
+/// requested offset counts body matches within the document, not documents.
+pub(crate) fn find_in_document(
+    index: &Index,
+    collection_id: &str,
+    document_id: &str,
+    query: &str,
+    offset: usize,
+) -> Result<Option<DocumentMatches>> {
+    const CONTEXT: usize = 200;
+    let rtxn = index.read_txn()?;
+    let fields = index.fields_ids_map(&rtxn)?;
+    let params = SearchParams {
+        collection_id,
+        query,
+        limit: 1,
+        offset: 0,
+    };
+    let result = execute_search(index, &rtxn, &fields, &params, Some(document_id))?;
+    let Some(&id) = result.documents_ids.first() else {
+        // Distinguish no keyword hits from a missing or unsearchable document.
+        // A miss still needs its indexed revision and coverage, not the body.
+        let Some((revision, partially_indexed)) =
+            indexed_revision(index, &rtxn, &fields, collection_id, document_id)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(DocumentMatches {
+            revision,
+            partially_indexed,
+            passages: Vec::new(),
+            next_offset: None,
+        }));
+    };
+    let document = indexed_document(index, &rtxn, &fields, id)?;
+    let (builder, _) = matcher_builder(result.matching_words, query);
+    let text = &document.content;
+    let matches = builder.build(text, None).matches(&[]);
+    let end = offset.saturating_add(FIND_LIMIT).min(matches.len());
+    let passages = matches
+        .iter()
+        .skip(offset)
+        .take(FIND_LIMIT)
+        .map(|bounds| {
+            let start = bounds.start;
+            let end = match_end(text, start, bounds.length)
+                .context("milli match is not a range of the indexed text")?;
+            let context = text.ceil_char_boundary(start.saturating_sub(CONTEXT))
+                ..text.floor_char_boundary(end + CONTEXT);
+            document.passage(collection_id, context, Some(start..end))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(DocumentMatches {
+        revision: document.result_revision,
+        partially_indexed: document.partially_indexed,
+        passages,
+        next_offset: (end < matches.len()).then_some(end),
+    }))
+}
+
+fn indexed_document(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    fields: &milli::FieldsIdsMap,
+    id: u32,
+) -> Result<IndexedDocument> {
+    let row = index.document(rtxn, id)?;
+    let fields = milli::all_obkv_to_json(row, fields)?;
+    serde_json::from_value(Value::Object(fields))
+        .context("indexed document does not match the search schema")
+}
+
 fn execute_search(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
-    query: &str,
-    limit: usize,
-    offset: usize,
-    collection_id: &str,
+    fields: &milli::FieldsIdsMap,
+    params: &SearchParams<'_>,
+    document_id: Option<&str>,
 ) -> Result<milli::SearchResult> {
-    let fields_ids_map = index.fields_ids_map(rtxn)?;
     let progress = Progress::quiet();
     let mut search = milli::Search::new(
         rtxn,
         index,
-        &fields_ids_map,
+        fields,
         "insight",
         OffsetDateTime::now_utc(),
         &progress,
     );
-    search.query(query);
-    search.limit(limit);
-    search.offset(offset);
+    search.query(params.query);
+    search.limit(params.limit);
+    search.offset(params.offset);
     search.scoring_strategy(ScoringStrategy::Detailed);
     search.exhaustive_number_hits(true);
     search.terms_matching_strategy(TermsMatchingStrategy::Last);
-    search.filter(Some(research_filter(collection_id)));
-
+    search.filter(Some(research_filter(params.collection_id, document_id)));
     Ok(search.execute()?)
+}
+
+/// Use the same milli defaults as our index and catalog (no custom stop
+/// words, separators or dictionary). A char map keeps offsets in source bytes
+/// even when normalizing a word changes its length.
+fn matcher_builder(words: milli::MatchingWords, query: &str) -> (MatcherBuilder<'static>, usize) {
+    let mut matcher_settings = tokenizer_builder(None, None, None);
+    matcher_settings.create_char_map(true);
+    let tokenizer = matcher_settings.into_tokenizer();
+    // milli 1.58 can panic when a quoted phrase exceeds its crop window.
+    // Allow room for the whole query, using milli's own word boundaries.
+    let query_words = tokenizer
+        .tokenize(query)
+        .filter(|token| !token.is_separator())
+        .count();
+    let preview_words = PREVIEW_WORDS.max(query_words);
+    let mut matcher_builder = MatcherBuilder::new(words, tokenizer);
+    // Without markers or highlighting milli returns a slice of the original text.
+    matcher_builder.crop_marker(String::new());
+
+    (matcher_builder, preview_words)
 }
 
 /// The end of the match milli reported at `start`.
@@ -1103,46 +1155,32 @@ fn match_end(text: &str, start: usize, length: usize) -> Option<usize> {
         .then_some(end)
 }
 
-/// Use milli's best crop, not the first match in the document. Resolve the
-/// borrowed slice by address: the same words can occur at several offsets.
-fn preview(builder: &MatcherBuilder<'_>, text: &str) -> Result<(usize, Option<SearchExcerpt>)> {
-    let mut matcher = builder.build(text, None);
-    let matches = matcher.matches(&[]);
-    if matches.is_empty() {
-        return Ok((0, None));
+/// Read the searchable revision and partial-index flag without decoding the body.
+fn indexed_revision(
+    index: &Index,
+    rtxn: &milli::heed::RoTxn,
+    fields: &milli::FieldsIdsMap,
+    collection_id: &str,
+    document_id: &str,
+) -> Result<Option<(String, bool)>> {
+    let external_id = document_external_id(collection_id, document_id);
+    let Some(id) = index.external_documents_ids().get(rtxn, external_id)? else {
+        return Ok(None);
+    };
+    let row = index.document(rtxn, id)?;
+    let field = |name| {
+        fields
+            .id(name)
+            .and_then(|id| row.get(id))
+            .with_context(|| format!("missing indexed value for {name}"))
+    };
+    if !serde_json::from_slice::<bool>(field("research_ready")?)? {
+        return Ok(None);
     }
-    let crop = matcher.format(FormatOptions {
-        highlight: false,
-        crop: Some(PREVIEW_WORDS),
-    });
-    let range = text
-        .substr_range(&crop)
-        .context("milli preview is not a slice of the indexed text")?;
-    let quote = matches
-        .iter()
-        .find_map(|bounds| {
-            let end = match_end(text, bounds.start, bounds.length)?;
-            (range.contains(&bounds.start) && end <= range.end).then_some(bounds.start..end)
-        })
-        .context("milli preview contains no mappable body match")?;
-    // A word limit alone does not bound long tokens or whitespace. Keep the
-    // match in view, even if a single phrase is longer than the byte limit.
-    let start_byte = range.start.max(
-        text.ceil_char_boundary(quote.end.saturating_sub(EXCERPT_BYTES))
-            .min(quote.start),
-    );
-    let end_byte = range
-        .end
-        .min(text.floor_char_boundary(start_byte + EXCERPT_BYTES));
-    let quote = quote.start..quote.end.min(end_byte);
-    Ok((
-        matches.len(),
-        Some(SearchExcerpt {
-            start_byte,
-            end_byte,
-            quote,
-        }),
-    ))
+    Ok(Some((
+        serde_json::from_slice(field("result_revision")?)?,
+        serde_json::from_slice(field("partially_indexed")?)?,
+    )))
 }
 
 /// Read coverage for the requested revisions from one index snapshot.
@@ -1152,33 +1190,16 @@ pub(crate) fn extractions_index_coverage<'a>(
     documents: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<HashMap<String, bool>> {
     let rtxn = index.read_txn()?;
-    let external_ids = index.external_documents_ids();
     let fields = index.fields_ids_map(&rtxn)?;
-    let mut by_internal = HashMap::new();
+    let mut statuses = HashMap::new();
     for (document_id, revision) in documents {
-        let external_id = document_external_id(collection_id, document_id);
-        if let Some(id) = external_ids.get(&rtxn, &external_id)? {
-            by_internal.insert(id, (document_id, revision));
-        }
-    }
-    let mut statuses = HashMap::with_capacity(by_internal.len());
-    for (id, row) in index.documents(&rtxn, by_internal.keys().copied())? {
-        let field = |name| {
-            fields
-                .id(name)
-                .and_then(|id| row.get(id))
-                .with_context(|| format!("missing indexed value for {name}"))
-        };
-        if !serde_json::from_slice::<bool>(field("research_ready")?)? {
+        let Some((indexed, partial)) =
+            indexed_revision(index, &rtxn, &fields, collection_id, document_id)?
+        else {
             continue;
-        }
-        let (document_id, revision) = by_internal[&id];
-        let indexed: String = serde_json::from_slice(field("result_revision")?)?;
+        };
         if indexed == revision {
-            statuses.insert(
-                document_id.to_string(),
-                serde_json::from_slice(field("partially_indexed")?)?,
-            );
+            statuses.insert(document_id.to_owned(), partial);
         }
     }
     Ok(statuses)
@@ -1305,7 +1326,8 @@ pub fn get_collection_terms(
     let rtxn = index.read_txn()?;
 
     let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let target_docs = research_filter(collection_id).evaluate(&rtxn, index, &fields_ids_map)?;
+    let target_docs =
+        research_filter(collection_id, None).evaluate(&rtxn, index, &fields_ids_map)?;
     if target_docs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1759,11 +1781,8 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["z", "b", "c"]
             );
-            assert!(compute_hit_score(&hits[0].scores) > compute_hit_score(&hits[1].scores));
-            assert_eq!(
-                compute_hit_score(&hits[1].scores),
-                compute_hit_score(&hits[2].scores)
-            );
+            assert!(hits[0].score > hits[1].score);
+            assert_eq!(hits[1].score, hits[2].score);
         }
     }
 
@@ -1785,13 +1804,13 @@ mod tests {
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].document_name, "test.pdf");
         assert_eq!(results.hits[0].document_id, "doc1");
-        assert_eq!(results.hits[0].result_revision, "test-revision");
+        assert_eq!(results.hits[0].revision, "test-revision");
         assert!(!results.hits[0].partially_indexed);
 
         let results = search(&index, "collection1", "pdf");
         assert_eq!(results.hits.len(), 1);
         assert!(
-            results.hits[0].excerpt.is_none(),
+            results.hits[0].passage.quote().is_none(),
             "only the filename matched"
         );
     }
@@ -1819,29 +1838,40 @@ mod tests {
     }
 
     #[test]
-    fn test_search_excerpt_is_bounded_and_aligned_with_the_match() {
+    fn preview_keeps_related_terms_past_the_former_byte_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        // Both nominal context boundaries land inside an `é`.
-        let context = format!("é{}needle{}é", " ".repeat(399), " ".repeat(1192));
-        let content = format!("{} {context} trailing text", "preface ".repeat(250));
+        let content = format!(
+            "alpha {}alpha beta end",
+            "ordinarylongcontextword ".repeat(75)
+        );
         let document = make_document("doc1", "report.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
 
-        let results = search(&index, "col1", "needle");
-        assert_eq!(results.hits.len(), 1);
-        let excerpt = results.hits[0].excerpt.as_ref().unwrap();
-        let needle = content.find("needle").unwrap();
-        let preview = &content[excerpt.start_byte..excerpt.end_byte];
-        assert!(preview.len() <= EXCERPT_BYTES);
-        assert!(preview.contains("needle"));
-        assert_eq!(excerpt.quote, needle..needle + "needle".len());
+        let results = search(&index, "col1", "alpha beta");
+        let hit = &results.hits[0];
+        assert!(hit.passage.text().contains("alpha beta"));
     }
 
     #[test]
-    fn a_single_long_phrase_does_not_exceed_the_preview_limit() {
+    fn quoted_phrase_longer_than_the_preview_window_remains_citable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index = open_index(temp_dir.path()).unwrap();
+        let phrase = format!("start {}finish", "word ".repeat(160));
+        let query = format!("\"{phrase}\"");
+        for (collection, suffix) in [("at-end", ""), ("within", " afterwards")] {
+            let content = format!("Introduction: {phrase}{suffix}");
+            let document = make_document("doc1", "report.txt", &content, collection);
+            index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
+            let results = search(&index, collection, &query);
+            let hit = &results.hits[0];
+            assert_eq!(hit.passage.quote().unwrap().1, phrase);
+            assert!(hit.passage.text().contains(&phrase));
+        }
+    }
+
+    #[test]
+    fn long_whitespace_does_not_cut_a_quoted_phrase() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
@@ -1849,10 +1879,10 @@ mod tests {
         let document = make_document("doc1", "report.pdf", &content, "col1");
         index_documents_batch(&index, &config, vec![document]).unwrap();
         let results = search(&index, "col1", "\"start finish\"");
-        let excerpt = results.hits[0].excerpt.as_ref().unwrap();
-        assert!(excerpt.end_byte - excerpt.start_byte <= EXCERPT_BYTES);
-        assert!(content[excerpt.quote.clone()].starts_with("start"));
-        assert!(excerpt.quote.end <= excerpt.end_byte);
+        let hit = &results.hits[0];
+        let quote = hit.passage.quote().unwrap().1;
+        assert_eq!(quote, format!("start{}finish", " ".repeat(2_000)));
+        assert!(hit.passage.text().contains(quote));
     }
 
     #[test]
@@ -1869,10 +1899,9 @@ mod tests {
         let results = search(&index, "col1", "café figures");
         let hit = &results.hits[0];
         assert_eq!(hit.match_count, 3);
-        let excerpt = hit.excerpt.as_ref().unwrap();
         let start = content.rfind("café").unwrap();
-        assert_eq!(excerpt.quote, start..start + "café".len());
-        assert!(content[excerpt.start_byte..excerpt.end_byte].contains("café figures"));
+        assert_eq!(hit.passage.quote().unwrap().0.start_byte, start);
+        assert!(hit.passage.text().contains("café figures"));
     }
 
     #[test]
@@ -1916,12 +1945,13 @@ mod tests {
                 .iter()
                 .find(|hit| hit.document_id == id)
                 .unwrap();
-            let Some(excerpt) = &hit.excerpt else {
-                panic!("expected one excerpt for {query:?} in {content:?}");
-            };
             let start = content.find(expected).unwrap();
-            assert_eq!(excerpt.quote, start..start + expected.len(), "{query:?}");
-            assert_eq!(&content[excerpt.quote.clone()], expected);
+            assert_eq!(
+                hit.passage.quote().unwrap().0.start_byte,
+                start,
+                "{query:?}"
+            );
+            assert_eq!(hit.passage.quote().unwrap().1, expected);
         }
     }
 
@@ -1942,7 +1972,7 @@ mod tests {
 
         // The matcher receives the full indexed document, not only the indexed token positions.
         assert_eq!(hit.match_count, 2);
-        assert_eq!(hit.excerpt.as_ref().unwrap().quote, 0.."needle".len());
+        assert_eq!(hit.passage.quote().unwrap().0.start_byte, 0);
     }
 
     #[test]

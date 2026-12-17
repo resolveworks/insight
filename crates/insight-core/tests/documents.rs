@@ -471,7 +471,7 @@ async fn shutdown_indexes_a_selection_that_finishes_during_quit() {
     )
     .unwrap();
     assert_eq!(results.hits.len(), 1);
-    assert_eq!(results.hits[0].result_revision, revision);
+    assert_eq!(results.hits[0].revision, revision);
     reopened.stop().await;
 }
 

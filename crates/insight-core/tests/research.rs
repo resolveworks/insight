@@ -17,7 +17,7 @@ use insight_core::research::{
     Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
 use insight_core::runtime::create_conversation;
-use insight_core::search::{indexed_document_ids, EXCERPT_BYTES};
+use insight_core::search::indexed_document_ids;
 use insight_core::{MembershipView, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
@@ -167,8 +167,7 @@ async fn search_hits_cite_their_own_extractions() {
     app.stop().await;
 }
 
-/// Search pages count ranked documents even when they contain many matches or
-/// have gone stale since indexing. Only locally verified passages reach the model.
+/// Search pages count ranked documents even when they contain many matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_tool_pages_documents_not_passages() {
     use insight_core::tools::{SearchArgs, SearchCollection, ToolState};
@@ -220,18 +219,6 @@ async fn search_tool_pages_documents_not_passages() {
     }
     assert!(expected.is_empty());
 
-    // The next page must not repeat the last document of a short page.
-    app.state.pipeline.unwatch(&namespace).await.unwrap();
-    let stale = &first.hits[0].passage.passage.citation.document_id;
-    app.state
-        .storage
-        .trash_document(namespace, stale)
-        .await
-        .unwrap();
-    let short = page(None).await;
-    assert_eq!(short.coverage.evidence, SearchState::Incomplete);
-    assert_eq!(short.hits.len(), 24);
-    assert_eq!(short.next_offset, Some(25));
     let past_end = page(Some(26)).await;
     assert!(past_end.hits.is_empty());
     assert_eq!(past_end.next_offset, None);
@@ -272,16 +259,24 @@ async fn frequent_keyword_returns_one_bounded_preview() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn find_pages_literal_occurrences_in_document_order() {
+async fn find_pages_the_same_keyword_matches_as_search_in_document_order() {
     use insight_core::tools::{FindArgs, FindInDocument, ToolState};
     use rig::tool::{Tool, ToolContext};
     let app = App::new().await;
     let namespace = app.collection("Find").await;
-    let text = format!("{}Café A+B", "東京 café a+b. Café aaab. ".repeat(25));
+    let text = format!("{}Café", "東京 café. Tea. ".repeat(25));
     let document = app
         .known_document(namespace, "find.txt", b"find", text_extraction(&text))
         .await;
-    let revision = app.extraction(namespace, &document).await.revision;
+    app.known_document(namespace, "other.txt", b"other", text_extraction("cafe"))
+        .await;
+    let search = app.wait_for_hits(namespace, "cafe", 2).await;
+    let hit = search
+        .hits
+        .iter()
+        .find(|hit| hit.document_id == document)
+        .unwrap();
+    let revision = hit.revision.clone();
     let find = FindInDocument::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
     let page = async |offset| {
         find.call(
@@ -289,7 +284,7 @@ async fn find_pages_literal_occurrences_in_document_order() {
             FindArgs {
                 document: document.clone(),
                 revision: Some(revision.clone()),
-                query: "CAFÉ A+B".into(),
+                query: "cafe".into(),
                 offset,
             },
         )
@@ -303,9 +298,10 @@ async fn find_pages_literal_occurrences_in_document_order() {
     assert_eq!(last.passages.len(), 1);
     assert_eq!(last.next_offset, None);
     let mut handles = std::collections::BTreeSet::new();
-    let mut expected = text
-        .match_indices("café a+b")
-        .chain(text.match_indices("Café A+B"));
+    assert_eq!(first.passages.len() + last.passages.len(), hit.match_count);
+    assert!(!first.partially_indexed);
+    assert_eq!(first.coverage.evidence, SearchState::Ready);
+    let mut expected = text.match_indices("café").chain(text.match_indices("Café"));
     for result in first.passages.iter().chain(&last.passages) {
         let (start, spelling) = expected.next().unwrap();
         let (quote, actual) = result.passage.quote().unwrap();
@@ -313,14 +309,44 @@ async fn find_pages_literal_occurrences_in_document_order() {
         assert_eq!(quote.start_byte, start);
         assert_eq!(quote.end_byte, start + spelling.len());
         assert_eq!(quote.revision, revision);
+        assert_eq!(quote.document_id, document);
         assert!(handles.insert(&result.handle));
     }
     assert!(expected.next().is_none());
     assert!(page(Some(26)).await.passages.is_empty());
     assert!(matches!(
         app.research().find(namespace, &document, None, "", 0).await,
-        Err(ResearchError::InvalidFindText)
+        Err(ResearchError::EmptyFindQuery)
     ));
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_uses_search_matching_and_cites_the_original_spelling() {
+    let app = App::new().await;
+    let namespace = app.collection("Keywords").await;
+    let text = "Préface. Investigation of the state-of-the-art system.";
+    let document = app
+        .known_document(namespace, "note.txt", b"keywords", text_extraction(text))
+        .await;
+    app.wait_for_pipeline_idle(namespace).await;
+    for (query, expected) in [
+        ("investig", "Investig"),
+        ("investigatoin", "Investigation"),
+        ("\"state of the art\"", "state-of-the-art"),
+    ] {
+        let search = app.search(namespace, query, 10).await;
+        let found = app
+            .research()
+            .find(namespace, &document, None, query, 0)
+            .await
+            .unwrap();
+        let (quote, matched) = found.passages[0].quote().unwrap();
+        assert_eq!(found.passages.len(), search.hits[0].match_count);
+        assert_eq!(matched, expected, "{query}");
+        assert_eq!(&text[quote.start_byte..quote.end_byte], expected);
+        assert_eq!(search.hits[0].passage.quote().unwrap().0, quote);
+    }
     app.stop().await;
 }
 
@@ -337,6 +363,13 @@ async fn filename_only_hit_has_no_body_quote() {
     let hit = &response.hits[0];
     assert_eq!(hit.document_id, document_id);
     assert_eq!(hit.document_name, "quarterly_report.pdf");
+    let within = app
+        .research()
+        .find(namespace, &document_id, None, "quarterly", 0)
+        .await
+        .unwrap();
+    assert!(within.passages.is_empty());
+    assert_eq!(within.next_offset, None);
     let passage = &hit.passage;
     assert!(
         passage.quote().is_none(),
@@ -361,15 +394,12 @@ async fn filename_only_hit_has_no_body_quote() {
     app.stop().await;
 }
 
-/// A filename-only hit still returns a readable prefix when its byte budget
-/// falls inside a UTF-8 character.
+/// A filename-only result uses the same word window as a body preview.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn filename_only_passage_ends_at_a_utf8_boundary() {
+async fn filename_only_passage_preserves_the_unicode_opening() {
     let app = App::new().await;
     let namespace = app.collection("Name with Unicode body").await;
-    // The two bytes of `é` straddle the passage limit.
-    let text = format!("{}xé and more", "x ".repeat(EXCERPT_BYTES / 2 - 1));
-    assert!(!text.is_char_boundary(EXCERPT_BYTES));
+    let text = format!("{}end", "délibérations ".repeat(300));
     let document_id = app
         .known_document(
             namespace,
@@ -386,7 +416,7 @@ async fn filename_only_passage_ends_at_a_utf8_boundary() {
     assert!(passage.quote().is_none());
     assert!(passage.segments.iter().all(|segment| !segment.highlight));
     assert_eq!(passage.citation.start_byte, 0);
-    assert_eq!(passage.citation.end_byte, EXCERPT_BYTES - 1);
+    assert_eq!(passage.text().split_whitespace().count(), 160);
     assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
     assert!(passage.has_more_after);
     let opened = open_quote(&app, namespace, &passage.citation).await;
@@ -468,9 +498,9 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         )
         .await
         .unwrap();
-    let (quote, spelling) = found.passages[0].quote().unwrap();
-    assert_eq!(spelling, "tailmarker");
-    assert_eq!(quote.start_byte, text.find("tailmarker").unwrap());
+    assert!(found.passages.is_empty());
+    assert!(found.partially_indexed);
+    assert_eq!(found.next_offset, None);
 
     // The full extraction and ranges are not constrained by passage size.
     let tail = text.find("tailmarker").unwrap();
@@ -541,8 +571,8 @@ async fn retained_citations_survive_selection_and_trash() {
     assert_eq!(old.figures.len(), 1);
     assert!(response.hits[0].passage.figures.is_empty());
 
-    // Select a replacement while reconciliation is stopped: current research
-    // must not return the old hit even though the index still has it.
+    // With reconciliation stopped, discovery keeps the indexed revision while
+    // direct reads already resolve the new selection.
     app.state.pipeline.unwatch(&namespace).await.unwrap();
     let storage = &app.state.storage;
     let new_revision = storage
@@ -560,19 +590,20 @@ async fn retained_citations_survive_selection_and_trash() {
     assert_ne!(old.revision, new_revision);
     let stale = app.search(namespace, "figure", 10).await;
     assert_eq!(stale.total_hits, 1, "the old revision is still indexed");
-    assert!(stale.hits.is_empty());
-    assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
+    assert_eq!(stale.hits[0].revision, old.revision);
+    assert_eq!(stale.hits[0].passage, response.hits[0].passage);
+    let found = app
+        .research()
+        .find(namespace, &document_id, Some(&old.revision), "figure", 0)
+        .await
+        .unwrap();
+    assert_eq!(found.passages.len(), stale.hits[0].match_count);
+    assert_eq!(found.passages[0].citation.revision, old.revision);
     assert_eq!(
         full_text(&app, namespace, &document_id).await,
         "replacement evidence for the reader"
     );
 
-    assert!(matches!(
-        app.research()
-            .find(namespace, &document_id, Some(&old.revision), "figure", 0)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
     let opened = open_quote(&app, namespace, &old_quote).await;
     assert_eq!(opened.markdown, old.markdown);
     assert_eq!(opened.revision, old.revision);
@@ -613,6 +644,13 @@ async fn retained_citations_survive_selection_and_trash() {
     app.wait_for_pipeline_idle(namespace).await;
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
+    assert!(matches!(
+        app.research()
+            .find(namespace, &document_id, Some(&old.revision), "figure", 0)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
+
     assert_eq!(
         refreshed.hits[0]
             .passage
@@ -764,11 +802,9 @@ async fn invalid_ranges_are_refused() {
     app.stop().await;
 }
 
-/// Trash hides a document from search, reading and figures immediately, even
-/// while the local index still holds its record; restore brings the same
-/// revision back.
+/// Trash updates the index before returning; restore reuses the extraction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trash_immediately_hides_stale_search_results_and_figures() {
+async fn trash_hides_a_document_from_discovery_and_direct_reads() {
     let app = App::new().await;
     let namespace = app.collection("Hidden").await;
     let document_id = app
@@ -779,9 +815,8 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.figures.len(), 1);
 
-    app.state.pipeline.unwatch(&namespace).await.unwrap();
     app.state
-        .storage
+        .pipeline
         .trash_document(namespace, &document_id)
         .await
         .unwrap();
@@ -791,12 +826,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
             .await,
         Err(ResearchError::NotFound { .. })
     ));
-    let stale = app.search(namespace, "figure", 10).await;
-    assert_eq!(stale.total_hits, 1, "the stale body is still indexed");
-    assert!(
-        stale.hits.is_empty(),
-        "a stale index record cannot disclose a trashed document"
-    );
+    assert_eq!(app.search(namespace, "figure", 10).await.total_hits, 0);
     assert!(matches!(
         app.research()
             .figure(namespace, &document_id, Some(&extraction.revision), 0)
@@ -809,13 +839,10 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
             .await,
         Err(ResearchError::NotFound { .. })
     ));
-    app.state.watch_namespace(namespace).await.unwrap();
-    app.wait_for_pipeline_idle(namespace).await;
     assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
     let research = app.research().documents(namespace, 10).await.unwrap();
     assert_eq!(research.total, 0);
     assert!(research.documents.is_empty());
-    assert_eq!(app.search(namespace, "figure", 10).await.total_hits, 0);
 
     app.state
         .pipeline
@@ -932,6 +959,12 @@ async fn two_collections_scope_citations_and_figure_access() {
         ));
     }
     // A document only in one collection is not reachable through the other.
+    assert!(matches!(
+        app.research()
+            .find(right, &left_only, None, "figure", 0)
+            .await,
+        Err(ResearchError::NotFound { .. })
+    ));
     let left_extraction = app.extraction(left, &left_only).await;
     assert!(matches!(
         app.research()

@@ -357,6 +357,8 @@ describe('Chat', () => {
 					}),
 					toolResult('2-0', 'find_in_document', {
 						kind: 'find',
+						partially_indexed: true,
+						coverage: searchCoverage({ partial: 1 }),
 						passages: matches,
 						more: false,
 					}),
@@ -368,6 +370,9 @@ describe('Chat', () => {
 		expect(screen.getByText('2 matches')).toBeVisible();
 		await fireEvent.click(label);
 		expect(screen.getByText('Matches skipped: 25')).toBeVisible();
+		expect(
+			screen.getByText('Only part of this document was indexed.'),
+		).toBeVisible();
 		expect(
 			screen
 				.getAllByRole('link', { name: /report\.pdf.*needle/ })

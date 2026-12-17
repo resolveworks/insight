@@ -99,8 +99,9 @@
 			{:else}
 				{@const search = outcome.kind === 'search'}
 				{@const evidence = search ? outcome.hits : outcome.passages}
-				{#if search}
-					{@render coverageNote(outcome.coverage)}
+				{@render coverageNote(outcome.coverage)}
+				{#if outcome.kind === 'find' && outcome.partially_indexed}
+					<p>Only part of this document was indexed.</p>
 				{/if}
 				{#if step.offset > 0}
 					<p>

@@ -347,11 +347,6 @@ impl Pipeline {
             .unwrap_or_default()
     }
 
-    /// A storage check contradicted an index result. Refresh the winning row.
-    pub(crate) async fn stale_result(&self, namespace: NamespaceId, id: &str) {
-        self.index_queue.enqueue(namespace, id.to_owned()).await;
-    }
-
     /// Current collection progress.
     pub async fn get_progress(&self, collection_id: &str) -> Option<PipelineProgress> {
         self.progress.get(collection_id).await

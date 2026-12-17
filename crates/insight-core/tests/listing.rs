@@ -1,4 +1,4 @@
-//! The agent previews the Documents catalog but does not trust stale rows.
+//! The agent previews the same indexed catalog as Documents.
 
 mod xberg_support;
 
@@ -57,19 +57,6 @@ async fn list_documents_uses_the_first_25_visible_catalog_rows_and_catalog_total
         preview.documents[0].name.as_deref(),
         Some("document-01.txt")
     );
-    // Hide a named row in iroh, leaving the same 25 candidates in milli.
-    app.state
-        .storage
-        .trash_document(ns, &preview.documents[0].id)
-        .await
-        .unwrap();
-    let stale = list_documents(&app, ns).await;
-    assert_eq!(stale.total, 26);
-    assert_eq!(
-        stale.documents,
-        &preview.documents[1..],
-        "no stale name or backfill"
-    );
     app.stop().await;
 }
 
@@ -111,17 +98,18 @@ async fn list_documents_hides_trash_when_the_record_arrives_under_an_unchanged_h
     // Complete just the blob, without a new entry or catalog reconciliation.
     app.state.storage.blobs.add_slice(bytes).await.unwrap();
     assert_eq!(app.head(ns, &id).await.record, Some(record));
+    assert_eq!(list_documents(&app, ns).await.documents, waiting.documents);
+
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
     let preview = list_documents(&app, ns).await;
-    assert_eq!(preview.total, 1, "the total is the local catalog count");
-    assert!(
-        preview.documents.is_empty(),
-        "a stale row must not expose trash"
-    );
+    assert_eq!(preview.total, 0);
+    assert!(preview.documents.is_empty());
     app.stop().await;
 }
 
 #[tokio::test]
-async fn list_documents_reports_coverage_only_for_the_selected_revision() {
+async fn list_documents_reports_coverage_for_the_indexed_revision() {
     let app = App::new().await;
     let ns = app.collection("Selections").await;
     let id = app
@@ -147,13 +135,17 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
             .unwrap();
         storage.select_extraction(ns, &id, &root).await.unwrap();
     }
+    assert_eq!(list_documents(&app, ns).await.documents, page.documents);
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
     let page = list_documents(&app, ns).await;
     let document = &page.documents[0];
     assert_eq!(document.id, id);
     assert!(matches!(document.status, DocumentStatus::Ready { .. }));
-    assert_eq!(document.partially_indexed, None);
+    assert_eq!(document.partially_indexed, Some(false));
 
     // A peer's selection can arrive before the artifact it names.
+    app.state.pipeline.unwatch(&ns).await.unwrap();
     {
         let storage = &app.state.storage;
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
@@ -170,6 +162,8 @@ async fn list_documents_reports_coverage_only_for_the_selected_revision() {
         .unwrap();
         doc.close().await.unwrap();
     }
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
     let page = list_documents(&app, ns).await;
     assert_eq!(page.documents[0].status, DocumentStatus::WaitingForEvidence);
     assert_eq!(page.documents[0].partially_indexed, None);

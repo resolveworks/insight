@@ -1,8 +1,8 @@
 //! Scoped research tools and the desktop document reader.
 //!
-//! Tools and search are restricted to active documents and their selected
-//! extractions. The desktop reader can also open a named, retained extraction
-//! by its exact collection, source and root, regardless of selection or trash.
+//! Discovery uses the active documents and selected revisions in milli.
+//! Direct reads resolve current evidence in iroh. The desktop reader can also
+//! open retained extractions by root, regardless of selection or trash.
 //! All offsets are UTF-8 bytes of the Markdown of one immutable root.
 
 use std::ops::Range;
@@ -220,9 +220,9 @@ impl DocumentSummary {
 /// A preview of the visible documents in the local catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentPage {
-    /// Count in the catalog snapshot, before the preview limit and storage checks.
+    /// Count in the catalog snapshot, before the preview limit.
     pub total: usize,
-    /// Preview rows still visible in storage.
+    /// Visible documents from the catalog snapshot.
     pub documents: Vec<DocumentSummary>,
     /// Completeness of the local search projection used by this preview.
     pub coverage: SearchCoverage,
@@ -290,9 +290,9 @@ pub struct SearchHit {
 /// A ranked search over one collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
-    /// Count in the index snapshot, before the limit and storage checks.
+    /// Count in the index snapshot, before the limit.
     pub total_hits: usize,
-    /// Next ranked document offset, before filtering stale results.
+    /// Next ranked document offset, if any.
     pub next_offset: Option<usize>,
     /// The returned documents in rank order.
     pub hits: Vec<SearchHit>,
@@ -300,8 +300,12 @@ pub struct SearchResponse {
     pub coverage: SearchCoverage,
 }
 
-/// A page of literal matches in one extraction, in document order.
+/// A page of keyword matches in one indexed extraction, in document order.
 pub struct FindPage {
+    /// Whether milli covers only the beginning of this extraction.
+    pub partially_indexed: bool,
+    /// Completeness of this collection's index.
+    pub coverage: SearchCoverage,
     /// One passage for each occurrence on this page.
     pub passages: Vec<Passage>,
     /// Number of occurrences to skip on the next page, if any.
@@ -358,9 +362,9 @@ pub enum ResearchError {
         revision: String,
     },
 
-    /// A literal find needs a bounded, nonempty string.
-    #[error("find text must be nonblank and at most 256 UTF-8 bytes")]
-    InvalidFindText,
+    /// A blank query cannot locate a body match.
+    #[error("find query must not be blank")]
+    EmptyFindQuery,
 
     /// The requested byte range cannot be sliced out of the evidence.
     #[error("{message}")]
@@ -389,8 +393,6 @@ pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
 
 /// Maximum occurrences in one find response.
 pub const FIND_LIMIT: usize = 25;
-/// Bytes of surrounding text on each side of a literal occurrence.
-const FIND_CONTEXT_BYTES: usize = 200;
 
 /// Largest number of ranked hits one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
@@ -409,8 +411,7 @@ impl Research {
         self.search_snapshot(collection_id).await.0
     }
 
-    /// Sample terms only from verified search. Unlike individual hits, term
-    /// counts cannot be checked against storage if coverage changes mid-scan.
+    /// Sample terms only from a verified, stable index snapshot.
     pub(crate) async fn collection_terms(
         &self,
         collection_id: &str,
@@ -451,12 +452,10 @@ impl Research {
     }
 
     // =====================================================================
-    // Listing
+    // Indexed discovery
     // =====================================================================
 
-    /// Preview the same catalog as Documents. Only recheck the first `limit`
-    /// candidates against iroh: a stale row must not disclose a trashed name
-    /// or report coverage for a selection that has since changed.
+    /// Preview the same catalog snapshot as Documents.
     pub async fn documents(
         &self,
         collection: NamespaceId,
@@ -464,100 +463,16 @@ impl Research {
     ) -> Result<DocumentPage, ResearchError> {
         let collection_id = collection.to_string();
         let snapshot = self.search_snapshot(&collection_id).await;
-        let mut coverage = snapshot.0;
-        let index = self.index_for(coverage.catalog)?;
+        let index = self.index_for(snapshot.0.catalog)?;
         let catalog = search::catalog_window(index, &collection_id, false, "", 0, limit, None)?;
-        let ids: Vec<_> = catalog
-            .documents
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect();
-        let heads = self
-            .storage
-            .document_heads_for(collection, &ids)
-            .await?
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        let indexed = if self.index_for(coverage.evidence).is_ok() {
-            Some(search::extractions_index_coverage(
-                index,
-                &collection_id,
-                heads
-                    .iter()
-                    .flatten()
-                    .filter_map(|head| Some((head.id.as_str(), searchable_revision(head)?))),
-            )?)
-        } else {
-            None
-        };
-        let mut stale = Vec::new();
-        let mut documents = Vec::with_capacity(heads.len());
-        for (row, head) in catalog.documents.iter().zip(heads) {
-            // A membership entry whose body is still arriving stays visible.
-            let Some(head) =
-                head.filter(|head| head.record.as_ref().is_none_or(DocumentRecord::is_active))
-            else {
-                mark_incomplete(&mut coverage.catalog);
-                if row.partially_indexed.is_some() {
-                    mark_incomplete(&mut coverage.evidence);
-                }
-                stale.push(row.id.as_str());
-                continue;
-            };
-            let available = self.storage.evidence_available(&head).await?;
-            let mut summary = summary_of(&head, available);
-            let catalog_stale = summary.name != row.name
-                || summary.membership != row.membership
-                || summary.imported_by != row.imported_by
-                || summary.imported_at != row.imported_at
-                || summary.status != row.status;
-            let mut evidence_stale = false;
-            if let Some(indexed) = &indexed {
-                let expected = available && searchable_revision(&head).is_some();
-                summary.partially_indexed = if expected {
-                    indexed.get(&head.id).copied()
-                } else {
-                    None
-                };
-                evidence_stale = (expected && summary.partially_indexed.is_none())
-                    || row.partially_indexed != summary.partially_indexed
-                    || (row.partially_indexed.is_some() && row.name != summary.name);
-            }
-            if catalog_stale {
-                mark_incomplete(&mut coverage.catalog);
-            }
-            if evidence_stale {
-                mark_incomplete(&mut coverage.evidence);
-            }
-            if catalog_stale || evidence_stale {
-                stale.push(row.id.as_str());
-            }
-            documents.push(summary);
-        }
-        for id in stale {
-            self.pipeline.stale_result(collection, id).await;
-        }
-        if snapshot != self.search_snapshot(&collection_id).await {
-            mark_incomplete(&mut coverage.catalog);
-            mark_incomplete(&mut coverage.evidence);
-        }
         Ok(DocumentPage {
             total: catalog.total,
-            documents,
-            coverage,
+            documents: catalog.documents,
+            coverage: self.coverage_after(&collection_id, snapshot).await,
         })
     }
 
-    // =====================================================================
-    // Search
-    // =====================================================================
-
-    /// Ranked search over one collection's active, ready documents.
-    /// `offset` and `limit` count documents, not matching passages.
-    ///
-    /// Each hit is re-checked against storage: a document that has been
-    /// trashed, whose selection changed, or whose artifact is not local is not
-    /// returned.
+    /// Ranked search over one index snapshot. Offsets and totals count documents.
     pub async fn search(
         &self,
         collection: NamespaceId,
@@ -567,9 +482,8 @@ impl Research {
     ) -> Result<SearchResponse, ResearchError> {
         let collection_id = collection.to_string();
         let snapshot = self.search_snapshot(&collection_id).await;
-        let mut coverage = snapshot.0;
         let results = search::search_index(
-            self.index_for(coverage.evidence)?,
+            self.index_for(snapshot.0.evidence)?,
             SearchParams {
                 query,
                 limit: limit.min(MAX_SEARCH_HITS),
@@ -577,89 +491,17 @@ impl Research {
                 collection_id: &collection_id,
             },
         )?;
-
-        // Stale candidates still consumed a position in milli's ranked page.
         let end = offset + results.hits.len();
-        let next_offset = (!results.hits.is_empty() && end < results.total_hits).then_some(end);
-        let mut hits = Vec::with_capacity(results.hits.len());
-        for hit in results.hits {
-            let (record, revision, evidence) = match self
-                .ready_document(collection, &hit.document_id, Some(&hit.result_revision))
-                .await
-            {
-                Ok(resolved) => resolved,
-                // A hidden document and content that is not here are not
-                // disclosed; a storage failure is not a verdict about the
-                // query.
-                Err(
-                    ResearchError::NotFound { .. }
-                    | ResearchError::NotExtracted { .. }
-                    | ResearchError::WaitingForContent { .. }
-                    | ResearchError::StaleRevision { .. },
-                ) => {
-                    mark_incomplete(&mut coverage.evidence);
-                    self.pipeline
-                        .stale_result(collection, &hit.document_id)
-                        .await;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if record.name != hit.document_name {
-                mark_incomplete(&mut coverage.evidence);
-                self.pipeline
-                    .stale_result(collection, &hit.document_id)
-                    .await;
-                continue;
-            }
-
-            let (start, end, quote) = match hit.excerpt {
-                Some(excerpt) => (excerpt.start_byte, excerpt.end_byte, Some(excerpt.quote)),
-                None => (
-                    0,
-                    evidence.text.floor_char_boundary(search::EXCERPT_BYTES),
-                    None,
-                ),
-            };
-            let passage = window(
-                &evidence.text,
-                &record.name,
-                &collection_id,
-                &hit.document_id,
-                &revision,
-                start,
-                end,
-                quote,
-            )?;
-
-            hits.push(SearchHit {
-                document_id: hit.document_id,
-                document_name: record.name,
-                revision,
-                score: search::compute_hit_score(&hit.scores),
-                partially_indexed: hit.partially_indexed,
-                match_count: hit.match_count,
-                passage,
-            });
-        }
-
-        if snapshot != self.search_snapshot(&collection_id).await {
-            mark_incomplete(&mut coverage.evidence);
-        }
         Ok(SearchResponse {
             total_hits: results.total_hits,
-            next_offset,
-            hits,
-            coverage,
+            next_offset: (!results.hits.is_empty() && end < results.total_hits).then_some(end),
+            hits: results.hits,
+            coverage: self.coverage_after(&collection_id, snapshot).await,
         })
     }
 
-    // =====================================================================
-    // Reading
-    // =====================================================================
-
-    /// Find a literal string, ignoring case, in the full selected extraction.
-    /// A page counts non-overlapping occurrences, not bytes or index positions.
+    /// Page through milli's body matches for one indexed document. A pinned
+    /// revision must match the index even when this query has no results.
     pub async fn find(
         &self,
         collection: NamespaceId,
@@ -668,45 +510,47 @@ impl Research {
         query: &str,
         offset: usize,
     ) -> Result<FindPage, ResearchError> {
-        if query.trim().is_empty() || query.len() > 256 {
-            return Err(ResearchError::InvalidFindText);
+        if query.trim().is_empty() {
+            return Err(ResearchError::EmptyFindQuery);
         }
-        let (record, revision, evidence) = self
-            .ready_document(collection, document_id, revision)
-            .await?;
         let collection_id = collection.to_string();
-        let text = &evidence.text;
-        // Lowercasing the document can change its byte offsets. Match against
-        // the original instead; punctuation in the query is always literal.
-        let pattern = regex::RegexBuilder::new(&regex::escape(query))
-            .case_insensitive(true)
-            .build()
-            .map_err(anyhow::Error::from)?;
-        let mut matches = pattern.find_iter(text).skip(offset);
-        let passages = matches
-            .by_ref()
-            .take(FIND_LIMIT)
-            .map(|found| {
-                let start =
-                    text.ceil_char_boundary(found.start().saturating_sub(FIND_CONTEXT_BYTES));
-                let end = text.floor_char_boundary(found.end() + FIND_CONTEXT_BYTES);
-                window(
-                    text,
-                    &record.name,
-                    &collection_id,
-                    document_id,
-                    &revision,
-                    start,
-                    end,
-                    Some(found.range()),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let next_offset = matches.next().map(|_| offset + passages.len());
+        let snapshot = self.search_snapshot(&collection_id).await;
+        let page = search::find_in_document(
+            self.index_for(snapshot.0.evidence)?,
+            &collection_id,
+            document_id,
+            query,
+            offset,
+        )?
+        .ok_or_else(|| ResearchError::NotFound {
+            document_id: document_id.to_owned(),
+        })?;
+        if let Some(expected) = revision.filter(|expected| *expected != page.revision) {
+            return Err(ResearchError::StaleRevision {
+                document_id: document_id.to_owned(),
+                revision: expected.to_owned(),
+            });
+        }
         Ok(FindPage {
-            passages,
-            next_offset,
+            passages: page.passages,
+            partially_indexed: page.partially_indexed,
+            next_offset: page.next_offset,
+            coverage: self.coverage_after(&collection_id, snapshot).await,
         })
+    }
+
+    /// A page is consistent within milli, but may predate a concurrent commit.
+    async fn coverage_after(
+        &self,
+        collection_id: &str,
+        snapshot: (SearchCoverage, u64),
+    ) -> SearchCoverage {
+        let mut coverage = snapshot.0;
+        if snapshot != self.search_snapshot(collection_id).await {
+            mark_incomplete(&mut coverage.catalog);
+            mark_incomplete(&mut coverage.evidence);
+        }
+        coverage
     }
 
     /// Read a bounded window of a document's current evidence.
@@ -736,8 +580,7 @@ impl Research {
             &collection.to_string(),
             document_id,
             &revision,
-            start_byte,
-            end,
+            start_byte..end,
             None,
         )?;
         passage.figures = figure_handles(&evidence.resources);
@@ -1050,11 +893,6 @@ fn figure_handles(resources: &[ResourceRef]) -> Vec<FigureHandle> {
         .collect()
 }
 
-/// The revision that can qualify for Research, subject to local availability.
-fn searchable_revision(head: &DocumentHead) -> Option<&str> {
-    head.selection.revision().filter(|_| head.is_active())
-}
-
 /// Build one document's listing summary.
 ///
 /// `evidence_available` is whether the selected extraction's whole artifact is
@@ -1090,16 +928,14 @@ pub(crate) fn summary_of(head: &DocumentHead, evidence_available: bool) -> Docum
     }
 }
 
-/// Build a passage for the byte window `[start, end)` of `text`.
-#[allow(clippy::too_many_arguments)]
-fn window(
+/// Build a citable passage from an indexed or directly read extraction.
+pub(crate) fn window(
     text: &str,
     document_name: &str,
     collection_id: &str,
     document_id: &str,
     revision: &str,
-    start: usize,
-    end: usize,
+    Range { start, end }: Range<usize>,
     highlight: Option<Range<usize>>,
 ) -> Result<Passage, ResearchError> {
     if start > text.len()

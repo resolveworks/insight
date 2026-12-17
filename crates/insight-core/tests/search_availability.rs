@@ -93,9 +93,21 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
         wait_for_coverage(&app, namespace, SearchState::Ready).await;
     }
 
-    let broken = iroh_blobs::Hash::new(b"original of the malformed member").to_hex();
+    let broken = app
+        .import_file(left, "before.txt", b"obsolete canary")
+        .await;
+    app.wait_for_hits(left, "obsolete", 1).await;
     write_membership(&app, left, &broken, b"not valid JSON".to_vec()).await;
     wait_for_coverage(&app, left, SearchState::Incomplete).await;
+
+    // A previous searchable revision must not survive a failed membership update.
+    assert!(app.search(left, "obsolete", 10).await.hits.is_empty());
+    assert!(matches!(
+        app.research()
+            .find(left, &broken, None, "obsolete", 0)
+            .await,
+        Err(insight_core::research::ResearchError::NotFound { .. })
+    ));
 
     // Healthy evidence can still be updated in the affected collection.
     app.commit_text(left, &left_id, "Updated canary evidence")
@@ -124,6 +136,10 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
     wait_for_coverage(&app, left, SearchState::Ready).await;
     let page = app.research().documents(left, 10).await.unwrap();
     assert_eq!(page.total, 2);
+    assert_eq!(
+        app.search(left, "obsolete", 10).await.hits[0].document_id,
+        broken
+    );
     assert!(page.documents.iter().any(|row| row.id == left_id));
     assert!(page
         .documents

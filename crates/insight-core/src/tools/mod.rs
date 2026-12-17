@@ -94,7 +94,7 @@ fn namespace(state: &ToolState) -> Result<iroh_docs::NamespaceId, ToolExecutionE
 fn research_error(error: ResearchError) -> ToolExecutionError {
     match error {
         ResearchError::NotFound { .. } => ToolExecutionError::not_found(error.to_string()),
-        ResearchError::InvalidFindText | ResearchError::InvalidRange { .. } => {
+        ResearchError::EmptyFindQuery | ResearchError::InvalidRange { .. } => {
             ToolExecutionError::invalid_args(error.to_string())
         }
         ResearchError::SearchChecking
@@ -135,7 +135,7 @@ pub struct SearchArgs {
 /// The search tool's ranked results with citable passage handles.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchOutput {
-    /// Count in the index snapshot, before the tool's limit and storage checks.
+    /// Count in the index snapshot, before the tool's limit.
     pub total_hits: usize,
     /// Offset for the next page of documents, or null at the end.
     pub next_offset: Option<usize>,
@@ -166,7 +166,7 @@ impl Tool for SearchCollection {
 
     fn description(&self) -> String {
         format!(
-            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` and `revision` with `find_in_document` for literal matches or `read_document` for more context."
+            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` and `revision` with `find_in_document` for more keyword matches or `read_document` for more context."
         )
     }
 
@@ -217,7 +217,7 @@ impl Tool for SearchCollection {
 
 // ==================== find_in_document ====================
 
-/// Literal search in one known document, including text outside the index.
+/// Keyword search within one indexed document.
 pub struct FindInDocument {
     state: ToolState,
 }
@@ -234,7 +234,7 @@ impl FindInDocument {
 pub struct FindArgs {
     /// Document ID from a search, listing or citation.
     pub document: String,
-    /// Literal text to locate, case-insensitive (1–256 UTF-8 bytes).
+    /// Keywords or a double-quoted phrase, as in `search_collection`.
     pub query: String,
     /// Use the citation's revision when available, including for the next page.
     pub revision: Option<String>,
@@ -245,6 +245,10 @@ pub struct FindArgs {
 /// One page of citable matches within a document.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FindOutput {
+    /// Whether only part of this document was indexed.
+    pub partially_indexed: bool,
+    /// Collection index coverage, even on an empty page.
+    pub coverage: SearchCoverage,
     /// Matches in document order.
     pub passages: Vec<ToolPassage>,
     /// Occurrences to skip, or null at the end.
@@ -258,7 +262,7 @@ impl Tool for FindInDocument {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        format!("Find literal text (ignoring case) in one document's full extraction, even beyond the index. Returns up to {FIND_LIMIT} non-overlapping occurrences in document order with citable context. For more matches, pass a non-null `next_offset` as `offset`. To read further, use `read_document` with the citation's start_byte, not this tool's offset.")
+        format!("Find body matches within one indexed document using the same keywords, prefixes, typo tolerance and quoted phrases as `search_collection`. Returns up to {FIND_LIMIT} matches in document order with citable context. Check `coverage` and `partially_indexed` even on empty pages. For more matches, pass a non-null `next_offset` as `offset`. To read further, use `read_document` with the citation's start_byte, not this tool's offset.")
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -283,6 +287,8 @@ impl Tool for FindInDocument {
             .await
             .map_err(research_error)?;
         Ok(FindOutput {
+            partially_indexed: page.partially_indexed,
+            coverage: page.coverage,
             passages: page
                 .passages
                 .into_iter()
@@ -525,7 +531,6 @@ mod tests {
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
-    use crate::pipeline::SearchState;
     use crate::research::{Citation, DocumentStatus};
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
@@ -814,21 +819,13 @@ mod tests {
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        app.storage
+        app.pipeline
             .trash_document(namespace, &document_id)
             .await
             .unwrap();
-
         let response = search(&state, "digital").await.unwrap();
         assert!(response.hits.is_empty());
-        assert_eq!(response.coverage.evidence, SearchState::Incomplete);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while search(&state, "digital").await.unwrap().total_hits != 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("search did not trigger reconciliation of the trashed hit");
+        assert_eq!(response.total_hits, 0);
         let err = read(
             &state,
             ReadArgs {
@@ -891,30 +888,17 @@ mod tests {
         assert!(matches!(document.status, DocumentStatus::Ready { .. }));
         assert_eq!(document.partially_indexed, Some(false));
 
-        // Bypass the pipeline to leave a stale row behind in the catalog.
-        app.storage
+        app.pipeline
             .trash_document(namespace, &document_id)
             .await
             .unwrap();
         let list = ListDocuments::new(scope(&app, namespace, false));
-        let mut context = ToolContext::new();
-        let stale = list.call(&mut context, ListDocumentsArgs {}).await.unwrap();
-        assert!(stale.documents.is_empty());
-        assert_eq!(stale.coverage.catalog, SearchState::Incomplete);
-        assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while list
-                .call(&mut context, ListDocumentsArgs {})
-                .await
-                .unwrap()
-                .total
-                != 0
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the listing did not trigger reconciliation of the trashed row");
+        let page = list
+            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+            .await
+            .unwrap();
+        assert!(page.documents.is_empty());
+        assert_eq!(page.total, 0);
     }
 
     /// Tool schemas name their required arguments.

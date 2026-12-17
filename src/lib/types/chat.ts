@@ -52,7 +52,13 @@ export type ToolActivity =
 			coverage: SearchCoverage;
 			more: boolean;
 	  }
-	| { kind: 'find'; passages: PassageRef[]; more: boolean }
+	| {
+			kind: 'find';
+			passages: PassageRef[];
+			partially_indexed: boolean;
+			coverage: SearchCoverage;
+			more: boolean;
+	  }
 	| { kind: 'read'; passage: PassageRef }
 	| { kind: 'figure'; figure: FigureRef; image_supplied: boolean }
 	| {

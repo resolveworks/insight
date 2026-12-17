@@ -63,7 +63,7 @@ pub struct SearchPreview {
 pub enum ToolActivity {
     /// A page of ranked documents.
     Search {
-        /// Count before pagination and availability checks.
+        /// Indexed document count before pagination.
         total_hits: usize,
         /// Previews in rank order.
         hits: Vec<SearchPreview>,
@@ -72,8 +72,12 @@ pub enum ToolActivity {
         /// Whether another page was available.
         more: bool,
     },
-    /// Literal matches in a single extraction.
+    /// Keyword matches in a single indexed extraction.
     Find {
+        /// Whether only part of this document was indexed.
+        partially_indexed: bool,
+        /// Index coverage at the time of this call.
+        coverage: SearchCoverage,
         /// Matches in document order.
         passages: Vec<PassageRef>,
         /// Whether another page was available.
@@ -660,6 +664,8 @@ impl Passages {
             "find_in_document" => {
                 let output = FindOutput::deserialize(value).expect("invalid find result");
                 ToolActivity::Find {
+                    partially_indexed: output.partially_indexed,
+                    coverage: output.coverage,
                     passages: output
                         .passages
                         .into_iter()

@@ -105,6 +105,25 @@ pub(super) async fn reconcile(
         }
         if outcomes.iter().any(|o| o.failed()) {
             log::error!("Search reconciliation incomplete");
+            // Discovery trusts milli. A catalog failure can leave an earlier
+            // membership or selection visible. Evict only those rows; retain
+            // their failed coverage so the next reconciliation restores them.
+            let stale: Vec<_> = batch
+                .iter()
+                .zip(&outcomes)
+                .filter(|(_, outcome)| **outcome == Outcome::CatalogFailed)
+                .map(|(&id, _)| id.to_owned())
+                .collect();
+            if !stale.is_empty() {
+                match search_index
+                    .delete_documents(collection.clone(), stale)
+                    .await
+                {
+                    Ok(true) => progress.catalog_changed(&collection).await,
+                    Ok(false) => (),
+                    Err(_) => log::error!("Could not evict unverified catalog rows"),
+                }
+            }
         }
         for (&id, outcome) in batch.iter().zip(outcomes) {
             if let Some(queue) = defer {
@@ -586,7 +605,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(result.hits.as_slice(), [hit] if hit.document_id == other
-            && hit.result_revision == wrong_source_root)
+            && hit.revision == wrong_source_root)
         );
         test.stop(worker).await;
     }
