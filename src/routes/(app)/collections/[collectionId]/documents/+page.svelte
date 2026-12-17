@@ -36,6 +36,7 @@
 	let controls = $state<HTMLElement>();
 	let leavingScope: string | undefined;
 
+	let pickingFiles = $state(false);
 	let importError = $state<string | null>(null);
 
 	const collection = $derived(data.collection);
@@ -140,12 +141,11 @@
 		}
 	}
 
-	async function importDocuments() {
-		const target = collectionId;
-		importError = null;
+	async function pickFiles() {
+		pickingFiles = true;
 		try {
 			const { extensions } = await getImportCapabilities();
-			const files = await open({
+			return await open({
 				multiple: true,
 				filters: [
 					{
@@ -154,9 +154,17 @@
 					},
 				],
 			});
-			if (!files) return;
-			const paths = Array.isArray(files) ? files : [files];
-			await startImport(target, paths);
+		} finally {
+			pickingFiles = false;
+		}
+	}
+
+	async function importDocuments() {
+		const target = collectionId;
+		importError = null;
+		try {
+			const paths = await pickFiles();
+			if (paths) await startImport(target, paths);
 		} catch (e) {
 			if (target === collectionId) importError = describeError(e);
 		}
@@ -222,7 +230,11 @@
 				/>
 				{#if !trashed && canImport}
 					<div class="ml-auto">
-						<Button variant="solid" onclick={importDocuments}>
+						<Button
+							variant="solid"
+							disabled={pickingFiles}
+							onclick={importDocuments}
+						>
 							<Icon name="plus" /> Add files
 						</Button>
 					</div>

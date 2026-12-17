@@ -763,6 +763,23 @@ describe('Collection documents page', () => {
 		});
 	});
 
+	it('opens only one picker on double-click and re-enables Add files on cancel', async () => {
+		const picker = Promise.withResolvers<null>();
+		vi.mocked(open).mockReturnValue(picker.promise);
+		mockIPC((cmd) => {
+			if (cmd === 'get_import_capabilities') return capabilities;
+		});
+		renderPage();
+		const addFiles = screen.getByRole('button', { name: 'Add files' });
+
+		await userEvent.setup().dblClick(addFiles);
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(addFiles).toBeDisabled();
+
+		await act(() => picker.resolve(null));
+		expect(addFiles).toBeEnabled();
+	});
+
 	it('can add more files while the first import command is pending', async () => {
 		const requests: Array<{ args: unknown; finish: () => void }> = [];
 		vi.mocked(open)
