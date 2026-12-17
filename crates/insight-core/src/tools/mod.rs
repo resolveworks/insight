@@ -18,12 +18,12 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{DocumentPage, Passage, Research, ResearchError, SearchHit};
+use crate::research::{DocumentPage, Passage, Research, ResearchError};
 
 use crate::AppState;
 
 /// Maximum number of documents [`Search`] returns.
-const SEARCH_LIMIT: usize = 15;
+const SEARCH_LIMIT: usize = 25;
 /// Maximum number of documents [`ListDocuments`] shows.
 const MAX_DOCUMENTS_TO_SHOW: usize = 25;
 /// Characters read by [`Read`] when `max_bytes` is omitted.
@@ -125,6 +125,9 @@ impl Search {
 pub struct SearchArgs {
     /// The keyword search query.
     pub query: String,
+    /// Number of ranked documents to skip (default 0). For another page,
+    /// use `next_offset` from a search with the same query.
+    pub offset: Option<usize>,
 }
 
 /// The search tool's ranked results with citable passage handles.
@@ -132,20 +135,23 @@ pub struct SearchArgs {
 pub struct SearchOutput {
     /// Count in the index snapshot, before the tool's limit and storage checks.
     pub total_hits: usize,
-    /// The returned hits in rank order.
+    /// Offset for the next page of documents, or null at the end.
+    pub next_offset: Option<usize>,
+    /// The returned documents in rank order.
     pub hits: Vec<SearchToolHit>,
     /// Search completeness, even when no matches are returned.
     pub coverage: SearchCoverage,
 }
 
-/// One search hit and the handle for its bounded passage.
+/// One ranked document with individually citable passages.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchToolHit {
-    /// Handle for the hit's `passage`, scoped to the conversation.
-    pub handle: String,
-    /// The ranked hit and its evidence.
-    #[serde(flatten)]
-    pub hit: SearchHit,
+    /// The document's relevance score.
+    pub score: f64,
+    /// Whether only part of the text is indexed for discovery.
+    pub partially_indexed: bool,
+    /// All body matches in text order, or the opening for a filename-only hit.
+    pub passages: Vec<ToolPassage>,
 }
 
 impl Tool for Search {
@@ -156,7 +162,7 @@ impl Tool for Search {
 
     fn description(&self) -> String {
         format!(
-            "Keyword full-text search over the collection's documents. Returns up to {SEARCH_LIMIT} ranked hits and their search coverage, even with no matches. Each hit has a handle for its bounded passage: the matched text with context, or the start of the document for a filename-only hit. Use the handle to cite exact wording from that passage in your answer. For more text, pass the document, revision and starting byte from the passage's citation to `read`."
+            "Search document text and filenames. Returns up to {SEARCH_LIMIT} ranked documents, each with a passage for every body match or the opening for a filename-only match. Each passage has its own citation handle. To get another page of documents, repeat the query with a non-null `next_offset` as `offset`. `total_hits` counts indexed documents, not passages; check coverage even on empty pages. To read further, pass the document ID, revision and byte offset from a passage's citation to `read`."
         )
     }
 
@@ -174,20 +180,34 @@ impl Tool for Search {
         let response = self
             .state
             .research()
-            .search(namespace, &args.query, SEARCH_LIMIT)
+            .search(
+                namespace,
+                &args.query,
+                args.offset.unwrap_or(0),
+                SEARCH_LIMIT,
+            )
             .await
             .map_err(research_error)?;
 
         log::info!("Search completed: hits={}", response.hits.len());
         Ok(SearchOutput {
             total_hits: response.total_hits,
+            next_offset: response.next_offset,
             coverage: response.coverage,
             hits: response
                 .hits
                 .into_iter()
                 .map(|hit| SearchToolHit {
-                    handle: self.state.passage_handle(),
-                    hit,
+                    score: hit.score,
+                    partially_indexed: hit.partially_indexed,
+                    passages: hit
+                        .passages
+                        .into_iter()
+                        .map(|passage| ToolPassage {
+                            handle: self.state.passage_handle(),
+                            passage,
+                        })
+                        .collect(),
                 })
                 .collect(),
         })
@@ -226,9 +246,9 @@ pub struct ReadArgs {
     pub figure: Option<usize>,
 }
 
-/// The read tool's bounded text output.
+/// A citable passage returned by search or a text read.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ReadPassage {
+pub struct ToolPassage {
     /// Handle for this passage, scoped to the conversation.
     pub handle: String,
     /// The passage and its evidence.
@@ -262,7 +282,7 @@ pub struct ReadFigure {
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ReadEvidence {
-    Passage(ReadPassage),
+    Passage(ToolPassage),
     Figure(ReadFigure),
 }
 
@@ -311,7 +331,7 @@ impl Tool for Read {
             .await
             .map_err(research_error)?;
 
-        let output = ReadPassage {
+        let output = ToolPassage {
             handle: self.state.passage_handle(),
             passage,
         };
@@ -460,7 +480,7 @@ mod tests {
         let research = app.research();
         let document_id = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
-                let result = research.search(namespace, query, 10).await.unwrap();
+                let result = research.search(namespace, query, 0, 10).await.unwrap();
                 if let Some(hit) = result.hits.into_iter().next() {
                     break hit.document_id;
                 }
@@ -483,6 +503,7 @@ mod tests {
                 &mut ToolContext::new(),
                 SearchArgs {
                     query: query.to_string(),
+                    offset: None,
                 },
             )
             .await
@@ -514,25 +535,20 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
-        let SearchToolHit { handle, hit } = &response.hits[0];
-        assert_eq!(hit.document_id, document_id);
-        let quote = hit.quote.as_ref().expect("a body match has a quote");
-        assert_eq!(hit.passage.quote(), "digital");
+        let ToolPassage { handle, passage } = &response.hits[0].passages[0];
+        let (quote, text) = passage.quote().expect("a body match has a quote");
+        assert_eq!(quote.document_id, document_id);
+        assert_eq!(text, "digital");
         assert_eq!(
             quote.start_byte,
-            hit.passage.citation.start_byte
-                + hit
-                    .passage
-                    .text()
-                    .find("digital")
-                    .expect("quote in passage")
+            passage.citation.start_byte + passage.text().find("digital").unwrap()
         );
 
         let output = read(
             &state,
             ReadArgs {
-                document: hit.document_id.clone(),
-                revision: Some(hit.revision.clone()),
+                document: quote.document_id,
+                revision: Some(quote.revision),
                 offset: Some(quote.start_byte),
                 max_bytes: Some(32),
                 figure: None,
@@ -540,7 +556,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let read: ReadPassage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        let read: ToolPassage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
         assert!(read.passage.text().starts_with("digital"));
         assert_ne!(
             &read.handle, handle,
@@ -559,7 +575,8 @@ mod tests {
 
         let response = search(&state, "quarterly_report").await.unwrap();
         assert_eq!(response.hits.len(), 1);
-        assert!(response.hits[0].hit.quote.is_none());
+        assert_eq!(response.hits[0].passages.len(), 1);
+        assert!(response.hits[0].passages[0].passage.quote().is_none());
     }
 
     /// A figure can be opened by occurrence: as an image for a vision-capable
@@ -586,7 +603,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let ReadPassage { passage, .. } =
+        let ToolPassage { passage, .. } =
             serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
         assert_eq!(passage.figures.len(), 1);
         assert_eq!(passage.figures[0].occurrence, 0);
@@ -648,8 +665,11 @@ mod tests {
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        let hit = search(&state, "digital").await.unwrap().hits.remove(0).hit;
-        let quote = hit.quote.clone().expect("a body match has a quote");
+        let response = search(&state, "digital").await.unwrap();
+        let (quote, _) = response.hits[0].passages[0]
+            .passage
+            .quote()
+            .expect("a body match has a quote");
         // Publish different evidence and select it, as a peer's re-extraction
         // would.
         let new_root = app
@@ -676,7 +696,7 @@ mod tests {
             &state,
             ReadArgs {
                 document: document_id.clone(),
-                revision: Some(hit.revision.clone()),
+                revision: Some(quote.revision.clone()),
                 offset: Some(quote.start_byte),
                 max_bytes: Some(16),
                 figure: None,
@@ -840,15 +860,24 @@ mod tests {
         let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        let hit = search(&state, "digital").await.unwrap().hits.remove(0).hit;
+        let response = search(&state, "digital").await.unwrap();
         let Citation {
             collection_id,
             document_id: cited,
             revision,
             ..
-        } = hit.passage.citation.clone();
+        } = response.hits[0].passages[0].passage.citation.clone();
         assert_eq!(collection_id, namespace.to_string());
         assert_eq!(cited, document_id);
-        assert_eq!(revision, hit.revision);
+        assert_eq!(
+            revision,
+            state
+                .research()
+                .read(namespace, &document_id, None, 0, 1)
+                .await
+                .unwrap()
+                .citation
+                .revision
+        );
     }
 }

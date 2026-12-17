@@ -40,7 +40,7 @@ Tell a clear, concise story at the level of detail the question warrants. It sho
 
 Search for relevant documents and read further when you need more context. Use the latest coverage from `search` and `list_documents` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
-Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search hit or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
+Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from an individual search passage or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
@@ -701,7 +701,7 @@ mod tests {
         let research = state.research();
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                let result = research.search(namespace, query, 10).await.unwrap();
+                let result = research.search(namespace, query, 0, 10).await.unwrap();
                 if result.coverage.evidence == SearchState::Ready
                     && result.hits.iter().any(|hit| hit.document_id == document_id)
                 {
@@ -713,6 +713,69 @@ mod tests {
         .await
         .expect("the imported document never became searchable");
         document_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_search_matches_have_independent_citations_live_and_reopened() {
+        let (temp, state) = test_state().await;
+        let id = "conv-matches";
+        let collection = setup_conversation(&state, id, "Contracts", BASE_SYSTEM_PROMPT).await;
+        let text = format!(
+            "First tender approved. {}Last tender cancelled.",
+            "Notes. ".repeat(300)
+        );
+        import_searchable(
+            &state,
+            collection.parse().unwrap(),
+            temp.path().join("minutes.txt"),
+            text.as_bytes(),
+            "tender",
+        )
+        .await;
+        let model = mock_model(MockCompletionModel::from_stream_turns([
+            tool_call_stream_turn_for("tender"),
+            text_stream_turn(
+                r#"[[cite:{"passage":"p0-1","quote":"First tender"}]] and [[cite:{"passage":"p0-2","quote":"Last tender"}]]"#,
+            ),
+        ]));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        send_message_with_model(
+            &state,
+            &collection,
+            id,
+            "Which tenders?".into(),
+            model,
+            move |event| sink.lock().unwrap().push(event),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let stored = from_messages(&load_history(&state, &collection, id).await.unwrap(), 0);
+        let events = events.lock().unwrap();
+        let Some(ChatEvent::RunFinished { items }) = events.last() else {
+            panic!("expected a completed run")
+        };
+        assert_eq!(items, &stored);
+        let result = stored
+            .iter()
+            .find(|item| item.kind == TranscriptKind::ToolResult)
+            .unwrap();
+        assert_eq!(result.evidence.len(), 2);
+        let answer = &stored.last().unwrap().answer_citations;
+        assert_eq!(answer.len(), 2);
+        for (index, (start, _)) in text.match_indices("tender").enumerate() {
+            let crate::chat::EvidenceRef::Passage { citation, quote } = &result.evidence[index]
+            else {
+                panic!("expected a text match")
+            };
+            assert_eq!(quote.as_deref(), Some("tender"));
+            assert_eq!(citation.start_byte, start);
+            assert_eq!(citation.end_byte, start + "tender".len());
+            assert!(answer[index].verified);
+            assert_eq!(answer[index].ranges[0].end_byte, citation.end_byte);
+        }
+        assert!(events.iter().any(|event| matches!(event, ChatEvent::ItemUpserted { item } if item.streaming && item.answer_citations == *answer)));
     }
 
     /// The run cites exact words from a search result and links unmatched

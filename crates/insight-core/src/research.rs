@@ -81,13 +81,24 @@ pub struct Passage {
 }
 
 impl Passage {
-    /// The cited text, verbatim.
-    pub fn quote(&self) -> String {
-        self.segments
-            .iter()
-            .filter(|segment| segment.highlight)
-            .map(|segment| segment.text.as_str())
-            .collect()
+    /// The exact location and text of this passage's highlighted search match.
+    pub fn quote(&self) -> Option<(Citation, &str)> {
+        let mut start_byte = self.citation.start_byte;
+        for segment in &self.segments {
+            let end_byte = start_byte + segment.text.len();
+            if segment.highlight {
+                return Some((
+                    Citation {
+                        start_byte,
+                        end_byte,
+                        ..self.citation.clone()
+                    },
+                    &segment.text,
+                ));
+            }
+            start_byte = end_byte;
+        }
+        None
     }
 
     /// The whole passage text.
@@ -271,13 +282,9 @@ pub struct SearchHit {
     pub score: f64,
     /// Whether part of the document is outside the search index's coverage.
     pub partially_indexed: bool,
-    /// The passage the hit points at: the match with bounded context, or the
-    /// start of the document for a filename-only hit.
-    pub passage: Passage,
-    /// The exact matched text, when the body matched. `None` for a
-    /// filename-only hit, which has no body quote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<Citation>,
+    /// One passage per body match in text order, or the document opening
+    /// without a highlight when only the filename matched.
+    pub passages: Vec<Passage>,
 }
 
 /// A ranked search over one collection.
@@ -285,7 +292,9 @@ pub struct SearchHit {
 pub struct SearchResponse {
     /// Count in the index snapshot, before the limit and storage checks.
     pub total_hits: usize,
-    /// The returned hits.
+    /// Next ranked document offset, before filtering stale results.
+    pub next_offset: Option<usize>,
+    /// The returned documents in rank order.
     pub hits: Vec<SearchHit>,
     /// Completeness of the local search projection used by this query.
     pub coverage: SearchCoverage,
@@ -527,6 +536,7 @@ impl Research {
     // =====================================================================
 
     /// Ranked search over one collection's active, ready documents.
+    /// `offset` and `limit` count documents, not matching passages.
     ///
     /// Each hit is re-checked against storage: a document that has been
     /// trashed, whose selection changed, or whose artifact is not local is not
@@ -535,6 +545,7 @@ impl Research {
         &self,
         collection: NamespaceId,
         query: &str,
+        offset: usize,
         limit: usize,
     ) -> Result<SearchResponse, ResearchError> {
         let collection_id = collection.to_string();
@@ -545,11 +556,14 @@ impl Research {
             SearchParams {
                 query,
                 limit: limit.min(MAX_SEARCH_HITS),
-                offset: 0,
+                offset,
                 collection_id: &collection_id,
             },
         )?;
 
+        // Stale candidates still consumed a position in milli's ranked page.
+        let end = offset + results.hits.len();
+        let next_offset = (!results.hits.is_empty() && end < results.total_hits).then_some(end);
         let mut hits = Vec::with_capacity(results.hits.len());
         for hit in results.hits {
             let (record, revision, evidence) = match self
@@ -582,38 +596,32 @@ impl Research {
                 continue;
             }
 
-            let (start, end, highlight) = match &hit.excerpt {
-                Some(excerpt) => (
-                    excerpt.start_byte,
-                    excerpt.end_byte,
-                    Some(excerpt.quote.start_byte..excerpt.quote.end_byte),
-                ),
-                None => (
+            let passage = |start, end, highlight| {
+                window(
+                    &evidence,
+                    &record.name,
+                    &collection_id,
+                    &hit.document_id,
+                    &revision,
+                    start,
+                    end,
+                    highlight,
+                )
+            };
+            let passages = if hit.excerpts.is_empty() {
+                vec![passage(
                     0,
                     evidence.text.floor_char_boundary(MAX_PASSAGE_BYTES),
                     None,
-                ),
+                )?]
+            } else {
+                hit.excerpts
+                    .into_iter()
+                    .map(|excerpt| {
+                        passage(excerpt.start_byte, excerpt.end_byte, Some(excerpt.quote))
+                    })
+                    .collect::<Result<_, _>>()?
             };
-
-            let passage = window(
-                &evidence,
-                &record.name,
-                &collection_id,
-                &hit.document_id,
-                &revision,
-                start,
-                end,
-                highlight.clone(),
-            )?;
-
-            let quote = highlight.map(|range| Citation {
-                collection_id: collection_id.clone(),
-                document_id: hit.document_id.clone(),
-                document_name: record.name.clone(),
-                revision: revision.clone(),
-                start_byte: range.start,
-                end_byte: range.end,
-            });
 
             hits.push(SearchHit {
                 document_id: hit.document_id,
@@ -621,8 +629,7 @@ impl Research {
                 revision,
                 score: search::compute_hit_score(&hit.scores),
                 partially_indexed: hit.partially_indexed,
-                passage,
-                quote,
+                passages,
             });
         }
 
@@ -631,6 +638,7 @@ impl Research {
         }
         Ok(SearchResponse {
             total_hits: results.total_hits,
+            next_offset,
             hits,
             coverage,
         })

@@ -13,8 +13,8 @@ use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::research::{Citation, Passage};
-use crate::tools::{FigureReference, ReadEvidence, ReadFigure, ReadPassage, SearchOutput};
+use crate::research::Citation;
+use crate::tools::{FigureReference, ReadEvidence, ReadFigure, SearchOutput, ToolPassage};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -599,26 +599,13 @@ impl Passages {
                 .expect("search tool result contains search output")
                 .hits
                 .into_iter()
-                .map(|scoped| {
-                    let hit = scoped.hit;
-                    self.record(scoped.handle, &hit.passage);
-                    EvidenceRef::Passage {
-                        quote: hit.quote.as_ref().map(|_| hit.passage.quote()),
-                        citation: hit.quote.unwrap_or(hit.passage.citation),
-                    }
-                })
+                .flat_map(|hit| hit.passages)
+                .map(|passage| self.record(passage))
                 .collect(),
             "read" => match ReadEvidence::deserialize(value)
                 .expect("read tool result contains structured evidence")
             {
-                ReadEvidence::Passage(ReadPassage { handle, passage }) => {
-                    self.record(handle, &passage);
-                    let quote = passage.quote();
-                    vec![EvidenceRef::Passage {
-                        citation: passage.citation,
-                        quote: (!quote.is_empty()).then_some(quote),
-                    }]
-                }
+                ReadEvidence::Passage(passage) => vec![self.record(passage)],
                 ReadEvidence::Figure(ReadFigure { figure, .. }) => {
                     vec![EvidenceRef::Figure { figure }]
                 }
@@ -627,7 +614,7 @@ impl Passages {
         }
     }
 
-    fn record(&mut self, handle: String, passage: &Passage) {
+    fn record(&mut self, ToolPassage { handle, passage }: ToolPassage) -> EvidenceRef {
         self.0.insert(
             handle,
             CitablePassage {
@@ -635,6 +622,16 @@ impl Passages {
                 text: passage.text(),
             },
         );
+        match passage.quote() {
+            Some((citation, text)) => EvidenceRef::Passage {
+                citation,
+                quote: Some(text.to_owned()),
+            },
+            None => EvidenceRef::Passage {
+                citation: passage.citation,
+                quote: None,
+            },
+        }
     }
 
     fn resolve(&self, model: ModelCitation) -> Option<AnswerCitation> {

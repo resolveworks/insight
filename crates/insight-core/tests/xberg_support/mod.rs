@@ -281,7 +281,7 @@ impl App {
         limit: usize,
     ) -> SearchResponse {
         self.research()
-            .search(namespace, query, limit)
+            .search(namespace, query, 0, limit)
             .await
             .unwrap()
     }

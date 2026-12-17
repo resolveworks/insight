@@ -130,7 +130,7 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     let progress = wait_for_idle(&mut events, &collection).await;
     let hits = state
         .research()
-        .search(ns, "evidence", 10)
+        .search(ns, "evidence", 0, 10)
         .await
         .unwrap()
         .hits;
@@ -291,7 +291,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     assert_eq!(idle.import, Some(import));
     let hits = state
         .research()
-        .search(ns, "evidence", 10)
+        .search(ns, "evidence", 0, 10)
         .await
         .unwrap()
         .hits;
@@ -429,7 +429,11 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     assert_eq!(&page.documents[0].id, id);
 
     wait_for_pipeline_idle(&state, &collection).await;
-    let result = state.research().search(ns, "evidence", 10).await.unwrap();
+    let result = state
+        .research()
+        .search(ns, "evidence", 0, 10)
+        .await
+        .unwrap();
     assert_eq!(result.total_hits, 1);
     assert_eq!(&result.hits[0].document_id, id);
     assert_eq!(result.hits[0].revision, stored.revision);

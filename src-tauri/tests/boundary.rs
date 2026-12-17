@@ -1069,7 +1069,7 @@ fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
         tauri::async_runtime::block_on(async {
             state
                 .research()
-                .search(namespace, "peregrine", 10)
+                .search(namespace, "peregrine", 0, 10)
                 .await
                 .unwrap()
         })
