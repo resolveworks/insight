@@ -6,16 +6,19 @@ import {
 	cleanup,
 	fireEvent,
 	waitFor,
+	within,
 } from '@testing-library/svelte';
 import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import Chat from './Chat.svelte';
+import { searchCoverage } from '../../tests/fixtures/pipeline';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
 	ChatEvent,
 	Citation,
 	ConversationSummary,
 	PassageRef,
+	ToolActivity,
 	TranscriptItem,
 	TranscriptKind,
 } from '#lib/types/chat.js';
@@ -49,7 +52,7 @@ function item(
 		provisional: false,
 		is_error: false,
 		streaming: false,
-		evidence: [],
+		activity: null,
 		answer_citations: [],
 		...fields,
 	};
@@ -70,42 +73,7 @@ function evidenceRef(
 			end_byte: 120,
 			...citation,
 		},
-		...(quote === undefined ? {} : { quote }),
-	};
-}
-
-function toolPassage(
-	handle: string,
-	citation: Citation,
-	text: string,
-	highlight: boolean,
-	totalBytes = citation.end_byte,
-) {
-	return {
-		handle,
-		citation,
-		segments: text ? [{ text, highlight }] : [],
-		total_bytes: totalBytes,
-		has_more_before: citation.start_byte > 0,
-		has_more_after: citation.end_byte < totalBytes,
-		figures: [],
-	};
-}
-
-function searchOutput(
-	hits: { passage: ReturnType<typeof toolPassage>; match_count: number }[],
-) {
-	return {
-		total_hits: hits.length,
-		next_offset: null,
-		hits: hits.map((hit) => ({ score: 1, partially_indexed: false, ...hit })),
-		coverage: {
-			catalog: 'ready',
-			evidence: 'ready',
-			unnamed: 0,
-			waiting: 0,
-			partial: 0,
-		},
+		segments: quote === undefined ? [] : [{ text: quote, highlight: true }],
 	};
 }
 
@@ -117,17 +85,19 @@ const toolCall = (key: string, name: string, args: unknown): TranscriptItem =>
 		text: JSON.stringify(args, null, 2),
 	});
 
-const toolResult = (
-	key: string,
-	name: string,
-	result: unknown,
-	fields: Partial<TranscriptItem> = {},
-): TranscriptItem =>
-	item(key, 'tool_result', {
-		name,
-		text: typeof result === 'string' ? result : JSON.stringify(result),
-		...fields,
-	});
+const toolResult = (key: string, name: string, activity: ToolActivity) =>
+	item(key, 'tool_result', { name, activity });
+
+function read(key: string, text: string, citation: Partial<Citation> = {}) {
+	const passage = evidenceRef(citation);
+	passage.segments = [{ text, highlight: false }];
+	return [
+		toolCall(`${key}-0`, 'read_document', {
+			document: passage.citation.document_id,
+		}),
+		toolResult(`${key}-1`, 'read_document', { kind: 'read', passage }),
+	];
+}
 
 beforeEach(() => {
 	localStorage.clear();
@@ -261,9 +231,13 @@ describe('Chat', () => {
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 
-	it('shows one reference in the collapsed search step for a hit with many matches', async () => {
-		const quote = 'the climate budget';
-		const ref = evidenceRef({ end_byte: 118 }, quote);
+	it('shows ranked document counts, not keyword counts, and expands the full preview', async () => {
+		const ref = evidenceRef({ end_byte: 118 });
+		ref.segments = [
+			{ text: 'Before ', highlight: false },
+			{ text: 'the climate budget', highlight: true },
+			{ text: ' and after', highlight: false },
+		];
 		await renderChat(
 			'paired',
 			{},
@@ -271,38 +245,32 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					userItem('Question'),
-					toolCall('1-0', 'search_collection', { query: 'climate budget' }),
-					toolResult(
-						'2-0',
-						'search_collection',
-						searchOutput([
-							{
-								match_count: 600,
-								passage: toolPassage('p0-1', ref.citation, quote, true, 40_000),
-							},
-						]),
-						{ evidence: [ref] },
-					),
+					toolCall('1-0', 'search_collection', {
+						query: 'climate budget',
+						offset: 25,
+					}),
+					toolResult('2-0', 'search_collection', {
+						kind: 'search',
+						hits: [{ ...ref, match_count: 600, partially_indexed: true }],
+						total_hits: 81,
+						more: true,
+						coverage: searchCoverage({ partial: 1 }),
+					}),
 				],
 			},
 		);
-
-		const label = await screen.findByText(
-			'Search collection for “climate budget”',
-		);
-		const details = label.closest('details');
-		expect(details).not.toHaveAttribute('open');
-		expect(details?.querySelector('summary')).toHaveTextContent(
-			'Search collection for “climate budget”',
-		);
-		expect(screen.getByText('1 reference')).toBeInTheDocument();
-		expect(screen.queryByText(/^Tool:/)).not.toBeInTheDocument();
-		expect(screen.queryByText(/^Tool result:/)).not.toBeInTheDocument();
-		expect(screen.queryByText('the climate budget')).not.toBeVisible();
-
+		const label = await screen.findByText('Searched “climate budget”');
+		expect(screen.getByText('1 of 81 documents')).toBeVisible();
+		expect(screen.getByText('the climate budget')).not.toBeVisible();
 		await fireEvent.click(label);
-		expect(screen.getByText('the climate budget')).toBeVisible();
-		expect(screen.getByText(/query:/)).toBeVisible();
+		expect(screen.getByRole('link')).toHaveTextContent(
+			'Before the climate budget and after',
+		);
+		expect(screen.getByText(/600 keyword matches/)).toBeVisible();
+		expect(screen.getByText(/Ranked documents skipped: 25/)).toBeVisible();
+		expect(screen.getByText(/More documents were available/)).toBeVisible();
+		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
+		expect(screen.queryByText(/query:|offset:/)).not.toBeInTheDocument();
 	});
 
 	it('links a stored reference to the exact revision-bound byte range', async () => {
@@ -325,26 +293,21 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					toolCall('1-0', 'search_collection', { query: 'needle' }),
-					toolResult(
-						'2-0',
-						'search_collection',
-						searchOutput([
-							{
-								match_count: 1,
-								passage: toolPassage('p0-1', match.citation, quote, true),
-							},
-							{
-								match_count: 0,
-								passage: toolPassage('p0-2', filenameMatch.citation, '', false),
-							},
-						]),
-						{ evidence: [match, filenameMatch] },
-					),
+					toolResult('2-0', 'search_collection', {
+						kind: 'search',
+						total_hits: 2,
+						more: false,
+						coverage: searchCoverage(),
+						hits: [
+							{ ...match, match_count: 1, partially_indexed: false },
+							{ ...filenameMatch, match_count: 0, partially_indexed: false },
+						],
+					}),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Search collection for “needle”');
+		const label = await screen.findByText('Searched “needle”');
 		await fireEvent.click(label);
 
 		const [quoted, filenameOnly] = screen.getAllByRole('link');
@@ -370,7 +333,7 @@ describe('Chat', () => {
 		expect(filenameHref.searchParams.has('start')).toBe(false);
 		expect(filenameHref.searchParams.has('end')).toBe(false);
 		expect(filenameOnly).toHaveTextContent('notes.txt');
-		expect(filenameOnly.textContent?.trim()).toBe('notes.txt');
+		expect(filenameOnly).toHaveTextContent('Filename match');
 	});
 
 	it('opens each find match at its byte range in the searched revision', async () => {
@@ -392,31 +355,19 @@ describe('Chat', () => {
 						revision,
 						offset: 25,
 					}),
-					toolResult(
-						'2-0',
-						'find_in_document',
-						{
-							next_offset: null,
-							passages: matches.map((match, index) =>
-								toolPassage(
-									`p0-${index + 1}`,
-									match.citation,
-									query,
-									true,
-									156,
-								),
-							),
-						},
-						{ evidence: matches },
-					),
+					toolResult('2-0', 'find_in_document', {
+						kind: 'find',
+						passages: matches,
+						more: false,
+					}),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Find “needle” in document');
-		expect(screen.getByText('2 references')).toBeVisible();
+		const label = await screen.findByText('Found “needle” in report.pdf');
+		expect(screen.getByText('2 matches')).toBeVisible();
 		await fireEvent.click(label);
-		expect(screen.getByText('offset:')).toBeVisible();
+		expect(screen.getByText('Matches skipped: 25')).toBeVisible();
 		expect(
 			screen
 				.getAllByRole('link', { name: /report\.pdf.*needle/ })
@@ -427,41 +378,37 @@ describe('Chat', () => {
 		]);
 	});
 
-	it('builds no references from a plausible tool result', async () => {
+	it('shows empty search results separately from failures, paired in call order', async () => {
 		await renderChat(
-			'no-fabrication',
+			'empty-search',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'search_collection', { query: 'needle' }),
-					// An output that looks like a citation but carries no typed
-					// evidence: nothing is synthesised from its text.
-					toolResult(
-						'2-0',
-						'search_collection',
-						searchOutput([
-							{
-								match_count: 1,
-								passage: toolPassage(
-									'p0-1',
-									evidenceRef({ start_byte: 40, end_byte: 55 }).citation,
-									'needle & thread',
-									true,
-								),
-							},
-						]),
-					),
+					toolCall('1-0', 'search_collection', { query: 'no hits' }),
+					toolCall('1-1', 'search_collection', { query: 'failed query' }),
+					toolResult('2-0', 'search_collection', {
+						kind: 'search',
+						hits: [],
+						total_hits: 0,
+						more: false,
+						coverage: searchCoverage({ evidence: 'incomplete' }),
+					}),
+					item('2-1', 'tool_result', {
+						name: 'search_collection',
+						text: 'Search interrupted',
+						is_error: true,
+					}),
 				],
 			},
 		);
-
-		const label = await screen.findByText('Search collection for “needle”');
-		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
-		await fireEvent.click(label);
-
+		const empty = await screen.findByText('Searched “no hits”');
+		expect(empty.closest('summary')).toHaveTextContent('No results');
+		expect(screen.getByText('Search interrupted')).toBeVisible();
+		await fireEvent.click(empty);
+		expect(screen.getByText('No documents returned.')).toBeVisible();
+		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
 		expect(screen.queryByRole('link')).not.toBeInTheDocument();
-		expect(screen.getByText(/needle & thread/)).toBeInTheDocument();
 	});
 
 	it('shows a running step while its result is pending', async () => {
@@ -476,9 +423,7 @@ describe('Chat', () => {
 			},
 		);
 
-		expect(
-			await screen.findByText('Search collection for “climate”'),
-		).toBeInTheDocument();
+		expect(await screen.findByText('Searching “climate”…')).toBeInTheDocument();
 		expect(screen.getByRole('status', { name: 'Running' })).toBeVisible();
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
 	});
@@ -491,7 +436,9 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					toolCall('1-0', 'search_collection', { query: 'climate' }),
-					toolResult('2-0', 'search_collection', 'search query failed', {
+					item('2-0', 'tool_result', {
+						name: 'search_collection',
+						text: 'search query failed',
 						is_error: true,
 					}),
 				],
@@ -509,81 +456,181 @@ describe('Chat', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('labels a document read and offers the passage it returned', async () => {
-		const ref = evidenceRef({ start_byte: 400, end_byte: 412 });
+	it('groups reads by extraction, keeping the complete passages and their original links in order', async () => {
+		const long = 'First line\nSecond line\nThird line\nFourth line';
 		await renderChat(
-			'read-source',
+			'grouped-reads',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'read_document', {
-						document: 'doc-1',
-						offset: 400,
-						max_bytes: 12,
+					...read('1', long, { start_byte: 400, end_byte: 444 }),
+					...read('2', 'Earlier in the report', {
+						start_byte: 0,
+						end_byte: 21,
 					}),
-					toolResult(
-						'2-0',
-						'read_document',
-						toolPassage('p0-1', ref.citation, 'excerpt text', false),
-						{ evidence: [ref] },
-					),
+					...read('3', 'Other extraction', { revision: 'rev-2' }),
+					...read('4', 'Same name, different document', {
+						revision: 'rev-2',
+						document_id: 'other',
+					}),
 				],
 			},
 		);
-
-		const label = await screen.findByText('Read document');
-		expect(label.closest('details')).not.toHaveAttribute('open');
-
-		await fireEvent.click(label);
-		const link = screen.getByRole('link', { name: /report\.pdf/ });
-		const href = new URL(link.getAttribute('href')!, 'http://localhost');
-		expect(href.searchParams.get('start')).toBe('400');
-		expect(href.searchParams.get('end')).toBe('412');
-		expect(link).toHaveTextContent('report.pdf');
+		const rows = await screen.findAllByText('Read report.pdf');
+		expect(rows).toHaveLength(3);
+		expect(rows[0].closest('summary')).toHaveTextContent('2 passages');
+		await fireEvent.click(rows[0]);
+		const links = within(rows[0].closest('details')!).getAllByRole('link');
+		expect(links).toHaveLength(2);
+		expect(links[0]).toHaveTextContent(long, { normalizeWhitespace: false });
+		expect(links[1]).toHaveTextContent('Earlier in the report');
+		expect(links.map((link) => link.getAttribute('href'))).toEqual([
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=400&end=444',
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=0&end=21',
+		]);
 	});
 
-	it('renders an unknown tool from its name and parsed arguments', async () => {
+	it('keeps reasoning, figures, failures, searches and prose between reads', async () => {
 		await renderChat(
-			'unknown-tool',
+			'read-boundaries',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'web_fetch', {
-						url: 'https://example.com',
-						depth: 2,
+					...read('1', 'One'),
+					item('2', 'reasoning', { text: 'Compare estimates.' }),
+					...read('3', 'Two'),
+					toolCall('4', 'read_document', { document: 'doc-1', figure: 1 }),
+					toolResult('5', 'read_document', {
+						kind: 'figure',
+						figure: {
+							collection_id: 'col1',
+							document_id: 'doc-1',
+							revision: 'rev-1',
+							occurrence: 1,
+						},
+						image_supplied: false,
 					}),
+					...read('6', 'Three'),
+					toolCall('7', 'read_document', { document: 'doc-1' }),
+					item('8', 'tool_result', {
+						name: 'read_document',
+						is_error: true,
+						text: 'Could not read the passage',
+					}),
+					...read('9', 'Four'),
+					toolCall('10', 'search_collection', { query: 'budget' }),
+					toolResult('11', 'search_collection', {
+						kind: 'search',
+						total_hits: 0,
+						hits: [],
+						more: false,
+						coverage: searchCoverage(),
+					}),
+					...read('12', 'Five'),
+					item('13', 'assistant_text', { text: 'Checking again.' }),
+					...read('14', 'Six'),
 				],
 			},
 		);
-
-		expect(
-			await screen.findByText('Web fetch: url: https://example.com, depth: 2'),
-		).toBeInTheDocument();
+		expect(await screen.findAllByText('Read report.pdf')).toHaveLength(7);
+		expect(screen.getByText('Could not read the passage')).toBeVisible();
+		expect(screen.getByText('Reasoned')).toBeVisible();
+		expect(screen.getByText('Checking again.')).toBeVisible();
+		expect(screen.getByText('Image not supplied')).toBeVisible();
+		await fireEvent.click(screen.getByText('Read Figure 2 in report.pdf'));
+		expect(screen.getByRole('link', { name: 'Figure 2' })).toHaveAttribute(
+			'href',
+			'/collections/col1/research?source=doc-1&rev=rev-1&figure=1',
+		);
 	});
 
-	it('renders streaming reasoning as just Thought with a spinner', async () => {
+	it('lists the actual document preview and extraction status without identifiers', async () => {
 		await renderChat(
-			'reasoning-streaming',
+			'list-preview',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					item('1-0', 'reasoning', {
-						text: 'Looking',
-						streaming: true,
+					toolCall('1', 'list_documents', {}),
+					toolResult('2', 'list_documents', {
+						kind: 'list',
+						total: 37,
+						coverage: searchCoverage({ waiting: 1 }),
+						documents: [
+							{
+								id: 'doc-1',
+								name: 'Report.docx',
+								membership: { state: 'active' },
+								status: { status: 'waiting_for_evidence' },
+								imported_at: null,
+								imported_by: null,
+								partially_indexed: null,
+							},
+						],
 					}),
 				],
 			},
 		);
+		expect(await screen.findByText('1 of 37 documents')).toBeVisible();
+		await fireEvent.click(screen.getByText('Listed documents'));
+		expect(screen.getByText('Report.docx')).toBeVisible();
+		expect(screen.getByText('Waiting for content')).toBeVisible();
+		expect(screen.queryByText(/doc-1/)).not.toBeInTheDocument();
+	});
 
-		const label = await screen.findByText('Thought');
-		expect(label).toBeVisible();
-		expect(label.closest('summary')).toHaveTextContent(/^Thought$/);
-		expect(screen.queryByText('Reasoning')).not.toBeInTheDocument();
-		expect(screen.getByRole('status', { name: 'Thinking' })).toBeVisible();
-		expect(label.closest('details')).not.toHaveAttribute('open');
+	it('keeps reasoning and grouped reads open while streaming and committing', async () => {
+		await renderChat(
+			'live-activity',
+			{},
+			{ conversations: [{ id: 'c1', title: 'Existing chat' }] },
+		);
+		let channel: Channel<ChatEvent>;
+		mockIPC((cmd, args) => {
+			if (cmd === 'send_message')
+				channel = (args as { onEvent: Channel<ChatEvent> }).onEvent;
+		});
+		await fireEvent.input(screen.getByRole('textbox'), {
+			target: { value: 'Question' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+		const upsert = (value: TranscriptItem) =>
+			act(() =>
+				channel.onmessage({
+					type: 'item_upserted',
+					item: { ...value, provisional: true },
+				}),
+			);
+		await upsert(item('1', 'reasoning', { text: 'Looking', streaming: true }));
+		expect(screen.getByRole('status', { name: 'Reasoning' })).toBeVisible();
+		await fireEvent.click(screen.getByText('Reasoning…'));
+		expect(screen.getByText('Looking')).toBeVisible();
+		const reasoning = item('1', 'reasoning', {
+			text: 'Looking around for clues',
+		});
+		await upsert({ ...reasoning, streaming: true });
+		expect(screen.getByText(reasoning.text)).toBeVisible();
+		await upsert(reasoning);
+		expect(screen.getByText('Reasoned')).toBeVisible();
+		const first = read('2', 'First passage');
+		const second = read('3', 'Second passage');
+		for (const entry of first) await upsert(entry);
+		await fireEvent.click(screen.getByText('Read report.pdf'));
+		await upsert(second[0]);
+		expect(screen.getByText('Reading report.pdf…')).toBeVisible();
+		await upsert(second[1]);
+		expect(screen.getByText('2 passages')).toBeVisible();
+		expect(screen.getByText('Second passage')).toBeVisible();
+		await act(() =>
+			channel.onmessage({
+				type: 'run_finished',
+				items: [reasoning, ...first, ...second],
+			}),
+		);
+		expect(screen.getByText(reasoning.text)).toBeVisible();
+		expect(screen.getByText('First passage')).toBeVisible();
+		expect(screen.getByText('Second passage')).toBeVisible();
 	});
 
 	it('follows a streaming answer only while reading at the bottom', async () => {
@@ -627,27 +674,20 @@ describe('Chat', () => {
 		await waitFor(() => expect(log.scrollTop).toBe(2000));
 	});
 
-	it('previews completed reasoning on one line', async () => {
+	it('lets the reader expand completed reasoning without previewing it as a tool call', async () => {
 		await renderChat(
 			'reasoning-complete',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					item('1-0', 'reasoning', {
-						text: 'Looking\naround for clues',
-					}),
+					item('1', 'reasoning', { text: 'Looking around for clues' }),
 				],
 			},
 		);
-
-		const label = await screen.findByText('Thought');
-		expect(label.closest('summary')).toHaveTextContent(
-			'Thought Looking around for clues',
-		);
-		expect(
-			screen.queryByRole('status', { name: 'Thinking' }),
-		).not.toBeInTheDocument();
-		expect(label.closest('details')).not.toHaveAttribute('open');
+		const label = await screen.findByText('Reasoned');
+		expect(screen.getByText('Looking around for clues')).not.toBeVisible();
+		await fireEvent.click(label);
+		expect(screen.getByText('Looking around for clues')).toBeVisible();
 	});
 });

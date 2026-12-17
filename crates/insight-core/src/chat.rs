@@ -13,7 +13,8 @@ use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::research::Citation;
+use crate::pipeline::SearchCoverage;
+use crate::research::{Citation, DocumentPage, TextSegment};
 use crate::tools::{
     FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput, ToolPassage,
 };
@@ -34,26 +35,64 @@ pub enum TranscriptKind {
     ToolResult,
 }
 
-/// Evidence a tool returned during the conversation.
-///
-/// The reference binds the exact Markdown range or figure occurrence to the
-/// immutable extraction, so it remains openable from the tool activity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum EvidenceRef {
-    /// An exact span of source Markdown.
-    Passage {
-        /// Where the passage is.
-        citation: Citation,
-        /// The exact quoted text, when the tool quoted one.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        quote: Option<String>,
+/// The complete passage shown to the agent, linked to the exact match when
+/// there was one, otherwise to the whole passage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassageRef {
+    /// Target in the retained extraction.
+    pub citation: Citation,
+    /// Verbatim context, including the highlighted match.
+    pub segments: Vec<TextSegment>,
+}
+
+/// One ranked document returned to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchPreview {
+    /// Citable preview, including for filename-only hits.
+    #[serde(flatten)]
+    pub passage: PassageRef,
+    /// Keyword matches in the indexed text, not literal occurrences.
+    pub match_count: usize,
+    /// Whether only part of the text was searchable.
+    pub partially_indexed: bool,
+}
+
+/// What a successful research operation returned, for inspection in chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolActivity {
+    /// A page of ranked documents.
+    Search {
+        /// Count before pagination and availability checks.
+        total_hits: usize,
+        /// Previews in rank order.
+        hits: Vec<SearchPreview>,
+        /// Search completeness at the time of this call.
+        coverage: SearchCoverage,
+        /// Whether another page was available.
+        more: bool,
     },
-    /// An exact retained image occurrence.
+    /// Literal matches in a single extraction.
+    Find {
+        /// Matches in document order.
+        passages: Vec<PassageRef>,
+        /// Whether another page was available.
+        more: bool,
+    },
+    /// A bounded text read.
+    Read {
+        /// The returned text and its location.
+        passage: PassageRef,
+    },
+    /// A request for an image in a retained extraction.
     Figure {
-        /// Where the image is.
+        /// Exact occurrence to open.
         figure: FigureReference,
+        /// Whether the image itself accompanied the tool response.
+        image_supplied: bool,
     },
+    /// The catalog preview as it was when the agent listed the documents.
+    List(DocumentPage),
 }
 
 /// A half-open UTF-8 byte range in a citation's immutable evidence text.
@@ -88,18 +127,17 @@ pub struct TranscriptItem {
     /// Tool name for [`TranscriptKind::ToolCall`] and
     /// [`TranscriptKind::ToolResult`]; empty otherwise.
     pub name: String,
-    /// The block's body: text, reasoning, tool-call arguments, or tool output.
+    /// The block's body: text, reasoning, tool-call arguments, or an error.
     /// Empty for a tool call whose arguments have not streamed yet.
     pub text: String,
     /// Whether the item belongs to a run that has not committed yet.
     pub provisional: bool,
     /// Whether a tool result reports a failed tool call.
     pub is_error: bool,
-    /// Whether an assistant text item is currently receiving deltas.
+    /// Whether text or reasoning is currently receiving deltas.
     pub streaming: bool,
-    /// Evidence this block's tool returned, for opening it from the
-    /// conversation.
-    pub evidence: Vec<EvidenceRef>,
+    /// Structured result for a successful tool call.
+    pub activity: Option<Box<ToolActivity>>,
     /// Citations indexed by `[[insight-citation:N]]` in assistant text.
     pub answer_citations: Vec<AnswerCitation>,
 }
@@ -166,7 +204,7 @@ fn normalize_messages(
                             provisional: false,
                             is_error: false,
                             streaming: false,
-                            evidence: Vec::new(),
+                            activity: None,
                             answer_citations: Vec::new(),
                         },
                         UserContent::ToolResult(result) => {
@@ -190,7 +228,7 @@ fn normalize_messages(
                                 provisional: false,
                                 is_error: false,
                                 streaming: false,
-                                evidence: Vec::new(),
+                                activity: None,
                                 answer_citations,
                             }
                         }
@@ -202,7 +240,7 @@ fn normalize_messages(
                             provisional: false,
                             is_error: false,
                             streaming: false,
-                            evidence: Vec::new(),
+                            activity: None,
                             answer_citations: Vec::new(),
                         },
                         AssistantContent::ToolCall(call) => TranscriptItem {
@@ -213,7 +251,7 @@ fn normalize_messages(
                             provisional: false,
                             is_error: false,
                             streaming: false,
-                            evidence: Vec::new(),
+                            activity: None,
                             answer_citations: Vec::new(),
                         },
                         _ => continue,
@@ -301,7 +339,9 @@ impl RunTranscript {
             }
             PartKind::Reasoning => {
                 let key = self.new_key(block_index);
-                let item = self.new_item(key.clone(), TranscriptKind::Reasoning, "", "");
+                let mut item = self.new_item(key.clone(), TranscriptKind::Reasoning, "", "");
+                self.streaming_key = Some(key.clone());
+                item.streaming = true;
                 (Some(key), Some(item))
             }
             PartKind::ToolCall => {
@@ -324,18 +364,18 @@ impl RunTranscript {
         events
     }
 
-    fn append_text(&mut self, part: usize, text: &str, streaming: bool) -> Vec<ChatEvent> {
+    fn append_text(&mut self, part: usize, text: &str, answer: bool) -> Vec<ChatEvent> {
         let Some(Some(key)) = self.blocks.get(&part).cloned() else {
             return Vec::new();
         };
         let mut events = Vec::new();
-        if streaming && self.streaming_key.as_deref() != Some(&key) {
+        if self.streaming_key.as_deref() != Some(&key) {
             if let Some(event) = self.clear_streaming() {
                 events.push(event);
             }
             self.streaming_key = Some(key.clone());
         }
-        let rendered = streaming.then(|| {
+        let rendered = answer.then(|| {
             let raw = self.raw_text.entry(part).or_default();
             raw.push_str(text);
             self.passages.render(raw, true)
@@ -347,7 +387,7 @@ impl RunTranscript {
             } else {
                 item.text.push_str(text);
             }
-            item.streaming = streaming;
+            item.streaming = true;
             events.push(ChatEvent::ItemUpserted { item: item.clone() });
         }
         events
@@ -504,7 +544,7 @@ impl RunTranscript {
             provisional: true,
             is_error: false,
             streaming: false,
-            evidence: Vec::new(),
+            activity: None,
             answer_citations: Vec::new(),
         }
     }
@@ -577,51 +617,77 @@ impl Passages {
             key,
             kind: TranscriptKind::ToolResult,
             name: result.name.to_string(),
-            text: tool_result_text(&result.content),
+            text: if result.is_error {
+                tool_error_text(&result.content)
+            } else {
+                String::new()
+            },
             provisional,
             is_error: result.is_error,
             streaming: false,
-            evidence: self.collect(result),
+            activity: self.collect(result).map(Box::new),
             answer_citations: Vec::new(),
         }
     }
 
     /// Register whole passages for answer citations, but keep the tool's own
     /// narrower search match as its activity link when there is one.
-    fn collect(&mut self, result: &ToolResult) -> Vec<EvidenceRef> {
-        let [ToolResultContent::Json { value }, ..] = result.content.as_slice() else {
-            // A failed call need not carry structured evidence.
-            return Vec::new();
-        };
+    fn collect(&mut self, result: &ToolResult) -> Option<ToolActivity> {
         if result.is_error {
-            return Vec::new();
+            return None;
         }
-        match result.name.as_ref() {
-            "search_collection" => SearchOutput::deserialize(value)
-                .expect("search tool result contains search output")
-                .hits
-                .into_iter()
-                .map(|hit| self.record(hit.passage))
-                .collect(),
-            "find_in_document" => FindOutput::deserialize(value)
-                .expect("find tool result contains find output")
-                .passages
-                .into_iter()
-                .map(|passage| self.record(passage))
-                .collect(),
-            "read_document" => match ReadEvidence::deserialize(value)
-                .expect("read tool result contains structured evidence")
-            {
-                ReadEvidence::Passage(passage) => vec![self.record(passage)],
-                ReadEvidence::Figure(ReadFigure { figure, .. }) => {
-                    vec![EvidenceRef::Figure { figure }]
+        let [ToolResultContent::Json { value }, rest @ ..] = result.content.as_slice() else {
+            panic!("a successful research tool must return structured output");
+        };
+        Some(match result.name.as_ref() {
+            "search_collection" => {
+                let output = SearchOutput::deserialize(value).expect("invalid search result");
+                ToolActivity::Search {
+                    total_hits: output.total_hits,
+                    hits: output
+                        .hits
+                        .into_iter()
+                        .map(|hit| SearchPreview {
+                            passage: self.record(hit.passage),
+                            match_count: hit.match_count,
+                            partially_indexed: hit.partially_indexed,
+                        })
+                        .collect(),
+                    coverage: output.coverage,
+                    more: output.next_offset.is_some(),
                 }
+            }
+            "find_in_document" => {
+                let output = FindOutput::deserialize(value).expect("invalid find result");
+                ToolActivity::Find {
+                    passages: output
+                        .passages
+                        .into_iter()
+                        .map(|passage| self.record(passage))
+                        .collect(),
+                    more: output.next_offset.is_some(),
+                }
+            }
+            "read_document" => match ReadEvidence::deserialize(value).expect("invalid read result")
+            {
+                ReadEvidence::Passage(passage) => ToolActivity::Read {
+                    passage: self.record(passage),
+                },
+                ReadEvidence::Figure(ReadFigure { figure, .. }) => ToolActivity::Figure {
+                    figure,
+                    image_supplied: rest
+                        .iter()
+                        .any(|part| matches!(part, ToolResultContent::Image(_))),
+                },
             },
-            _ => Vec::new(),
-        }
+            "list_documents" => ToolActivity::List(
+                DocumentPage::deserialize(value).expect("invalid document listing"),
+            ),
+            name => panic!("unexpected research tool: {name}"),
+        })
     }
 
-    fn record(&mut self, ToolPassage { handle, passage }: ToolPassage) -> EvidenceRef {
+    fn record(&mut self, ToolPassage { handle, passage }: ToolPassage) -> PassageRef {
         self.0.insert(
             handle,
             CitablePassage {
@@ -629,15 +695,12 @@ impl Passages {
                 text: passage.text(),
             },
         );
-        match passage.quote() {
-            Some((citation, text)) => EvidenceRef::Passage {
-                citation,
-                quote: Some(text.to_owned()),
-            },
-            None => EvidenceRef::Passage {
-                citation: passage.citation,
-                quote: None,
-            },
+        PassageRef {
+            citation: passage
+                .quote()
+                .map(|(citation, _)| citation)
+                .unwrap_or(passage.citation),
+            segments: passage.segments,
         }
     }
 
@@ -726,14 +789,13 @@ fn push_prose(text: &mut String, prose: &str) {
     text.push_str(&prose.replace(APP_CITATION_START, "[\\[insight-citation:"));
 }
 
-/// Flatten a tool result's content into one text body.
-fn tool_result_text(content: &[ToolResultContent]) -> String {
+/// Report the failure message without dumping tool data into the conversation.
+fn tool_error_text(content: &[ToolResultContent]) -> String {
     content
         .iter()
         .filter_map(|part| match part {
             ToolResultContent::Text(text) => Some(text.text.clone()),
-            ToolResultContent::Json { value } => Some(pretty_json(value)),
-            ToolResultContent::Image(_) => None,
+            ToolResultContent::Json { .. } | ToolResultContent::Image(_) => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -769,7 +831,7 @@ mod tests {
             provisional: true,
             is_error: false,
             streaming: false,
-            evidence: Vec::new(),
+            activity: None,
             answer_citations: Vec::new(),
         };
         let item_json = json!({
@@ -780,7 +842,7 @@ mod tests {
             "provisional": true,
             "is_error": false,
             "streaming": false,
-            "evidence": [],
+            "activity": null,
             "answer_citations": [],
         });
         assert_eq!(serde_json::to_value(&item).unwrap(), item_json);
@@ -822,15 +884,16 @@ mod tests {
         }];
         let items = from_messages(&messages, 0);
         assert_eq!(
-            items[0].evidence,
-            vec![EvidenceRef::Figure {
+            items[0].activity.as_deref(),
+            Some(&ToolActivity::Figure {
+                image_supplied: false,
                 figure: FigureReference {
                     collection_id: "col".into(),
                     document_id: "source".into(),
                     revision: "artifact".into(),
                     occurrence: 2,
                 },
-            }]
+            })
         );
     }
 
@@ -880,7 +943,7 @@ mod tests {
         assert_eq!(items[2].key, "2-0");
         assert_eq!(items[2].kind, TranscriptKind::ToolResult);
         assert_eq!(items[2].name, "search_collection");
-        assert_eq!(items[2].text, "first line\n{\n  \"hits\": 0\n}");
+        assert_eq!(items[2].text, "first line");
         assert!(items[2].is_error);
 
         assert_eq!(items[3].key, "3-0");

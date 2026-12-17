@@ -59,11 +59,10 @@
 
 	// Follow new content only while the reader is at the end of the transcript.
 	// `$effect.pre` runs before the DOM update, so the measurements below still
-	// describe the view the reader is looking at — text, reasoning and tool-call
-	// args all grow `text`, which is what re-runs the effect. Opening a
-	// conversation always starts at its end.
+	// describe the view the reader is looking at. Each stream update replaces
+	// the transcript, including results with structured activity but no text.
 	$effect.pre(() => {
-		if (!transcript.at(-1)?.text) return;
+		if (!transcript.length) return;
 		if (!initialScroll && scrollElement && !atBottom(scrollElement)) return;
 		initialScroll = false;
 
@@ -106,9 +105,14 @@
 							{#each turn.blocks as block (block.key)}
 								{#if block.kind === 'activity'}
 									<!-- Consecutive reasoning/tool steps read as one subordinate trail. -->
-									<div class="flex flex-col gap-1">
+									<div class="flex flex-col">
 										{#each block.steps as step (step.key)}
-											<div data-activity-key={step.key}>
+											<div
+												data-activity-key={step.key}
+												class={step.kind === 'reasoning'
+													? 'my-2 first:mt-0 last:mb-0 empty:my-0'
+													: ''}
+											>
 												<ActivityStepView {step} />
 											</div>
 										{/each}

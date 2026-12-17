@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/svelte';
 import EvidenceReferences from './EvidenceReferences.svelte';
-import type { Citation, EvidenceRef } from '#lib/types/chat.js';
+import type { Citation, PassageRef } from '#lib/types/chat.js';
 
 function citation(fields: Partial<Citation> = {}): Citation {
 	return {
@@ -18,10 +18,10 @@ function citation(fields: Partial<Citation> = {}): Citation {
 function reference(
 	citationFields: Partial<Citation> = {},
 	quote?: string,
-): EvidenceRef {
+): PassageRef {
 	return {
 		citation: citation(citationFields),
-		...(quote === undefined ? {} : { quote }),
+		segments: quote === undefined ? [] : [{ text: quote, highlight: true }],
 	};
 }
 
@@ -123,28 +123,6 @@ describe('EvidenceReferences', () => {
 		expect(href).toContain('/collections/col%20one/research?source=doc%2Fone&');
 		expect(href).toContain('start=100');
 		expect(href).toContain('end=120');
-	});
-
-	it('links a tool figure to its retained revision and occurrence', () => {
-		render(EvidenceReferences, {
-			props: {
-				evidence: [
-					{
-						figure: {
-							collection_id: 'col1',
-							document_id: 'doc-1',
-							revision: 'retained-root',
-							occurrence: 3,
-						},
-					},
-				],
-			},
-		});
-		const href = hrefOf(screen.getByRole('link', { name: 'Figure 4' }));
-		expect(href.pathname).toBe('/collections/col1/research');
-		expect(href.searchParams.get('source')).toBe('doc-1');
-		expect(href.searchParams.get('rev')).toBe('retained-root');
-		expect(href.searchParams.get('figure')).toBe('3');
 	});
 
 	it('renders nothing when the tool cited no passage', () => {

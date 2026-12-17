@@ -30,7 +30,7 @@ function item(
 		provisional: false,
 		streaming: false,
 		is_error: false,
-		evidence: [],
+		activity: null,
 		answer_citations: [],
 		...fields,
 	};
@@ -140,11 +140,12 @@ describe('conversation ownership', () => {
 		expect(backend.load).toHaveBeenCalledTimes(2);
 		expect(backend.cancel).not.toHaveBeenCalled();
 
-		const aTurn = item('1-0', 'Found a paper', {
+		const aTurn = item('1-0', '', {
 			kind: 'tool_result',
-			name: 'search_collection',
-			evidence: [
-				{
+			name: 'read_document',
+			activity: {
+				kind: 'read',
+				passage: {
 					citation: {
 						collection_id: 'col1',
 						document_id: 'doc',
@@ -153,8 +154,9 @@ describe('conversation ownership', () => {
 						start_byte: 0,
 						end_byte: 8,
 					},
+					segments: [{ text: 'A paper.', highlight: false }],
 				},
-			],
+			},
 		});
 		savedA = [...history, aTurn];
 		aChannel.onmessage(finish([aTurn]));

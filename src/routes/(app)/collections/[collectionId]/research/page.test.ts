@@ -496,7 +496,7 @@ function item(
 		provisional: false,
 		is_error: false,
 		streaming: false,
-		evidence: [],
+		activity: null,
 		answer_citations: [],
 		...fields,
 	};
@@ -925,16 +925,13 @@ describe('Research source preview', () => {
 					key: '0-1',
 					kind: 'tool_result',
 					name: 'read_document',
-					text: JSON.stringify({
-						figure,
-						description: 'Figure 1 (image/png).',
-					}),
-					evidence: [{ figure }],
+					text: '',
+					activity: { kind: 'figure', figure, image_supplied: true },
 				}),
 			],
 		);
 		await openResearch(collectionId);
-		const step = await screen.findByText('Read document');
+		const step = await screen.findByText('Read Figure 2');
 		await fireEvent.click(step);
 		await fireEvent.click(screen.getByRole('link', { name: 'Figure 2' }));
 		const pane = screen.getByRole('complementary', { name: 'Source preview' });

@@ -1,4 +1,8 @@
-import type { SourceRange } from './documents.js';
+import type {
+	DocumentSummary,
+	SearchCoverage,
+	SourceRange,
+} from './documents.js';
 
 /** App-owned chat contract: what `insight` renders and what a run streams. */
 
@@ -22,8 +26,8 @@ export interface Citation {
 /** A passage a tool returned, for opening it from the conversation. */
 export interface PassageRef {
 	citation: Citation;
-	/** The exact quoted text, when the tool quoted one. */
-	quote?: string;
+	/** The full text the agent saw, including context around a match. */
+	segments: { text: string; highlight: boolean }[];
 }
 
 /** An image occurrence returned by a figure read. */
@@ -34,7 +38,29 @@ export interface FigureRef {
 	occurrence: number;
 }
 
-export type EvidenceRef = PassageRef | { figure: FigureRef };
+export interface SearchPreview extends PassageRef {
+	match_count: number;
+	partially_indexed: boolean;
+}
+
+/** Recorded results, independent of the current catalog and source selection. */
+export type ToolActivity =
+	| {
+			kind: 'search';
+			total_hits: number;
+			hits: SearchPreview[];
+			coverage: SearchCoverage;
+			more: boolean;
+	  }
+	| { kind: 'find'; passages: PassageRef[]; more: boolean }
+	| { kind: 'read'; passage: PassageRef }
+	| { kind: 'figure'; figure: FigureRef; image_supplied: boolean }
+	| {
+			kind: 'list';
+			total: number;
+			documents: DocumentSummary[];
+			coverage: SearchCoverage;
+	  };
 
 /** The quotation and immutable highlights chosen from a bounded tool passage. */
 export interface AnswerCitation {
@@ -51,16 +77,16 @@ export interface TranscriptItem {
 	kind: TranscriptKind;
 	/** Tool name for tool kinds, '' otherwise. */
 	name: string;
-	/** The body: text, reasoning, tool-call args, or tool result. */
+	/** The body: text, reasoning, tool-call args, or a tool error. */
 	text: string;
 	/** Part of the in-flight run. */
 	provisional: boolean;
 	/** Tool result failed. */
 	is_error: boolean;
-	/** Assistant text receiving deltas. */
+	/** Answer or reasoning receiving deltas. */
 	streaming: boolean;
-	/** Evidence this block's tool returned; empty except on cited results. */
-	evidence: EvidenceRef[];
+	/** Structured result for a successful tool call. */
+	activity: ToolActivity | null;
 	/** Indexed by app-owned citation markers in assistant text. */
 	answer_citations: AnswerCitation[];
 }

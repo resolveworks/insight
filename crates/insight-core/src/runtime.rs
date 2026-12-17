@@ -315,7 +315,7 @@ fn user_item(base: usize, text: &str) -> TranscriptItem {
         provisional: true,
         is_error: false,
         streaming: false,
-        evidence: Vec::new(),
+        activity: None,
         answer_citations: Vec::new(),
     }
 }
@@ -336,14 +336,13 @@ async fn load_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::ToolActivity;
     use crate::chat::{from_messages, CitationRange};
     use crate::memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
-    use crate::tools::SearchOutput;
     use rig::completion::message::AssistantContent;
     use rig::completion::Usage;
     use rig::message::{
-        CallId, DocumentSourceKind, Image, Text, ToolName, ToolResult, ToolResultContent,
-        UserContent,
+        CallId, DocumentSourceKind, Image, ToolName, ToolResult, ToolResultContent, UserContent,
     };
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
     use std::sync::{Arc, Mutex};
@@ -655,6 +654,8 @@ mod tests {
             .find(|item| item.kind == TranscriptKind::Reasoning)
             .expect("reasoning item");
         assert_eq!(reasoning.text, "I should search the collection.");
+        assert!(events.iter().any(|event| matches!(event, ChatEvent::ItemUpserted { item }
+            if item.kind == TranscriptKind::Reasoning && item.streaming && item.text == reasoning.text)));
 
         let call = run_finished
             .iter()
@@ -671,9 +672,11 @@ mod tests {
         assert_eq!(result.key, "2-0");
         assert_eq!(result.name, "search_collection");
         assert!(!result.is_error);
-        let output: SearchOutput = serde_json::from_str(&result.text).unwrap();
-        assert!(output.hits.is_empty());
-        assert_eq!(output.coverage.evidence, SearchState::Ready);
+        let Some(ToolActivity::Search { hits, coverage, .. }) = result.activity.as_deref() else {
+            panic!("expected a search page")
+        };
+        assert!(hits.is_empty());
+        assert_eq!(coverage.evidence, SearchState::Ready);
 
         let answer = run_finished
             .iter()
@@ -769,15 +772,18 @@ mod tests {
             .iter()
             .find(|item| item.kind == TranscriptKind::ToolResult)
             .unwrap();
-        assert_eq!(result.evidence.len(), 2);
+        let Some(ToolActivity::Find { passages, .. }) = result.activity.as_deref() else {
+            panic!("expected text matches")
+        };
+        assert_eq!(passages.len(), 2);
         let answer = &stored.last().unwrap().answer_citations;
         assert_eq!(answer.len(), 2);
         for (index, (start, _)) in text.match_indices("tender").enumerate() {
-            let crate::chat::EvidenceRef::Passage { citation, quote } = &result.evidence[index]
-            else {
-                panic!("expected a text match")
-            };
-            assert_eq!(quote.as_deref(), Some("tender"));
+            let citation = &passages[index].citation;
+            assert!(passages[index]
+                .segments
+                .iter()
+                .any(|segment| segment.highlight && segment.text == "tender"));
             assert_eq!(citation.start_byte, start);
             assert_eq!(citation.end_byte, start + "tender".len());
             assert!(answer[index].verified);
@@ -852,13 +858,18 @@ mod tests {
             .iter()
             .find(|item| item.kind == TranscriptKind::ToolResult)
             .expect("the tool result is in the transcript");
-        assert_eq!(result.evidence.len(), 1, "{:?}", result.evidence);
-        let crate::chat::EvidenceRef::Passage { citation, quote } = &result.evidence[0] else {
-            panic!("a text search returns a passage");
+        let Some(ToolActivity::Search { hits, .. }) = result.activity.as_deref() else {
+            panic!("expected a search page")
         };
+        assert_eq!(hits.len(), 1);
+        let citation = &hits[0].passage.citation;
         assert_eq!(citation.document_id, document_id);
         assert_eq!(citation.collection_id, collection_id);
-        assert_eq!(quote.as_deref(), Some("digital"));
+        assert!(hits[0]
+            .passage
+            .segments
+            .iter()
+            .any(|segment| segment.highlight && segment.text == "digital"));
 
         let source = research
             .read(namespace, &document_id, None, 0, 4_000)
@@ -1429,7 +1440,7 @@ mod tests {
                 AssistantContent::tool_call(
                     call,
                     name.clone(),
-                    serde_json::json!({"source": "blob:abc"}),
+                    serde_json::json!({"document": "source", "figure": 2}),
                 ),
             ])),
             Message::User {
@@ -1437,7 +1448,12 @@ mod tests {
                     call: CallId::from_wire(call),
                     name,
                     content: vec![
-                        ToolResultContent::Text(Text::new("the source")),
+                        ToolResultContent::Json {
+                            value: serde_json::json!({
+                                "figure": { "collection_id": "col", "document_id": "source", "revision": "artifact", "occurrence": 2 },
+                                "description": "The image accompanies this result."
+                            }),
+                        },
                         ToolResultContent::Image(Image {
                             data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
                             ..Default::default()
