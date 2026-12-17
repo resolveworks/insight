@@ -231,7 +231,7 @@ describe('Chat', () => {
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 
-	it('shows ranked document counts, not keyword counts, and expands the full preview', async () => {
+	it('shows ranked filenames and match counts without inline search excerpts', async () => {
 		const ref = evidenceRef({ end_byte: 118 });
 		ref.segments = [
 			{ text: 'Before ', highlight: false },
@@ -261,12 +261,12 @@ describe('Chat', () => {
 		);
 		const label = await screen.findByText('Searched “climate budget”');
 		expect(screen.getByText('1 of 81 documents')).toBeVisible();
-		expect(screen.getByText('the climate budget')).not.toBeVisible();
+		expect(screen.getByText('report.pdf')).not.toBeVisible();
 		await fireEvent.click(label);
-		expect(screen.getByRole('link')).toHaveTextContent(
-			'Before the climate budget and after',
-		);
-		expect(screen.getByText(/600 keyword matches/)).toBeVisible();
+		expect(
+			screen.getByRole('link', { name: /report.pdf.*600 matches/ }),
+		).toBeVisible();
+		expect(screen.queryByText('the climate budget')).not.toBeInTheDocument();
 		expect(screen.getByText(/Ranked documents skipped: 25/)).toBeVisible();
 		expect(screen.getByText(/More documents were available/)).toBeVisible();
 		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
@@ -320,7 +320,8 @@ describe('Chat', () => {
 		expect(href.searchParams.get('end')).toBe('63');
 		expect(href.searchParams.has('q')).toBe(false);
 		expect(quoted).toHaveTextContent('report.pdf');
-		expect(quoted).toHaveTextContent(quote);
+		expect(quoted).not.toHaveTextContent(quote);
+		expect(quoted).toHaveTextContent('1 match');
 		expect(quoted).not.toHaveTextContent(/Page/);
 
 		const filenameHref = new URL(
@@ -342,6 +343,11 @@ describe('Chat', () => {
 		const matches = [
 			evidenceRef({ revision, start_byte: 32, end_byte: 38 }, query),
 			evidenceRef({ revision, start_byte: 150, end_byte: 156 }, query),
+		];
+		matches[0].segments = [
+			{ text: 'Thread the ', highlight: false },
+			{ text: 'needle', highlight: true },
+			{ text: ' carefully.', highlight: false },
 		];
 		await renderChat(
 			'find-matches',
@@ -373,11 +379,13 @@ describe('Chat', () => {
 		expect(
 			screen.getByText('Only part of this document was indexed.'),
 		).toBeVisible();
+		const links = screen.getAllByRole('link');
+		expect(links[0]).toHaveTextContent('Thread the needle carefully.');
 		expect(
-			screen
-				.getAllByRole('link', { name: /report\.pdf.*needle/ })
-				.map((link) => link.getAttribute('href')),
-		).toEqual([
+			within(links[0]).getByText('needle', { selector: 'mark' }),
+		).toBeVisible();
+		expect(links[1]).toHaveAccessibleName('needle');
+		expect(links.map((link) => link.getAttribute('href'))).toEqual([
 			'/collections/col1/research?source=doc-1&rev=retained-root&start=32&end=38',
 			'/collections/col1/research?source=doc-1&rev=retained-root&start=150&end=156',
 		]);
@@ -408,10 +416,9 @@ describe('Chat', () => {
 			},
 		);
 		const empty = await screen.findByText('Searched “no hits”');
-		expect(empty.closest('summary')).toHaveTextContent('No results');
+		expect(empty).toBeVisible();
+		expect(screen.getByText('No results')).toBeVisible();
 		expect(screen.getByText('Search interrupted')).toBeVisible();
-		await fireEvent.click(empty);
-		expect(screen.getByText('No documents returned.')).toBeVisible();
 		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
 		expect(screen.queryByRole('link')).not.toBeInTheDocument();
 	});
@@ -433,7 +440,7 @@ describe('Chat', () => {
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
 	});
 
-	it('opens a failed step with its message and no result hint', async () => {
+	it('shows a failed step inline with its message and no result hint', async () => {
 		await renderChat(
 			'failed',
 			{},
@@ -452,7 +459,6 @@ describe('Chat', () => {
 
 		const message = await screen.findByText('search query failed');
 		expect(message).toBeVisible();
-		expect(message.closest('details')).toHaveAttribute('open');
 		expect(screen.getByRole('img', { name: 'Failed' })).toBeVisible();
 		expect(screen.queryByRole('link')).not.toBeInTheDocument();
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
@@ -461,7 +467,7 @@ describe('Chat', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('groups reads by extraction, keeping the complete passages and their original links in order', async () => {
+	it('links single reads directly and groups passage openings in read order by extraction', async () => {
 		const long = 'First line\nSecond line\nThird line\nFourth line';
 		await renderChat(
 			'grouped-reads',
@@ -485,10 +491,16 @@ describe('Chat', () => {
 		const rows = await screen.findAllByText('Read report.pdf');
 		expect(rows).toHaveLength(3);
 		expect(rows[0].closest('summary')).toHaveTextContent('2 passages');
+		const direct = screen.getAllByRole('link', { name: 'Read report.pdf' });
+		expect(direct.map((link) => link.getAttribute('href'))).toEqual([
+			'/collections/col1/research?source=doc-1&rev=rev-2&start=100&end=120',
+			'/collections/col1/research?source=other&rev=rev-2&start=100&end=120',
+		]);
+		expect(screen.queryByText('Other extraction')).not.toBeInTheDocument();
 		await fireEvent.click(rows[0]);
 		const links = within(rows[0].closest('details')!).getAllByRole('link');
 		expect(links).toHaveLength(2);
-		expect(links[0]).toHaveTextContent(long, { normalizeWhitespace: false });
+		expect(links[0]).toHaveAccessibleName('First line');
 		expect(links[1]).toHaveTextContent('Earlier in the report');
 		expect(links.map((link) => link.getAttribute('href'))).toEqual([
 			'/collections/col1/research?source=doc-1&rev=rev-1&start=400&end=444',
@@ -544,14 +556,15 @@ describe('Chat', () => {
 		expect(screen.getByText('Reasoned')).toBeVisible();
 		expect(screen.getByText('Checking again.')).toBeVisible();
 		expect(screen.getByText('Image not supplied')).toBeVisible();
-		await fireEvent.click(screen.getByText('Read Figure 2 in report.pdf'));
-		expect(screen.getByRole('link', { name: 'Figure 2' })).toHaveAttribute(
+		expect(
+			screen.getByRole('link', { name: /Read Figure 2 in report.pdf/ }),
+		).toHaveAttribute(
 			'href',
 			'/collections/col1/research?source=doc-1&rev=rev-1&figure=1',
 		);
 	});
 
-	it('lists the actual document preview and extraction status without identifiers', async () => {
+	it('lists filenames without per-document statuses or identifiers', async () => {
 		await renderChat(
 			'list-preview',
 			{},
@@ -581,7 +594,8 @@ describe('Chat', () => {
 		expect(await screen.findByText('1 of 37 documents')).toBeVisible();
 		await fireEvent.click(screen.getByText('Listed documents'));
 		expect(screen.getByText('Report.docx')).toBeVisible();
-		expect(screen.getByText('Waiting for content')).toBeVisible();
+		expect(screen.queryByText('Waiting for content')).not.toBeInTheDocument();
+		expect(screen.getByText(/Awaiting content: 1/)).toBeVisible();
 		expect(screen.queryByText(/doc-1/)).not.toBeInTheDocument();
 	});
 
@@ -621,11 +635,11 @@ describe('Chat', () => {
 		const first = read('2', 'First passage');
 		const second = read('3', 'Second passage');
 		for (const entry of first) await upsert(entry);
-		await fireEvent.click(screen.getByText('Read report.pdf'));
+		expect(screen.getByRole('link', { name: 'Read report.pdf' })).toBeVisible();
 		await upsert(second[0]);
 		expect(screen.getByText('Reading report.pdf…')).toBeVisible();
 		await upsert(second[1]);
-		expect(screen.getByText('2 passages')).toBeVisible();
+		await fireEvent.click(screen.getByText('2 passages'));
 		expect(screen.getByText('Second passage')).toBeVisible();
 		await act(() =>
 			channel.onmessage({

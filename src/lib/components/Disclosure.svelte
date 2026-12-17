@@ -3,18 +3,15 @@
 	import Icon from './Icon.svelte';
 
 	interface Props {
-		open?: boolean;
 		variant?: 'row' | 'inline';
 		summary: Snippet;
 		children: Snippet;
 	}
 
-	let { open, variant = 'row', summary, children }: Props = $props();
-	// Only a change to the supplied value should override a native toggle.
-	const expanded = $derived(open);
+	let { variant = 'row', summary, children }: Props = $props();
 </script>
 
-<details open={expanded} class="group">
+<details class="group">
 	<summary
 		class="flex cursor-pointer list-none items-center rounded-sm py-1 text-sm hover:text-neutral-950 focus-visible:focus-ring {variant ===
 		'inline'

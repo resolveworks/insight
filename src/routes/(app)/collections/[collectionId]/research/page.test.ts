@@ -931,9 +931,8 @@ describe('Research source preview', () => {
 			],
 		);
 		await openResearch(collectionId);
-		const step = await screen.findByText('Read Figure 2');
+		const step = await screen.findByRole('link', { name: 'Read Figure 2' });
 		await fireEvent.click(step);
-		await fireEvent.click(screen.getByRole('link', { name: 'Figure 2' }));
 		const pane = screen.getByRole('complementary', { name: 'Source preview' });
 		const target = await within(pane).findByRole('img', { name: 'Second' });
 		expect(target.getBoundingClientRect().top).toBe(200);
@@ -960,6 +959,9 @@ describe('Research source preview', () => {
 				},
 			],
 		]);
-		expect(step.closest('details')).toHaveAttribute('open');
+		await fireEvent.click(
+			within(pane).getByRole('button', { name: 'Close source preview' }),
+		);
+		await waitFor(() => expect(step).toHaveFocus());
 	});
 });

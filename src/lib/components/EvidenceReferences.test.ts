@@ -73,35 +73,38 @@ describe('EvidenceReferences', () => {
 		expect(second.searchParams.get('start')).toBe('90');
 		expect(second.searchParams.get('end')).toBe('91');
 
-		expect(links[0]).toHaveTextContent('report.pdf');
+		expect(links[0]).not.toHaveTextContent('report.pdf');
 		expect(links[0]).toHaveTextContent('first quoted passage');
 		expect(links[1]).toHaveTextContent('second quoted passage');
 	});
 
-	it('shows the document name and quote verbatim, never a page label', () => {
+	it('shows a Unicode match without repeating the filename', () => {
 		const quote = 'na\u00efve caf\u00e9 \u2014 \u6771\u4eac\u306e\u6c17\u5019';
 		render(EvidenceReferences, {
 			props: { evidence: [reference({ document_name: 'rapport.pdf' }, quote)] },
 		});
 
 		const link = screen.getByRole('link');
-		expect(link).toHaveTextContent('rapport.pdf');
+		expect(link).toHaveAccessibleName(quote);
 		expect(screen.getByText(quote)).toBeInTheDocument();
 		expect(link).not.toHaveTextContent(/page/i);
 	});
 
-	it('lists a reference without a quote as its document only', () => {
+	it('keeps an empty text read accessible in a group', () => {
 		render(EvidenceReferences, {
 			props: {
 				evidence: [
-					reference({ document_id: 'doc-2', document_name: 'notes.txt' }),
+					{
+						citation: citation({ start_byte: 0, end_byte: 0 }),
+						segments: [{ text: '', highlight: false }],
+					},
 				],
 			},
 		});
-
-		const link = screen.getByRole('link');
-		expect(link.textContent?.trim()).toBe('notes.txt');
-		expect(hrefOf(link).pathname).toBe('/collections/col1/research');
+		expect(screen.getByRole('link', { name: 'Empty passage' })).toHaveAttribute(
+			'href',
+			'/collections/col1/research?source=doc-1&rev=rev-1',
+		);
 	});
 
 	it('encodes the collection path and document query', () => {

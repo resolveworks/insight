@@ -1,12 +1,10 @@
 <script lang="ts">
 	import Disclosure from './Disclosure.svelte';
 	import Icon from './Icon.svelte';
-	import List from './List.svelte';
-	import ListRow from './ListRow.svelte';
 	import LoadingSpinner from './LoadingSpinner.svelte';
 	import EvidenceReferences from './EvidenceReferences.svelte';
 	import type { ActivityStep } from '#lib/chat/activity.js';
-	import { figureHref } from '#lib/chat/citation-link.js';
+	import { citationHref, figureHref } from '#lib/chat/citation-link.js';
 	import type { SearchCoverage } from '#lib/types/documents.js';
 
 	let { step }: { step: ActivityStep } = $props();
@@ -46,76 +44,100 @@
 		<LoadingSpinner size="xs" ariaLabel="Running" />
 		<span class="wrap-anywhere">{step.label}…</span>
 	</div>
+{:else if step.outcome.kind === 'failed'}
+	<div class="flex items-center gap-2 py-1 text-sm text-red-800">
+		<Icon name="warning" size="xs" label="Failed" />
+		<span class="min-w-0 wrap-anywhere">{step.label}</span>
+	</div>
+	<p class="ps-6 text-sm wrap-anywhere whitespace-pre-wrap text-red-800">
+		{step.outcome.message}
+	</p>
 {:else}
 	{@const outcome = step.outcome}
-	<Disclosure open={outcome.kind === 'failed'}>
-		{#snippet summary()}
-			{#if outcome.kind === 'failed'}
-				<Icon name="warning" size="xs" label="Failed" />
+	{@const direct =
+		outcome.kind === 'figure' ||
+		(outcome.kind === 'read' && outcome.passages.length === 1)}
+	{#snippet label()}
+		<span
+			class="min-w-0 wrap-anywhere decoration-neutral-400 underline-offset-2"
+			class:underline={direct}
+		>
+			{step.label}
+		</span>
+		{#if step.hint}
+			<span
+				class="ms-auto max-w-1/2 shrink-0 text-end text-xs text-neutral-600 tabular-nums"
+			>
+				{step.hint}
+			</span>
+		{/if}
+	{/snippet}
+	{#if direct}
+		<!-- eslint-disable svelte/no-navigation-without-resolve -- source links resolve the research route -->
+		<a
+			href={outcome.kind === 'figure'
+				? figureHref(outcome.figure)
+				: citationHref(outcome.passages[0].citation)}
+			class="flex items-center gap-2 rounded-sm py-1 ps-6 text-sm text-neutral-700 hover:bg-neutral-100 hover:text-neutral-950 focus-visible:focus-ring"
+		>
+			{@render label()}
+		</a>
+		<!-- eslint-enable svelte/no-navigation-without-resolve -->
+	{:else if outcome.kind === 'read'}
+		<Disclosure summary={label}>
+			<EvidenceReferences evidence={outcome.passages} />
+		</Disclosure>
+	{:else}
+		{@const results =
+			outcome.kind === 'list'
+				? outcome.documents
+				: outcome.kind === 'search'
+					? outcome.hits
+					: outcome.passages}
+		{#snippet notes()}
+			{@render coverageNote(outcome.coverage)}
+			{#if outcome.kind === 'find' && outcome.partially_indexed}
+				<p>Only part of this document was indexed.</p>
 			{/if}
-			<span class="min-w-0 wrap-anywhere">{step.label}</span>
-			{#if step.hint}
-				<span
-					class="ms-auto max-w-1/2 shrink-0 text-end text-xs text-neutral-600 tabular-nums"
-				>
-					{step.hint}
-				</span>
+			{#if step.offset > 0}
+				<p>
+					{outcome.kind === 'search'
+						? 'Ranked documents skipped'
+						: 'Matches skipped'}: {step.offset}
+				</p>
 			{/if}
 		{/snippet}
-		<div class="flex flex-col gap-2 text-sm wrap-anywhere text-neutral-600">
-			{#if outcome.kind === 'failed'}
-				<p class="whitespace-pre-wrap text-red-800">{outcome.message}</p>
-			{:else if outcome.kind === 'figure'}
-				<p>
-					{outcome.image_supplied
-						? 'The agent received this image.'
-						: 'The agent received a description, not the image.'}
-				</p>
-				<List>
-					<ListRow href={figureHref(outcome.figure)}>
-						Figure {outcome.figure.occurrence + 1}
-					</ListRow>
-				</List>
-			{:else if outcome.kind === 'list'}
-				{@render coverageNote(outcome.coverage)}
-				<ul class="space-y-1">
-					{#each outcome.documents as doc (doc.id)}
-						<li class="flex justify-between gap-2">
-							<span>{doc.name ?? 'Waiting for filename'}</span>
-							<span class="text-end">
-								{doc.status.status !== 'ready'
-									? 'Waiting for content'
-									: doc.partially_indexed
-										? 'Partial search coverage'
-										: 'Ready'}
-							</span>
-						</li>
+		{#if results.length === 0}
+			<div class="flex items-center gap-2 py-1 ps-6 text-sm text-neutral-700">
+				{@render label()}
+			</div>
+			<div class="ps-6 text-sm text-neutral-600">{@render notes()}</div>
+		{:else}
+			<Disclosure summary={label}>
+				<div class="text-sm text-neutral-600">
+					{@render notes()}
+					{#if outcome.kind === 'list'}
+						<ul>
+							{#each outcome.documents as doc (doc.id)}
+								<li class="truncate py-1" title={doc.name ?? undefined}>
+									{doc.name ?? 'Waiting for filename'}
+								</li>
+							{/each}
+						</ul>
 					{:else}
-						<li>No documents returned.</li>
-					{/each}
-				</ul>
-			{:else if outcome.kind === 'read'}
-				<EvidenceReferences evidence={outcome.passages} />
-			{:else}
-				{@const search = outcome.kind === 'search'}
-				{@const evidence = search ? outcome.hits : outcome.passages}
-				{@render coverageNote(outcome.coverage)}
-				{#if outcome.kind === 'find' && outcome.partially_indexed}
-					<p>Only part of this document was indexed.</p>
-				{/if}
-				{#if step.offset > 0}
-					<p>
-						{search ? 'Ranked documents skipped' : 'Matches skipped'}: {step.offset}
-					</p>
-				{/if}
-				{#if evidence.length === 0}
-					<p>{search ? 'No documents returned.' : 'No matches returned.'}</p>
-				{/if}
-				<EvidenceReferences {evidence} />
-				{#if outcome.more}
-					<p>More {search ? 'documents' : 'matches'} were available.</p>
-				{/if}
-			{/if}
-		</div>
-	</Disclosure>
+						<EvidenceReferences
+							evidence={outcome.kind === 'search'
+								? outcome.hits
+								: outcome.passages}
+						/>
+						{#if outcome.more}
+							<p>
+								More {outcome.kind === 'search' ? 'documents' : 'matches'} were available.
+							</p>
+						{/if}
+					{/if}
+				</div>
+			</Disclosure>
+		{/if}
+	{/if}
 {/if}
