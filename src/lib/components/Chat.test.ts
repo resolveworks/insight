@@ -74,6 +74,41 @@ function evidenceRef(
 	};
 }
 
+function toolPassage(
+	handle: string,
+	citation: Citation,
+	text: string,
+	highlight: boolean,
+	totalBytes = citation.end_byte,
+) {
+	return {
+		handle,
+		citation,
+		segments: text ? [{ text, highlight }] : [],
+		total_bytes: totalBytes,
+		has_more_before: citation.start_byte > 0,
+		has_more_after: citation.end_byte < totalBytes,
+		figures: [],
+	};
+}
+
+function searchOutput(
+	hits: { passage: ReturnType<typeof toolPassage>; match_count: number }[],
+) {
+	return {
+		total_hits: hits.length,
+		next_offset: null,
+		hits: hits.map((hit) => ({ score: 1, partially_indexed: false, ...hit })),
+		coverage: {
+			catalog: 'ready',
+			evidence: 'ready',
+			unnamed: 0,
+			waiting: 0,
+			partial: 0,
+		},
+	};
+}
+
 const userItem = (text: string) => item('0-0', 'user_text', { text });
 
 const toolCall = (key: string, name: string, args: unknown): TranscriptItem =>
@@ -226,7 +261,9 @@ describe('Chat', () => {
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 
-	it('merges a tool call and its result into one collapsed step', async () => {
+	it('shows one reference in the collapsed search step for a hit with many matches', async () => {
+		const quote = 'the climate budget';
+		const ref = evidenceRef({ end_byte: 118 }, quote);
 		await renderChat(
 			'paired',
 			{},
@@ -234,22 +271,29 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					userItem('Question'),
-					toolCall('1-0', 'search', { query: 'climate budget' }),
+					toolCall('1-0', 'search_collection', { query: 'climate budget' }),
 					toolResult(
 						'2-0',
-						'search',
-						{ total_hits: 1 },
-						{ evidence: [evidenceRef({}, 'the climate budget')] },
+						'search_collection',
+						searchOutput([
+							{
+								match_count: 600,
+								passage: toolPassage('p0-1', ref.citation, quote, true, 40_000),
+							},
+						]),
+						{ evidence: [ref] },
 					),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Search “climate budget”');
+		const label = await screen.findByText(
+			'Search collection for “climate budget”',
+		);
 		const details = label.closest('details');
 		expect(details).not.toHaveAttribute('open');
 		expect(details?.querySelector('summary')).toHaveTextContent(
-			'Search “climate budget”',
+			'Search collection for “climate budget”',
 		);
 		expect(screen.getByText('1 reference')).toBeInTheDocument();
 		expect(screen.queryByText(/^Tool:/)).not.toBeInTheDocument();
@@ -263,44 +307,44 @@ describe('Chat', () => {
 
 	it('links a stored reference to the exact revision-bound byte range', async () => {
 		const quote = 'naïve café — 東京';
+		const match = evidenceRef(
+			{ revision: 'rev/1:a', start_byte: 40, end_byte: 63 },
+			quote,
+		);
+		const filenameMatch = evidenceRef({
+			document_id: 'doc-2',
+			document_name: 'notes.txt',
+			revision: 'rev-2',
+			start_byte: 0,
+			end_byte: 0,
+		});
 		await renderChat(
 			'document-links',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'search', { query: 'needle' }),
+					toolCall('1-0', 'search_collection', { query: 'needle' }),
 					toolResult(
 						'2-0',
-						'search',
-						{ total_hits: 2 },
-						{
-							evidence: [
-								evidenceRef(
-									{
-										document_id: 'doc-1',
-										document_name: 'report.pdf',
-										revision: 'rev/1:a',
-										start_byte: 40,
-										end_byte: 55,
-									},
-									quote,
-								),
-								evidenceRef({
-									document_id: 'doc-2',
-									document_name: 'notes.txt',
-									revision: 'rev-2',
-									start_byte: 0,
-									end_byte: 0,
-								}),
-							],
-						},
+						'search_collection',
+						searchOutput([
+							{
+								match_count: 1,
+								passage: toolPassage('p0-1', match.citation, quote, true),
+							},
+							{
+								match_count: 0,
+								passage: toolPassage('p0-2', filenameMatch.citation, '', false),
+							},
+						]),
+						{ evidence: [match, filenameMatch] },
 					),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Search “needle”');
+		const label = await screen.findByText('Search collection for “needle”');
 		await fireEvent.click(label);
 
 		const [quoted, filenameOnly] = screen.getAllByRole('link');
@@ -310,7 +354,7 @@ describe('Chat', () => {
 		expect(href.searchParams.get('source')).toBe('doc-1');
 		expect(href.searchParams.get('rev')).toBe('rev/1:a');
 		expect(href.searchParams.get('start')).toBe('40');
-		expect(href.searchParams.get('end')).toBe('55');
+		expect(href.searchParams.get('end')).toBe('63');
 		expect(href.searchParams.has('q')).toBe(false);
 		expect(quoted).toHaveTextContent('report.pdf');
 		expect(quoted).toHaveTextContent(quote);
@@ -329,6 +373,60 @@ describe('Chat', () => {
 		expect(filenameOnly.textContent?.trim()).toBe('notes.txt');
 	});
 
+	it('opens each find match at its byte range in the searched revision', async () => {
+		const query = 'needle';
+		const revision = 'retained-root';
+		const matches = [
+			evidenceRef({ revision, start_byte: 32, end_byte: 38 }, query),
+			evidenceRef({ revision, start_byte: 150, end_byte: 156 }, query),
+		];
+		await renderChat(
+			'find-matches',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					toolCall('1-0', 'find_in_document', {
+						query,
+						document: 'doc-1',
+						revision,
+						offset: 25,
+					}),
+					toolResult(
+						'2-0',
+						'find_in_document',
+						{
+							next_offset: null,
+							passages: matches.map((match, index) =>
+								toolPassage(
+									`p0-${index + 1}`,
+									match.citation,
+									query,
+									true,
+									156,
+								),
+							),
+						},
+						{ evidence: matches },
+					),
+				],
+			},
+		);
+
+		const label = await screen.findByText('Find “needle” in document');
+		expect(screen.getByText('2 references')).toBeVisible();
+		await fireEvent.click(label);
+		expect(screen.getByText('offset:')).toBeVisible();
+		expect(
+			screen
+				.getAllByRole('link', { name: /report\.pdf.*needle/ })
+				.map((link) => link.getAttribute('href')),
+		).toEqual([
+			'/collections/col1/research?source=doc-1&rev=retained-root&start=32&end=38',
+			'/collections/col1/research?source=doc-1&rev=retained-root&start=150&end=156',
+		]);
+	});
+
 	it('builds no references from a plausible tool result', async () => {
 		await renderChat(
 			'no-fabrication',
@@ -336,27 +434,29 @@ describe('Chat', () => {
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'search', { query: 'needle' }),
+					toolCall('1-0', 'search_collection', { query: 'needle' }),
 					// An output that looks like a citation but carries no typed
 					// evidence: nothing is synthesised from its text.
-					toolResult('2-0', 'search', {
-						total_hits: 1,
-						hits: [
+					toolResult(
+						'2-0',
+						'search_collection',
+						searchOutput([
 							{
-								document_id: 'doc-1',
-								document_name: 'report.pdf',
-								revision: 'rev-1',
-								start_byte: 40,
-								end_byte: 55,
-								quote: 'needle & thread',
+								match_count: 1,
+								passage: toolPassage(
+									'p0-1',
+									evidenceRef({ start_byte: 40, end_byte: 55 }).citation,
+									'needle & thread',
+									true,
+								),
 							},
-						],
-					}),
+						]),
+					),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Search “needle”');
+		const label = await screen.findByText('Search collection for “needle”');
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
 		await fireEvent.click(label);
 
@@ -370,11 +470,15 @@ describe('Chat', () => {
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
-				transcript: [toolCall('1-0', 'search', { query: 'climate' })],
+				transcript: [
+					toolCall('1-0', 'search_collection', { query: 'climate' }),
+				],
 			},
 		);
 
-		expect(await screen.findByText('Search “climate”')).toBeInTheDocument();
+		expect(
+			await screen.findByText('Search collection for “climate”'),
+		).toBeInTheDocument();
 		expect(screen.getByRole('status', { name: 'Running' })).toBeVisible();
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
 	});
@@ -386,13 +490,10 @@ describe('Chat', () => {
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'search', { query: 'climate' }),
-					toolResult(
-						'2-0',
-						'search',
-						{ hits: [{}] },
-						{ is_error: true, text: 'search query failed' },
-					),
+					toolCall('1-0', 'search_collection', { query: 'climate' }),
+					toolResult('2-0', 'search_collection', 'search query failed', {
+						is_error: true,
+					}),
 				],
 			},
 		);
@@ -408,49 +509,38 @@ describe('Chat', () => {
 		).not.toBeInTheDocument();
 	});
 
-	it('labels a source read and offers the passage it returned', async () => {
+	it('labels a document read and offers the passage it returned', async () => {
+		const ref = evidenceRef({ start_byte: 400, end_byte: 412 });
 		await renderChat(
 			'read-source',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'read', {
-						document_id: 'doc-1',
-						start_byte: 400,
-						end_byte: 452,
+					toolCall('1-0', 'read_document', {
+						document: 'doc-1',
+						offset: 400,
+						max_bytes: 12,
 					}),
 					toolResult(
 						'2-0',
-						'read',
-						{ citation: {} },
-						{
-							evidence: [
-								evidenceRef(
-									{
-										document_name: 'report.pdf',
-										revision: 'rev-1',
-										start_byte: 400,
-										end_byte: 452,
-									},
-									'excerpt text',
-								),
-							],
-						},
+						'read_document',
+						toolPassage('p0-1', ref.citation, 'excerpt text', false),
+						{ evidence: [ref] },
 					),
 				],
 			},
 		);
 
-		const label = await screen.findByText('Read source');
+		const label = await screen.findByText('Read document');
 		expect(label.closest('details')).not.toHaveAttribute('open');
 
 		await fireEvent.click(label);
 		const link = screen.getByRole('link', { name: /report\.pdf/ });
 		const href = new URL(link.getAttribute('href')!, 'http://localhost');
 		expect(href.searchParams.get('start')).toBe('400');
-		expect(href.searchParams.get('end')).toBe('452');
-		expect(link).toHaveTextContent('excerpt text');
+		expect(href.searchParams.get('end')).toBe('412');
+		expect(link).toHaveTextContent('report.pdf');
 	});
 
 	it('renders an unknown tool from its name and parsed arguments', async () => {

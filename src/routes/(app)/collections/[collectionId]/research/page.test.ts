@@ -914,20 +914,27 @@ describe('Research source preview', () => {
 				item({
 					key: '0-0',
 					kind: 'tool_call',
-					name: 'read',
-					text: JSON.stringify({ figure: 1 }),
+					name: 'read_document',
+					text: JSON.stringify({
+						document: figure.document_id,
+						revision: figure.revision,
+						figure: figure.occurrence,
+					}),
 				}),
 				item({
 					key: '0-1',
 					kind: 'tool_result',
-					name: 'read',
-					text: '{}',
+					name: 'read_document',
+					text: JSON.stringify({
+						figure,
+						description: 'Figure 1 (image/png).',
+					}),
 					evidence: [{ figure }],
 				}),
 			],
 		);
 		await openResearch(collectionId);
-		const step = await screen.findByText('Read source');
+		const step = await screen.findByText('Read document');
 		await fireEvent.click(step);
 		await fireEvent.click(screen.getByRole('link', { name: 'Figure 2' }));
 		const pane = screen.getByRole('complementary', { name: 'Source preview' });

@@ -218,9 +218,9 @@ impl From<ResearchError> for CommandError {
                 document_id.clone(),
                 format!("document {document_id}'s content has not downloaded yet"),
             ),
-            ResearchError::SearchChecking | ResearchError::StaleRevision { .. } => {
-                Self::internal(error.to_string())
-            }
+            ResearchError::InvalidFindText
+            | ResearchError::SearchChecking
+            | ResearchError::StaleRevision { .. } => Self::internal(error.to_string()),
             ResearchError::ArtifactNotFound {
                 document_id,
                 revision,

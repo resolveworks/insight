@@ -19,7 +19,7 @@ export interface ToolStep {
 	kind: 'tool';
 	key: string;
 	name: string;
-	/** Verb and human-readable arguments, e.g. `Search “climate budget”`. */
+	/** Verb and human-readable arguments, e.g. `Search collection for “climate budget”`. */
 	label: string;
 	/** Short summary of the passages the result carried, when it carried any. */
 	hint: string | null;
@@ -141,14 +141,20 @@ export function toolLabel(name: string, argsText: string): string {
 
 	if (args !== null) {
 		switch (name) {
-			case 'search':
+			case 'search_collection':
 				if (typeof args.query === 'string') {
-					return `Search “${args.query}”`;
+					return `Search collection for “${args.query}”`;
 				}
 				return pairsLabel(name, args);
 
-			case 'read':
-				return 'Read source';
+			case 'find_in_document':
+				if (typeof args.query === 'string') {
+					return `Find “${args.query}” in document`;
+				}
+				return pairsLabel(name, args);
+
+			case 'read_document':
+				return 'Read document';
 
 			case 'list_documents':
 				return 'List documents';

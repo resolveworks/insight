@@ -106,7 +106,7 @@ async fn assert_index_converges(
             && results.total_hits == 1
             && matches!(results.hits.as_slice(), [hit] if hit.document_id == id
                 && hit.revision == revision
-                && hit.passages.iter().any(|p| p.quote().is_some_and(|(quote, _)| quote.revision == revision)))
+                && hit.passage.quote().is_some_and(|(quote, _)| quote.revision == revision))
         {
             return;
         }

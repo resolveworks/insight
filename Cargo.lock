@@ -4906,6 +4906,7 @@ dependencies = [
  "log",
  "memmap2",
  "milli",
+ "regex",
  "rig",
  "rig-core",
  "rig-memory",

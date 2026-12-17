@@ -6,7 +6,7 @@
 //! uses ([`crate::research`]): documents are addressed by their id and evidence
 //! by its revision, never by a blob hash, path or URL.
 //!
-//! Search and text reads return bounded passages with conversation-scoped
+//! Search, find and text reads return bounded passages with conversation-scoped
 //! handles. The transcript uses these stored tool outputs to resolve quotes.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,15 +18,15 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{DocumentPage, Passage, Research, ResearchError};
+use crate::research::{DocumentPage, Passage, Research, ResearchError, FIND_LIMIT};
 
 use crate::AppState;
 
-/// Maximum number of documents [`Search`] returns.
+/// Maximum number of documents [`SearchCollection`] returns.
 const SEARCH_LIMIT: usize = 25;
 /// Maximum number of documents [`ListDocuments`] shows.
 const MAX_DOCUMENTS_TO_SHOW: usize = 25;
-/// Characters read by [`Read`] when `max_bytes` is omitted.
+/// Bytes read by [`ReadDocument`] when `max_bytes` is omitted.
 const DEFAULT_READ_BYTES: usize = 4_000;
 
 /// Per-run state shared by the research tools.
@@ -94,7 +94,9 @@ fn namespace(state: &ToolState) -> Result<iroh_docs::NamespaceId, ToolExecutionE
 fn research_error(error: ResearchError) -> ToolExecutionError {
     match error {
         ResearchError::NotFound { .. } => ToolExecutionError::not_found(error.to_string()),
-        ResearchError::InvalidRange { .. } => ToolExecutionError::invalid_args(error.to_string()),
+        ResearchError::InvalidFindText | ResearchError::InvalidRange { .. } => {
+            ToolExecutionError::invalid_args(error.to_string())
+        }
         ResearchError::SearchChecking
         | ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
@@ -106,21 +108,21 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
     }
 }
 
-// ==================== search ====================
+// ==================== search_collection ====================
 
 /// Keyword search over the conversation's collection.
-pub struct Search {
+pub struct SearchCollection {
     state: ToolState,
 }
 
-impl Search {
+impl SearchCollection {
     /// Build the tool over one run's state.
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
-/// Arguments of [`Search`].
+/// Arguments of [`SearchCollection`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
     /// The keyword search query.
@@ -143,26 +145,28 @@ pub struct SearchOutput {
     pub coverage: SearchCoverage,
 }
 
-/// One ranked document with individually citable passages.
+/// One ranked document with a citable preview.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchToolHit {
     /// The document's relevance score.
     pub score: f64,
     /// Whether only part of the text is indexed for discovery.
     pub partially_indexed: bool,
-    /// All body matches in text order, or the opening for a filename-only hit.
-    pub passages: Vec<ToolPassage>,
+    /// Individual body hits, not a count of literal occurrences of the query.
+    pub match_count: usize,
+    /// A single citable preview of this document.
+    pub passage: ToolPassage,
 }
 
-impl Tool for Search {
-    const NAME: &'static str = "search";
+impl Tool for SearchCollection {
+    const NAME: &'static str = "search_collection";
     type Args = SearchArgs;
     type Output = SearchOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
         format!(
-            "Search document text and filenames. Returns up to {SEARCH_LIMIT} ranked documents, each with a passage for every body match or the opening for a filename-only match. Each passage has its own citation handle. To get another page of documents, repeat the query with a non-null `next_offset` as `offset`. `total_hits` counts indexed documents, not passages; check coverage even on empty pages. To read further, pass the document ID, revision and byte offset from a passage's citation to `read`."
+            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` and `revision` with `find_in_document` for literal matches or `read_document` for more context."
         )
     }
 
@@ -200,35 +204,113 @@ impl Tool for Search {
                 .map(|hit| SearchToolHit {
                     score: hit.score,
                     partially_indexed: hit.partially_indexed,
-                    passages: hit
-                        .passages
-                        .into_iter()
-                        .map(|passage| ToolPassage {
-                            handle: self.state.passage_handle(),
-                            passage,
-                        })
-                        .collect(),
+                    match_count: hit.match_count,
+                    passage: ToolPassage {
+                        handle: self.state.passage_handle(),
+                        passage: hit.passage,
+                    },
                 })
                 .collect(),
         })
     }
 }
 
-// ==================== read ====================
+// ==================== find_in_document ====================
 
-/// Read a bounded passage, or a figure, of one document.
-pub struct Read {
+/// Literal search in one known document, including text outside the index.
+pub struct FindInDocument {
     state: ToolState,
 }
 
-impl Read {
+impl FindInDocument {
     /// Build the tool over one run's state.
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
-/// Arguments of [`Read`].
+/// Arguments of [`FindInDocument`].
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct FindArgs {
+    /// Document ID from a search, listing or citation.
+    pub document: String,
+    /// Literal text to locate, case-insensitive (1–256 UTF-8 bytes).
+    pub query: String,
+    /// Use the citation's revision when available, including for the next page.
+    pub revision: Option<String>,
+    /// Occurrences to skip (default 0); use the previous page's `next_offset`.
+    pub offset: Option<usize>,
+}
+
+/// One page of citable matches within a document.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FindOutput {
+    /// Matches in document order.
+    pub passages: Vec<ToolPassage>,
+    /// Occurrences to skip, or null at the end.
+    pub next_offset: Option<usize>,
+}
+
+impl Tool for FindInDocument {
+    const NAME: &'static str = "find_in_document";
+    type Args = FindArgs;
+    type Output = FindOutput;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        format!("Find literal text (ignoring case) in one document's full extraction, even beyond the index. Returns up to {FIND_LIMIT} non-overlapping occurrences in document order with citable context. For more matches, pass a non-null `next_offset` as `offset`. To read further, use `read_document` with the citation's start_byte, not this tool's offset.")
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<FindArgs>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: FindArgs,
+    ) -> Result<FindOutput, ToolExecutionError> {
+        let page = self
+            .state
+            .research()
+            .find(
+                namespace(&self.state)?,
+                &args.document,
+                args.revision.as_deref(),
+                &args.query,
+                args.offset.unwrap_or(0),
+            )
+            .await
+            .map_err(research_error)?;
+        Ok(FindOutput {
+            passages: page
+                .passages
+                .into_iter()
+                .map(|passage| ToolPassage {
+                    handle: self.state.passage_handle(),
+                    passage,
+                })
+                .collect(),
+            next_offset: page.next_offset,
+        })
+    }
+}
+
+// ==================== read_document ====================
+
+/// Read a bounded passage, or a figure, of one document.
+pub struct ReadDocument {
+    state: ToolState,
+}
+
+impl ReadDocument {
+    /// Build the tool over one run's state.
+    pub fn new(state: ToolState) -> Self {
+        Self { state }
+    }
+}
+
+/// Arguments of [`ReadDocument`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ReadArgs {
     /// The document id from a search hit, listing or citation.
@@ -239,14 +321,14 @@ pub struct ReadArgs {
     /// UTF-8 byte offset to start reading at (default 0). Use a passage's
     /// `citation.start_byte`.
     pub offset: Option<usize>,
-    /// Maximum bytes to return (default 4000, maximum 32000).
+    /// Maximum bytes to return (default 4000, maximum 32768).
     pub max_bytes: Option<usize>,
     /// To open a figure instead of text, pass its zero-based `occurrence`
     /// from the passage's `figures` list.
     pub figure: Option<usize>,
 }
 
-/// A citable passage returned by search or a text read.
+/// A citable passage returned by search, find or a text read.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ToolPassage {
     /// Handle for this passage, scoped to the conversation.
@@ -278,7 +360,7 @@ pub struct ReadFigure {
     pub description: String,
 }
 
-/// The structured source data in a successful `read` result.
+/// The structured source data in a successful `read_document` result.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ReadEvidence {
@@ -286,8 +368,8 @@ pub(crate) enum ReadEvidence {
     Figure(ReadFigure),
 }
 
-impl Tool for Read {
-    const NAME: &'static str = "read";
+impl Tool for ReadDocument {
+    const NAME: &'static str = "read_document";
     type Args = ReadArgs;
     type Output = ToolOutput;
     type Error = ToolExecutionError;
@@ -340,7 +422,7 @@ impl Tool for Read {
     }
 }
 
-impl Read {
+impl ReadDocument {
     /// Open one figure, as an image for a vision-capable model and as an
     /// honest description otherwise.
     async fn open_figure(
@@ -413,7 +495,7 @@ impl Tool for ListDocuments {
 
     fn description(&self) -> String {
         format!(
-            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync; check `coverage`. Use search to find indexed evidence beyond this preview."
+            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync; check `coverage`. Use `search_collection` to find indexed evidence beyond this preview."
         )
     }
 
@@ -498,7 +580,7 @@ mod tests {
     }
 
     async fn search(state: &ToolState, query: &str) -> Result<SearchOutput, ToolExecutionError> {
-        Search::new(state.clone())
+        SearchCollection::new(state.clone())
             .call(
                 &mut ToolContext::new(),
                 SearchArgs {
@@ -510,7 +592,7 @@ mod tests {
     }
 
     async fn read(state: &ToolState, args: ReadArgs) -> Result<ToolOutput, ToolExecutionError> {
-        Read::new(state.clone())
+        ReadDocument::new(state.clone())
             .call(&mut ToolContext::new(), args)
             .await
     }
@@ -525,7 +607,7 @@ mod tests {
         })
     }
 
-    /// A search hit's citation resolves to the same text through `read`.
+    /// A search hit's citation resolves to the same text through `read_document`.
     #[tokio::test(flavor = "multi_thread")]
     async fn search_hit_citation_reads_the_same_text() {
         let (temp, app) = app().await;
@@ -535,7 +617,7 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
-        let ToolPassage { handle, passage } = &response.hits[0].passages[0];
+        let ToolPassage { handle, passage } = &response.hits[0].passage;
         let (quote, text) = passage.quote().expect("a body match has a quote");
         assert_eq!(quote.document_id, document_id);
         assert_eq!(text, "digital");
@@ -575,8 +657,8 @@ mod tests {
 
         let response = search(&state, "quarterly_report").await.unwrap();
         assert_eq!(response.hits.len(), 1);
-        assert_eq!(response.hits[0].passages.len(), 1);
-        assert!(response.hits[0].passages[0].passage.quote().is_none());
+        assert_eq!(response.hits[0].match_count, 0);
+        assert!(response.hits[0].passage.passage.quote().is_none());
     }
 
     /// A figure can be opened by occurrence: as an image for a vision-capable
@@ -666,7 +748,8 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
-        let (quote, _) = response.hits[0].passages[0]
+        let (quote, _) = response.hits[0]
+            .passage
             .passage
             .quote()
             .expect("a body match has a quote");
@@ -840,11 +923,11 @@ mod tests {
         let (temp, app) = app().await;
         let state = ToolState::new(&app, temp.path().display().to_string(), false, 0);
         assert_eq!(
-            Search::new(state.clone()).parameters()["required"],
+            SearchCollection::new(state.clone()).parameters()["required"],
             serde_json::json!(["query"])
         );
         assert_eq!(
-            Read::new(state.clone()).parameters()["required"],
+            ReadDocument::new(state.clone()).parameters()["required"],
             serde_json::json!(["document"])
         );
         assert_eq!(ListDocuments::NAME, "list_documents");
@@ -866,7 +949,7 @@ mod tests {
             document_id: cited,
             revision,
             ..
-        } = response.hits[0].passages[0].passage.citation.clone();
+        } = response.hits[0].passage.passage.citation.clone();
         assert_eq!(collection_id, namespace.to_string());
         assert_eq!(cited, document_id);
         assert_eq!(

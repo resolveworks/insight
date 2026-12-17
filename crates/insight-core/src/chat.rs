@@ -14,7 +14,9 @@ use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::research::Citation;
-use crate::tools::{FigureReference, ReadEvidence, ReadFigure, SearchOutput, ToolPassage};
+use crate::tools::{
+    FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput, ToolPassage,
+};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -595,14 +597,19 @@ impl Passages {
             return Vec::new();
         }
         match result.name.as_ref() {
-            "search" => SearchOutput::deserialize(value)
+            "search_collection" => SearchOutput::deserialize(value)
                 .expect("search tool result contains search output")
                 .hits
                 .into_iter()
-                .flat_map(|hit| hit.passages)
+                .map(|hit| self.record(hit.passage))
+                .collect(),
+            "find_in_document" => FindOutput::deserialize(value)
+                .expect("find tool result contains find output")
+                .passages
+                .into_iter()
                 .map(|passage| self.record(passage))
                 .collect(),
-            "read" => match ReadEvidence::deserialize(value)
+            "read_document" => match ReadEvidence::deserialize(value)
                 .expect("read tool result contains structured evidence")
             {
                 ReadEvidence::Passage(passage) => vec![self.record(passage)],
@@ -757,7 +764,7 @@ mod tests {
         let item = TranscriptItem {
             key: "1-0".into(),
             kind: TranscriptKind::ToolCall,
-            name: "search".into(),
+            name: "search_collection".into(),
             text: "{\"query\":\"climate\"}".into(),
             provisional: true,
             is_error: false,
@@ -768,7 +775,7 @@ mod tests {
         let item_json = json!({
             "key": "1-0",
             "kind": "tool_call",
-            "name": "search",
+            "name": "search_collection",
             "text": "{\"query\":\"climate\"}",
             "provisional": true,
             "is_error": false,
@@ -803,7 +810,7 @@ mod tests {
         let messages = [Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("figure-1"),
-                name: ToolName::new("read").unwrap(),
+                name: ToolName::new("read_document").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
                         "figure": { "collection_id": "col", "document_id": "source", "revision": "artifact", "occurrence": 2 },
@@ -832,7 +839,7 @@ mod tests {
         let call = ToolCall::new(
             CallId::from_wire("call-1"),
             ToolFunction::new(
-                ToolName::new("search").unwrap(),
+                ToolName::new("search_collection").unwrap(),
                 serde_json::json!({ "query": "climate" }),
             ),
         );
@@ -867,12 +874,12 @@ mod tests {
 
         assert_eq!(items[1].key, "1-0");
         assert_eq!(items[1].kind, TranscriptKind::ToolCall);
-        assert_eq!(items[1].name, "search");
+        assert_eq!(items[1].name, "search_collection");
         assert_eq!(items[1].text, "{\n  \"query\": \"climate\"\n}");
 
         assert_eq!(items[2].key, "2-0");
         assert_eq!(items[2].kind, TranscriptKind::ToolResult);
-        assert_eq!(items[2].name, "search");
+        assert_eq!(items[2].name, "search_collection");
         assert_eq!(items[2].text, "first line\n{\n  \"hits\": 0\n}");
         assert!(items[2].is_error);
 
@@ -890,7 +897,7 @@ mod tests {
         let tool_result = Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("read-1"),
-                name: ToolName::new("read").unwrap(),
+                name: ToolName::new("read_document").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
                         "handle": "p0-1",

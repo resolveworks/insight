@@ -10,6 +10,7 @@ import {
 } from './activity.js';
 import type {
 	EvidenceRef,
+	PassageRef,
 	TranscriptItem,
 	TranscriptKind,
 } from '#lib/types/chat.js';
@@ -34,7 +35,7 @@ function item(
 }
 
 /** One typed evidence reference, as the backend attaches to a tool result. */
-function evidence(number: number, quote?: string): EvidenceRef {
+function evidence(number: number, quote?: string): PassageRef {
 	return {
 		citation: {
 			collection_id: 'col1',
@@ -50,13 +51,13 @@ function evidence(number: number, quote?: string): EvidenceRef {
 
 const searchCall = (key: string, query = 'climate') =>
 	item(key, 'tool_call', {
-		name: 'search',
+		name: 'search_collection',
 		text: JSON.stringify({ query }, null, 2),
 	});
 
 const searchResult = (key: string, refs: EvidenceRef[], isError = false) =>
 	item(key, 'tool_result', {
-		name: 'search',
+		name: 'search_collection',
 		text: JSON.stringify({ total_hits: refs.length }),
 		evidence: refs,
 		is_error: isError,
@@ -77,7 +78,7 @@ describe('transcriptBlocks', () => {
 		expect(activity.steps[0]).toMatchObject({
 			kind: 'tool',
 			key: '1-0',
-			label: 'Search “climate”',
+			label: 'Search collection for “climate”',
 			hint: '2 references',
 			executing: false,
 			isError: false,
@@ -96,11 +97,11 @@ describe('transcriptBlocks', () => {
 		if (activity.kind !== 'activity') throw new Error('expected activity');
 		expect(activity.steps).toHaveLength(2);
 		expect(activity.steps[0]).toMatchObject({
-			label: 'Search “first”',
+			label: 'Search collection for “first”',
 			hint: '1 reference',
 		});
 		expect(activity.steps[1]).toMatchObject({
-			label: 'Search “second”',
+			label: 'Search collection for “second”',
 			hint: '3 references',
 		});
 	});
@@ -121,11 +122,11 @@ describe('transcriptBlocks', () => {
 	it('carries the result’s typed evidence onto its step', () => {
 		const blocks = transcriptBlocks([
 			item('1-0', 'tool_call', {
-				name: 'read',
-				text: JSON.stringify({ document_id: 'doc-1' }, null, 2),
+				name: 'read_document',
+				text: JSON.stringify({ document: 'doc-1' }, null, 2),
 			}),
 			item('2-0', 'tool_result', {
-				name: 'read',
+				name: 'read_document',
 				text: JSON.stringify({ citation: {} }),
 				evidence: [evidence(1, 'naïve café')],
 			}),
@@ -142,23 +143,23 @@ describe('transcriptBlocks', () => {
 	it('does not infer references or counts from the result text', () => {
 		const blocks = transcriptBlocks([
 			item('1-0', 'tool_call', {
-				name: 'search',
+				name: 'search_collection',
 				text: JSON.stringify({ query: 'climate' }, null, 2),
 			}),
 			item('2-0', 'tool_result', {
-				name: 'search',
+				name: 'search_collection',
 				// An output that looks exactly like a citation, with no typed
 				// evidence attached: nothing is derived from its text.
 				text: JSON.stringify({
 					total_hits: 1,
 					hits: [
 						{
-							document_id: 'doc-1',
-							document_name: 'report.pdf',
-							revision: 'rev-1',
-							start_byte: 40,
-							end_byte: 55,
-							quote: 'needle & thread',
+							match_count: 7,
+							passage: {
+								handle: 'p0-1',
+								citation: evidence(1).citation,
+								segments: [{ text: 'climate', highlight: true }],
+							},
 						},
 					],
 				}),
@@ -307,15 +308,24 @@ describe('transcriptTurns', () => {
 
 describe('toolLabel', () => {
 	it('labels a search with its quoted query', () => {
-		expect(toolLabel('search', '{"query":"climate budget"}')).toBe(
-			'Search “climate budget”',
+		expect(toolLabel('search_collection', '{"query":"climate budget"}')).toBe(
+			'Search collection for “climate budget”',
 		);
 	});
 
-	it('labels a source read generically', () => {
-		expect(toolLabel('read', '{"document_id":"doc1","start_byte":400}')).toBe(
-			'Read source',
-		);
+	it('labels a find with its quoted query and document scope', () => {
+		expect(
+			toolLabel(
+				'find_in_document',
+				'{"query":"climate budget","document":"doc-1"}',
+			),
+		).toBe('Find “climate budget” in document');
+	});
+
+	it('labels a document read generically', () => {
+		expect(
+			toolLabel('read_document', '{"document":"doc-1","offset":400}'),
+		).toBe('Read document');
 	});
 
 	it('labels the document listing', () => {

@@ -142,7 +142,7 @@ describe('conversation ownership', () => {
 
 		const aTurn = item('1-0', 'Found a paper', {
 			kind: 'tool_result',
-			name: 'search',
+			name: 'search_collection',
 			evidence: [
 				{
 					citation: {

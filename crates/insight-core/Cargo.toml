@@ -50,6 +50,9 @@ rig-core = "0.47"
 rig-memory = { version = "0.47", features = ["fs"] }
 schemars = "1"
 
+# Unicode case-insensitive literal search with original byte offsets.
+regex = "1"
+
 # Utilities
 anyhow = "1"
 thiserror = "2"

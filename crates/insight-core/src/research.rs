@@ -75,8 +75,7 @@ pub struct Passage {
     pub has_more_before: bool,
     /// Whether text exists after the passage.
     pub has_more_after: bool,
-    /// The document's figures in occurrence order, so a figure stays
-    /// discoverable from any passage.
+    /// Figure handles are available on a direct read, not on search previews.
     pub figures: Vec<FigureHandle>,
 }
 
@@ -282,9 +281,10 @@ pub struct SearchHit {
     pub score: f64,
     /// Whether part of the document is outside the search index's coverage.
     pub partially_indexed: bool,
-    /// One passage per body match in text order, or the document opening
-    /// without a highlight when only the filename matched.
-    pub passages: Vec<Passage>,
+    /// Number of keyword matches in the body, including partial matches.
+    pub match_count: usize,
+    /// Best body preview, or the opening if only the filename matched.
+    pub passage: Passage,
 }
 
 /// A ranked search over one collection.
@@ -298,6 +298,14 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     /// Completeness of the local search projection used by this query.
     pub coverage: SearchCoverage,
+}
+
+/// A page of literal matches in one extraction, in document order.
+pub struct FindPage {
+    /// One passage for each occurrence on this page.
+    pub passages: Vec<Passage>,
+    /// Number of occurrences to skip on the next page, if any.
+    pub next_offset: Option<usize>,
 }
 
 /// Why a scoped read could not be served.
@@ -350,6 +358,10 @@ pub enum ResearchError {
         revision: String,
     },
 
+    /// A literal find needs a bounded, nonempty string.
+    #[error("find text must be nonblank and at most 256 UTF-8 bytes")]
+    InvalidFindText,
+
     /// The requested byte range cannot be sliced out of the evidence.
     #[error("{message}")]
     InvalidRange {
@@ -374,6 +386,11 @@ pub struct Research {
 
 /// Largest window a single read returns.
 pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
+
+/// Maximum occurrences in one find response.
+pub const FIND_LIMIT: usize = 25;
+/// Bytes of surrounding text on each side of a literal occurrence.
+const FIND_CONTEXT_BYTES: usize = 200;
 
 /// Largest number of ranked hits one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
@@ -596,32 +613,24 @@ impl Research {
                 continue;
             }
 
-            let passage = |start, end, highlight| {
-                window(
-                    &evidence,
-                    &record.name,
-                    &collection_id,
-                    &hit.document_id,
-                    &revision,
-                    start,
-                    end,
-                    highlight,
-                )
-            };
-            let passages = if hit.excerpts.is_empty() {
-                vec![passage(
+            let (start, end, quote) = match hit.excerpt {
+                Some(excerpt) => (excerpt.start_byte, excerpt.end_byte, Some(excerpt.quote)),
+                None => (
                     0,
-                    evidence.text.floor_char_boundary(MAX_PASSAGE_BYTES),
+                    evidence.text.floor_char_boundary(search::EXCERPT_BYTES),
                     None,
-                )?]
-            } else {
-                hit.excerpts
-                    .into_iter()
-                    .map(|excerpt| {
-                        passage(excerpt.start_byte, excerpt.end_byte, Some(excerpt.quote))
-                    })
-                    .collect::<Result<_, _>>()?
+                ),
             };
+            let passage = window(
+                &evidence.text,
+                &record.name,
+                &collection_id,
+                &hit.document_id,
+                &revision,
+                start,
+                end,
+                quote,
+            )?;
 
             hits.push(SearchHit {
                 document_id: hit.document_id,
@@ -629,7 +638,8 @@ impl Research {
                 revision,
                 score: search::compute_hit_score(&hit.scores),
                 partially_indexed: hit.partially_indexed,
-                passages,
+                match_count: hit.match_count,
+                passage,
             });
         }
 
@@ -647,6 +657,57 @@ impl Research {
     // =====================================================================
     // Reading
     // =====================================================================
+
+    /// Find a literal string, ignoring case, in the full selected extraction.
+    /// A page counts non-overlapping occurrences, not bytes or index positions.
+    pub async fn find(
+        &self,
+        collection: NamespaceId,
+        document_id: &str,
+        revision: Option<&str>,
+        query: &str,
+        offset: usize,
+    ) -> Result<FindPage, ResearchError> {
+        if query.trim().is_empty() || query.len() > 256 {
+            return Err(ResearchError::InvalidFindText);
+        }
+        let (record, revision, evidence) = self
+            .ready_document(collection, document_id, revision)
+            .await?;
+        let collection_id = collection.to_string();
+        let text = &evidence.text;
+        // Lowercasing the document can change its byte offsets. Match against
+        // the original instead; punctuation in the query is always literal.
+        let pattern = regex::RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(true)
+            .build()
+            .map_err(anyhow::Error::from)?;
+        let mut matches = pattern.find_iter(text).skip(offset);
+        let passages = matches
+            .by_ref()
+            .take(FIND_LIMIT)
+            .map(|found| {
+                let start =
+                    text.ceil_char_boundary(found.start().saturating_sub(FIND_CONTEXT_BYTES));
+                let end = text.floor_char_boundary(found.end() + FIND_CONTEXT_BYTES);
+                window(
+                    text,
+                    &record.name,
+                    &collection_id,
+                    document_id,
+                    &revision,
+                    start,
+                    end,
+                    Some(found.range()),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_offset = matches.next().map(|_| offset + passages.len());
+        Ok(FindPage {
+            passages,
+            next_offset,
+        })
+    }
 
     /// Read a bounded window of a document's current evidence.
     ///
@@ -669,8 +730,8 @@ impl Research {
             .text
             .floor_char_boundary(start_byte.saturating_add(max_bytes));
 
-        window(
-            &evidence,
+        let mut passage = window(
+            &evidence.text,
             &record.name,
             &collection.to_string(),
             document_id,
@@ -678,7 +739,9 @@ impl Research {
             start_byte,
             end,
             None,
-        )
+        )?;
+        passage.figures = figure_handles(&evidence.resources);
+        Ok(passage)
     }
 
     // =====================================================================
@@ -1027,10 +1090,10 @@ pub(crate) fn summary_of(head: &DocumentHead, evidence_available: bool) -> Docum
     }
 }
 
-/// Build a passage for the byte window `[start, end)` of `evidence`.
+/// Build a passage for the byte window `[start, end)` of `text`.
 #[allow(clippy::too_many_arguments)]
 fn window(
-    evidence: &Evidence,
+    text: &str,
     document_name: &str,
     collection_id: &str,
     document_id: &str,
@@ -1039,7 +1102,6 @@ fn window(
     end: usize,
     highlight: Option<Range<usize>>,
 ) -> Result<Passage, ResearchError> {
-    let text = &evidence.text;
     if start > text.len()
         || end > text.len()
         || start > end
@@ -1102,6 +1164,6 @@ fn window(
         total_bytes: text.len(),
         has_more_before: start > 0,
         has_more_after: end < text.len(),
-        figures: figure_handles(&evidence.resources),
+        figures: Vec::new(),
     })
 }

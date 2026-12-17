@@ -32,15 +32,15 @@ use crate::AppState;
 /// context arrives separately as run documents on every turn.
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
 
-Your search, list_documents and read tools are filtered to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
+All tools are scoped to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
 
 The collection terms are a snapshot from the start of this conversation. Use them for orientation only, not as evidence or a limit on what to search. Your tools access the current collection.
 
 Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
-Search for relevant documents and read further when you need more context. Use the latest coverage from `search` and `list_documents` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
+Use `search_collection` for ranked documents with one preview each, `find_in_document` to locate literal text within one document, and `read_document` for surrounding text or figures. Use the latest coverage from `search_collection` and `list_documents` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
-Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from an individual search passage or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
+Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search preview, find result or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
@@ -68,9 +68,9 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
         ..
     } = coverage;
     format!(
-        "You are working in collection \"{collection_name}\". Your search, list and read tools only cover this collection.\n\n\
+        "You are working in collection \"{collection_name}\". All tools only cover this collection.\n\n\
          On this device, the document catalog is {catalog} and evidence search is {evidence}. Known counts: {unnamed} members awaiting a membership record, {waiting} active documents awaiting selected content, and {partial} active documents only partially indexed because of the search engine's token limit. Counts may be unknown or incomplete while coverage isn't ready; zero known does not rule out more. Content not yet synced and text beyond the index's limit won't be found by search.\n\n\
-         Use the latest tool coverage to qualify findings. Tool totals describe the local index snapshot, not the whole collection. If a search tool fails or reports incomplete coverage, say so rather than concluding that evidence doesn't exist. Direct reads can still open known documents with locally available content."
+         Use the latest tool coverage to qualify findings. Collection search and listing totals describe the local index snapshot, not the whole collection. If a search tool fails or reports incomplete coverage, say so rather than concluding that evidence doesn't exist. Find and read cover the full extraction of a known document with locally available content."
     )
 }
 
@@ -185,8 +185,9 @@ fn build_agent(
     let tool_state = ToolState::new(state, collection_id.to_string(), native_images, history_len);
     Ok(AgentBuilder::new(model)
         .preamble(system_prompt)
-        .tool(tools::Search::new(tool_state.clone()))
-        .tool(tools::Read::new(tool_state.clone()))
+        .tool(tools::SearchCollection::new(tool_state.clone()))
+        .tool(tools::FindInDocument::new(tool_state.clone()))
+        .tool(tools::ReadDocument::new(tool_state.clone()))
         .tool(tools::ListDocuments::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
@@ -399,11 +400,11 @@ mod tests {
         tool_call_stream_turn_for("climate")
     }
 
-    /// A streaming mock turn that asks `search` for `query`.
+    /// A streaming mock turn that asks `search_collection` for `query`.
     fn tool_call_stream_turn_for(query: &str) -> Vec<MockStreamEvent> {
         vec![
             MockStreamEvent::reasoning_delta("I should search the collection."),
-            MockStreamEvent::tool_call_name_delta("call-1", "search"),
+            MockStreamEvent::tool_call_name_delta("call-1", "search_collection"),
             MockStreamEvent::tool_call_arguments_delta("call-1", "{\"query\":"),
             MockStreamEvent::tool_call_arguments_delta("call-1", format!("\"{query}\"")),
             MockStreamEvent::tool_call_arguments_delta("call-1", "}"),
@@ -660,7 +661,7 @@ mod tests {
             .find(|item| item.kind == TranscriptKind::ToolCall)
             .expect("tool call item");
         assert_eq!(call.key, "1-1");
-        assert_eq!(call.name, "search");
+        assert_eq!(call.name, "search_collection");
         assert_eq!(call.text, "{\n  \"query\": \"climate\"\n}");
 
         let result = run_finished
@@ -668,7 +669,7 @@ mod tests {
             .find(|item| item.kind == TranscriptKind::ToolResult)
             .expect("tool result item");
         assert_eq!(result.key, "2-0");
-        assert_eq!(result.name, "search");
+        assert_eq!(result.name, "search_collection");
         assert!(!result.is_error);
         let output: SearchOutput = serde_json::from_str(&result.text).unwrap();
         assert!(output.hits.is_empty());
@@ -716,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn repeated_search_matches_have_independent_citations_live_and_reopened() {
+    async fn repeated_find_matches_have_independent_citations_live_and_reopened() {
         let (temp, state) = test_state().await;
         let id = "conv-matches";
         let collection = setup_conversation(&state, id, "Contracts", BASE_SYSTEM_PROMPT).await;
@@ -724,7 +725,7 @@ mod tests {
             "First tender approved. {}Last tender cancelled.",
             "Notes. ".repeat(300)
         );
-        import_searchable(
+        let document = import_searchable(
             &state,
             collection.parse().unwrap(),
             temp.path().join("minutes.txt"),
@@ -733,7 +734,14 @@ mod tests {
         )
         .await;
         let model = mock_model(MockCompletionModel::from_stream_turns([
-            tool_call_stream_turn_for("tender"),
+            vec![
+                MockStreamEvent::tool_call(
+                    "call-1",
+                    "find_in_document",
+                    serde_json::json!({"document": document, "query": "tender"}),
+                ),
+                MockStreamEvent::FinalResponse(mock_final(Usage::new())),
+            ],
             text_stream_turn(
                 r#"[[cite:{"passage":"p0-1","quote":"First tender"}]] and [[cite:{"passage":"p0-2","quote":"Last tender"}]]"#,
             ),
@@ -919,7 +927,7 @@ mod tests {
             vec![
                 MockStreamEvent::tool_call(
                     "call-2",
-                    "read",
+                    "read_document",
                     serde_json::json!({
                         "document": document_id,
                         "revision": source.citation.revision,
@@ -1413,7 +1421,7 @@ mod tests {
 
     /// A recorded turn whose tool result carries an image.
     fn tool_result_image_history() -> Vec<Message> {
-        let name = ToolName::new("read").unwrap();
+        let name = ToolName::new("read_document").unwrap();
         let call = "call-1";
         vec![
             Message::user("What does the image show?"),

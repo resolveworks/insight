@@ -17,7 +17,7 @@ use insight_core::research::{
     Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
 };
 use insight_core::runtime::create_conversation;
-use insight_core::search::indexed_document_ids;
+use insight_core::search::{indexed_document_ids, EXCERPT_BYTES};
 use insight_core::{MembershipView, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
@@ -70,7 +70,8 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
         "the hit names the revision it was indexed from"
     );
 
-    let (quote, _) = hit.passages[0]
+    let (quote, _) = hit
+        .passage
         .quote()
         .expect("a content match has an exact quote");
     assert_eq!(quote.document_id, document_id);
@@ -153,17 +154,14 @@ async fn search_hits_cite_their_own_extractions() {
         let extraction = app.extraction(namespace, &hit.document_id).await;
         assert_eq!(hit.revision, extraction.revision);
         let matches: Vec<_> = extraction.markdown.match_indices("evidence").collect();
-        assert_eq!(hit.passages.len(), matches.len());
-        for (passage, (start, expected)) in hit.passages.iter().zip(matches) {
-            let (quote, text) = passage.quote().expect("a body match has a quote");
-            assert_eq!(text, expected);
-            assert_eq!(quote.start_byte, start);
-            assert_eq!(quote.end_byte, start + expected.len());
-            assert_eq!(quote.revision, hit.revision);
-            let opened = open_quote(&app, namespace, &quote).await;
-            assert_eq!(&opened.markdown[quote.start_byte..quote.end_byte], expected);
-            assert_eq!(opened.revision, hit.revision);
-        }
+        assert_eq!(hit.match_count, matches.len());
+        let (quote, text) = hit.passage.quote().expect("a body match has a quote");
+        assert_eq!(text, "evidence");
+        assert!(matches.contains(&(quote.start_byte, text)));
+        assert_eq!(quote.revision, hit.revision);
+        let opened = open_quote(&app, namespace, &quote).await;
+        assert_eq!(&opened.markdown[quote.start_byte..quote.end_byte], text);
+        assert_eq!(opened.revision, hit.revision);
     }
 
     app.stop().await;
@@ -173,7 +171,7 @@ async fn search_hits_cite_their_own_extractions() {
 /// have gone stale since indexing. Only locally verified passages reach the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_tool_pages_documents_not_passages() {
-    use insight_core::tools::{Search, SearchArgs, ToolState};
+    use insight_core::tools::{SearchArgs, SearchCollection, ToolState};
     use rig::tool::{Tool, ToolContext};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -194,7 +192,7 @@ async fn search_tool_pages_documents_not_passages() {
         expected.insert(id, count);
     }
     app.wait_for_pipeline_idle(namespace).await;
-    let search = Search::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let search = SearchCollection::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
     let page = async |offset| {
         search
             .call(
@@ -216,18 +214,15 @@ async fn search_tool_pages_documents_not_passages() {
     assert_eq!(last.next_offset, None);
     let mut handles = BTreeSet::new();
     for hit in first.hits.iter().chain(&last.hits) {
-        let id = &hit.passages[0].passage.citation.document_id;
-        assert_eq!(expected.remove(id), Some(hit.passages.len()));
-        for passage in &hit.passages {
-            assert_eq!(&passage.passage.citation.document_id, id);
-            assert!(handles.insert(&passage.handle));
-        }
+        let id = &hit.passage.passage.citation.document_id;
+        assert_eq!(expected.remove(id), Some(hit.match_count));
+        assert!(handles.insert(&hit.passage.handle));
     }
     assert!(expected.is_empty());
 
     // The next page must not repeat the last document of a short page.
     app.state.pipeline.unwatch(&namespace).await.unwrap();
-    let stale = &first.hits[0].passages[0].passage.citation.document_id;
+    let stale = &first.hits[0].passage.passage.citation.document_id;
     app.state
         .storage
         .trash_document(namespace, stale)
@@ -240,6 +235,92 @@ async fn search_tool_pages_documents_not_passages() {
     let past_end = page(Some(26)).await;
     assert!(past_end.hits.is_empty());
     assert_eq!(past_end.next_offset, None);
+    app.stop().await;
+}
+
+/// A frequent keyword must not multiply the size of the model's search result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frequent_keyword_returns_one_bounded_preview() {
+    use insight_core::tools::{SearchArgs, SearchCollection, ToolState};
+    use rig::tool::{Tool, ToolContext};
+    let app = App::new().await;
+    let namespace = app.collection("Minutes").await;
+    let text = "The board approved the tender on Monday.\n".repeat(10_000);
+    app.known_document(namespace, "minutes.txt", b"meeting", text_extraction(&text))
+        .await;
+    app.wait_for_pipeline_idle(namespace).await;
+    let search = SearchCollection::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let result = search
+        .call(
+            &mut ToolContext::new(),
+            SearchArgs {
+                query: "tender".into(),
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].match_count, 10_000);
+    assert_eq!(result.hits[0].passage.passage.quote().unwrap().1, "tender");
+    let size = serde_json::to_vec(&result).unwrap().len();
+    assert!(
+        size < 3_000,
+        "one bounded preview, not one per match: {size} bytes"
+    );
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_pages_literal_occurrences_in_document_order() {
+    use insight_core::tools::{FindArgs, FindInDocument, ToolState};
+    use rig::tool::{Tool, ToolContext};
+    let app = App::new().await;
+    let namespace = app.collection("Find").await;
+    let text = format!("{}Café A+B", "東京 café a+b. Café aaab. ".repeat(25));
+    let document = app
+        .known_document(namespace, "find.txt", b"find", text_extraction(&text))
+        .await;
+    let revision = app.extraction(namespace, &document).await.revision;
+    let find = FindInDocument::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let page = async |offset| {
+        find.call(
+            &mut ToolContext::new(),
+            FindArgs {
+                document: document.clone(),
+                revision: Some(revision.clone()),
+                query: "CAFÉ A+B".into(),
+                offset,
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let first = page(None).await;
+    assert_eq!(first.passages.len(), 25);
+    assert_eq!(first.next_offset, Some(25));
+    let last = page(first.next_offset).await;
+    assert_eq!(last.passages.len(), 1);
+    assert_eq!(last.next_offset, None);
+    let mut handles = std::collections::BTreeSet::new();
+    let mut expected = text
+        .match_indices("café a+b")
+        .chain(text.match_indices("Café A+B"));
+    for result in first.passages.iter().chain(&last.passages) {
+        let (start, spelling) = expected.next().unwrap();
+        let (quote, actual) = result.passage.quote().unwrap();
+        assert_eq!(actual, spelling);
+        assert_eq!(quote.start_byte, start);
+        assert_eq!(quote.end_byte, start + spelling.len());
+        assert_eq!(quote.revision, revision);
+        assert!(handles.insert(&result.handle));
+    }
+    assert!(expected.next().is_none());
+    assert!(page(Some(26)).await.passages.is_empty());
+    assert!(matches!(
+        app.research().find(namespace, &document, None, "", 0).await,
+        Err(ResearchError::InvalidFindText)
+    ));
     app.stop().await;
 }
 
@@ -256,9 +337,7 @@ async fn filename_only_hit_has_no_body_quote() {
     let hit = &response.hits[0];
     assert_eq!(hit.document_id, document_id);
     assert_eq!(hit.document_name, "quarterly_report.pdf");
-    let [passage] = hit.passages.as_slice() else {
-        panic!("expected one opening passage");
-    };
+    let passage = &hit.passage;
     assert!(
         passage.quote().is_none(),
         "a name-only match must not pretend the body matched"
@@ -289,8 +368,8 @@ async fn filename_only_passage_ends_at_a_utf8_boundary() {
     let app = App::new().await;
     let namespace = app.collection("Name with Unicode body").await;
     // The two bytes of `é` straddle the passage limit.
-    let text = format!("{}xé and more", "x ".repeat(MAX_PASSAGE_BYTES / 2 - 1));
-    assert!(!text.is_char_boundary(MAX_PASSAGE_BYTES));
+    let text = format!("{}xé and more", "x ".repeat(EXCERPT_BYTES / 2 - 1));
+    assert!(!text.is_char_boundary(EXCERPT_BYTES));
     let document_id = app
         .known_document(
             namespace,
@@ -303,11 +382,11 @@ async fn filename_only_passage_ends_at_a_utf8_boundary() {
     let response = app.wait_for_hits(namespace, "apricot", 1).await;
     let hit = &response.hits[0];
     assert_eq!(hit.document_id, document_id);
-    let passage = &hit.passages[0];
+    let passage = &hit.passage;
     assert!(passage.quote().is_none());
     assert!(passage.segments.iter().all(|segment| !segment.highlight));
     assert_eq!(passage.citation.start_byte, 0);
-    assert_eq!(passage.citation.end_byte, MAX_PASSAGE_BYTES - 1);
+    assert_eq!(passage.citation.end_byte, EXCERPT_BYTES - 1);
     assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
     assert!(passage.has_more_after);
     let opened = open_quote(&app, namespace, &passage.citation).await;
@@ -378,6 +457,21 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         "the tail is not in the search index"
     );
 
+    let found = app
+        .research()
+        .find(
+            namespace,
+            &document_id,
+            Some(&extraction.revision),
+            "TailMarker",
+            0,
+        )
+        .await
+        .unwrap();
+    let (quote, spelling) = found.passages[0].quote().unwrap();
+    assert_eq!(spelling, "tailmarker");
+    assert_eq!(quote.start_byte, text.find("tailmarker").unwrap());
+
     // The full extraction and ranges are not constrained by passage size.
     let tail = text.find("tailmarker").unwrap();
     let cited = app
@@ -439,11 +533,13 @@ async fn retained_citations_survive_selection_and_trash() {
         .await;
 
     let response = app.wait_for_hits(namespace, "figure", 1).await;
-    let (old_quote, _) = response.hits[0].passages[0]
+    let (old_quote, _) = response.hits[0]
+        .passage
         .quote()
         .expect("a body match has a quote");
     let old = app.extraction(namespace, &document_id).await;
     assert_eq!(old.figures.len(), 1);
+    assert!(response.hits[0].passage.figures.is_empty());
 
     // Select a replacement while reconciliation is stopped: current research
     // must not return the old hit even though the index still has it.
@@ -471,6 +567,12 @@ async fn retained_citations_survive_selection_and_trash() {
         "replacement evidence for the reader"
     );
 
+    assert!(matches!(
+        app.research()
+            .find(namespace, &document_id, Some(&old.revision), "figure", 0)
+            .await,
+        Err(ResearchError::StaleRevision { .. })
+    ));
     let opened = open_quote(&app, namespace, &old_quote).await;
     assert_eq!(opened.markdown, old.markdown);
     assert_eq!(opened.revision, old.revision);
@@ -512,7 +614,8 @@ async fn retained_citations_survive_selection_and_trash() {
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
     assert_eq!(
-        refreshed.hits[0].passages[0]
+        refreshed.hits[0]
+            .passage
             .quote()
             .expect("a body match has a quote")
             .0
@@ -672,7 +775,7 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .import_file(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
     let response = app.wait_for_hits(namespace, "figure", 1).await;
-    let (quote, _) = response.hits[0].passages[0].quote().expect("a body match");
+    let (quote, _) = response.hits[0].passage.quote().expect("a body match");
     let extraction = app.extraction(namespace, &document_id).await;
     assert_eq!(extraction.figures.len(), 1);
 
@@ -682,6 +785,12 @@ async fn trash_immediately_hides_stale_search_results_and_figures() {
         .trash_document(namespace, &document_id)
         .await
         .unwrap();
+    assert!(matches!(
+        app.research()
+            .find(namespace, &document_id, None, "figure", 0)
+            .await,
+        Err(ResearchError::NotFound { .. })
+    ));
     let stale = app.search(namespace, "figure", 10).await;
     assert_eq!(stale.total_hits, 1, "the stale body is still indexed");
     assert!(
@@ -933,7 +1042,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
         repaired.hits[0].revision, revision,
         "the repaired index names the published revision"
     );
-    let (quote, _) = repaired.hits[0].passages[0].quote().expect("a body match");
+    let (quote, _) = repaired.hits[0].passage.quote().expect("a body match");
     let cited = open_quote(&app, namespace, &quote).await;
     assert_eq!(&cited.markdown[quote.start_byte..quote.end_byte], "known");
     assert_eq!(full_text(&app, namespace, &document_id).await, known);
@@ -1110,7 +1219,8 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
         let response = app.wait_for_hits(namespace, query, 1).await;
         let hit = &response.hits[0];
         assert_eq!(hit.document_id, document_id, "{query:?}");
-        let (quote, _) = hit.passages[0]
+        let (quote, _) = hit
+            .passage
             .quote()
             .unwrap_or_else(|| panic!("{query:?} is a body match"));
         assert_eq!(quote.revision, hit.revision, "{query:?}");
@@ -1147,7 +1257,7 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
         .iter()
         .find(|hit| hit.document_id == combining_document)
         .expect("the decomposed word matched");
-    let (quote, _) = hit.passages[0].quote().expect("a body match");
+    let (quote, _) = hit.passage.quote().expect("a body match");
     assert_eq!(&combining[quote.start_byte..quote.end_byte], "cafe");
     let opened = open_quote(&app, namespace, &quote).await;
     assert_eq!(opened.markdown, combining);

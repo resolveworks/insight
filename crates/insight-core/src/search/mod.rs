@@ -33,9 +33,9 @@ use milli::update::new::tokenizer_builder;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
 use milli::vector::RuntimeEmbedders;
 use milli::{
-    default_criteria, AscDesc, Condition, CreateOrOpen, Criterion, FilterableAttributesRule, Index,
-    IndexFilter, IndexFilterCondition, MatcherBuilder, Member, MustStopProcessing,
-    TermsMatchingStrategy, Token,
+    default_criteria, AscDesc, Condition, CreateOrOpen, Criterion, FilterableAttributesRule,
+    FormatOptions, Index, IndexFilter, IndexFilterCondition, MatcherBuilder, Member,
+    MustStopProcessing, TermsMatchingStrategy, Token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -946,8 +946,10 @@ pub struct SearchHit {
     pub result_revision: String,
     /// Whether part of the content is outside the search index's coverage.
     pub partially_indexed: bool,
-    /// One excerpt per content match in matcher order, empty for a filename-only hit.
-    pub excerpts: Vec<SearchExcerpt>,
+    /// Number of body matches, not a count of distinct passages.
+    pub match_count: usize,
+    /// Best body preview, absent for a filename-only hit.
+    pub excerpt: Option<SearchExcerpt>,
 }
 
 /// A match and its surrounding context in an indexed document's evidence text.
@@ -957,7 +959,7 @@ pub struct SearchExcerpt {
     pub start_byte: usize,
     /// End byte of the excerpt (exclusive).
     pub end_byte: usize,
-    /// Exact UTF-8 byte range of the match in the evidence text.
+    /// Exact UTF-8 byte range of the visible part of the match.
     pub quote: Range<usize>,
 }
 
@@ -979,10 +981,10 @@ pub struct SearchParams<'a> {
     pub collection_id: &'a str,
 }
 
-/// Target size of a search excerpt, extended to fit the complete match if needed.
-const EXCERPT_BYTES: usize = 1_600;
-/// Bytes of context kept before the matching text when possible.
-const EXCERPT_CONTEXT_BEFORE: usize = 400;
+/// Maximum bytes in a collection preview, including filename-only openings.
+pub const EXCERPT_BYTES: usize = 1_600;
+/// Ask milli for a compact window of words before applying the byte ceiling.
+const PREVIEW_WORDS: usize = 160;
 
 /// The global score of a list of score details.
 pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
@@ -991,8 +993,8 @@ pub fn compute_hit_score(scores: &[milli::score_details::ScoreDetails]) -> f64 {
 
 /// Execute a keyword search against the milli index.
 ///
-/// Returns one ranked entry per document, with an excerpt around each content
-/// match. All offsets are UTF-8 byte offsets into the indexed evidence text.
+/// Returns one ranked entry per document, with a preview of the best matching interval.
+/// All offsets are UTF-8 byte offsets into the indexed evidence text.
 pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchResults> {
     let SearchParams {
         query,
@@ -1024,7 +1026,9 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
         dictionary.as_deref(),
     );
     matcher_settings.create_char_map(true);
-    let matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
+    let mut matcher_builder = MatcherBuilder::new(result.matching_words, matcher_settings.build());
+    // Without markers or highlighting milli returns a slice of the original text.
+    matcher_builder.crop_marker(String::new());
 
     let field_ids = index.fields_ids_map(&rtxn)?;
     let mut hits = Vec::with_capacity(result.documents_ids.len());
@@ -1036,7 +1040,7 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
         let fields = milli::all_obkv_to_json(row, &field_ids)?;
         let document: IndexedDocument = serde_json::from_value(Value::Object(fields))
             .context("indexed document does not match the search schema")?;
-        let excerpts = excerpts_around_matches(&matcher_builder, &document.content);
+        let (match_count, excerpt) = preview(&matcher_builder, &document.content)?;
 
         hits.push(SearchHit {
             scores,
@@ -1044,7 +1048,8 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
             document_name: document.document_name,
             result_revision: document.result_revision,
             partially_indexed: document.partially_indexed,
-            excerpts,
+            match_count,
+            excerpt,
         });
     }
 
@@ -1091,38 +1096,53 @@ fn execute_search(
 /// lemma), so the end is exact for diacritics, ligature expansions, combining
 /// marks, prefixes and multi-token matches alike. A length that does not land
 /// inside the text, or that lands inside a character, cannot be mapped back to
-/// stored bytes; the match is then reported as having no body quote rather than
-/// as a wrong one.
+/// stored bytes and cannot serve as a quote.
 fn match_end(text: &str, start: usize, length: usize) -> Option<usize> {
     let end = start.checked_add(length)?;
     (end > start && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end))
         .then_some(end)
 }
 
-/// An excerpt around each content match, retaining the matcher's order.
-fn excerpts_around_matches(builder: &MatcherBuilder<'_>, text: &str) -> Vec<SearchExcerpt> {
-    builder
-        .build(text, None)
-        .matches(&[])
-        .into_iter()
-        .filter_map(|bounds| {
-            let quote = bounds.start..match_end(text, bounds.start, bounds.length)?;
-            let mut start =
-                text.floor_char_boundary(quote.start.saturating_sub(EXCERPT_CONTEXT_BEFORE));
-            // Extend the window if necessary to keep the exact match inside it.
-            let end = text
-                .ceil_char_boundary(start + EXCERPT_BYTES)
-                .max(quote.end);
-            if end - start < EXCERPT_BYTES && text.len() >= EXCERPT_BYTES {
-                start = text.floor_char_boundary(end - EXCERPT_BYTES);
-            }
-            Some(SearchExcerpt {
-                start_byte: start,
-                end_byte: end,
-                quote,
-            })
+/// Use milli's best crop, not the first match in the document. Resolve the
+/// borrowed slice by address: the same words can occur at several offsets.
+fn preview(builder: &MatcherBuilder<'_>, text: &str) -> Result<(usize, Option<SearchExcerpt>)> {
+    let mut matcher = builder.build(text, None);
+    let matches = matcher.matches(&[]);
+    if matches.is_empty() {
+        return Ok((0, None));
+    }
+    let crop = matcher.format(FormatOptions {
+        highlight: false,
+        crop: Some(PREVIEW_WORDS),
+    });
+    let range = text
+        .substr_range(&crop)
+        .context("milli preview is not a slice of the indexed text")?;
+    let quote = matches
+        .iter()
+        .find_map(|bounds| {
+            let end = match_end(text, bounds.start, bounds.length)?;
+            (range.contains(&bounds.start) && end <= range.end).then_some(bounds.start..end)
         })
-        .collect()
+        .context("milli preview contains no mappable body match")?;
+    // A word limit alone does not bound long tokens or whitespace. Keep the
+    // match in view, even if a single phrase is longer than the byte limit.
+    let start_byte = range.start.max(
+        text.ceil_char_boundary(quote.end.saturating_sub(EXCERPT_BYTES))
+            .min(quote.start),
+    );
+    let end_byte = range
+        .end
+        .min(text.floor_char_boundary(start_byte + EXCERPT_BYTES));
+    let quote = quote.start..quote.end.min(end_byte);
+    Ok((
+        matches.len(),
+        Some(SearchExcerpt {
+            start_byte,
+            end_byte,
+            quote,
+        }),
+    ))
 }
 
 /// Read coverage for the requested revisions from one index snapshot.
@@ -1771,7 +1791,7 @@ mod tests {
         let results = search(&index, "collection1", "pdf");
         assert_eq!(results.hits.len(), 1);
         assert!(
-            results.hits[0].excerpts.is_empty(),
+            results.hits[0].excerpt.is_none(),
             "only the filename matched"
         );
     }
@@ -1812,78 +1832,47 @@ mod tests {
 
         let results = search(&index, "col1", "needle");
         assert_eq!(results.hits.len(), 1);
-        let [excerpt] = results.hits[0].excerpts.as_slice() else {
-            panic!("expected one excerpt");
-        };
-        let start = content.find(&context).unwrap();
+        let excerpt = results.hits[0].excerpt.as_ref().unwrap();
         let needle = content.find("needle").unwrap();
-        assert_eq!(
-            excerpt.start_byte..excerpt.end_byte,
-            start..start + context.len()
-        );
-        assert_eq!(&content[excerpt.start_byte..excerpt.end_byte], context);
+        let preview = &content[excerpt.start_byte..excerpt.end_byte];
+        assert!(preview.len() <= EXCERPT_BYTES);
+        assert!(preview.contains("needle"));
         assert_eq!(excerpt.quote, needle..needle + "needle".len());
-        assert_eq!(&content[excerpt.quote.clone()], "needle");
     }
 
     #[test]
-    fn test_long_match_keeps_the_complete_quote() {
+    fn a_single_long_phrase_does_not_exceed_the_preview_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
-
-        let phrase = format!("start{}finish", " ".repeat(1_600));
-        let content = format!("before {phrase} after");
+        let content = format!("before start{}finish after", " ".repeat(2_000));
         let document = make_document("doc1", "report.pdf", &content, "col1");
         index_documents_batch(&index, &config, vec![document]).unwrap();
-
         let results = search(&index, "col1", "\"start finish\"");
-        let [excerpt] = results.hits[0].excerpts.as_slice() else {
-            panic!("expected one excerpt");
-        };
-        assert_eq!(&content[excerpt.quote.clone()], phrase);
-        assert_eq!(
-            &content[excerpt.start_byte..excerpt.end_byte],
-            format!("before {phrase}")
-        );
+        let excerpt = results.hits[0].excerpt.as_ref().unwrap();
+        assert!(excerpt.end_byte - excerpt.start_byte <= EXCERPT_BYTES);
+        assert!(content[excerpt.quote.clone()].starts_with("start"));
+        assert!(excerpt.quote.end <= excerpt.end_byte);
     }
 
     #[test]
-    fn test_excerpts_preserve_every_unicode_match_in_matcher_order() {
+    fn preview_cites_the_best_interval_not_the_first_occurrence() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
-
-        let content = "Résumé: les données provisoires.\n\
-                       Repeated line: the café figures agree. The café again.";
-        let document = make_document("doc1", "unicode.pdf", content, "col1");
+        let content = format!(
+            "Résumé: café. {}The café figures agree.",
+            "Notes. ".repeat(500)
+        );
+        let document = make_document("doc1", "unicode.pdf", &content, "col1");
         index_documents_batch(&index, &config, vec![document]).unwrap();
-
-        let first = content.find("café").unwrap();
-        let last = content.rfind("café").unwrap();
-        let figures = content.find("figures").unwrap();
-        for (query, expected) in [
-            ("café", vec![(first, "café"), (last, "café")]),
-            ("caf", vec![(first, "caf"), (last, "caf")]),
-            (
-                "café figures",
-                vec![(first, "café"), (figures, "figures"), (last, "café")],
-            ),
-        ] {
-            let results = search(&index, "col1", query);
-            assert_eq!(results.total_hits, 1);
-            let excerpts = &results.hits[0].excerpts;
-            assert_eq!(excerpts.len(), expected.len(), "{query}");
-            for (excerpt, (start, quote)) in excerpts.iter().zip(expected) {
-                assert_eq!(excerpt.quote, start..start + quote.len(), "{query}");
-                assert_eq!(&content[excerpt.quote.clone()], quote);
-                assert_eq!(
-                    excerpt.start_byte..excerpt.end_byte,
-                    0..content.len(),
-                    "overlapping windows are kept separately"
-                );
-            }
-        }
+        let results = search(&index, "col1", "café figures");
+        let hit = &results.hits[0];
+        assert_eq!(hit.match_count, 3);
+        let excerpt = hit.excerpt.as_ref().unwrap();
+        let start = content.rfind("café").unwrap();
+        assert_eq!(excerpt.quote, start..start + "café".len());
+        assert!(content[excerpt.start_byte..excerpt.end_byte].contains("café figures"));
     }
 
     #[test]
@@ -1927,7 +1916,7 @@ mod tests {
                 .iter()
                 .find(|hit| hit.document_id == id)
                 .unwrap();
-            let [excerpt] = hit.excerpts.as_slice() else {
+            let Some(excerpt) = &hit.excerpt else {
                 panic!("expected one excerpt for {query:?} in {content:?}");
             };
             let start = content.find(expected).unwrap();
@@ -1952,13 +1941,8 @@ mod tests {
         assert!(hit.partially_indexed);
 
         // The matcher receives the full indexed document, not only the indexed token positions.
-        let [first, last] = hit.excerpts.as_slice() else {
-            panic!("expected one excerpt from the searchable prefix and one from the tail");
-        };
-        let tail = content.rfind("needle").unwrap();
-        assert_eq!(first.quote, 0.."needle".len());
-        assert_eq!(last.quote, tail..tail + "needle".len());
-        assert_eq!(&content[tail..last.end_byte], "needle tailmarker");
+        assert_eq!(hit.match_count, 2);
+        assert_eq!(hit.excerpt.as_ref().unwrap().quote, 0.."needle".len());
     }
 
     #[test]
