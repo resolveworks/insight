@@ -167,7 +167,10 @@ describe('Read', () => {
 			revision: null,
 			ranges: [],
 		});
-		expect(screen.getByRole('heading', { name: 'notes.pdf' })).toBeVisible();
+		const header = within(screen.getByRole('banner'));
+		expect(
+			header.getByRole('heading', { level: 1, name: 'notes.pdf' }),
+		).toBeVisible();
 		expect(
 			screen.getByText(`Added ${formatTimestamp(metadata.imported_at)}`),
 		).toBeVisible();
@@ -176,11 +179,11 @@ describe('Read', () => {
 		expect(
 			screen.queryByText(/Reading extraction from/),
 		).not.toBeInTheDocument();
-		expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute(
+		expect(header.getByRole('link', { name: 'Read' })).toHaveAttribute(
 			'aria-current',
 			'page',
 		);
-		expect(screen.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
+		expect(header.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
 			'href',
 			readerPath + extractionsQuery,
 		);
@@ -198,11 +201,11 @@ describe('Read', () => {
 		expect(article.getByText('canonical').tagName).toBe('STRONG');
 		expect(screen.getByText('A page has low contrast.')).toBeVisible();
 		expect(
-			screen.getByRole('link', { name: 'Back to documents' }),
+			header.getByRole('link', { name: 'Back to documents' }),
 		).toHaveAttribute('href', '/collections/col1/documents');
 
 		await userEvent.click(
-			screen.getByRole('button', { name: 'Open original' }),
+			header.getByRole('button', { name: 'Open original' }),
 		);
 		expect(calls).toHaveBeenCalledWith('open_document_original', {
 			...params,

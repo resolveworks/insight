@@ -6,10 +6,10 @@
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
-	import ButtonLink from '#lib/components/ButtonLink.svelte';
-	import TabNav from '#lib/components/TabNav.svelte';
-	import Icon from '#lib/components/Icon.svelte';
+	import ImportActivity from '#lib/components/ImportActivity.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import PageHeader from '#lib/components/PageHeader.svelte';
+	import TabNav from '#lib/components/TabNav.svelte';
 	import { documentName, formatTimestamp } from '#lib/format.js';
 	import { isNormalClick } from '#lib/navigation/links.js';
 	import DocumentRead from './DocumentRead.svelte';
@@ -97,54 +97,50 @@
 </script>
 
 <Page measure="prose" bind:scrollElement>
-	<header>
-		<div class="flex items-start gap-2">
-			<ButtonLink
-				href={documentListHref ?? listHref}
-				label="Back to documents"
-				variant="ghost"
-				size="icon"
-				onclick={goBack}
-			>
-				<Icon name="arrow-left" />
-			</ButtonLink>
-			<div class="min-w-0 flex-1">
-				<h2 class="text-xl font-semibold wrap-break-word text-neutral-800">
-					{documentName(documentId, document?.name ?? null)}
-				</h2>
-				{#if document !== null}
-					<div
-						class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-neutral-500"
-					>
-						<span>Added {formatTimestamp(document.imported_at)}</span>
-						<span aria-hidden="true">·</span>
-						<span>{document.imported_by}</span>
-					</div>
-				{/if}
-			</div>
-			{#if document !== null && view.kind !== 'invalid' && (trashed === null || revision !== null)}
-				<Button
-					variant="outline"
-					size="sm"
-					disabled={openingOriginal}
-					onclick={openOriginal}
-				>
-					Open original
-				</Button>
-			{/if}
-		</div>
+	{#snippet header()}
+		<PageHeader
+			title={documentName(documentId, document?.name ?? null)}
+			back={{
+				href: documentListHref ?? listHref,
+				label: 'Back to documents',
+				onclick: goBack,
+			}}
+		>
+			{#snippet actions()}
+				<div class="flex flex-wrap items-center gap-3">
+					{#if document !== null && view.kind !== 'invalid' && (trashed === null || revision !== null)}
+						<Button
+							variant="outline"
+							size="sm"
+							disabled={openingOriginal}
+							onclick={openOriginal}
+						>
+							Open original
+						</Button>
+					{/if}
+					{#if active}
+						<TabNav
+							label="Document views"
+							items={tabs}
+							activeId={onExtractions ? 'extractions' : 'read'}
+							onNavigate={followDetailLink}
+						/>
+					{/if}
+				</div>
+			{/snippet}
+		</PageHeader>
+		<ImportActivity {collectionId} />
+	{/snippet}
 
-		{#if active}
-			<div class="mt-3 border-b border-neutral-200">
-				<TabNav
-					label="Document views"
-					items={tabs}
-					activeId={onExtractions ? 'extractions' : 'read'}
-					onNavigate={followDetailLink}
-				/>
-			</div>
-		{/if}
-	</header>
+	{#if document !== null}
+		<div
+			class="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere text-neutral-500"
+		>
+			<span>Added {formatTimestamp(document.imported_at)}</span>
+			<span aria-hidden="true">·</span>
+			<span>{document.imported_by}</span>
+		</div>
+	{/if}
 
 	{#if originalError}<Alert>{originalError}</Alert>{/if}
 	{#if trashed !== null}

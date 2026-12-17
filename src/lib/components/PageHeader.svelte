@@ -4,7 +4,11 @@
 	import Icon from './Icon.svelte';
 
 	interface Props {
-		back?: { href: string; label: string };
+		back?: {
+			href: string;
+			label: string;
+			onclick?: (event: MouseEvent) => void;
+		};
 		title: string;
 		actions?: Snippet;
 	}
@@ -20,6 +24,7 @@
 			<ButtonLink
 				href={back.href}
 				label={back.label}
+				onclick={back.onclick}
 				variant="ghost"
 				size="icon"
 			>

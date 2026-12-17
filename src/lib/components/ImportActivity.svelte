@@ -1,12 +1,12 @@
 <script lang="ts">
-	import type { ImportProgress } from '#lib/types/documents.js';
+	import {
+		importCompleteUntil,
+		pipelineProgressFor,
+	} from '#lib/pipeline.svelte.js';
 
-	interface Props {
-		activity: ImportProgress | null;
-		completeUntil: number | null;
-	}
-
-	let { activity, completeUntil }: Props = $props();
+	let { collectionId }: { collectionId: string } = $props();
+	const activity = $derived(pipelineProgressFor(collectionId)?.import ?? null);
+	const completeUntil = $derived(importCompleteUntil(collectionId));
 	let now = $state(Date.now());
 
 	const complete = $derived(completeUntil !== null && now < completeUntil);

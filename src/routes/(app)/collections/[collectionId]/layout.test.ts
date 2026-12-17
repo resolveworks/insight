@@ -18,10 +18,22 @@ const collection: Collection = {
 };
 
 describe('Collection workspace shell', () => {
+	it('leaves navigation to the document page when reading a document', () => {
+		renderWorkspace('documents/[documentId]', {
+			collection,
+			progress: undefined,
+		});
+
+		expect(screen.getByText('Route content')).toBeInTheDocument();
+		expect(screen.queryByRole('banner')).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole('navigation', { name: 'Collection sections' }),
+		).not.toBeInTheDocument();
+	});
+
 	it.each([
 		['/(app)/collections/[collectionId]/research', 'Research'],
 		['/(app)/collections/[collectionId]/documents', 'Documents'],
-		['/(app)/collections/[collectionId]/documents/[documentId]', 'Documents'],
 		['/(app)/collections/[collectionId]/settings', 'Settings'],
 	] as const)('renders one persistent shell for %s', (routeId, activeLabel) => {
 		page.route.id = routeId;
@@ -140,7 +152,7 @@ function workspaceData(data: WorkspaceData): LayoutProps['data'] {
 }
 
 function renderWorkspace(
-	section: 'research' | 'documents',
+	section: 'research' | 'documents' | 'documents/[documentId]',
 	data: WorkspaceData,
 ) {
 	page.route.id = `/(app)/collections/[collectionId]/${section}`;
