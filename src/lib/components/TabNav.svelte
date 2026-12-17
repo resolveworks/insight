@@ -10,16 +10,9 @@
 		items: Item[];
 		activeId: string;
 		variant?: 'tabs' | 'switch';
-		onNavigate?: (event: MouseEvent, href: string) => void;
 	}
 
-	let {
-		label,
-		items,
-		activeId,
-		variant = 'tabs',
-		onNavigate,
-	}: Props = $props();
+	let { label, items, activeId, variant = 'tabs' }: Props = $props();
 </script>
 
 <!-- Callers pass already-resolved paths. -->
@@ -34,7 +27,6 @@
 		{@const active = item.id === activeId}
 		<a
 			href={item.href}
-			onclick={(event) => onNavigate?.(event, item.href)}
 			class="text-sm font-medium transition-colors focus-visible:focus-ring {variant ===
 			'switch'
 				? 'rounded-md px-3 py-1.5 text-neutral-600 hover:text-neutral-900 aria-[current=page]:bg-white aria-[current=page]:text-neutral-900 aria-[current=page]:shadow-sm'

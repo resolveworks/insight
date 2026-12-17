@@ -1,6 +1,8 @@
 <script lang="ts">
 	type IconName =
 		| 'arrow-left'
+		| 'chevron-down'
+		| 'external-link'
 		| 'chevron-left'
 		| 'chevron-right'
 		| 'search'
@@ -34,6 +36,19 @@
 		'arrow-left': {
 			viewBox: '0 0 24 24',
 			shapes: [{ tag: 'path', d: 'M19 12H5M12 19l-7-7 7-7' }],
+		},
+		'chevron-down': {
+			viewBox: '0 0 24 24',
+			shapes: [{ tag: 'path', d: 'M6 9l6 6 6-6' }],
+		},
+		'external-link': {
+			viewBox: '0 0 24 24',
+			shapes: [
+				{
+					tag: 'path',
+					d: 'M14 4h6v6m0-6L10 14m0-9H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
+				},
+			],
 		},
 		'chevron-left': {
 			viewBox: '0 0 24 24',

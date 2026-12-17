@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { untrack } from 'svelte';
-	import CollectionHeader, {
-		type Section,
-	} from '#lib/components/CollectionHeader.svelte';
+	import CollectionHeader from '#lib/components/CollectionHeader.svelte';
+	import type { Section } from '#lib/components/CollectionNav.svelte';
 	import ImportActivity from '#lib/components/ImportActivity.svelte';
 	import { observePipelineProgress } from '#lib/invalidation.js';
 	import type { LayoutProps } from './$types';

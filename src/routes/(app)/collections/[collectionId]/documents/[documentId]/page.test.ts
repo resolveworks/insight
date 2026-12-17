@@ -143,10 +143,14 @@ const newEntry = {
 	},
 } satisfies ExtractionHistoryEntry;
 const reextractLabel = 'Re-extract…';
-const extractionsQuery = '?tab=extractions';
 const revisionQuery = '?rev=new-root';
 
+async function openPicker() {
+	await userEvent.click(screen.getByRole('button', { name: /extraction/i }));
+}
+
 async function openReextract() {
+	await openPicker();
 	await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
 	return within(screen.getByRole('dialog', { name: 'Re-extract document' }));
 }
@@ -158,11 +162,11 @@ function savedVersions() {
 }
 
 describe('Read', () => {
-	it('loads the main extraction and its header in a single read, with no extraction actions', async () => {
+	it('keeps collection navigation in the header and document actions with the main extraction', async () => {
 		const calls = serve();
 		const { depends } = await openReader();
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
-		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
 			...params,
 			revision: null,
 			ranges: [],
@@ -172,21 +176,29 @@ describe('Read', () => {
 			header.getByRole('heading', { level: 1, name: 'notes.pdf' }),
 		).toBeVisible();
 		expect(
-			screen.getByText(`Added ${formatTimestamp(metadata.imported_at)}`),
+			screen.getByText(
+				`Added ${formatTimestamp(metadata.imported_at)} by Reporter`,
+			),
 		).toBeVisible();
-		expect(screen.getByText('Reporter')).toBeVisible();
-		expect(screen.queryByText(/Main extraction/)).not.toBeInTheDocument();
-		expect(
-			screen.queryByText(/Reading extraction from/),
-		).not.toBeInTheDocument();
-		expect(header.getByRole('link', { name: 'Read' })).toHaveAttribute(
+		const nav = within(
+			header.getByRole('navigation', { name: 'Collection sections' }),
+		);
+		expect(nav.getByRole('link', { name: 'Research' })).toHaveAttribute(
+			'href',
+			'/collections/col1/research',
+		);
+		expect(nav.getByRole('link', { name: 'Documents' })).toHaveAttribute(
 			'aria-current',
 			'page',
 		);
-		expect(header.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
+		expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute(
 			'href',
-			readerPath + extractionsQuery,
+			'/collections/col1/settings',
 		);
+		expect(header.queryByRole('button')).not.toBeInTheDocument();
+		expect(
+			screen.getByRole('button', { name: 'Main extraction' }),
+		).toBeVisible();
 		expect(
 			screen.queryByRole('button', { name: reextractLabel }),
 		).not.toBeInTheDocument();
@@ -205,7 +217,7 @@ describe('Read', () => {
 		).toHaveAttribute('href', '/collections/col1/documents');
 
 		await userEvent.click(
-			header.getByRole('button', { name: 'Open original' }),
+			screen.getByRole('button', { name: 'Open original' }),
 		);
 		expect(calls).toHaveBeenCalledWith('open_document_original', {
 			...params,
@@ -282,7 +294,7 @@ describe('Read', () => {
 			screen.queryByRole('button', { name: 'Make main' }),
 		).not.toBeInTheDocument();
 		expect(
-			screen.queryByRole('button', { name: reextractLabel }),
+			screen.queryByRole('button', { name: /extraction/i }),
 		).not.toBeInTheDocument();
 
 		await userEvent.click(
@@ -294,30 +306,25 @@ describe('Read', () => {
 		});
 	});
 
-	it.each(['', extractionsQuery])(
-		'keeps the trash header but offers no original or extraction history without an active member (%s)',
-		async (query) => {
-			const calls = serve({
-				get_document: () => trashed,
-				get_document_extraction: () => {
-					throw { code: 'document_not_found', message: 'Not an active member' };
-				},
-			});
-			await openReader(query);
-			expect(
-				screen.getByRole('heading', { name: metadata.name }),
-			).toBeVisible();
-			expect(screen.getByText('In trash')).toBeVisible();
-			expect(screen.getByText('This document is not available')).toBeVisible();
-			expect(
-				screen.queryByRole('link', { name: 'Extractions' }),
-			).not.toBeInTheDocument();
-			expect(
-				screen.queryByRole('button', { name: 'Open original' }),
-			).not.toBeInTheDocument();
-			expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
-		},
-	);
+	it('keeps the trash header but offers no original or extraction history without an active member', async () => {
+		const calls = serve({
+			get_document: () => trashed,
+			get_document_extraction: () => {
+				throw { code: 'document_not_found', message: 'Not an active member' };
+			},
+		});
+		await openReader();
+		expect(screen.getByRole('heading', { name: metadata.name })).toBeVisible();
+		expect(screen.getByText('In trash')).toBeVisible();
+		expect(screen.getByText('This document is not available')).toBeVisible();
+		expect(
+			screen.queryByRole('button', { name: /extraction/i }),
+		).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole('button', { name: 'Open original' }),
+		).not.toBeInTheDocument();
+		expect(calls).not.toHaveBeenCalledWith('get_extraction_history', params);
+	});
 
 	it.each(['?rev=one&rev=two', '?rev=', '?rev=%20name'])(
 		'rejects an ambiguous or empty revision rather than opening main (%s)',
@@ -328,7 +335,10 @@ describe('Read', () => {
 				screen.getByRole('heading', { name: metadata.name }),
 			).toBeVisible();
 			expect(screen.getByText('Invalid extraction link')).toBeVisible();
-			expect(calls).toHaveBeenCalledExactlyOnceWith('get_document', params);
+			expect(calls).not.toHaveBeenCalledWith(
+				'get_document_extraction',
+				expect.anything(),
+			);
 			expect(
 				screen.queryByRole('button', { name: 'Open original' }),
 			).not.toBeInTheDocument();
@@ -451,65 +461,30 @@ describe('Extractions', () => {
 			documentListHref: listHref,
 		};
 		const detail = await openReader();
-		const filename = screen.getByRole('heading', { name: 'notes.pdf' });
-		const original = screen.getByRole('button', { name: 'Open original' });
 		const options = { replace: true, state: page.state };
-
-		await userEvent.click(screen.getByRole('link', { name: 'Extractions' }));
-		expect(goto).toHaveBeenCalledWith(readerPath + extractionsQuery, options);
-		calls.mockClear();
-		// An explicit Extractions tab takes precedence over a malformed Read link.
-		await detail.rerender({
-			data: (await loadData(extractionsQuery + '&rev=')).data,
-			params,
-		});
-		expect(screen.getByRole('heading', { name: 'notes.pdf' })).toBe(filename);
-		expect(screen.getByRole('button', { name: 'Open original' })).toBe(
-			original,
-		);
-		expect(screen.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
-			'aria-current',
-			'page',
-		);
-		expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute(
-			'href',
-			readerPath,
-		);
-		expect(screen.queryByRole('article')).not.toBeInTheDocument();
-		expect(
-			screen.queryByText('A page has low contrast.'),
-		).not.toBeInTheDocument();
-		expect(calls).not.toHaveBeenCalledWith(
-			'get_document_extraction',
-			expect.anything(),
-		);
-		await userEvent.click(original);
-		expect(calls).toHaveBeenCalledWith('open_document_original', {
-			...params,
-			revision: null,
-		});
-
+		await openPicker();
+		expect(screen.getByRole('article')).toBeVisible();
+		expect(goto).not.toHaveBeenCalled();
 		const [latest, main, peer] = savedVersions().map((row) => within(row));
 		expect(
 			latest.getByText(formatTimestamp(newEntry.created_at)),
 		).toBeVisible();
 		expect(
-			latest.getByText(
-				'Requested OCR: Tesseract only · Languages: English, German · Tesseract packs: Best',
-			),
+			latest.getByText('Tesseract only · English, German · Best'),
 		).toBeVisible();
 		expect(
 			main.getByText(formatTimestamp(currentEntry.created_at)),
 		).toBeVisible();
 		expect(main.getByText('Main')).toBeVisible();
 		expect(peer.getByText('Not available on this device')).toBeVisible();
-		expect(peer.getByText('Requested OCR: Unavailable')).toBeVisible();
-		expect(peer.getByRole('button', { name: 'Open' })).toBeDisabled();
+		expect(main.getByRole('link')).toHaveAttribute('aria-current', 'true');
+		expect(latest.getByRole('link')).not.toHaveAttribute('aria-current');
+		expect(peer.getByRole('button')).toBeDisabled();
 		expect(
 			screen.queryByRole('button', { name: 'Make main' }),
 		).not.toBeInTheDocument();
 
-		const open = latest.getByRole('link', { name: 'Open' });
+		const open = latest.getByRole('link');
 		expect(open).toHaveAttribute('href', readerPath + revisionQuery);
 		await userEvent.click(open);
 		expect(goto).toHaveBeenCalledWith(readerPath + revisionQuery, options);
@@ -517,16 +492,12 @@ describe('Extractions', () => {
 			data: (await loadData(revisionQuery)).data,
 			params,
 		});
-		expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute(
-			'aria-current',
-			'page',
-		);
 		expect(
 			screen.getByRole('heading', { name: 'Exact retained text' }),
 		).toBeVisible();
-		expect(screen.getByText(/Reading extraction from/)).toHaveTextContent(
-			formatTimestamp(newEntry.created_at),
-		);
+		expect(
+			screen.getByRole('button', { name: /Extraction from/ }),
+		).toHaveTextContent(formatTimestamp(newEntry.created_at));
 		expect(screen.getByText('This version used OCR.')).toBeVisible();
 		expect(
 			screen.queryByText('A page has low contrast.'),
@@ -538,7 +509,16 @@ describe('Extractions', () => {
 			'select_extraction',
 			expect.anything(),
 		);
-		const mainLink = screen.getByRole('link', { name: 'Back to main' });
+		await openPicker();
+		const [reading, savedMain] = savedVersions();
+		expect(within(reading).getByRole('link')).toHaveAttribute(
+			'aria-current',
+			'true',
+		);
+		expect(within(reading).queryByText('Main')).not.toBeInTheDocument();
+		const mainLink = within(savedMain).getByRole('link');
+		expect(mainLink).not.toHaveAttribute('aria-current');
+		expect(within(savedMain).getByText('Main')).toBeVisible();
 		expect(mainLink).toHaveAttribute('href', readerPath);
 		await userEvent.click(mainLink);
 		expect(goto).toHaveBeenCalledWith(readerPath, options);
@@ -552,13 +532,13 @@ describe('Extractions', () => {
 		expect(back).toHaveBeenCalledOnce();
 	});
 
-	it('reports Open original failures without leaving the Extractions view', async () => {
+	it('reports Open original failures without leaving the reader', async () => {
 		serve({
 			open_document_original: () => {
 				throw { code: 'io', message: 'Cannot open file' };
 			},
 		});
-		await openReader(extractionsQuery);
+		await openReader();
 		await userEvent.click(
 			screen.getByRole('button', { name: 'Open original' }),
 		);
@@ -566,21 +546,34 @@ describe('Extractions', () => {
 			'Failed to open original: Cannot open file',
 		);
 		expect(screen.getByRole('button', { name: 'Open original' })).toBeEnabled();
-		expect(screen.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
-			'aria-current',
-			'page',
-		);
+		expect(screen.getByRole('article')).toBeVisible();
 		expect(goto).not.toHaveBeenCalled();
 	});
 
-	it('keeps re-extraction available when the history read fails', async () => {
+	it('offers re-extraction without claiming a main version when none exists', async () => {
 		serve({
-			get_extraction_history: () => {
-				throw { code: 'internal', message: 'History read failed' };
+			get_document_extraction: () => {
+				throw { code: 'not_extracted', message: 'No text yet' };
 			},
 		});
-		await openReader(extractionsQuery);
-		expect(screen.getByRole('alert')).toHaveTextContent(
+		await openReader();
+		await userEvent.click(screen.getByRole('button', { name: 'Extractions' }));
+		expect(screen.getByText('No extractions yet.')).toBeVisible();
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
+		expect(
+			screen.queryByRole('button', { name: 'Make main' }),
+		).not.toBeInTheDocument();
+	});
+
+	it('keeps re-extraction available when the history read fails', async () => {
+		const pending = Promise.withResolvers<ExtractionHistoryEntry[]>();
+		serve({ get_extraction_history: () => pending.promise });
+		await openReader();
+		expect(screen.getByRole('article')).toBeVisible();
+		await openPicker();
+		expect(screen.getByText('Loading extractions…')).toBeVisible();
+		pending.reject({ code: 'internal', message: 'History read failed' });
+		expect(await screen.findByRole('alert')).toHaveTextContent(
 			'Failed to load extraction history: History read failed',
 		);
 		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
@@ -593,18 +586,19 @@ describe('Extractions', () => {
 			},
 			get_extraction_history: () => [currentEntry, newEntry],
 		});
-		await openReader(extractionsQuery);
-		expect(screen.getAllByRole('link', { name: 'Open' })).toHaveLength(2);
-		expect(screen.getByRole('alert')).toHaveTextContent(
-			'Couldn’t load OCR preferences: Unreadable settings',
+		await openReader();
+		const dialog = await openReextract();
+		expect(await dialog.findByRole('alert')).toHaveTextContent(
+			'Couldn’t load OCR settings: Unreadable settings',
 		);
-		expect(screen.getByRole('button', { name: reextractLabel })).toBeDisabled();
+		await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		await openPicker();
+		expect(savedVersions()).toHaveLength(2);
 	});
 
 	it('discards canceled edits and lets the user re-extract with the saved defaults unchanged', async () => {
 		const calls = serve({ create_extraction: () => undefined });
-		const { depends } = await openReader(extractionsQuery);
-		expect(depends).toHaveBeenCalledWith('app:ocr');
+		await openReader();
 		let dialog = await openReextract();
 		await userEvent.selectOptions(
 			dialog.getByLabelText('OCR engine'),
@@ -641,7 +635,7 @@ describe('Extractions', () => {
 			get_extraction_history: () => entries,
 			create_extraction: () => job.promise,
 		});
-		const reader = await openReader(extractionsQuery);
+		const reader = await openReader();
 		const dialog = await openReextract();
 		expect(dialog.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
 		expect(
@@ -677,17 +671,12 @@ describe('Extractions', () => {
 		expect(dialog.getByLabelText('OCR engine')).toBeDisabled();
 		await userEvent.click(dialog.getByRole('button', { name: 'Close' }));
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-		expect(
-			screen.getByRole('button', { name: 'Re-extracting…' }),
-		).toBeDisabled();
+		expect(screen.getByText('Re-extracting…')).toBeVisible();
 		expect(invalidate).not.toHaveBeenCalled();
 
 		await reader.rerender({ data: (await loadData()).data, params });
 		expect(screen.getByRole('article')).toBeVisible();
-		await reader.rerender({
-			data: (await loadData(extractionsQuery)).data,
-			params,
-		});
+		await openPicker();
 		expect(
 			screen.getByRole('button', { name: 'Re-extracting…' }),
 		).toBeDisabled();
@@ -698,22 +687,19 @@ describe('Extractions', () => {
 			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
 		);
 		await reader.rerender({
-			data: (await loadData(extractionsQuery)).data,
+			data: (await loadData()).data,
 			params,
 		});
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
 		const [latest, main] = savedVersions().map((row) => within(row));
-		expect(latest.getByRole('link', { name: 'Open' })).toHaveAttribute(
+		expect(latest.getByRole('link')).toHaveAttribute(
 			'href',
 			readerPath + revisionQuery,
 		);
 		expect(latest.queryByText('Main')).not.toBeInTheDocument();
 		expect(main.getByText('Main')).toBeVisible();
-		expect(screen.getByRole('link', { name: 'Extractions' })).toHaveAttribute(
-			'aria-current',
-			'page',
-		);
+		expect(screen.getByRole('article')).toBeVisible();
 		expect(goto).not.toHaveBeenCalled();
 		expect(calls).not.toHaveBeenCalledWith(
 			'select_extraction',
@@ -731,13 +717,13 @@ describe('Extractions', () => {
 					? first.promise
 					: next.promise,
 		});
-		const reader = await openReader(extractionsQuery);
+		const reader = await openReader();
 		const firstDialog = await openReextract();
 		await userEvent.click(
 			firstDialog.getByRole('button', { name: 'Re-extract' }),
 		);
 		await reader.rerender({
-			data: (await loadData(extractionsQuery, other)).data,
+			data: (await loadData('', other)).data,
 			params: other,
 		});
 		const nextDialog = await openReextract();
@@ -782,7 +768,7 @@ describe('Make main', () => {
 			select_extraction: () => job.promise,
 		});
 		const reader = await openReader(revisionQuery);
-		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
 			...params,
 			revision: newEntry.revision,
 			ranges: [],
@@ -799,7 +785,9 @@ describe('Make main', () => {
 			revision: newEntry.revision,
 		});
 		expect(screen.getByRole('button', { name: 'Making main…' })).toBeDisabled();
-		expect(screen.getByRole('link', { name: 'Back to main' })).toBeVisible();
+		expect(
+			screen.getByRole('button', { name: /Extraction from/ }),
+		).toBeVisible();
 		expect(invalidate).not.toHaveBeenCalled();
 
 		selected = newEntry.revision;
@@ -814,7 +802,9 @@ describe('Make main', () => {
 		expect(screen.getByRole('heading', { name: 'Named extraction' })).toBe(
 			heading,
 		);
-		expect(screen.queryByText(/Main extraction/)).not.toBeInTheDocument();
+		expect(
+			screen.getByRole('button', { name: 'Main extraction' }),
+		).toBeVisible();
 		expect(
 			screen.queryByText(/Reading extraction from/),
 		).not.toBeInTheDocument();

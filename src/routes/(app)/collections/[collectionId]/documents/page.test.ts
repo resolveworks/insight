@@ -1265,6 +1265,7 @@ describe('Virtual document results', () => {
 						params: { ...params, documentId: 'catalog-5301' },
 						data: {
 							...pageData(),
+							history: null,
 							view: {
 								kind: 'problem',
 								document: null,
