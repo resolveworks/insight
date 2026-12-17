@@ -1,11 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { followFromDocumentList } from '#lib/navigation/links.js';
-	import {
-		documentName as displayName,
-		formatTimestamp,
-		shortenId,
-	} from '#lib/format.js';
+	import { documentName as displayName, formatTimestamp } from '#lib/format.js';
 	import type { DocumentSummary } from '#lib/types/documents.js';
 	import Button from './Button.svelte';
 	import Icon from './Icon.svelte';
@@ -72,9 +68,7 @@
 	{#if document.membership?.state === 'trashed'}
 		<p class="truncate text-sm text-neutral-800" title={name}>{name}</p>
 		<p class="truncate text-xs text-neutral-500">
-			Trashed by {shortenId(document.membership.by)} · {formatTimestamp(
-				document.membership.at,
-			)}
+			Trashed {formatTimestamp(document.membership.at)}
 		</p>
 	{:else}
 		<div class="flex items-center gap-2">

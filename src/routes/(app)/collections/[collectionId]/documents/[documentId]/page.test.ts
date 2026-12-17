@@ -176,9 +176,7 @@ describe('Read', () => {
 			header.getByRole('heading', { level: 1, name: 'notes.pdf' }),
 		).toBeVisible();
 		expect(
-			screen.getByText(
-				`Added ${formatTimestamp(metadata.imported_at)} by Reporter`,
-			),
+			screen.getByText(`Added ${formatTimestamp(metadata.imported_at)}`),
 		).toBeVisible();
 		const nav = within(
 			header.getByRole('navigation', { name: 'Collection sections' }),
@@ -283,6 +281,10 @@ describe('Read', () => {
 			ranges: [],
 		});
 		expect(screen.getByText('In trash')).toBeVisible();
+		expect(
+			screen.getByText(`Trashed ${formatTimestamp('2024-03-10T01:00:00Z')}`),
+		).toBeVisible();
+		expect(screen.queryByText(/Reporter/)).not.toBeInTheDocument();
 		expect(
 			screen.getByRole('heading', { name: 'Retained text' }),
 		).toBeVisible();

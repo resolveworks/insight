@@ -101,7 +101,7 @@
 	{#if document !== null}
 		<div class="space-y-3">
 			<p class="text-sm wrap-anywhere text-neutral-500">
-				Added {formatTimestamp(document.imported_at)} by {document.imported_by}
+				Added {formatTimestamp(document.imported_at)}
 			</p>
 			<div class="flex flex-wrap items-center gap-2">
 				{#if data.history !== null}
@@ -163,7 +163,7 @@
 	{#if trashed !== null}
 		<Alert variant="warning">
 			<p class="font-medium">In trash</p>
-			<p>Trashed by {trashed.by} on {formatTimestamp(trashed.at)}.</p>
+			<p>Trashed {formatTimestamp(trashed.at)}</p>
 		</Alert>
 	{/if}
 

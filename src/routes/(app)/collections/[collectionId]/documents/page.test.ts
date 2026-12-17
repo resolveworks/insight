@@ -13,6 +13,7 @@ import { emit } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { goto, invalidate, snapshot } from '$app/navigation';
 import { page } from '$app/state';
+import { formatTimestamp } from '#lib/format.js';
 import { dataKeys, registerListeners } from '#lib/invalidation.js';
 import {
 	importing,
@@ -562,12 +563,9 @@ describe('Collection documents page', () => {
 		renderPage({ view: 'trash', documents: [trashed], total: 1 });
 
 		expect(screen.getByText('archived.pdf')).toBeInTheDocument();
-		expect(screen.getByText(/Trashed by a1b2c3d4…/)).toHaveTextContent(
-			new Intl.DateTimeFormat(undefined, {
-				dateStyle: 'medium',
-				timeStyle: 'short',
-			}).format(new Date('2024-02-20T14:45:00Z')),
-		);
+		expect(
+			screen.getByText(`Trashed ${formatTimestamp('2024-02-20T14:45:00Z')}`),
+		).toBeVisible();
 		expect(
 			screen.queryByRole('link', { name: /archived\.pdf/ }),
 		).not.toBeInTheDocument();
