@@ -3,14 +3,16 @@
 
 	interface Props {
 		sidebar: Snippet;
+		hideSidebar?: boolean;
 		children: Snippet;
 	}
 
-	let { sidebar, children }: Props = $props();
+	let { sidebar, hideSidebar = false, children }: Props = $props();
 </script>
 
 <div class="flex h-full overflow-hidden">
 	<aside
+		hidden={hideSidebar}
 		class="flex w-1/4 max-w-64 min-w-52 shrink-0 flex-col overflow-hidden border-e border-neutral-200 bg-neutral-100"
 	>
 		{@render sidebar()}

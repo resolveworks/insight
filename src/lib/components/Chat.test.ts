@@ -203,6 +203,38 @@ describe('Chat', () => {
 		expect(screen.getByText('Emissions fell by 4%.')).toBeInTheDocument();
 	});
 
+	it('keeps citations in answer tables linked to the recorded evidence', async () => {
+		const { citation } = evidenceRef();
+		await renderChat(
+			'answer-table',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					item('1-0', 'assistant_text', {
+						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [[insight-citation:0]] |',
+						answer_citations: [
+							{
+								quote: 'an additional $4.2 million',
+								verified: true,
+								citation,
+								ranges: [citation],
+							},
+						],
+					}),
+				],
+			},
+		);
+		const table = await screen.findByRole('table');
+		const link = within(table).getByRole('link', {
+			name: '“an additional $4.2 million”',
+		});
+		expect(link).toHaveAttribute(
+			'href',
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=120',
+		);
+	});
+
 	it('shows unverified wording as a safe clickable quotation linked to the entire tool passage', async () => {
 		const quote = 'Cafè <img onerror="untrusted()"> & *text*';
 		const { citation } = evidenceRef();

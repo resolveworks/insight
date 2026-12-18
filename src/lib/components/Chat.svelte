@@ -95,13 +95,17 @@
 		class={starting ? 'h-0' : 'flex-1 overflow-y-auto'}
 	>
 		{#if !starting}
-			<div class="{column} py-6">
-				<div class="flex flex-col gap-8">
-					<!-- One renderer over the transcript: blocks stay in place when a run
-					     commits. A question is its own turn, so a reply's activity and text
-					     sit closer to each other than to the question that prompted them. -->
-					{#each turns as turn (turn.key)}
-						<div class="flex flex-col gap-4">
+			<div class="{column} pt-6 pb-3">
+				<div class="flex flex-col gap-6">
+					<!-- Leave more room before a new question than between it and its reply. -->
+					{#each turns as turn, i (turn.key)}
+						{@const first = turn.blocks[0]}
+						<div
+							class="flex flex-col gap-5"
+							class:mt-4={i > 0 &&
+								first.kind === 'item' &&
+								first.item.kind === 'user_text'}
+						>
 							{#each turn.blocks as block (block.key)}
 								{#if block.kind === 'activity'}
 									<!-- Consecutive reasoning/tool steps read as one subordinate trail. -->
@@ -140,7 +144,7 @@
 		{/if}
 	</div>
 
-	<div class="{column} shrink-0 {starting ? 'my-auto' : 'pb-6'}">
+	<div class="{column} shrink-0 {starting ? 'my-auto' : 'pt-3 pb-6'}">
 		{#if conversation.error}
 			<div class="mb-4"><Alert>{conversation.error}</Alert></div>
 		{/if}

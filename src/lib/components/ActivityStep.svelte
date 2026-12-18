@@ -58,12 +58,7 @@
 		outcome.kind === 'figure' ||
 		(outcome.kind === 'read' && outcome.passages.length === 1)}
 	{#snippet label()}
-		<span
-			class="min-w-0 wrap-anywhere decoration-neutral-400 underline-offset-2"
-			class:underline={direct}
-		>
-			{step.label}
-		</span>
+		<span class="min-w-0 wrap-anywhere">{step.label}</span>
 		{#if step.hint}
 			<span
 				class="ms-auto max-w-1/2 shrink-0 text-end text-xs text-neutral-600 tabular-nums"

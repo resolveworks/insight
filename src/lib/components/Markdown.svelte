@@ -29,7 +29,8 @@
 	}
 
 	.markdown :global(p) {
-		margin: 0.75em 0;
+		margin-block: 0.875em;
+		text-wrap: pretty;
 	}
 
 	.markdown :global(strong) {
@@ -49,17 +50,14 @@
 	.markdown :global(h6) {
 		font-weight: 600;
 		line-height: 1.3;
-		margin: 1.25em 0 0.5em;
+		margin-block: 1.5rem 0.5rem;
+		text-wrap: balance;
 	}
-	.markdown :global(h1),
-	.markdown :global(h2),
-	.markdown :global(h3) {
-		font-size: 1rem;
+	.markdown :global(h1) {
+		font-size: 1.25em;
 	}
-	.markdown :global(h4),
-	.markdown :global(h5),
-	.markdown :global(h6) {
-		font-size: 0.875rem;
+	.markdown :global(h2) {
+		font-size: 1.125em;
 	}
 
 	/* Tailwind's preflight strips list markers; restore them. */
@@ -74,11 +72,11 @@
 	.markdown :global(ol) {
 		list-style: decimal;
 	}
-	.markdown :global(li) {
-		margin: 0.25em 0;
+	.markdown :global(li + li) {
+		margin-block-start: 0.5em;
 	}
 	.markdown :global(li > p) {
-		margin: 0;
+		margin-block: 0.5em;
 	}
 	.markdown :global(li > ul),
 	.markdown :global(li > ol) {
@@ -96,7 +94,7 @@
 		font-family:
 			ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas,
 			'Liberation Mono', monospace;
-		font-size: 0.75rem;
+		font-size: 0.875em;
 		padding: 0.1em 0.35em;
 	}
 	.markdown :global(pre) {
@@ -104,7 +102,7 @@
 		border: 1px solid var(--color-neutral-200);
 		border-radius: var(--radius-md);
 		color: var(--color-neutral-700);
-		font-size: 0.75rem;
+		font-size: 0.875em;
 		line-height: 1.625;
 		margin: 0.75em 0;
 		overflow-x: auto;
@@ -119,14 +117,18 @@
 
 	.markdown :global(blockquote) {
 		border-inline-start: 2px solid var(--color-neutral-300);
-		color: var(--color-neutral-500);
+		color: var(--color-neutral-600);
 		margin: 0.75em 0;
 		padding-inline-start: 0.875em;
 	}
 
 	.markdown :global(a) {
 		text-decoration: underline;
-		text-underline-offset: 2px;
+		text-underline-offset: 0.15em;
+		text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+	}
+	.markdown :global(a:hover) {
+		text-decoration-color: currentColor;
 	}
 
 	.markdown :global([data-answer-citation]) {
@@ -143,26 +145,29 @@
 		margin: 1.25em 0;
 	}
 
+	.markdown :global(.table-scroll) {
+		margin-block: 1em;
+		overflow-x: auto;
+	}
 	.markdown :global(table) {
+		width: 100%;
 		border-collapse: collapse;
 		font-size: 0.875em;
-		margin: 0.75em 0;
-		width: 100%;
+		font-variant-numeric: tabular-nums;
+		line-height: 1.5;
+		overflow-wrap: normal;
 	}
 	.markdown :global(th),
 	.markdown :global(td) {
-		border: 1px solid var(--color-neutral-200);
-		padding: 0.375rem 0.5rem;
-		text-align: start;
+		border-bottom: 1px solid var(--color-neutral-200);
+		padding: 0.5rem;
 		vertical-align: top;
 	}
 	.markdown :global(th) {
 		background: var(--color-neutral-100);
 		font-weight: 600;
 	}
-
-	.markdown :global(img) {
-		border-radius: var(--radius-md);
-		max-width: 100%;
+	.markdown :global(th:not([align])) {
+		text-align: start;
 	}
 </style>

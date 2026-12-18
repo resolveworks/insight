@@ -24,21 +24,20 @@
 
 <aside
 	aria-label="Source preview"
-	class="flex w-[46%] min-w-0 flex-col border-s border-neutral-200 bg-white"
+	class="flex min-w-0 flex-1 flex-col border-s border-neutral-200 bg-white"
 >
 	<header
 		class="flex shrink-0 items-center justify-between gap-2 border-b border-neutral-200 px-3 py-2"
 	>
 		<div class="min-w-0">
-			<h2 class="text-xs font-medium text-neutral-500">Source preview</h2>
 			{#await content then source}
 				{#if source.kind === 'extraction'}
-					<p
+					<h2
 						class="truncate text-sm font-medium text-neutral-800"
 						title={source.extraction.document.name}
 					>
 						{source.extraction.document.name}
-					</p>
+					</h2>
 				{/if}
 			{/await}
 		</div>

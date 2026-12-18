@@ -100,7 +100,10 @@
 	});
 
 	const workspaceHref = $derived(researchHref(collectionId));
-	let sourceTrigger: HTMLAnchorElement | null = null;
+	let sourceTrigger = $state.raw<{
+		link: HTMLAnchorElement;
+		conversation: typeof selected;
+	} | null>(null);
 	let previewViewport = $state<HTMLDivElement>();
 	let landing = $state(0);
 
@@ -116,13 +119,13 @@
 			const href = link?.getAttribute('href');
 			if (!link || !href?.startsWith(`${workspaceHref}?source=`)) return;
 			event.preventDefault();
-			sourceTrigger = link;
+			sourceTrigger = { link, conversation: selected };
 			// Re-selecting the same quote returns to its highlight after scrolling.
 			if (href === workspaceHref + data.source?.query) landing++;
 			// The query selects a pane, not a different conversation or page.
 			// eslint-disable-next-line svelte/no-navigation-without-resolve
 			void goto(href, { replace: true, reset: false }).then(() => {
-				if (event.detail === 0 && sourceTrigger === link)
+				if (event.detail === 0 && sourceTrigger?.link === link)
 					previewViewport?.focus({ preventScroll: true });
 			});
 		}
@@ -130,11 +133,20 @@
 		return () => node.removeEventListener('click', click);
 	}
 
+	// A history selection can still be loading when the reader opens a source
+	// in the previous transcript. Deep links have no conversation trigger.
+	$effect(() => {
+		if (!data.source) sourceTrigger = null;
+		else if (sourceTrigger && sourceTrigger.conversation !== selected)
+			closeSource();
+	});
+
 	function closeSource() {
-		if (sourceTrigger && scrollElement?.contains(sourceTrigger))
-			sourceTrigger.focus({ preventScroll: true });
+		const link = sourceTrigger?.link;
+		if (link && scrollElement?.contains(link))
+			link.focus({ preventScroll: true });
 		// The trigger can be gone (deep link) or hidden (collapsed activity).
-		if (!sourceTrigger || document.activeElement !== sourceTrigger)
+		if (!link || document.activeElement !== link)
 			scrollElement?.focus({ preventScroll: true });
 		sourceTrigger = null;
 		// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved Research path
@@ -149,7 +161,7 @@
 	}
 </script>
 
-<SplitPane>
+<SplitPane hideSidebar={!!data.source}>
 	{#snippet sidebar()}
 		<!-- This collection's conversation history, always local -->
 		{#if activeCollectionId === collectionId}

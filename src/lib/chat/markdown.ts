@@ -1,4 +1,4 @@
-import { Marked } from 'marked';
+import { Marked, Renderer } from 'marked';
 import type { AnswerCitation } from '#lib/types/chat.js';
 import { citationHref } from './citation-link.js';
 
@@ -27,6 +27,10 @@ export function renderChatMarkdown(
 				return /^(?:https?:\/\/|mailto:)/i.test(href)
 					? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
 					: label;
+			},
+			table(token) {
+				// Keep wide tables scrollable independently of the conversation.
+				return `<div class="table-scroll">${Renderer.prototype.table.call(this, token)}</div>`;
 			},
 			image({ text }) {
 				return escapeHtml(text);

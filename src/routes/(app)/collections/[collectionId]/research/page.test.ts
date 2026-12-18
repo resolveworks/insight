@@ -559,7 +559,10 @@ async function openResearch(collectionId: string, query = '') {
 	vi.mocked(goto).mockImplementation(async (destination) => {
 		if (href !== String(destination)) {
 			href = String(destination);
-			await rendered.rerender({ data: loadAt(href) });
+			// Like Kit, apply navigation after the current render, not inside it.
+			const data = loadAt(href);
+			await Promise.resolve();
+			await rendered.rerender({ data });
 		}
 	});
 	return { workspace };
@@ -715,6 +718,10 @@ describe('Research source preview', () => {
 			],
 		);
 		const { workspace } = await openResearch(collectionId);
+		const history = await screen.findByRole('button', {
+			name: 'Local history',
+		});
+		expect(history).toHaveAttribute('aria-current', 'true');
 		const outside = await screen.findByRole('link', { name: '“Outside”' });
 		const quote = screen.getByRole('link', { name: '“café or 東京”' });
 		const external = screen.getByRole('link', { name: 'External link' });
@@ -740,6 +747,10 @@ describe('Research source preview', () => {
 		expect(external).toHaveAttribute('target', '_blank');
 
 		await fireEvent.click(outside);
+		expect(history).not.toBeVisible();
+		expect(
+			screen.queryByRole('button', { name: 'New conversation' }),
+		).not.toBeInTheDocument();
 		expect(
 			await screen.findByRole('status', { name: 'Loading source' }),
 		).toBeVisible();
@@ -770,7 +781,13 @@ describe('Research source preview', () => {
 			name: 'Source preview',
 		});
 		const article = await within(preview).findByRole('article');
-		expect(within(preview).getByTitle('Report')).toHaveTextContent('Report');
+		expect(
+			within(preview).getByRole('heading', { name: 'Report' }),
+		).toBeVisible();
+		expect(
+			within(preview).queryByText('Source preview'),
+		).not.toBeInTheDocument();
+		expect(history).not.toBeVisible();
 		expect(article).toHaveTextContent('Outside the quote.');
 		expect(article).toHaveTextContent('The full ending.');
 		expect(
@@ -792,9 +809,85 @@ describe('Research source preview', () => {
 			reset: false,
 		});
 		expect(quote).toHaveFocus();
+		expect(history).toBeVisible();
+		expect(history).toHaveAttribute('aria-current', 'true');
 		expect(screen.getByRole('log')).toBe(log);
 		expect(log.scrollTop).toBe(321);
 		expect(prompt).toHaveValue('A pending question');
+	});
+
+	it('dismisses the previous conversation’s source when a pending history selection finishes', async () => {
+		const collectionId = 'pending-history';
+		const other = { id: 'c2', title: 'Another conversation' };
+		const pending = Promise.withResolvers<ConversationView>();
+		const source = Promise.withResolvers<DocumentExtraction>();
+		mockIPC((cmd, args) => {
+			if (cmd === 'list_conversations') return [...conversations, other];
+			if (cmd === 'get_document_extraction') return source.promise;
+			if (cmd === 'load_conversation') {
+				if ((args as { conversationId: string }).conversationId === other.id)
+					return pending.promise;
+				return {
+					...conversations[0],
+					collection_id: collectionId,
+					transcript: [
+						item({
+							key: '0-0',
+							kind: 'tool_call',
+							name: 'read_document',
+							text: JSON.stringify({ document: 'doc-1' }),
+						}),
+						item({
+							key: '0-1',
+							kind: 'tool_result',
+							name: 'read_document',
+							text: '',
+							activity: {
+								kind: 'read',
+								passage: {
+									citation: {
+										collection_id: collectionId,
+										document_id: 'doc-1',
+										document_name: 'Report',
+										revision: 'retained-root',
+										...range('', 'Report'),
+									},
+									segments: [{ text: 'Report', highlight: false }],
+								},
+							},
+						}),
+					],
+				};
+			}
+		});
+		const { workspace } = await openResearch(collectionId);
+		const link = await screen.findByRole('link', { name: 'Read Report' });
+		await fireEvent.click(screen.getByRole('button', { name: other.title }));
+		await fireEvent.click(link);
+		expect(
+			await screen.findByRole('status', { name: 'Loading source' }),
+		).toBeVisible();
+		await act(async () =>
+			pending.resolve({
+				...other,
+				collection_id: collectionId,
+				transcript: [
+					item({ key: '0-0', kind: 'user_text', text: 'Another question' }),
+				],
+			}),
+		);
+		expect(await screen.findByText('Another question')).toBeVisible();
+		expect(
+			await screen.findByRole('button', { name: other.title }),
+		).toHaveAttribute('aria-current', 'true');
+		expect(goto).toHaveBeenLastCalledWith(workspace, {
+			replace: true,
+			reset: false,
+		});
+		await act(async () => source.resolve(extraction('Report')));
+		expect(
+			screen.queryByRole('complementary', { name: 'Source preview' }),
+		).not.toBeInTheDocument();
 	});
 
 	it('reports a retained extraction read failure in the pane without starting another read', async () => {
@@ -814,6 +907,9 @@ describe('Research source preview', () => {
 		);
 		expect(await screen.findByText('Earlier question')).toBeVisible();
 		expect(
+			screen.queryByRole('button', { name: 'Local history' }),
+		).not.toBeInTheDocument();
+		expect(
 			calls.mock.calls.filter(([cmd]) => cmd.startsWith('get_document')),
 		).toEqual([
 			[
@@ -830,6 +926,7 @@ describe('Research source preview', () => {
 			screen.getByRole('button', { name: 'Close source preview' }),
 		);
 		expect(screen.getByRole('log')).toHaveFocus();
+		expect(screen.getByRole('button', { name: 'Local history' })).toBeVisible();
 	});
 
 	it('holds the initial quote during lazy image growth until the preview is scrolled', async () => {
