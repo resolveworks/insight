@@ -1,4 +1,4 @@
-//! Collection progress for local imports and background pipeline work.
+//! Collection progress for local extractions and background pipeline work.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,12 +55,14 @@ pub struct PipelineProgress {
     pub revision: u64,
     /// Latest background index commit (catalog or evidence), or zero before the first.
     pub listing_revision: u64,
-    /// Whether import or background pipeline work is outstanding.
+    /// Whether extraction or background pipeline work is outstanding.
     pub active: bool,
     /// Search completeness on this device.
     pub search: SearchCoverage,
     /// The current or latest completed period of import activity.
-    pub import: Option<ImportProgress>,
+    pub import: Option<Box<ExtractionProgress>>,
+    /// The current or latest completed period of re-extraction activity.
+    pub reextraction: Option<Box<ExtractionProgress>>,
 }
 
 impl PipelineProgress {
@@ -70,19 +72,36 @@ impl PipelineProgress {
     }
 }
 
-/// Aggregate progress for a period of overlapping import requests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportProgress {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtractionKind {
+    Import,
+    Reextraction,
+}
+
+pub(super) enum ExtractionOutcome {
+    Completed,
+    Skipped,
+    ImportFailed(FailedFile),
+    ReextractionFailed(String),
+}
+
+/// Aggregate progress for overlapping requests of the same kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractionProgress {
     /// Identity of this period, including its terminal snapshot.
     pub id: u64,
-    /// Number of submitted paths in this period.
+    /// Number of submitted items in this period.
     pub total: usize,
-    /// Number of paths with an outcome, including duplicates and failures.
+    /// Number of items with an outcome, including duplicates and failures.
     pub done: usize,
-    /// Whether any import requests still have outstanding paths.
+    /// Whether any items are outstanding.
     pub active: bool,
-    /// Number of files that could not be imported.
-    pub failed_to_import: usize,
+    /// Number of items that failed.
+    pub failed: usize,
+    /// Documents no longer eligible for re-extraction.
+    pub skipped: usize,
+    /// First re-extraction error. Import failures are available separately by path.
+    pub first_error: Option<String>,
     /// Page counts reported by one in-progress extraction, if available.
     pub reading: Option<ReadingProgress>,
 }
@@ -109,51 +128,64 @@ struct CollectionProgress {
     snapshot: PipelineProgress,
     coverage: Coverage,
     last_emitted_revision: u64,
-    background: usize,
     outstanding: HashMap<u64, usize>,
     failures: Vec<FailedFile>,
-    readers: Vec<Reader>,
+    import_readers: Vec<Reader>,
+    reextraction_readers: Vec<Reader>,
 }
 
 impl CollectionProgress {
     fn refresh_active(&mut self) -> bool {
-        let active = !self.outstanding.is_empty()
-            || self.background > 0
-            || self.coverage.pending > 0
-            || self.coverage.scanning;
+        let active =
+            !self.outstanding.is_empty() || self.coverage.pending > 0 || self.coverage.scanning;
         let changed = self.snapshot.active != active;
         self.snapshot.active = active;
         changed
     }
 
-    fn prune_readers(&mut self) {
-        self.readers.retain(|reader| reader.live.strong_count() > 0);
+    fn activity(
+        &mut self,
+        kind: ExtractionKind,
+    ) -> (&mut Option<Box<ExtractionProgress>>, &mut Vec<Reader>) {
+        match kind {
+            ExtractionKind::Import => (&mut self.snapshot.import, &mut self.import_readers),
+            ExtractionKind::Reextraction => (
+                &mut self.snapshot.reextraction,
+                &mut self.reextraction_readers,
+            ),
+        }
     }
 
     fn sample_reading(&mut self) -> bool {
-        self.prune_readers();
-        let Some(import) = &mut self.snapshot.import else {
+        let import_changed = self.sample(ExtractionKind::Import);
+        self.sample(ExtractionKind::Reextraction) || import_changed
+    }
+
+    fn sample(&mut self, kind: ExtractionKind) -> bool {
+        let (activity, readers) = self.activity(kind);
+        readers.retain(|reader| reader.live.strong_count() > 0);
+        let Some(activity) = activity else {
             return false;
         };
         // Promote the first reportable reader, then stick to it while it is
         // alive. Readers without a reported page count don't take the slot.
-        let reported = self.readers.iter().enumerate().find_map(|(i, reader)| {
+        let reported = readers.iter().enumerate().find_map(|(i, reader)| {
             let pages = reader.pages_read.load(Ordering::Relaxed);
             (pages > 0 && reader.live.strong_count() > 0).then_some((i, pages))
         });
         let current = reported.map(|(i, pages)| {
-            self.readers.swap(0, i);
-            (self.readers[0].name.as_str(), pages)
+            readers.swap(0, i);
+            (readers[0].name.as_str(), pages)
         });
         if current
-            == import
+            == activity
                 .reading
                 .as_ref()
                 .map(|r| (r.name.as_str(), r.pages_read))
         {
             return false;
         }
-        import.reading = current.map(|(name, pages_read)| ReadingProgress {
+        activity.reading = current.map(|(name, pages_read)| ReadingProgress {
             name: name.to_owned(),
             pages_read,
         });
@@ -171,7 +203,7 @@ struct State {
     // One entry per collection with deferred changes or live page counters.
     pending: HashSet<String>,
     next_request: u64,
-    // Collection removal or a new import period must not reset the sequences.
+    // Collection removal or a new activity period must not reset the sequences.
     revision: u64,
     events: mpsc::UnboundedSender<AppEvent>,
 }
@@ -210,13 +242,13 @@ impl State {
                 collection.snapshot.revision = self.revision;
                 collection.emit(&self.events);
             }
-            !collection.readers.is_empty()
+            !collection.import_readers.is_empty() || !collection.reextraction_readers.is_empty()
         });
         !self.pending.is_empty()
     }
 }
 
-/// Tracks import outcomes and outstanding background work across collections.
+/// Tracks extraction outcomes and outstanding background work across collections.
 #[derive(Clone)]
 pub struct ProgressTracker {
     state: Arc<Mutex<State>>,
@@ -310,62 +342,45 @@ impl ProgressTracker {
         unresolved
     }
 
-    /// Register a nonempty import request, joining any outstanding requests in this collection.
-    pub async fn begin_import(&self, collection_id: &str, total: usize) -> ImportRequest {
-        assert!(total > 0, "an import request must have at least one path");
+    /// Join outstanding requests of the same kind, or start a fresh period.
+    pub(super) async fn begin(
+        &self,
+        collection_id: &str,
+        kind: ExtractionKind,
+        total: usize,
+    ) -> ExtractionRequest {
+        assert!(
+            total > 0,
+            "an extraction request must have at least one item"
+        );
         let mut state = self.state.lock().await;
         state.next_request += 1;
         let id = state.next_request;
         let collection = state.collection_or_insert(collection_id);
-        let new_period = collection.outstanding.is_empty();
-        if new_period {
-            collection.snapshot.import = Some(ImportProgress {
+        let (activity, _) = collection.activity(kind);
+        let new_period = if let Some(active) = activity.as_mut().filter(|a| a.active) {
+            active.total += total;
+            false
+        } else {
+            *activity = Some(Box::new(ExtractionProgress {
                 id,
-                total: 0,
-                done: 0,
+                total,
                 active: true,
-                failed_to_import: 0,
-                reading: None,
-            });
-            collection.failures = Vec::new();
-        }
-        collection
-            .snapshot
-            .import
-            .as_mut()
-            .expect("import progress")
-            .total += total;
+                ..ExtractionProgress::default()
+            }));
+            if kind == ExtractionKind::Import {
+                collection.failures = Vec::new();
+            }
+            true
+        };
         collection.outstanding.insert(id, total);
         collection.refresh_active();
         self.changed(&mut state, collection_id, new_period);
-        ImportRequest {
+        ExtractionRequest {
             tracker: self.clone(),
             collection_id: collection_id.to_owned(),
+            kind,
             id,
-        }
-    }
-
-    /// Record one new outstanding background job, including queued work.
-    pub async fn add_background(&self, collection_id: &str) {
-        let mut state = self.state.lock().await;
-        let collection = state.collection_or_insert(collection_id);
-        collection.background += 1;
-        if collection.refresh_active() {
-            self.changed(&mut state, collection_id, true);
-        }
-    }
-
-    /// Settle one outstanding background job, regardless of its outcome.
-    pub async fn finish_background(&self, collection_id: &str) {
-        let mut state = self.state.lock().await;
-        let collection = state.collection_mut(collection_id);
-        assert!(
-            collection.background > 0,
-            "pipeline invariant violated: finished background work with none outstanding for collection {collection_id}"
-        );
-        collection.background -= 1;
-        if collection.refresh_active() {
-            self.changed(&mut state, collection_id, true);
         }
     }
 
@@ -413,7 +428,7 @@ impl ProgressTracker {
             .map(|p| p.snapshot.clone())
     }
 
-    /// Get collections with active work or retained import results.
+    /// Get collections with active work or retained extraction results.
     pub async fn get_all_active(&self) -> Vec<PipelineProgress> {
         self.state
             .lock()
@@ -421,7 +436,12 @@ impl ProgressTracker {
             .collections
             .values()
             .map(|p| &p.snapshot)
-            .filter(|p| p.active || p.import.is_some() || p.search != SearchCoverage::default())
+            .filter(|p| {
+                p.active
+                    || p.import.is_some()
+                    || p.reextraction.is_some()
+                    || p.search != SearchCoverage::default()
+            })
             .cloned()
             .collect()
     }
@@ -461,42 +481,59 @@ impl ProgressTracker {
     }
 }
 
-/// Accounts for the paths belonging to one import request.
-#[derive(Clone)]
-pub struct ImportRequest {
+/// Accounts for the items belonging to one extraction request.
+pub(super) struct ExtractionRequest {
     tracker: ProgressTracker,
     collection_id: String,
+    kind: ExtractionKind,
     id: u64,
 }
 
-impl ImportRequest {
-    /// Settle one path. Call exactly once per path, after its final outcome.
-    pub async fn settle(&self, failure: Option<FailedFile>) {
+impl ExtractionRequest {
+    /// Settle one item after its final outcome.
+    pub(super) async fn settle(&self, outcome: ExtractionOutcome) {
         let mut state = self.tracker.state.lock().await;
         let collection = state.collection_mut(&self.collection_id);
         let remaining = collection
             .outstanding
             .get_mut(&self.id)
-            .expect("settled path for a finished import request");
+            .expect("settled item for a finished extraction request");
         *remaining -= 1;
         if *remaining == 0 {
             collection.outstanding.remove(&self.id);
         }
-        let import = collection
-            .snapshot
-            .import
-            .as_mut()
-            .expect("import progress");
-        import.done += 1;
-        if let Some(failure) = failure {
-            import.failed_to_import += 1;
-            collection.failures.push(failure);
+        let (activity, readers) = collection.activity(self.kind);
+        let activity = activity.as_mut().expect("extraction progress");
+        activity.done += 1;
+        activity.active = activity.done < activity.total;
+        let terminal = !activity.active;
+        match outcome {
+            ExtractionOutcome::Completed => {}
+            ExtractionOutcome::Skipped => activity.skipped += 1,
+            ExtractionOutcome::ImportFailed(_) => activity.failed += 1,
+            ExtractionOutcome::ReextractionFailed(ref error) => {
+                activity.failed += 1;
+                activity.first_error.get_or_insert_with(|| error.clone());
+            }
         }
-        import.active = !collection.outstanding.is_empty();
-        let terminal = !import.active;
         if terminal {
-            collection.readers.clear();
-            import.reading = None;
+            readers.clear();
+            activity.reading = None;
+            let completed = activity.done - activity.failed - activity.skipped;
+            match self.kind {
+                ExtractionKind::Import => log::info!(
+                    "Import finished: imported={completed}, failed={}",
+                    activity.failed
+                ),
+                ExtractionKind::Reextraction => log::info!(
+                    "Re-extraction finished: completed={completed}, skipped={}, failed={}",
+                    activity.skipped,
+                    activity.failed
+                ),
+            }
+        }
+        if let ExtractionOutcome::ImportFailed(failure) = outcome {
+            collection.failures.push(failure);
         }
         collection.refresh_active();
         self.tracker
@@ -509,12 +546,13 @@ impl ImportRequest {
         let collection = state.collection_mut(&self.collection_id);
         assert!(
             collection.outstanding.contains_key(&self.id),
-            "reading for a finished import request"
+            "reading for a finished extraction request"
         );
         let live = Arc::new(());
         let pages_read = Arc::new(AtomicUsize::new(0));
-        collection.prune_readers();
-        collection.readers.push(Reader {
+        let (_, readers) = collection.activity(self.kind);
+        readers.retain(|reader| reader.live.strong_count() > 0);
+        readers.push(Reader {
             name,
             pages_read: pages_read.clone(),
             live: Arc::downgrade(&live),
@@ -597,15 +635,15 @@ mod tests {
     #[tokio::test]
     async fn overlapping_requests_share_one_period() {
         let (progress, _) = tracker();
-        let first = progress.begin_import(COLLECTION, 1).await;
+        let first = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
         let id = progress.get(COLLECTION).await.unwrap().import.unwrap().id;
-        let second = progress.begin_import(COLLECTION, 1).await;
-        first.settle(None).await;
+        let second = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
+        first.settle(ExtractionOutcome::Completed).await;
         let import = progress.get(COLLECTION).await.unwrap().import.unwrap();
         assert_eq!((import.id, import.done, import.total), (id, 1, 2));
         assert!(import.active);
 
-        second.settle(None).await;
+        second.settle(ExtractionOutcome::Completed).await;
         let retained = progress.get(COLLECTION).await.unwrap();
         assert!(!retained.is_active());
         assert_eq!(progress.get_all_active().await, vec![retained.clone()]);
@@ -617,11 +655,11 @@ mod tests {
     #[tokio::test]
     async fn failures_are_retained_until_the_next_import_period_without_changing_the_listing() {
         let (progress, _) = tracker();
-        let request = progress.begin_import(COLLECTION, 2).await;
+        let request = progress.begin(COLLECTION, ExtractionKind::Import, 2).await;
         for i in 0..2 {
             let path = format!("failed-{i}.pdf");
             request
-                .settle(Some(FailedFile {
+                .settle(ExtractionOutcome::ImportFailed(FailedFile {
                     path: path.as_str().into(),
                     message: format!("failed {path}"),
                 }))
@@ -633,73 +671,65 @@ mod tests {
         }
         let completed = progress.get(COLLECTION).await.unwrap();
         assert_eq!(completed.listing_revision, 0);
-        assert_eq!(completed.import.unwrap().failed_to_import, 2);
+        assert_eq!(completed.import.unwrap().failed, 2);
 
-        let _request = progress.begin_import(COLLECTION, 1).await;
+        let _request = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
         let next = progress.get(COLLECTION).await.unwrap();
         assert_eq!(next.listing_revision, completed.listing_revision);
-        assert_eq!(next.import.unwrap().failed_to_import, 0);
+        assert_eq!(next.import.unwrap().failed, 0);
         assert!(progress.import_failures(COLLECTION).await.is_empty());
     }
 
     #[tokio::test]
-    #[should_panic(expected = "settled path for a finished import request")]
+    #[should_panic(expected = "settled item for a finished extraction request")]
     async fn completed_request_cannot_settle_another_requests_paths() {
         let (progress, _) = tracker();
-        let first = progress.begin_import(COLLECTION, 1).await;
-        let _second = progress.begin_import(COLLECTION, 1).await;
-        first.settle(None).await;
-        first.settle(None).await;
+        let first = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
+        let _second = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
+        first.settle(ExtractionOutcome::Completed).await;
+        first.settle(ExtractionOutcome::Completed).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn background_work_announces_active_and_idle() {
+    async fn import_and_reextraction_report_independent_progress_and_completion() {
         let (progress, mut events) = tracker();
-        progress.add_background(COLLECTION).await;
-        let start = snapshot(events.try_recv().expect("background became active"));
+        let rerun = progress
+            .begin(COLLECTION, ExtractionKind::Reextraction, 2)
+            .await;
+        let start = snapshot(events.try_recv().unwrap());
         assert!(start.is_active());
         assert!(start.import.is_none());
-        progress.add_background(COLLECTION).await;
-        progress.finish_background(COLLECTION).await;
-        assert!(events.try_recv().is_err(), "one job is still outstanding");
-
-        progress.finish_background(COLLECTION).await;
-        let idle = snapshot(events.try_recv().expect("background became idle"));
-        assert!(!idle.is_active());
-        assert!(idle.revision > start.revision);
-        assert_eq!(idle.listing_revision, 0);
-        assert!(progress.get_all_active().await.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn import_period_signals_do_not_wait_for_background_work() {
-        let (progress, mut events) = tracker();
-        progress.add_background(COLLECTION).await;
-        let background = snapshot(events.try_recv().unwrap());
-        let request = progress.begin_import(COLLECTION, 1).await;
-        let started = snapshot(events.try_recv().expect("import started immediately"));
-        assert!(started.revision > background.revision);
+        assert_eq!(start.reextraction.unwrap().total, 2);
+        let import = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
+        let started = snapshot(events.try_recv().unwrap());
         assert!(started.import.unwrap().active);
-        request.settle(None).await;
-
-        let terminal = snapshot(events.try_recv().expect("import finished immediately"));
-        assert!(terminal.revision > started.revision);
-        assert_eq!(terminal.listing_revision, started.listing_revision);
-        assert!(terminal.is_active(), "background job is still outstanding");
-        assert!(!terminal.import.as_ref().unwrap().active);
-        progress.finish_background(COLLECTION).await;
-        let idle = snapshot(events.try_recv().expect("background job finished"));
+        let reading = rerun.reading("notes.pdf".into()).await;
+        reading.page_counter().store(3, Ordering::Relaxed);
+        rerun.settle(ExtractionOutcome::Skipped).await;
+        let update = next_progress(&mut events).await;
+        assert!(update.import.unwrap().reading.is_none());
+        let activity = update.reextraction.unwrap();
+        assert_eq!((activity.done, activity.skipped), (1, 1));
+        assert_eq!(activity.reading.unwrap().pages_read, 3);
+        import.settle(ExtractionOutcome::Completed).await;
+        let terminal = snapshot(events.try_recv().unwrap());
+        assert!(terminal.is_active());
+        assert!(!terminal.import.unwrap().active);
+        assert!(terminal.reextraction.unwrap().active);
+        drop(reading);
+        rerun.settle(ExtractionOutcome::Completed).await;
+        let idle = snapshot(events.try_recv().unwrap());
         assert!(!idle.is_active());
-        assert_eq!(idle.listing_revision, terminal.listing_revision);
-        assert!(time::timeout(PROGRESS_FLUSH_INTERVAL * 2, events.recv())
-            .await
-            .is_err());
+        let result = idle.reextraction.unwrap();
+        assert!(!result.active);
+        assert_eq!(result.done, 2);
+        assert!(result.reading.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn catalog_changes_coalesce_without_delaying_snapshot_reads() {
         let (progress, mut events) = tracker();
-        progress.add_background(COLLECTION).await;
+        progress.update_search(COLLECTION, |c| c.pending += 1).await;
         let started = snapshot(events.try_recv().unwrap());
         progress.catalog_changed(COLLECTION).await;
         let first = progress.get(COLLECTION).await.unwrap();
@@ -712,7 +742,7 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         // A milestone can overtake deferred updates, but events remain ordered.
-        progress.add_background("other").await;
+        progress.update_search("other", |c| c.pending += 1).await;
         let other = snapshot(events.try_recv().unwrap());
         let emitted = next_progress(&mut events).await;
         assert!(emitted.revision > other.revision);
@@ -727,7 +757,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reading_detail_sticks_to_one_reportable_file_and_ignores_late_pages() {
         let (progress, mut events) = tracker();
-        let request = progress.begin_import(COLLECTION, 2).await;
+        let request = progress.begin(COLLECTION, ExtractionKind::Import, 2).await;
         events.try_recv().unwrap();
         let left = request.reading("left.pdf".into()).await;
         let right = request.reading("right.pdf".into()).await;
@@ -787,20 +817,20 @@ mod tests {
     #[tokio::test]
     async fn rejoining_does_not_reuse_revisions_or_import_ids() {
         let (progress, _) = tracker();
-        let request = progress.begin_import(COLLECTION, 1).await;
+        let request = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
         progress.catalog_changed(COLLECTION).await;
-        request.settle(None).await;
+        request.settle(ExtractionOutcome::Completed).await;
         let before = progress.get(COLLECTION).await.unwrap();
         progress.forget_collection(COLLECTION).await;
         assert!(progress.get(COLLECTION).await.is_none());
         assert!(progress.get_all_active().await.is_empty());
 
-        progress.add_background("other").await;
+        progress.update_search("other", |c| c.pending += 1).await;
         progress.catalog_changed("other").await;
         let other = progress.get("other").await.unwrap();
         assert!(other.listing_revision > before.listing_revision);
 
-        let _request = progress.begin_import(COLLECTION, 1).await;
+        let _request = progress.begin(COLLECTION, ExtractionKind::Import, 1).await;
         assert_eq!(progress.get(COLLECTION).await.unwrap().listing_revision, 0);
         progress.catalog_changed(COLLECTION).await;
         let rejoined = progress.get(COLLECTION).await.unwrap();

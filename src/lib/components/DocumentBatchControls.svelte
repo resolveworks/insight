@@ -1,30 +1,9 @@
-<script module lang="ts">
-	import { SvelteMap } from 'svelte/reactivity';
-	import type { DocumentSelection } from '#lib/document-selection.svelte.js';
-	import type { DocumentBatchReport } from '#lib/types/documents.js';
-	import type { OcrPreferences, OcrSettings } from '#lib/types/ocr.js';
-
-	type Batch = ReturnType<DocumentSelection['snapshot']> & {
-		collectionName: string;
-		settings: Promise<OcrSettings>;
-	};
-	type BatchRun = { collectionName: string } & (
-		| { status: 'running' }
-		| { status: 'finished'; report: DocumentBatchReport }
-		| { status: 'failed'; error: string }
-	);
-
-	// A run owns its collection's slot until it finishes, even off the Documents page.
-	const runs = new SvelteMap<string, BatchRun>();
-</script>
-
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { documentCountLabel } from '#lib/api/collection.js';
-	import { reextractDocuments } from '#lib/api/document.js';
-	import { getOcrSettings } from '#lib/api/ocr.js';
-	import { describeError } from '#lib/api/provider.js';
+	import type { DocumentSelection } from '#lib/document-selection.svelte.js';
+	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
 	import ReextractDialog from './ReextractDialog.svelte';
@@ -48,24 +27,18 @@
 		disabled,
 		selectAllDisabled,
 	}: Props = $props();
+	type Batch = ReturnType<DocumentSelection['snapshot']> & {
+		collectionName: string;
+	};
 	let confirmation = $state.raw<Batch | null>(null);
-	let submitted = $state.raw<{ from: string; target: string }>();
-
+	let submissionError = $state<string | null>(null);
 	const collectionId = $derived(selection.scope.collectionId);
-	const collectionRun = $derived(runs.get(collectionId));
-	// If a frozen dialog was confirmed from another listing, show its feedback there
-	// too, without using it to lock that listing's own collection.
-	const feedback = $derived(
-		collectionRun?.status !== 'running' && submitted?.from === collectionId
-			? (runs.get(submitted.target) ?? collectionRun)
-			: collectionRun,
-	);
 	const actionDisabled = $derived(
 		disabled ||
 			selection.matching ||
 			selection.moving !== null ||
 			confirmation !== null ||
-			collectionRun?.status === 'running',
+			pipelineProgressFor(collectionId)?.reextraction?.active,
 	);
 	const all = $derived(
 		!selection.matching && total > 0 && selection.count === total,
@@ -100,52 +73,12 @@
 
 	function openConfirmation() {
 		selection.dismissResult();
-		submitted = undefined;
-		runs.delete(collectionId);
-		confirmation = {
-			...selection.snapshot(),
-			collectionName,
-			settings: getOcrSettings(),
-		};
-	}
-
-	function dismissRunError(batch: Batch) {
-		if (runs.get(batch.collectionId)?.status === 'failed') {
-			runs.delete(batch.collectionId);
-		}
-	}
-
-	function close() {
-		if (confirmation) dismissRunError(confirmation);
-		confirmation = null;
-	}
-
-	async function reextract(batch: Batch, preferences: OcrPreferences) {
-		if (runs.get(batch.collectionId)?.status === 'running') return;
-		const label = {
-			collectionName: batch.collectionName,
-		};
-		submitted = { from: collectionId, target: batch.collectionId };
-		runs.set(batch.collectionId, { ...label, status: 'running' });
-		try {
-			const report = await reextractDocuments(
-				batch.collectionId,
-				batch.documentIds,
-				preferences,
-			);
-			runs.set(batch.collectionId, { ...label, status: 'finished', report });
-			if (confirmation === batch) close();
-		} catch (e) {
-			runs.set(batch.collectionId, {
-				...label,
-				status: 'failed',
-				error: describeError(e),
-			});
-		}
+		submissionError = null;
+		confirmation = { ...selection.snapshot(), collectionName };
 	}
 </script>
 
-{#if total > 0 || selection.count || selection.matching || summary || selection.result || selection.moving || feedback}
+{#if total > 0 || selection.count || selection.matching || summary || selection.result || selection.moving}
 	<section
 		aria-label="Document selection"
 		class="flex min-h-8.5 flex-wrap items-center gap-2 border-l border-transparent pl-4 max-sm:gap-1 max-sm:[&>button]:px-2"
@@ -228,22 +161,6 @@
 					</a>
 				{/if}
 			</p>
-		{:else if feedback?.status === 'running'}
-			<p role="status" class="ml-auto text-sm text-neutral-700">
-				Re-extracting in “{feedback.collectionName}”…
-			</p>
-		{:else if feedback?.status === 'finished'}
-			{@const { completed, skipped, failed } = feedback.report}
-			{@const results = [
-				`${completed} completed`,
-				skipped && `${skipped} skipped`,
-				failed && `${failed} failed`,
-			]
-				.filter(Boolean)
-				.join(', ')}
-			<p role="status" class="ml-auto text-sm text-neutral-700">
-				Re-extraction in “{feedback.collectionName}”: {results}.
-			</p>
 		{/if}
 	</section>
 {/if}
@@ -252,23 +169,18 @@
 		Couldn’t select documents: {selection.error}
 	</Alert>{/if}
 {#if selection.moveError}<Alert>{selection.moveError}</Alert>{/if}
-{#if feedback?.status === 'failed' && !confirmation}<Alert>
-		{feedback.error}
-	</Alert>{/if}
+{#if submissionError}<Alert>{submissionError}</Alert>{/if}
 
 {#if confirmation}
 	{@const batch = confirmation}
-	{@const runState = runs.get(batch.collectionId)}
 	{@const count = batch.documentIds.length}
 	{@const target = `${count} selected ${count === 1 ? 'document' : 'documents'} in “${batch.collectionName}”`}
 	<ReextractDialog
 		title="Re-extract selected documents"
-		settings={batch.settings}
-		pending={runState?.status === 'running'}
-		error={runState?.status === 'failed' ? runState.error : null}
-		onEdit={() => dismissRunError(batch)}
-		onConfirm={(preferences) => reextract(batch, preferences)}
-		onClose={close}
+		collectionId={batch.collectionId}
+		documentIds={batch.documentIds}
+		onError={(error) => (submissionError = error)}
+		onClose={() => (confirmation = null)}
 	>
 		<p class="text-sm text-neutral-600">
 			Re-extract {target}? {batch.query ? `Search: “${batch.query}”` : ''}

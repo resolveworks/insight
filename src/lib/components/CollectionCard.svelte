@@ -27,6 +27,8 @@
 		<p class="mt-1 text-sm text-neutral-500">Waiting for first sync</p>
 	{:else if progress?.import?.active}
 		<p class="mt-1 text-sm text-neutral-500">Importing files…</p>
+	{:else if progress?.reextraction?.active}
+		<p class="mt-1 text-sm text-neutral-500">Re-extracting documents…</p>
 	{:else if isCatalogComplete(progress?.search)}
 		<p class="mt-1 text-sm text-neutral-500">
 			{documentCountLabel(collection.document_count)}

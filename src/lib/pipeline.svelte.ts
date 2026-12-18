@@ -3,9 +3,11 @@ import type { PipelineProgress, SearchCoverage } from '#lib/types/documents.js';
 
 const COMPLETE_DISPLAY_MS = 4_000;
 
+export type ActivityKind = 'import' | 'reextraction';
+
 interface DisplayProgress {
 	snapshot: PipelineProgress;
-	completeUntil: number | null;
+	completeUntil: Record<ActivityKind, number | null>;
 }
 
 const byCollection = new SvelteMap<string, DisplayProgress>();
@@ -18,21 +20,22 @@ export function mergePipelineProgress(
 	const previous = current?.snapshot;
 	if (previous && snapshot.revision <= previous.revision) return null;
 
-	const activity = snapshot.import;
-	const sameImport =
-		activity !== null &&
-		current !== undefined &&
-		activity.id === previous?.import?.id;
-	let completeUntil = sameImport ? current.completeUntil : null;
-	if (
-		activity &&
-		!activity.active &&
-		activity.failed_to_import === 0 &&
-		(!sameImport || previous?.import?.active)
-	) {
-		completeUntil = Date.now() + COMPLETE_DISPLAY_MS;
+	function expiry(kind: ActivityKind): number | null {
+		const activity = snapshot[kind];
+		if (!activity || activity.active || activity.failed || activity.skipped)
+			return null;
+		const prior = previous?.[kind];
+		if (current && prior?.id === activity.id && !prior.active)
+			return current.completeUntil[kind];
+		return Date.now() + COMPLETE_DISPLAY_MS;
 	}
-	byCollection.set(snapshot.collection_id, { snapshot, completeUntil });
+	byCollection.set(snapshot.collection_id, {
+		snapshot,
+		completeUntil: {
+			import: expiry('import'),
+			reextraction: expiry('reextraction'),
+		},
+	});
 	return { previous };
 }
 
@@ -49,6 +52,9 @@ export function isCatalogComplete(search: SearchCoverage | undefined): boolean {
 }
 
 /** When the clean completion message should expire, even across navigation. */
-export function importCompleteUntil(collectionId: string): number | null {
-	return byCollection.get(collectionId)?.completeUntil ?? null;
+export function activityCompleteUntil(
+	collectionId: string,
+	kind: ActivityKind,
+): number | null {
+	return byCollection.get(collectionId)?.completeUntil[kind] ?? null;
 }

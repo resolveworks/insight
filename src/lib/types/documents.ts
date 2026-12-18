@@ -130,13 +130,15 @@ export interface ExtractionHistoryEntry {
 	ocr: OcrPreferences | null;
 }
 
-/** Progress for one period of overlapping imports into a collection. */
-export interface ImportProgress {
+/** Progress for one period of overlapping requests of the same kind. */
+export interface ExtractionProgress {
 	id: number;
 	total: number;
 	done: number;
 	active: boolean;
-	failed_to_import: number;
+	failed: number;
+	skipped: number;
+	first_error: string | null;
 	reading: { name: string; pages_read: number } | null;
 }
 
@@ -155,14 +157,15 @@ export interface SearchCoverage {
 	partial: number;
 }
 
-/** Current pipeline activity and the latest retained import, if any. */
+/** Current pipeline activity and the latest results for each kind of extraction. */
 export interface PipelineProgress {
 	collection_id: string;
 	revision: number;
 	/** Latest committed index change, or zero before any commits. */
 	listing_revision: number;
 	active: boolean;
-	import: ImportProgress | null;
+	import: ExtractionProgress | null;
+	reextraction: ExtractionProgress | null;
 	search: SearchCoverage;
 }
 

@@ -17,7 +17,7 @@ import {
 	shareCollection,
 } from './collection';
 import {
-	createExtraction,
+	reextractDocuments,
 	getDocument,
 	getDocumentFigure,
 	getDocumentExtraction,
@@ -385,9 +385,9 @@ describe('Document commands', () => {
 	it('re-reads the collection after creating another extraction', async () => {
 		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'create_extraction') {
+			if (cmd === 'reextract_documents') {
 				invoked.push(args);
-				return null;
+				return 'new-revision';
 			}
 		});
 
@@ -398,9 +398,11 @@ describe('Document commands', () => {
 			paddle_model: null,
 			detect_page_orientation: false,
 		};
-		await createExtraction('col1', 'doc1', preferences);
+		expect(await reextractDocuments('col1', ['doc1'], preferences)).toBe(
+			'new-revision',
+		);
 		expect(invoked).toEqual([
-			{ collectionId: 'col1', documentId: 'doc1', preferences },
+			{ collectionId: 'col1', documentIds: ['doc1'], preferences },
 		]);
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
@@ -440,6 +442,7 @@ describe('Document commands', () => {
 				listing_revision: 0,
 				search: searchCoverage({ catalog: 'updating', evidence: 'updating' }),
 				active: true,
+				reextraction: null,
 				import: null,
 			},
 			{
@@ -448,12 +451,15 @@ describe('Document commands', () => {
 				listing_revision: 0,
 				search: searchCoverage({ waiting: 1, partial: 2 }),
 				active: false,
+				reextraction: null,
 				import: {
 					id: 2,
 					total: 3,
 					done: 3,
 					active: false,
-					failed_to_import: 1,
+					failed: 1,
+					skipped: 0,
+					first_error: null,
 					reading: null,
 				},
 			},

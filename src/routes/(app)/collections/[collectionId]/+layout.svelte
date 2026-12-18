@@ -3,7 +3,7 @@
 	import { untrack } from 'svelte';
 	import CollectionHeader from '#lib/components/CollectionHeader.svelte';
 	import type { Section } from '#lib/components/CollectionNav.svelte';
-	import ImportActivity from '#lib/components/ImportActivity.svelte';
+	import ExtractionActivity from '#lib/components/ExtractionActivity.svelte';
 	import { observePipelineProgress } from '#lib/invalidation.js';
 	import type { LayoutProps } from './$types';
 
@@ -37,7 +37,7 @@
 {:else}
 	<div class="flex h-full flex-col">
 		<CollectionHeader collection={data.collection} {active} />
-		<ImportActivity collectionId={data.collection.id} />
+		<ExtractionActivity collectionId={data.collection.id} />
 		<div class="min-h-0 flex-1">
 			{@render children()}
 		</div>

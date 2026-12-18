@@ -145,7 +145,7 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (3, 3));
-    assert_eq!(import.failed_to_import, 2);
+    assert_eq!(import.failed, 2);
     let broken_id = Hash::new(broken_bytes).to_hex();
     assert!(
         !state
@@ -230,10 +230,7 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     let progress = state.pipeline.get_progress(&collection).await.unwrap();
     let import = progress.import.unwrap();
     assert!(!import.active);
-    assert_eq!(
-        (import.total, import.done, import.failed_to_import),
-        (2, 2, 0)
-    );
+    assert_eq!((import.total, import.done, import.failed), (2, 2, 0));
 
     let id = Hash::new(bytes).to_hex();
     let head = state.storage.document_head(ns, &id).await.unwrap().unwrap();
@@ -283,7 +280,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
     let import = progress.import.unwrap();
     assert!(!import.active);
     assert_eq!((import.done, import.total), (1, 1));
-    assert_eq!(import.failed_to_import, 0);
+    assert_eq!(import.failed, 0);
 
     blocker.release().await;
     let idle = wait_for_idle(&mut events, &collection).await;
@@ -491,7 +488,7 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
         .unwrap();
     assert!(!cancelled.active);
     assert_eq!(
-        (cancelled.done, cancelled.total, cancelled.failed_to_import),
+        (cancelled.done, cancelled.total, cancelled.failed),
         (1, 1, 1)
     );
 

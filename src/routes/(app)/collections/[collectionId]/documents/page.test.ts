@@ -1621,11 +1621,7 @@ describe('Bulk document actions', () => {
 			tesseract_languages: ['eng', 'deu'],
 			paddle_languages: ['eng'],
 		};
-		const report = Promise.withResolvers<{
-			completed: number;
-			skipped: number;
-			failed: number;
-		}>();
+		const report = Promise.withResolvers<null>();
 		const ipc = vi.fn((cmd) => {
 			if (cmd === 'get_ocr_settings') return settings;
 			if (cmd === 'reextract_documents') return report.promise;
@@ -1669,11 +1665,15 @@ describe('Bulk document actions', () => {
 				detect_page_orientation: false,
 			},
 		});
-		expect(engine).toBeDisabled();
-		await fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(invalidate).not.toHaveBeenCalled();
-		report.resolve({ completed: 1, skipped: 1, failed: 0 });
-		expect(await screen.findByText(/1 completed, 1 skipped/)).toBeVisible();
-		expect(invalidate).toHaveBeenCalledWith(dataKeys.collection('col1'), true);
+		report.resolve(null);
+		await waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith(
+				dataKeys.collection('col1'),
+				true,
+			),
+		);
+		expect(goto).not.toHaveBeenCalled();
 	});
 });

@@ -136,7 +136,7 @@ export function observePipelineProgress(
 	// if both snapshots report zero: a detail read can see failures between them.
 	if (
 		progress.import?.id !== previousImport?.id ||
-		progress.import?.failed_to_import !== previousImport?.failed_to_import
+		progress.import?.failed !== previousImport?.failed
 	) {
 		keys.push(dataKeys.importFailures(id));
 	}

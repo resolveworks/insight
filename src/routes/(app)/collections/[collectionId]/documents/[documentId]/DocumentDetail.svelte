@@ -10,7 +10,7 @@
 	import CollectionNav from '#lib/components/CollectionNav.svelte';
 	import DocumentDiagnostics from '#lib/components/DocumentDiagnostics.svelte';
 	import Icon from '#lib/components/Icon.svelte';
-	import ImportActivity from '#lib/components/ImportActivity.svelte';
+	import ExtractionActivity from '#lib/components/ExtractionActivity.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import { documentName, formatTimestamp } from '#lib/format.js';
@@ -95,7 +95,7 @@
 				<CollectionNav {collectionId} active="documents" />
 			{/snippet}
 		</PageHeader>
-		<ImportActivity {collectionId} />
+		<ExtractionActivity {collectionId} />
 	{/snippet}
 
 	{#if document !== null}

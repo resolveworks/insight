@@ -4,15 +4,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::{stream, StreamExt};
 use iroh_docs::NamespaceId;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::ocr::OcrPreferences;
 use crate::storage::MembershipChange;
 
-use super::{imports::LOOK_AHEAD, Pipeline};
+use super::Pipeline;
 
 // A batch uses one replica handle and one catalog commit per chunk. Keep both
 // the storage mutation lock and the index lane available between chunks.
@@ -126,47 +124,5 @@ impl Pipeline {
             MembershipChange::Restore => "restore",
         });
         report
-    }
-
-    /// Run extraction with one preferences snapshot and shared pipeline
-    /// admission. Publishing a new run does not change the selection.
-    pub async fn reextract_documents(
-        self: &Arc<Self>,
-        namespace_id: NamespaceId,
-        document_ids: Vec<String>,
-        preferences: OcrPreferences,
-    ) -> anyhow::Result<BatchReport> {
-        preferences.validate()?;
-        let operation = self.operations.enter(namespace_id)?;
-        let pipeline = self.clone();
-        Ok(tokio::spawn(async move {
-            let ids: HashSet<_> = document_ids.into_iter().collect();
-            let mut report = BatchReport::default();
-            if ids.is_empty() {
-                return report;
-            }
-            let collection = namespace_id.to_string();
-            pipeline.progress.add_background(&collection).await;
-            let work = stream::iter(ids)
-                .map(|id: String| {
-                    let (pipeline, preferences, cancel) =
-                        (&pipeline, &preferences, operation.cancel());
-                    async move {
-                        pipeline
-                            .create_extraction_inner(namespace_id, &id, preferences, cancel)
-                            .await
-                    }
-                })
-                .buffer_unordered(LOOK_AHEAD);
-            tokio::pin!(work);
-            while let Some(result) = work.next().await {
-                report.record(result);
-            }
-            report.log_outcome("re-extraction");
-            pipeline.index_queue.content_changed().await;
-            pipeline.progress.finish_background(&collection).await;
-            report
-        })
-        .await?)
     }
 }

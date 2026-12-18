@@ -226,7 +226,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::documents::get_import_failures,
             commands::documents::get_import_capabilities,
             commands::documents::get_pipeline_progress,
-            commands::documents::create_extraction,
             commands::documents::select_extraction,
             commands::documents::trash_document,
             commands::documents::restore_document,

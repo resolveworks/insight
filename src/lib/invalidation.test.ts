@@ -21,12 +21,15 @@ function activeImport(
 		listing_revision: 0,
 		search: searchCoverage(),
 		active: true,
+		reextraction: null,
 		import: {
 			id: 1,
 			total: 500,
 			done: 0,
 			active: true,
-			failed_to_import: 0,
+			failed: 0,
+			skipped: 0,
+			first_error: null,
 			reading: null,
 		},
 	};
@@ -79,7 +82,7 @@ describe('Backend invalidation signals', () => {
 
 	it('refreshes only the failure details when a file fails or a new import clears the list', async () => {
 		const progress = activeImport('col-failures');
-		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
+		const failed = { ...progress.import, done: 1, failed: 1 };
 		const updates = [progress.import, failed, { ...progress.import, id: 2 }];
 		for (const [index, activity] of updates.entries()) {
 			await emit('pipeline-progress', {
@@ -99,7 +102,7 @@ describe('Backend invalidation signals', () => {
 
 	it('refreshes a new period with the same failure count alongside an index commit', async () => {
 		const progress = activeImport('col-replaced');
-		const failed = { ...progress.import, done: 1, failed_to_import: 1 };
+		const failed = { ...progress.import, done: 1, failed: 1 };
 		observePipelineProgress({ ...progress, import: failed });
 		vi.mocked(invalidate).mockClear();
 
@@ -181,7 +184,7 @@ describe('Backend invalidation signals', () => {
 				...progress.import,
 				total: 1,
 				done: 1,
-				failed_to_import: 1,
+				failed: 1,
 				active: false,
 			},
 		};

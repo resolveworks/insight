@@ -267,6 +267,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
+    use crate::pipeline::progress::{ExtractionKind, ExtractionOutcome};
     use crate::research::DocumentStatus;
     use crate::storage::{doc_key, selection_key, SelectionRecord};
     use crate::{search, AppEvent, Diagnostics, Extraction, PipelineProgress};
@@ -443,7 +444,10 @@ mod tests {
         let collection = namespace.to_string();
         let worker = test.start();
         // Keep the pipeline busy independently of the reconciliation job.
-        test.progress.add_background(&collection).await;
+        let import = test
+            .progress
+            .begin(&collection, ExtractionKind::Import, 1)
+            .await;
         test.queue.enqueue(namespace, id.clone()).await;
         let metadata = test
             .wait_progress(namespace, |p| p.listing_revision > 0)
@@ -456,7 +460,7 @@ mod tests {
         assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
 
         test.queue.enqueue(namespace, id.clone()).await;
-        test.progress.finish_background(&collection).await;
+        import.settle(ExtractionOutcome::Completed).await;
         let idle = test.wait_idle(namespace).await;
         assert_eq!(idle.listing_revision, metadata.listing_revision);
         assert_eq!(idle.search.unnamed, 1);
@@ -469,7 +473,10 @@ mod tests {
                 .unwrap();
             doc.close().await.unwrap();
         }
-        test.progress.add_background(&collection).await;
+        let import = test
+            .progress
+            .begin(&collection, ExtractionKind::Import, 1)
+            .await;
         test.queue.enqueue(namespace, id.clone()).await;
         let eviction = test
             .wait_progress(namespace, |p| p.listing_revision > idle.listing_revision)
@@ -480,7 +487,7 @@ mod tests {
         assert_eq!(page.total, 0);
 
         test.queue.enqueue(namespace, id).await;
-        test.progress.finish_background(&collection).await;
+        import.settle(ExtractionOutcome::Completed).await;
         let idle = test.wait_idle(namespace).await;
         assert_eq!(idle.listing_revision, eviction.listing_revision);
         assert_eq!(idle.search.unnamed, 0);
@@ -513,7 +520,10 @@ mod tests {
         assert_eq!(page.documents[0].partially_indexed, None);
 
         let worker = test.start();
-        test.progress.add_background(&collection).await;
+        let import = test
+            .progress
+            .begin(&collection, ExtractionKind::Import, 1)
+            .await;
         test.queue.enqueue(namespace, id).await;
         let coverage = test
             .wait_progress(namespace, |p| p.listing_revision > 0)
@@ -522,7 +532,7 @@ mod tests {
         let page =
             search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.documents[0].partially_indexed, Some(false));
-        test.progress.finish_background(&collection).await;
+        import.settle(ExtractionOutcome::Completed).await;
         test.wait_idle(namespace).await;
         test.stop(worker).await;
     }

@@ -1,4 +1,4 @@
-import { importing } from '../../../../tests/fixtures/pipeline';
+import { importing, reextracting } from '../../../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/svelte';
 import { emit } from '@tauri-apps/api/event';
@@ -220,7 +220,7 @@ describe('Document import activity across collection pages', () => {
 	it('summarizes import failures on Research', () => {
 		const current = { ...collection, id: 'failures' };
 		const progress = finished(importing(current.id));
-		progress.import.failed_to_import = 1;
+		progress.import.failed = 1;
 
 		renderWorkspace('research', { collection: current, progress });
 
@@ -230,4 +230,49 @@ describe('Document import activity across collection pages', () => {
 		expect(screen.getByText('1 file couldn’t be imported')).toBeVisible();
 		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
 	});
+});
+
+it('reports re-extraction separately from a simultaneous import and retains skips and failures', async () => {
+	const current = { ...collection, id: 'overlap' };
+	const run = reextracting(current.id, 4);
+	const progress = {
+		...importing(current.id),
+		reextraction: {
+			...run.reextraction,
+			done: 1,
+			reading: { name: 'survey.pdf', pages_read: 17 },
+		},
+	};
+	const workspace = renderWorkspace('documents', {
+		collection: current,
+		progress,
+	});
+	expect(
+		screen.getByRole('progressbar', { name: 'Files finished' }),
+	).toHaveAttribute('max', '1000');
+	const bar = screen.getByRole('progressbar', { name: 'Documents finished' });
+	expect(bar).toHaveAttribute('value', '1');
+	expect(bar).toHaveAttribute('max', '4');
+	expect(screen.getByText('Reading survey.pdf · 17 pages read')).toBeVisible();
+	await workspace.rerender({
+		data: workspaceData({
+			collection: current,
+			progress: {
+				...progress,
+				revision: 2,
+				reextraction: {
+					...run.reextraction,
+					done: 4,
+					active: false,
+					skipped: 1,
+					failed: 1,
+					first_error: 'Unreadable PDF',
+				},
+			},
+		}),
+	});
+	expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+	expect(
+		screen.getByText(/2 completed, 1 skipped, 1 failed. Unreadable PDF/),
+	).toBeVisible();
 });

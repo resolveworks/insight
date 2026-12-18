@@ -1,7 +1,7 @@
-//! Bounded local imports. A request drives its own paths, using shared admission
+//! Bounded imports and re-extractions. Each request uses shared admission
 //! for Iroh adds and extraction/publication.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 
@@ -11,12 +11,11 @@ use iroh_docs::NamespaceId;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
-use crate::extraction::extract;
+use crate::extraction::{extract, Extraction};
 use crate::ocr::OcrPreferences;
 use crate::storage::ImportOutcome;
 
-use super::admission::LocalOperation;
-use super::progress::ImportRequest;
+use super::progress::{ExtractionKind, ExtractionOutcome, ExtractionRequest};
 use super::Pipeline;
 
 // Xberg parallelizes inside a document, and milli also needs CPU. Limit both
@@ -27,7 +26,7 @@ const EXTRACTION_LANES: usize = 2;
 const EXTRACTION_BYTES: u32 = 128 * 1024 * 1024;
 // One request can feed every stage, but cannot line up its whole path list
 // ahead of another request on the fair Tokio semaphores.
-pub(super) const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
+const LOOK_AHEAD: usize = EXTRACTION_LANES + STORE_LANES;
 
 /// One file that could not be imported.
 #[derive(Debug, Clone)]
@@ -129,6 +128,26 @@ fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
     Ok(())
 }
 
+enum Source {
+    File(PathBuf),
+    Document(String),
+}
+
+impl ExtractionRequest {
+    async fn read(
+        &self,
+        bytes: Vec<u8>,
+        name: &str,
+        ocr: &OcrPreferences,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Extraction> {
+        let reading = self.reading(name.to_owned()).await;
+        let extraction = extract(bytes, name, ocr, cancel, reading.page_counter()).await?;
+        check_cancelled(cancel)?;
+        Ok(extraction)
+    }
+}
+
 impl Pipeline {
     /// Import files and await their settlement, not background indexing.
     ///
@@ -142,63 +161,124 @@ impl Pipeline {
         if paths.is_empty() {
             return Ok(());
         }
-        let operation = self.operations.enter(namespace_id)?;
-        let ocr = self.ocr_preferences()?;
-        let request = self
-            .progress
-            .begin_import(&namespace_id.to_string(), paths.len())
-            .await;
-        let pipeline = self.clone();
-        // One owner per invocation, not one task per path. Holding admission
-        // here also shields a started publication from a dropped caller.
-        tokio::spawn(async move {
-            pipeline
-                .run_import(namespace_id, paths, request, operation, ocr)
-                .await
-        })
+        self.run_extractions(
+            namespace_id,
+            ExtractionKind::Import,
+            paths.into_iter().map(Source::File),
+            self.ocr_preferences()?,
+        )
         .await
-        .expect("import request task panicked");
-        Ok(())
+        .map(|_| ())
     }
 
-    async fn run_import(
+    /// Publish additional extractions without changing the selected revisions.
+    /// Returns the published revision for a single distinct document, if successful.
+    /// Per-document failures and skips are retained in collection progress.
+    pub async fn reextract_documents(
+        self: &Arc<Self>,
+        namespace_id: NamespaceId,
+        document_ids: Vec<String>,
+        preferences: OcrPreferences,
+    ) -> anyhow::Result<Option<String>> {
+        preferences.validate()?;
+        let ids: HashSet<_> = document_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        self.run_extractions(
+            namespace_id,
+            ExtractionKind::Reextraction,
+            ids.into_iter().map(Source::Document),
+            preferences,
+        )
+        .await
+    }
+
+    async fn run_extractions(
+        self: &Arc<Self>,
+        namespace_id: NamespaceId,
+        kind: ExtractionKind,
+        sources: impl ExactSizeIterator<Item = Source> + Send + 'static,
+        ocr: OcrPreferences,
+    ) -> anyhow::Result<Option<String>> {
+        let operation = self.operations.enter(namespace_id)?;
+        let request = self
+            .progress
+            .begin(&namespace_id.to_string(), kind, sources.len())
+            .await;
+        let pipeline = self.clone();
+        // One owner per invocation, not one task per item. Holding admission
+        // here also shields a started publication from a dropped caller.
+        tokio::spawn(async move {
+            let single = sources.len() == 1;
+            let mut revision = None;
+            let work = stream::iter(sources)
+                .map(|source| {
+                    pipeline.extract_source(
+                        namespace_id,
+                        source,
+                        &request,
+                        &ocr,
+                        operation.cancel(),
+                    )
+                })
+                .buffer_unordered(LOOK_AHEAD);
+            tokio::pin!(work);
+            while let Some(result) = work.next().await {
+                if single {
+                    revision = result;
+                }
+            }
+            pipeline.index_queue.content_changed().await;
+            revision
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn extract_source(
         &self,
         namespace_id: NamespaceId,
-        paths: Vec<PathBuf>,
-        request: ImportRequest,
-        operation: LocalOperation,
-        ocr: OcrPreferences,
-    ) {
-        let total = paths.len();
-        let files = stream::iter(paths)
-            .map(|path| async {
-                self.import_file(namespace_id, &path, &request, &ocr, operation.cancel())
-                    .await
-                    .err()
-                    .map(|error| FailedFile {
+        source: Source,
+        request: &ExtractionRequest,
+        ocr: &OcrPreferences,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let (outcome, revision) = match source {
+            Source::File(path) => match self
+                .import_file(namespace_id, &path, request, ocr, cancel)
+                .await
+            {
+                Ok(()) => (ExtractionOutcome::Completed, None),
+                Err(error) => (
+                    ExtractionOutcome::ImportFailed(FailedFile {
                         path,
                         message: error.to_string(),
-                    })
-            })
-            .buffer_unordered(LOOK_AHEAD);
-        tokio::pin!(files);
-        let mut failed = 0;
-        while let Some(failure) = files.next().await {
-            failed += usize::from(failure.is_some());
-            request.settle(failure).await;
-        }
-        self.index_queue.content_changed().await;
-        log::info!(
-            "Import finished: imported={}, failed={failed}",
-            total - failed
-        );
+                    }),
+                    None,
+                ),
+            },
+            Source::Document(id) => match self
+                .reextract_document(namespace_id, &id, request, ocr, cancel)
+                .await
+            {
+                Ok(Some(revision)) => (ExtractionOutcome::Completed, Some(revision)),
+                Ok(None) => (ExtractionOutcome::Skipped, None),
+                Err(error) => (
+                    ExtractionOutcome::ReextractionFailed(error.to_string()),
+                    None,
+                ),
+            },
+        };
+        request.settle(outcome).await;
+        revision
     }
 
     async fn import_file(
         &self,
         namespace_id: NamespaceId,
         path: &Path,
-        request: &ImportRequest,
+        request: &ExtractionRequest,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
@@ -230,21 +310,10 @@ impl Pipeline {
         // artifacts wait in a queue.
         let outcome = {
             let _extraction = self.imports.extraction(prepared.size, cancel).await?;
-            let extraction = {
-                let reading = request.reading(prepared.name.clone()).await;
-                let bytes = self.original_bytes(&document_id, cancel).await?;
-                extract(
-                    bytes,
-                    &prepared.name,
-                    ocr,
-                    cancel,
-                    Some(reading.page_counter()),
-                )
-                .await?
-            };
+            let bytes = self.original_bytes(&document_id, cancel).await?;
+            let extraction = request.read(bytes, &prepared.name, ocr, cancel).await?;
             // Once publication starts, drain it through catalog, selection and
             // membership writes even if the operation is subsequently cancelled.
-            check_cancelled(cancel)?;
             self.storage
                 .publish_import(namespace_id, prepared, extraction)
                 .await?
@@ -279,47 +348,15 @@ impl Pipeline {
         Ok(ocr)
     }
 
-    /// Run with the requested preferences without changing the shared selection.
-    pub async fn create_extraction(
-        self: &Arc<Self>,
-        namespace_id: NamespaceId,
-        document_id: &str,
-        preferences: OcrPreferences,
-    ) -> anyhow::Result<()> {
-        preferences.validate()?;
-        let operation = self.operations.enter(namespace_id)?;
-        let pipeline = self.clone();
-        let document_id = document_id.to_owned();
-        tokio::spawn(async move {
-            let collection = namespace_id.to_string();
-            pipeline.progress.add_background(&collection).await;
-            let result = pipeline
-                .create_extraction_inner(
-                    namespace_id,
-                    &document_id,
-                    &preferences,
-                    operation.cancel(),
-                )
-                .await;
-            pipeline.index_queue.content_changed().await;
-            pipeline.progress.finish_background(&collection).await;
-            anyhow::ensure!(
-                result?,
-                "document {document_id} is not an active member with an available original"
-            );
-            Ok(())
-        })
-        .await?
-    }
-
-    /// Run one extraction, returning false if currently ineligible.
-    pub(super) async fn create_extraction_inner(
+    /// Return the new revision, or None if the document is no longer eligible.
+    async fn reextract_document(
         &self,
         namespace_id: NamespaceId,
         document_id: &str,
+        request: &ExtractionRequest,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<String>> {
         check_cancelled(cancel)?;
         if self
             .storage
@@ -327,10 +364,10 @@ impl Pipeline {
             .await?
             .is_none()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(size) = self.storage.original_size(document_id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let _extraction = self.imports.extraction(size, cancel).await?;
         // Admission may wait behind other work. Check again at the point
@@ -341,16 +378,15 @@ impl Pipeline {
             .active_document(namespace_id, document_id)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(bytes) = self.storage.blob(document_id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let extraction = extract(bytes, &record.name, ocr, cancel, None).await?;
-        check_cancelled(cancel)?;
+        let extraction = request.read(bytes, &record.name, ocr, cancel).await?;
         self.storage
             .publish_extraction(namespace_id, document_id, extraction)
-            .await?;
-        Ok(true)
+            .await
+            .map(Some)
     }
 }

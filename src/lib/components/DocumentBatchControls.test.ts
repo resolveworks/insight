@@ -8,7 +8,8 @@ import {
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { expect, it, vi } from 'vitest';
 import { createDocumentSelection } from '#lib/document-selection.svelte.js';
-import type { DocumentBatchReport } from '#lib/types/documents.js';
+import { observePipelineProgress } from '#lib/invalidation.js';
+import { reextracting } from '../../tests/fixtures/pipeline';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import DocumentBatchControls from './DocumentBatchControls.svelte';
 
@@ -116,8 +117,7 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 	const settings = Promise.withResolvers<OcrSettings>();
 	const ipc = vi.fn((command) => {
 		if (command === 'get_ocr_settings') return settings.promise;
-		if (command === 'reextract_documents')
-			return { completed: 1, skipped: 1, failed: 0 };
+		if (command === 'reextract_documents') return null;
 	});
 	mockIPC(ipc);
 	const rendered = render(DocumentBatchControls, { props: listing() });
@@ -148,61 +148,31 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 		documentIds: ['doc1', 'doc2'],
 		preferences: ocr.preferences,
 	});
-	expect(
-		await screen.findByText(
-			/Re-extraction in “Research”: 1 completed, 1 skipped/,
-		),
-	).toBeVisible();
+	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });
 
-it('keeps a run and its report across unmounts without blocking another collection', async () => {
-	const report = Promise.withResolvers<DocumentBatchReport>();
-	const ipc = vi.fn((command) => {
-		if (command === 'get_ocr_settings') return ocr;
-		if (command === 'reextract_documents') return report.promise;
-		if (command === 'trash_documents')
-			return { completed: 1, skipped: 0, failed: 0 };
-	});
-	mockIPC(ipc);
+it('uses the collection’s pipeline activity across unmounts without blocking another collection', async () => {
 	const research = { collectionId: 'long-run' };
 	const first = render(DocumentBatchControls, { props: listing(research) });
-	await fireEvent.click(reextract());
-	const dialog = await screen.findByRole('dialog', {
-		name: 'Re-extract selected documents',
-	});
-	await fireEvent.click(
-		within(dialog).getByRole('button', { name: 'Re-extract' }),
-	);
-	await fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+	const progress = reextracting(research.collectionId, 2);
+	await act(() => observePipelineProgress(progress));
+	expect(reextract()).toBeDisabled();
 	first.unmount();
 
 	const returned = render(DocumentBatchControls, { props: listing(research) });
-	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-	expect(screen.getByText(/Re-extracting in “Research”/)).toBeVisible();
 	expect(reextract()).toBeDisabled();
 	expect(trash()).toBeDisabled();
-
-	await returned.rerender(
-		listing({ collectionId: 'independent', collectionName: 'Other' }),
+	await returned.rerender(listing({ collectionId: 'independent' }));
+	expect(reextract()).toBeEnabled();
+	expect(trash()).toBeEnabled();
+	await act(() =>
+		observePipelineProgress({
+			...progress,
+			revision: 2,
+			active: false,
+			reextraction: { ...progress.reextraction, active: false, done: 2 },
+		}),
 	);
-	expect(
-		screen.queryByText(/Re-extracting in “Research”/),
-	).not.toBeInTheDocument();
-	await fireEvent.click(trash());
-	expect(ipc).toHaveBeenCalledWith('trash_documents', {
-		collectionId: 'independent',
-		documentIds: ['doc1', 'doc2'],
-	});
-	expect(await screen.findByText(/1 document moved to Trash/)).toBeVisible();
-	returned.unmount();
-
-	await act(() => report.resolve({ completed: 1, skipped: 0, failed: 1 }));
-	render(DocumentBatchControls, { props: listing(research) });
-	expect(
-		await screen.findByText(
-			/Re-extraction in “Research”: 1 completed, 1 failed/,
-		),
-	).toBeVisible();
-	expect(screen.queryByText(/moved to Trash/)).not.toBeInTheDocument();
+	await returned.rerender(listing(research));
 	expect(reextract()).toBeEnabled();
 });

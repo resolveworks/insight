@@ -205,7 +205,7 @@ pub enum ExtractionError {
 /// bytes and the name, and never reads a path or a URL.
 ///
 /// The shared profile requests canonical Markdown and image references with
-/// their bytes. The optional counter reports completed OCR reads for this input.
+/// their bytes. The counter reports completed OCR reads for this input.
 ///
 /// Cancellation signals Xberg and awaits its result before returning an error.
 /// Xberg's native workers can outlive that result; neither they nor the sink
@@ -215,7 +215,7 @@ pub(crate) async fn extract(
     basename: &str,
     ocr: &OcrPreferences,
     cancel: &CancellationToken,
-    pages_read: Option<Arc<AtomicUsize>>,
+    pages_read: Arc<AtomicUsize>,
 ) -> Result<Extraction, ExtractionError> {
     let failure = |source| ExtractionError::Failed {
         basename: basename.to_owned(),
@@ -225,12 +225,9 @@ pub(crate) async fn extract(
         return Err(failure(XbergError::Cancelled));
     }
 
-    let builder = Engine::builder();
-    let engine = match pages_read {
-        Some(counter) => builder.with_progress_sink(Arc::new(OcrProgress(counter))),
-        None => builder,
-    }
-    .build();
+    let engine = Engine::builder()
+        .with_progress_sink(Arc::new(OcrProgress(pages_read)))
+        .build();
     let xberg_cancel = xberg::cancellation::CancellationToken::new();
     let config = ExtractionConfig {
         cancel_token: Some(xberg_cancel.clone()),
@@ -399,7 +396,7 @@ mod tests {
             "note.txt",
             &OcrPreferences::default(),
             &cancel,
-            None,
+            Arc::default(),
         )
         .await;
         assert!(matches!(
@@ -419,7 +416,7 @@ mod tests {
             "note.txt",
             &OcrPreferences::default(),
             &CancellationToken::new(),
-            Some(Arc::clone(&pages_read)),
+            Arc::clone(&pages_read),
         )
         .await
         .unwrap();

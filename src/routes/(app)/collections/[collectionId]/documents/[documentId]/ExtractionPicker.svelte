@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { createExtraction } from '#lib/api/document.js';
-	import { getOcrSettings } from '#lib/api/ocr.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { onDestroy } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { navigating, page } from '$app/state';
+	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import Dropdown from '#lib/components/Dropdown.svelte';
@@ -18,7 +19,7 @@
 		DocumentExtraction,
 		ExtractionHistoryEntry,
 	} from '#lib/types/documents.js';
-	import type { OcrPreferences, OcrSettings } from '#lib/types/ocr.js';
+	import type { OcrPreferences } from '#lib/types/ocr.js';
 	import type { PageData } from './$types';
 
 	interface Props {
@@ -38,18 +39,23 @@
 		readerHref,
 		followDetailLink,
 	}: Props = $props();
-	let reextractSettings = $state.raw<Promise<OcrSettings> | null>(null);
-	let pending = $state(false);
+	let confirming = $state(false);
 	let actionError = $state<string | null>(null);
+	let closed = false;
+	onDestroy(() => {
+		closed = true;
+	});
 
-	function openReextract() {
-		reextractSettings = getOcrSettings();
-		actionError = null;
+	function revisionHref(revision: string) {
+		return `${readerHref}?${new URLSearchParams({ rev: revision })}`;
 	}
 
-	function closeReextract() {
-		reextractSettings = null;
-		actionError = null;
+	function showCreated(revision: string) {
+		// A completed request must not bring the user back to a reader they left.
+		if (closed || navigating.complete) return;
+		// readerHref is already resolved. Keep the document list behind the reader.
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(revisionHref(revision), { replace: true, state: page.state });
 	}
 
 	function formatRecipe(ocr: OcrPreferences): string {
@@ -65,19 +71,6 @@
 		}
 		if (ocr.detect_page_orientation) parts.push('Detect page orientation');
 		return parts.join(' · ');
-	}
-
-	async function run(preferences: OcrPreferences) {
-		pending = true;
-		actionError = null;
-		try {
-			await createExtraction(collectionId, documentId, preferences);
-			closeReextract();
-		} catch (error) {
-			actionError = `Failed to re-extract document: ${describeError(error)}`;
-		} finally {
-			pending = false;
-		}
 	}
 </script>
 
@@ -137,7 +130,7 @@
 							{@const selected = entry.revision === extraction?.revision}
 							{@const href = entry.current
 								? readerHref
-								: `${readerHref}?${new URLSearchParams({ rev: entry.revision })}`}
+								: revisionHref(entry.revision)}
 							<li>
 								{#if entry.available}
 									<!-- readerHref is already resolved. -->
@@ -173,33 +166,29 @@
 				variant="ghost"
 				size="sm"
 				fullWidth
-				disabled={pending}
+				disabled={pipelineProgressFor(collectionId)?.reextraction?.active}
 				onclick={() => {
 					close();
-					openReextract();
+					actionError = null;
+					confirming = true;
 				}}
 			>
 				<Icon name="plus" />
-				<span class="flex-1 text-left">
-					{pending ? 'Re-extracting…' : 'Re-extract…'}
-				</span>
+				<span class="flex-1 text-left"> Re-extract… </span>
 			</Button>
 		</div>
 	{/snippet}
 </Dropdown>
 
-{#if reextractSettings !== null}
+{#if confirming}
 	<ReextractDialog
 		title="Re-extract document"
-		settings={reextractSettings}
-		{pending}
-		error={actionError}
-		onEdit={() => (actionError = null)}
-		onConfirm={run}
-		onClose={closeReextract}
+		{collectionId}
+		documentIds={[documentId]}
+		onClose={() => (confirming = false)}
+		onError={(error) => (actionError = error)}
+		onCreated={showCreated}
 	/>
-{:else if pending}
-	<span class="text-sm text-neutral-500" role="status">Re-extracting…</span>
 {:else if actionError}
 	<Alert>{actionError}</Alert>
 {/if}

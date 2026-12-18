@@ -69,7 +69,7 @@ impl Boundary {
                 commands::documents::get_import_capabilities,
                 commands::documents::trash_document,
                 commands::documents::restore_document,
-                commands::documents::create_extraction,
+                commands::documents::get_pipeline_progress,
                 commands::documents::get_extraction_history,
                 commands::documents::select_extraction,
                 commands::ocr::get_ocr_settings,
@@ -381,11 +381,11 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
         "engine": "paddleocr", "languages": ["jpn"], "tessdata": null, "paddle_model": "v5_mobile",
         "detect_page_orientation": false,
     });
-    boundary
+    let revision = boundary
         .call(
-            "create_extraction",
+            "reextract_documents",
             json!({
-                "collectionId": collection, "documentId": document, "preferences": rerun_preferences,
+                "collectionId": collection, "documentIds": [document], "preferences": rerun_preferences,
             }),
         )
         .unwrap();
@@ -394,6 +394,7 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
 
     let history = boundary.call("get_extraction_history", args).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history[0]["revision"], revision);
     assert_eq!(history[0]["ocr"], rerun_preferences);
     assert_eq!(history[0]["available"], true);
     assert_eq!(history[0]["current"], false);
@@ -460,13 +461,16 @@ fn reextraction_requires_valid_explicit_ocr_preferences() {
     let history = boundary
         .call("get_extraction_history", args.clone())
         .unwrap();
-    let missing = boundary.call_err("create_extraction", args.clone());
+    let missing = boundary.call_err(
+        "reextract_documents",
+        json!({"collectionId": collection, "documentIds": [member["id"]]}),
+    );
     assert!(missing.as_str().unwrap().contains("preferences"));
 
     let invalid = boundary.call_err(
-        "create_extraction",
+        "reextract_documents",
         json!({
-            "collectionId": collection, "documentId": member["id"],
+            "collectionId": collection, "documentIds": [member["id"]],
             "preferences": {
                 "engine": "paddleocr", "languages": ["jpn", "eng"],
                 "tessdata": null, "paddle_model": "v5_mobile",
@@ -615,13 +619,13 @@ fn collections_report_visible_catalog_counts() {
     // Another extraction is explicit and leaves the document ready.
     boundary
         .call(
-            "create_extraction",
+            "reextract_documents",
             json!({
-                "collectionId": collection, "documentId": blank_id,
+                "collectionId": collection, "documentIds": [blank_id],
                 "preferences": OcrPreferences::default(),
             }),
         )
-        .expect("create_extraction should accept a ready document");
+        .expect("reextract_documents should accept a ready document");
     assert_eq!(
         boundary.only_document(&collection)["status"]["status"],
         "ready"
@@ -1163,17 +1167,28 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
         "engine": "tesseract", "languages": ["deu"], "tessdata": "best", "paddle_model": null,
         "detect_page_orientation": true,
     });
-    assert_eq!(
-        boundary
-            .call(
-                "reextract_documents",
-                json!({
-                    "collectionId": collection, "documentIds": ids, "preferences": preferences,
-                })
-            )
-            .unwrap(),
-        json!({"completed": 2, "skipped": 2, "failed": 1})
-    );
+    boundary
+        .call(
+            "reextract_documents",
+            json!({
+                "collectionId": collection, "documentIds": ids, "preferences": preferences,
+            }),
+        )
+        .unwrap();
+    let progress = boundary.call("get_pipeline_progress", json!({})).unwrap();
+    let snapshot = progress
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["collection_id"] == collection)
+        .unwrap();
+    let result = &snapshot["reextraction"];
+    assert_eq!(result["total"], 5);
+    assert_eq!(result["done"], 5);
+    assert_eq!(result["active"], false);
+    assert_eq!(result["skipped"], 2);
+    assert_eq!(result["failed"], 1);
+    assert!(!result["first_error"].as_str().unwrap().is_empty());
 
     let pending_history = history(&pending.document_id);
     assert_eq!(

@@ -71,19 +71,19 @@ export async function restoreDocuments(
 	return report;
 }
 
-/** Re-extract selected documents with one OCR recipe, then re-read. */
+/** Re-extract, returning the new revision for a single successful document. */
 export async function reextractDocuments(
 	collectionId: string,
 	documentIds: string[],
 	preferences: OcrPreferences,
-): Promise<DocumentBatchReport> {
-	const report = await invoke<DocumentBatchReport>('reextract_documents', {
+): Promise<string | null> {
+	const revision = await invoke<string | null>('reextract_documents', {
 		collectionId,
 		documentIds,
 		preferences,
 	});
 	await refreshCollection(collectionId);
-	return report;
+	return revision;
 }
 
 /** Read one member's metadata without reading an extraction. */
@@ -151,16 +151,6 @@ export async function openDocumentOriginal(
 	});
 }
 
-/** Save a noncurrent extraction using the requested OCR settings, then re-read. */
-export async function createExtraction(
-	collectionId: string,
-	documentId: string,
-	preferences: OcrPreferences,
-): Promise<void> {
-	await invoke('create_extraction', { collectionId, documentId, preferences });
-	await refreshCollection(collectionId);
-}
-
 /** Select an extraction for search and research, queue reindexing, then re-read. */
 export async function selectExtraction(
 	collectionId: string,
@@ -210,7 +200,7 @@ export async function getImportFailures(
 	return invoke<ImportFailure[]>('get_import_failures', { collectionId });
 }
 
-/** Read active pipeline work and retained import results. */
+/** Read active pipeline work and retained extraction results. */
 export async function getPipelineProgress(): Promise<PipelineProgress[]> {
 	return invoke<PipelineProgress[]>('get_pipeline_progress');
 }

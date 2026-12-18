@@ -12,7 +12,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goto, invalidate } from '$app/navigation';
 import { page } from '$app/state';
 import { formatTimestamp } from '#lib/format.js';
-import { refreshCollection } from '#lib/invalidation.js';
+import { reextracting } from '../../../../../../tests/fixtures/pipeline';
+import {
+	observePipelineProgress,
+	refreshCollection,
+} from '#lib/invalidation.js';
 import type {
 	DocumentExtraction,
 	DocumentMetadata,
@@ -604,7 +608,7 @@ describe('Extractions', () => {
 	});
 
 	it('discards canceled edits and lets the user re-extract with the saved defaults unchanged', async () => {
-		const calls = serve({ create_extraction: () => undefined });
+		const calls = serve({ reextract_documents: () => newEntry.revision });
 		await openReader();
 		let dialog = await openReextract();
 		await userEvent.selectOptions(
@@ -618,7 +622,7 @@ describe('Extractions', () => {
 		await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(calls).not.toHaveBeenCalledWith(
-			'create_extraction',
+			'reextract_documents',
 			expect.anything(),
 		);
 
@@ -628,21 +632,19 @@ describe('Extractions', () => {
 			dialog.getByLabelText('PaddleOCR fallback model'),
 		).toHaveDisplayValue('Default');
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
-		expect(calls).toHaveBeenCalledWith('create_extraction', {
-			...params,
+		expect(calls).toHaveBeenCalledWith('reextract_documents', {
+			collectionId: params.collectionId,
+			documentIds: [params.documentId],
 			preferences: ocrSettings.preferences,
 		});
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 	});
 
-	it('re-extracts with the edited OCR preferences without changing defaults or selecting the result', async () => {
-		const job = Promise.withResolvers<void>();
-		let entries: ExtractionHistoryEntry[] = [currentEntry];
-		const calls = serve({
-			get_extraction_history: () => entries,
-			create_extraction: () => job.promise,
-		});
-		const reader = await openReader();
+	it('shows progress and opens the returned revision without making it main or changing defaults', async () => {
+		const job = Promise.withResolvers<string>();
+		const calls = serve({ reextract_documents: () => job.promise });
+		page.state = { documentListHref: '/collections/col1/documents?q=notes' };
+		await openReader();
 		const dialog = await openReextract();
 		expect(dialog.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
 		expect(
@@ -665,100 +667,79 @@ describe('Extractions', () => {
 		);
 		await userEvent.click(dialog.getByLabelText('Detect page orientation'));
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
-		expect(calls).toHaveBeenCalledWith('create_extraction', {
-			...params,
+		expect(calls).toHaveBeenCalledWith('reextract_documents', {
+			collectionId: params.collectionId,
+			documentIds: [params.documentId],
 			preferences: newEntry.ocr,
 		});
 		expect(calls).not.toHaveBeenCalledWith(
 			'set_ocr_preferences',
 			expect.anything(),
 		);
-		expect(
-			dialog.getByRole('button', { name: 'Re-extracting…' }),
-		).toBeDisabled();
-		expect(dialog.getByLabelText('OCR engine')).toBeDisabled();
-		await userEvent.click(dialog.getByRole('button', { name: 'Close' }));
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-		expect(screen.getByText('Re-extracting…')).toBeVisible();
 		expect(invalidate).not.toHaveBeenCalled();
-
-		await reader.rerender({ data: (await loadData()).data, params });
+		const progress = reextracting(params.collectionId);
+		await act(() => observePipelineProgress(progress));
+		const bar = screen.getByRole('progressbar', { name: 'Documents finished' });
+		expect(bar).toHaveAttribute('value', '0');
+		expect(bar).toHaveAttribute('max', '1');
 		expect(screen.getByRole('article')).toBeVisible();
 		await openPicker();
-		expect(
-			screen.getByRole('button', { name: 'Re-extracting…' }),
-		).toBeDisabled();
-
-		entries = [newEntry, currentEntry];
-		job.resolve();
-		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true),
-		);
-		await reader.rerender({
-			data: (await loadData()).data,
-			params,
-		});
-		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
-		const [latest, main] = savedVersions().map((row) => within(row));
-		expect(latest.getByRole('link')).toHaveAttribute(
-			'href',
-			readerPath + revisionQuery,
-		);
-		expect(latest.queryByText('Main')).not.toBeInTheDocument();
-		expect(main.getByText('Main')).toBeVisible();
-		expect(screen.getByRole('article')).toBeVisible();
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeDisabled();
 		expect(goto).not.toHaveBeenCalled();
+		await act(() =>
+			observePipelineProgress({
+				...progress,
+				revision: 2,
+				active: false,
+				reextraction: { ...progress.reextraction, active: false, done: 1 },
+			}),
+		);
+		job.resolve(newEntry.revision);
+		await waitFor(() =>
+			expect(goto).toHaveBeenCalledWith(readerPath + revisionQuery, {
+				replace: true,
+				state: page.state,
+			}),
+		);
+		expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: reextractLabel })).toBeEnabled();
 		expect(calls).not.toHaveBeenCalledWith(
 			'select_extraction',
 			expect.anything(),
 		);
 	});
 
-	it('does not let a previous reader’s pending action clear the next reader’s busy state or show its error', async () => {
-		const first = Promise.withResolvers<void>();
-		const next = Promise.withResolvers<void>();
+	it('does not pull the reader back after navigating to another document', async () => {
+		const first = Promise.withResolvers<string>();
 		const other = { ...params, documentId: 'doc2' };
-		serve({
-			create_extraction: (payload) =>
-				(payload as typeof params).documentId === params.documentId
-					? first.promise
-					: next.promise,
-		});
+		serve({ reextract_documents: () => first.promise });
 		const reader = await openReader();
-		const firstDialog = await openReextract();
-		await userEvent.click(
-			firstDialog.getByRole('button', { name: 'Re-extract' }),
-		);
+		const dialog = await openReextract();
+		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
 		await reader.rerender({
 			data: (await loadData('', other)).data,
 			params: other,
 		});
-		const nextDialog = await openReextract();
-		const engine = nextDialog.getByLabelText('OCR engine');
-		await userEvent.selectOptions(engine, 'Tesseract only');
-		await userEvent.click(
-			nextDialog.getByRole('button', { name: 'Re-extract' }),
-		);
+		await act(() => first.resolve(newEntry.revision));
+		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
+		expect(goto).not.toHaveBeenCalled();
+	});
 
-		await act(async () => {
-			first.reject({ code: 'internal', message: 'First extraction failed' });
-			await first.promise.catch(() => {});
+	it('reports a rejected request after the dialog closes without navigating', async () => {
+		serve({
+			reextract_documents: () => {
+				throw { code: 'external_error', message: 'Invalid OCR settings' };
+			},
 		});
-		expect(
-			screen.getByRole('button', { name: 'Re-extracting…' }),
-		).toBeDisabled();
-		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-
-		next.reject({ code: 'internal', message: 'Second extraction failed' });
-		expect(await nextDialog.findByRole('alert')).toHaveTextContent(
-			'Failed to re-extract document: Second extraction failed',
+		await openReader();
+		const dialog = await openReextract();
+		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Invalid OCR settings',
 		);
-		expect(engine).toHaveDisplayValue('Tesseract only');
-		expect(
-			nextDialog.getByRole('button', { name: 'Re-extract' }),
-		).toBeEnabled();
-		expect(invalidate).not.toHaveBeenCalled();
+		expect(goto).not.toHaveBeenCalled();
 	});
 });
 

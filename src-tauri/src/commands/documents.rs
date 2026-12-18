@@ -478,31 +478,12 @@ pub fn get_import_capabilities() -> ImportCapabilities {
 // Pipeline actions
 // =============================================================================
 
-/// Progress for every collection with active work or a retained import result.
+/// Progress for every collection with active work or a retained extraction result.
 #[tauri::command]
 pub async fn get_pipeline_progress(
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<PipelineProgress>> {
     Ok(state.pipeline.get_all_progress().await)
-}
-
-/// Create another extraction of a document's stored original.
-///
-/// The supplied preferences apply only to this run. The new immutable result
-/// does not change the current selection.
-#[tauri::command]
-pub async fn create_extraction(
-    collection_id: CollectionId,
-    document_id: String,
-    preferences: OcrPreferences,
-    state: State<'_, AppState>,
-) -> CommandResult<()> {
-    let namespace_id = collection_id.namespace();
-    state
-        .pipeline
-        .create_extraction(namespace_id, &document_id, preferences)
-        .await
-        .map_err(extraction_command_error)
 }
 
 /// Trash distinct selected members that are still active in the collection.
@@ -534,13 +515,14 @@ pub async fn restore_documents(
 }
 
 /// Extract distinct active members' local originals using one preferences snapshot.
+/// Return the new revision for a single successful document.
 #[tauri::command]
 pub async fn reextract_documents(
     collection_id: CollectionId,
     document_ids: Vec<String>,
     preferences: OcrPreferences,
     state: State<'_, AppState>,
-) -> CommandResult<BatchReport> {
+) -> CommandResult<Option<String>> {
     let namespace = require_collection(&state, collection_id).await?;
     state
         .pipeline

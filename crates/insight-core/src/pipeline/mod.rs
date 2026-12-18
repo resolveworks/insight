@@ -18,7 +18,8 @@ pub use batches::BatchReport;
 pub use imports::FailedFile;
 pub use index_queue::IndexQueue;
 pub use progress::{
-    ImportProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage, SearchState,
+    ExtractionProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage,
+    SearchState,
 };
 pub use types::IndexJob;
 
@@ -352,7 +353,7 @@ impl Pipeline {
         self.progress.get(collection_id).await
     }
 
-    /// Progress for collections with active work or retained import results.
+    /// Progress for collections with active work or retained extraction results.
     pub async fn get_all_progress(&self) -> Vec<PipelineProgress> {
         self.progress.get_all_active().await
     }
