@@ -4,7 +4,7 @@
 //!
 //! Assertions use the public research, storage and catalog operations: ranked
 //! hits, the exact bytes a citation resolves to, figures carried by an
-//! extraction, document summaries, and errors for stale, out-of-range or
+//! extraction, document summaries, and errors for out-of-range or
 //! unauthorised requests. The extractor is the real Xberg profile on real
 //! fixtures; a known extraction is published through the public
 //! `Storage::publish_extraction` operation when a test needs exact bytes or text
@@ -99,13 +99,7 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     // Reading the same range at the same revision returns the same text.
     let exact = app
         .research()
-        .read(
-            namespace,
-            &document_id,
-            Some(&extraction.revision),
-            quote.start_byte,
-            5,
-        )
+        .read(namespace, &document_id, quote.start_byte, 5)
         .await
         .unwrap();
     assert_eq!(exact.text(), "euros");
@@ -283,7 +277,6 @@ async fn find_pages_the_same_keyword_matches_as_search_in_document_order() {
             &mut ToolContext::new(),
             FindArgs {
                 document: document.clone(),
-                revision: Some(revision.clone()),
                 query: "cafe".into(),
                 offset,
             },
@@ -315,7 +308,7 @@ async fn find_pages_the_same_keyword_matches_as_search_in_document_order() {
     assert!(expected.next().is_none());
     assert!(page(Some(26)).await.passages.is_empty());
     assert!(matches!(
-        app.research().find(namespace, &document, None, "", 0).await,
+        app.research().find(namespace, &document, "", 0).await,
         Err(ResearchError::EmptyFindQuery)
     ));
     app.stop().await;
@@ -338,7 +331,7 @@ async fn find_uses_search_matching_and_cites_the_original_spelling() {
         let search = app.search(namespace, query, 10).await;
         let found = app
             .research()
-            .find(namespace, &document, None, query, 0)
+            .find(namespace, &document, query, 0)
             .await
             .unwrap();
         let (quote, matched) = found.passages[0].quote().unwrap();
@@ -365,7 +358,7 @@ async fn filename_only_hit_has_no_body_quote() {
     assert_eq!(hit.document_name, "quarterly_report.pdf");
     let within = app
         .research()
-        .find(namespace, &document_id, None, "quarterly", 0)
+        .find(namespace, &document_id, "quarterly", 0)
         .await
         .unwrap();
     assert!(within.passages.is_empty());
@@ -489,13 +482,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
 
     let found = app
         .research()
-        .find(
-            namespace,
-            &document_id,
-            Some(&extraction.revision),
-            "TailMarker",
-            0,
-        )
+        .find(namespace, &document_id, "TailMarker", 0)
         .await
         .unwrap();
     assert!(found.passages.is_empty());
@@ -526,13 +513,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     assert_eq!(cited.markdown, text);
     let tail_read = app
         .research()
-        .read(
-            namespace,
-            &document_id,
-            Some(&extraction.revision),
-            tail,
-            100,
-        )
+        .read(namespace, &document_id, tail, 100)
         .await
         .unwrap();
     assert_eq!(tail_read.text(), "tailmarker at the very end");
@@ -543,12 +524,54 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     // A whole-document read is bounded, and says more follows.
     let head = app
         .research()
-        .read(namespace, &document_id, None, 0, usize::MAX)
+        .read(namespace, &document_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(head.citation.end_byte, MAX_PASSAGE_BYTES);
     assert!(head.has_more_after);
 
+    app.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reextraction_updates_reads_and_search_only_for_successful_documents() {
+    let app = App::new().await;
+    let ns = app.collection("Re-extract").await;
+    let note = app
+        .known_document(ns, "note.txt", NOTE_TXT, text_extraction("garbled wording"))
+        .await;
+    let broken = app
+        .known_document(
+            ns,
+            "broken.pdf",
+            b"Not a PDF.",
+            text_extraction("previous evidence"),
+        )
+        .await;
+    let old = app.wait_for_hits(ns, "garbled", 1).await;
+    let (quote, _) = old.hits[0].passage.quote().unwrap();
+    let previous = app.extraction(ns, &broken).await.revision;
+
+    app.state
+        .pipeline
+        .reextract_documents(ns, vec![note.clone(), broken.clone()], Default::default())
+        .await
+        .unwrap();
+
+    let live = app.research().read(ns, &note, 0, 100).await.unwrap();
+    assert!(live.text().contains("second line"));
+    assert_ne!(live.citation.revision, quote.revision);
+    assert_eq!(
+        open_quote(&app, ns, &quote).await.markdown,
+        "garbled wording"
+    );
+    assert_eq!(app.extraction(ns, &broken).await.revision, previous);
+
+    let indexed = app.wait_for_hits(ns, "second", 1).await;
+    assert_eq!(indexed.hits[0].revision, live.citation.revision);
+    assert_eq!(app.search(ns, "garbled", 10).await.total_hits, 0);
+    let retained = app.wait_for_hits(ns, "previous", 1).await;
+    assert_eq!(retained.hits[0].revision, previous);
     app.stop().await;
 }
 
@@ -594,7 +617,7 @@ async fn retained_citations_survive_selection_and_trash() {
     assert_eq!(stale.hits[0].passage, response.hits[0].passage);
     let found = app
         .research()
-        .find(namespace, &document_id, Some(&old.revision), "figure", 0)
+        .find(namespace, &document_id, "figure", 0)
         .await
         .unwrap();
     assert_eq!(found.passages.len(), stale.hits[0].match_count);
@@ -612,21 +635,7 @@ async fn retained_citations_survive_selection_and_trash() {
         Some(new_revision.as_str())
     );
     assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, Some(&old.revision), 0, 10)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
-    assert!(matches!(
-        app.research()
-            .figure(namespace, &document_id, Some(&old.revision), 0)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
-    assert!(matches!(
-        app.research()
-            .figure(namespace, &document_id, Some(&new_revision), 0)
-            .await,
+        app.research().figure(namespace, &document_id, 0).await,
         Err(ResearchError::InvalidRange { .. })
     ));
 
@@ -644,12 +653,12 @@ async fn retained_citations_survive_selection_and_trash() {
     app.wait_for_pipeline_idle(namespace).await;
     let refreshed = app.wait_for_hits(namespace, "replacement", 1).await;
     assert_eq!(refreshed.hits[0].revision, new_revision);
-    assert!(matches!(
-        app.research()
-            .find(namespace, &document_id, Some(&old.revision), "figure", 0)
-            .await,
-        Err(ResearchError::StaleRevision { .. })
-    ));
+    let found = app
+        .research()
+        .find(namespace, &document_id, "replacement", 0)
+        .await
+        .unwrap();
+    assert_eq!(found.passages[0].citation.revision, new_revision);
 
     assert_eq!(
         refreshed.hits[0]
@@ -777,22 +786,20 @@ async fn invalid_ranges_are_refused() {
     // A read starting past the end.
     assert!(matches!(
         app.research()
-            .read(namespace, &document_id, None, len + 1, 10)
+            .read(namespace, &document_id, len + 1, 10)
             .await,
         Err(ResearchError::InvalidRange { .. })
     ));
     // A read starting inside a multi-byte character.
     assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, None, 1, 10)
-            .await,
+        app.research().read(namespace, &document_id, 1, 10).await,
         Err(ResearchError::InvalidRange { .. })
     ));
 
     // A huge `max_bytes` is clamped to the largest window, not honoured.
     let bounded = app
         .research()
-        .read(namespace, &document_id, None, 0, usize::MAX)
+        .read(namespace, &document_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(bounded.citation.start_byte, 0);
@@ -822,21 +829,17 @@ async fn trash_hides_a_document_from_discovery_and_direct_reads() {
         .unwrap();
     assert!(matches!(
         app.research()
-            .find(namespace, &document_id, None, "figure", 0)
+            .find(namespace, &document_id, "figure", 0)
             .await,
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(app.search(namespace, "figure", 10).await.total_hits, 0);
     assert!(matches!(
-        app.research()
-            .figure(namespace, &document_id, Some(&extraction.revision), 0)
-            .await,
+        app.research().figure(namespace, &document_id, 0).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, None, 0, 100)
-            .await,
+        app.research().read(namespace, &document_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
@@ -853,7 +856,7 @@ async fn trash_hides_a_document_from_discovery_and_direct_reads() {
     // Reading and figures are served from the unchanged result immediately.
     let (_, figure) = app
         .research()
-        .figure(namespace, &document_id, Some(&extraction.revision), 0)
+        .figure(namespace, &document_id, 0)
         .await
         .unwrap();
     assert_eq!(figure.mime, "image/jpeg");
@@ -904,25 +907,15 @@ async fn two_collections_scope_citations_and_figure_access() {
         "the left collection's document is not visible here"
     );
 
-    // Figures are addressed by document, revision and occurrence within the
-    // requested collection.
+    // Live figure reads resolve the main extraction in the requested collection.
     let extraction = app.extraction(left, &shared).await;
-    let (_, figure) = app
-        .research()
-        .figure(left, &shared, Some(&extraction.revision), 0)
-        .await
-        .unwrap();
+    let (_, figure) = app.research().figure(left, &shared, 0).await.unwrap();
     assert_eq!(figure.mime, "image/jpeg");
     // An occurrence the evidence does not have is an out-of-range request, not
     // content that is still arriving and not a verdict about the extraction.
     let missing = app
         .research()
-        .figure(
-            left,
-            &shared,
-            Some(&extraction.revision),
-            extraction.figures.len(),
-        )
+        .figure(left, &shared, extraction.figures.len())
         .await
         .unwrap_err();
     assert!(
@@ -931,11 +924,8 @@ async fn two_collections_scope_citations_and_figure_access() {
     );
     // Each collection's independently completed run has its own identity.
     let right_extraction = app.extraction(right, &shared).await;
-    let (_, same) = app
-        .research()
-        .figure(right, &shared, Some(&right_extraction.revision), 0)
-        .await
-        .unwrap();
+    let (right_revision, same) = app.research().figure(right, &shared, 0).await.unwrap();
+    assert_eq!(right_revision, right_extraction.revision);
     assert_eq!(same.bytes, figure.bytes);
     let research = app.research();
     for (collection, source) in [(right, &shared), (left, &left_only)] {
@@ -960,16 +950,11 @@ async fn two_collections_scope_citations_and_figure_access() {
     }
     // A document only in one collection is not reachable through the other.
     assert!(matches!(
-        app.research()
-            .find(right, &left_only, None, "figure", 0)
-            .await,
+        app.research().find(right, &left_only, "figure", 0).await,
         Err(ResearchError::NotFound { .. })
     ));
-    let left_extraction = app.extraction(left, &left_only).await;
     assert!(matches!(
-        app.research()
-            .figure(right, &left_only, Some(&left_extraction.revision), 0)
-            .await,
+        app.research().figure(right, &left_only, 0).await,
         Err(ResearchError::NotFound { .. })
     ));
 
@@ -980,16 +965,10 @@ async fn two_collections_scope_citations_and_figure_access() {
         .await
         .unwrap();
     assert!(matches!(
-        app.research()
-            .figure(left, &shared, Some(&extraction.revision), 0)
-            .await,
+        app.research().figure(left, &shared, 0).await,
         Err(ResearchError::NotFound { .. })
     ));
-    assert!(app
-        .research()
-        .figure(right, &shared, Some(&right_extraction.revision), 0)
-        .await
-        .is_ok());
+    assert!(app.research().figure(right, &shared, 0).await.is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
     app.wait_for_hits(right, "figure", 1).await;
 
@@ -1196,7 +1175,7 @@ async fn waiting_states_describe_missing_content() {
     );
     let read = app
         .research()
-        .read(namespace, &unknown_membership, None, 0, 100)
+        .read(namespace, &unknown_membership, 0, 100)
         .await;
     assert!(
         matches!(&read, Err(ResearchError::WaitingForContent { .. })),
@@ -1210,7 +1189,7 @@ async fn waiting_states_describe_missing_content() {
     ));
     assert!(matches!(
         app.research()
-            .figure(namespace, &unknown_membership, Some("any-revision"), 0)
+            .figure(namespace, &unknown_membership, 0)
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));

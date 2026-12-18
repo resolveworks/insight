@@ -527,13 +527,9 @@ async fn a_remote_selection_with_missing_bytes_hides_old_evidence_but_not_its_fi
     )
     .await;
     assert_eq!(target.hits(ns, "replacement"), 0);
-    // Until the selection is readable we cannot say a citation is stale.
+    // Live reads wait for the main extraction instead of using the cached one.
     assert!(matches!(
-        target
-            .state
-            .research()
-            .read(ns, &id, Some(&first), 0, 100)
-            .await,
+        target.state.research().read(ns, &id, 0, 100).await,
         Err(insight_core::ResearchError::WaitingForContent { .. })
     ));
 

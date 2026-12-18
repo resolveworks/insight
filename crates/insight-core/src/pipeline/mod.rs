@@ -235,13 +235,27 @@ impl Pipeline {
     ) -> anyhow::Result<()> {
         let _operation = self.operations.enter(namespace_id)?;
         let result = self
+            .select_and_enqueue(namespace_id, document_id, extraction)
+            .await;
+        self.index_queue.content_changed().await;
+        result
+    }
+
+    /// Select within an admitted operation. Batch callers notify the shared
+    /// blob store's consumers once after the whole request settles.
+    async fn select_and_enqueue(
+        &self,
+        namespace_id: NamespaceId,
+        document_id: &str,
+        extraction: &str,
+    ) -> anyhow::Result<()> {
+        let result = self
             .storage
             .select_extraction(namespace_id, document_id, extraction)
             .await;
         self.index_queue
             .enqueue(namespace_id, document_id.to_string())
             .await;
-        self.index_queue.content_changed().await;
         result
     }
 

@@ -872,7 +872,7 @@ mod tests {
             .any(|segment| segment.highlight && segment.text == "digital"));
 
         let source = research
-            .read(namespace, &document_id, None, 0, 4_000)
+            .read(namespace, &document_id, 0, 4_000)
             .await
             .unwrap();
         let source_text = source.text();
@@ -925,6 +925,16 @@ mod tests {
         assert_eq!(last.text, answer.text);
         assert_eq!(last.answer_citations, answer.answer_citations);
 
+        // The next turn reads the new main extraction, but earlier evidence
+        // remains tied to the extraction that provided it.
+        let new_revision = state
+            .pipeline
+            .reextract_documents(namespace, vec![document_id.clone()], Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_revision, verified.citation.revision);
+
         // Read a narrower span on the next turn. The same wording can be
         // verified against the earlier search result, but not the new read.
         let base = load_history(&state, &collection_id, id)
@@ -941,7 +951,6 @@ mod tests {
                     "read_document",
                     serde_json::json!({
                         "document": document_id,
-                        "revision": source.citation.revision,
                         "offset": digital,
                         "max_bytes": 7,
                     }),
@@ -976,7 +985,13 @@ mod tests {
         let narrow = &follow_up.answer_citations[1];
         assert_eq!(narrow.quote, verified.quote);
         assert!(!narrow.verified);
-        assert_eq!(&narrow.citation, citation);
+        assert_eq!(
+            narrow.citation,
+            crate::research::Citation {
+                revision: new_revision,
+                ..citation.clone()
+            }
+        );
         assert_eq!(
             narrow.ranges,
             [CitationRange {

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { resolve } from '$app/paths';
 	import { reextractDocuments } from '#lib/api/document.js';
 	import { getOcrSettings } from '#lib/api/ocr.js';
 	import { describeError } from '#lib/api/provider.js';
@@ -52,15 +53,6 @@
 	{#await settings}
 		<p class="text-sm text-neutral-600" role="status">Loading OCR settings…</p>
 	{:then loaded}
-		<p class="text-sm text-neutral-600">
-			{#if documentIds.length === 1}
-				Creates a new extraction without changing the main extraction or your
-				saved settings.
-			{:else}
-				Creates new extractions without changing the main extractions or your
-				saved settings.
-			{/if}
-		</p>
 		<OcrPreferenceFields
 			settings={loaded}
 			preferences={draft ?? loaded.preferences}
@@ -70,6 +62,12 @@
 		<Alert>Couldn’t load OCR settings: {describeError(reason)}</Alert>
 	{/await}
 	{#snippet footer(close)}
+		<a
+			href="{resolve('settings')}#ocr"
+			class="mr-auto self-center text-sm text-neutral-600 underline underline-offset-2 hover:text-neutral-900 focus-visible:focus-ring"
+		>
+			Change defaults
+		</a>
 		<Button variant="outline" onclick={close} autofocus>Cancel</Button>
 		{#await settings then loaded}
 			<Button

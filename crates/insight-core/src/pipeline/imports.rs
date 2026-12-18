@@ -171,7 +171,7 @@ impl Pipeline {
         .map(|_| ())
     }
 
-    /// Publish additional extractions without changing the selected revisions.
+    /// Make each successful re-extraction main, retaining earlier extractions.
     /// Returns the published revision for a single distinct document, if successful.
     /// Per-document failures and skips are retained in collection progress.
     pub async fn reextract_documents(
@@ -384,9 +384,12 @@ impl Pipeline {
             return Ok(None);
         };
         let extraction = request.read(bytes, &record.name, ocr, cancel).await?;
-        self.storage
+        let revision = self
+            .storage
             .publish_extraction(namespace_id, document_id, extraction)
-            .await
-            .map(Some)
+            .await?;
+        self.select_and_enqueue(namespace_id, document_id, &revision)
+            .await?;
+        Ok(Some(revision))
     }
 }

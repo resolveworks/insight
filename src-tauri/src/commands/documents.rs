@@ -514,7 +514,7 @@ pub async fn restore_documents(
         .await?)
 }
 
-/// Extract distinct active members' local originals using one preferences snapshot.
+/// Re-extract active members with one preferences snapshot and make each success main.
 /// Return the new revision for a single successful document.
 #[tauri::command]
 pub async fn reextract_documents(

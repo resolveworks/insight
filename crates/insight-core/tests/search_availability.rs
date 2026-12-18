@@ -105,7 +105,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
 
     let found = app
         .research()
-        .find(left, &broken, None, "obsolete", 0)
+        .find(left, &broken, "obsolete", 0)
         .await
         .unwrap();
     assert_eq!(found.coverage.evidence, SearchState::Incomplete);
@@ -268,7 +268,7 @@ async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_so
     }
     app.state.storage.blobs.add_slice(NOTE_TXT).await.unwrap();
     assert!(matches!(
-        app.research().read(ns, &id, Some(&revision), 0, 100).await,
+        app.research().read(ns, &id, 0, 100).await,
         Err(ResearchError::WaitingForContent { .. })
     ));
     app.state.pipeline.trash_document(ns, &id).await.unwrap();

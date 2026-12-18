@@ -318,7 +318,7 @@ impl App {
     pub async fn full_text(&self, namespace: NamespaceId, document_id: &str) -> String {
         let passage = self
             .research()
-            .read(namespace, document_id, None, 0, usize::MAX)
+            .read(namespace, document_id, 0, usize::MAX)
             .await
             .unwrap();
         assert!(

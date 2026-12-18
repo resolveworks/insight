@@ -2,8 +2,8 @@
 //!
 //! The index is disposable and local. Catalog metadata is keyed by collection
 //! and document and stored separately from optional evidence and its revision.
-//! Search previews and matches cite the indexed revision. Direct reads open
-//! that revision in storage. Rebuilding the index does not run an extractor.
+//! Search previews and matches cite the indexed revision. Rebuilding the index
+//! does not run an extractor.
 
 mod local_index;
 
@@ -1014,9 +1014,8 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     Ok(SearchResults { hits, total_hits })
 }
 
-/// The indexed revision and its body matches, even when this page is empty.
+/// A page of body matches and the document’s index coverage.
 pub(crate) struct DocumentMatches {
-    pub revision: String,
     pub partially_indexed: bool,
     pub passages: Vec<Passage>,
     pub next_offset: Option<usize>,
@@ -1043,14 +1042,12 @@ pub(crate) fn find_in_document(
     let result = execute_search(index, &rtxn, &fields, &params, Some(document_id))?;
     let Some(&id) = result.documents_ids.first() else {
         // Distinguish no keyword hits from a missing or unsearchable document.
-        // A miss still needs its indexed revision and coverage, not the body.
-        let Some((revision, partially_indexed)) =
-            indexed_revision(index, &rtxn, &fields, collection_id, document_id)?
+        let Some(partially_indexed) =
+            partial_index_flag(index, &rtxn, &fields, collection_id, document_id)?
         else {
             return Ok(None);
         };
         return Ok(Some(DocumentMatches {
-            revision,
             partially_indexed,
             passages: Vec::new(),
             next_offset: None,
@@ -1075,7 +1072,6 @@ pub(crate) fn find_in_document(
         })
         .collect::<Result<_>>()?;
     Ok(Some(DocumentMatches {
-        revision: document.selected_revision,
         partially_indexed: document.partially_indexed,
         passages,
         next_offset: (end < matches.len()).then_some(end),
@@ -1158,14 +1154,14 @@ fn match_end(text: &str, start: usize, length: usize) -> Option<usize> {
         .then_some(end)
 }
 
-/// Read the searchable revision and partial-index flag without decoding the body.
-fn indexed_revision(
+/// Read a searchable document’s partial-index flag without decoding the body.
+fn partial_index_flag(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
     fields: &milli::FieldsIdsMap,
     collection_id: &str,
     document_id: &str,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Option<bool>> {
     let external_id = document_external_id(collection_id, document_id);
     let Some(id) = index.external_documents_ids().get(rtxn, external_id)? else {
         return Ok(None);
@@ -1180,10 +1176,7 @@ fn indexed_revision(
     if !serde_json::from_slice::<bool>(field("research_ready")?)? {
         return Ok(None);
     }
-    Ok(Some((
-        serde_json::from_slice(field("selected_revision")?)?,
-        serde_json::from_slice(field("partially_indexed")?)?,
-    )))
+    Ok(Some(serde_json::from_slice(field("partially_indexed")?)?))
 }
 
 /// The ID prefix every index record of one collection shares.

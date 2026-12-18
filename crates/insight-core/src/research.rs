@@ -338,17 +338,6 @@ pub enum ResearchError {
         document_id: String,
     },
 
-    /// The citation was taken from evidence that is no longer current.
-    #[error(
-        "the citation names revision {revision} of document {document_id}, which is no longer its evidence"
-    )]
-    StaleRevision {
-        /// The document that was cited.
-        document_id: String,
-        /// The revision the citation named.
-        revision: String,
-    },
-
     /// No retained extraction is cataloged at this collection, source and root.
     #[error("revision {revision} of document {document_id} is not retained in this collection")]
     ArtifactNotFound {
@@ -496,13 +485,11 @@ impl Research {
         })
     }
 
-    /// Page through milli's body matches for one indexed document. A pinned
-    /// revision must match the index even when this query has no results.
+    /// Page through milli's body matches for one indexed document.
     pub async fn find(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: Option<&str>,
         query: &str,
         offset: usize,
     ) -> Result<FindPage, ResearchError> {
@@ -521,12 +508,6 @@ impl Research {
         .ok_or_else(|| ResearchError::NotFound {
             document_id: document_id.to_owned(),
         })?;
-        if let Some(expected) = revision.filter(|expected| *expected != page.revision) {
-            return Err(ResearchError::StaleRevision {
-                document_id: document_id.to_owned(),
-                revision: expected.to_owned(),
-            });
-        }
         Ok(FindPage {
             passages: page.passages,
             partially_indexed: page.partially_indexed,
@@ -550,20 +531,14 @@ impl Research {
     }
 
     /// Read a bounded window of a document's current evidence.
-    ///
-    /// `revision` is checked when the caller has one: offsets are never applied
-    /// to another extraction.
     pub async fn read(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: Option<&str>,
         start_byte: usize,
         max_bytes: usize,
     ) -> Result<Passage, ResearchError> {
-        let (record, revision, evidence) = self
-            .ready_document(collection, document_id, revision)
-            .await?;
+        let (record, revision, evidence) = self.ready_document(collection, document_id).await?;
 
         let max_bytes = max_bytes.clamp(1, MAX_PASSAGE_BYTES);
         let end = evidence
@@ -622,9 +597,7 @@ impl Research {
                 .await?;
             (record, root.expect("named extraction"), current)
         } else {
-            let (record, root) = self
-                .checked_selection(collection, document_id, None)
-                .await?;
+            let (record, root) = self.main_extraction(collection, document_id).await?;
             (record, root, Some(root.to_hex()))
         };
         let evidence = self
@@ -715,18 +688,14 @@ impl Research {
     // Shared resolution
     // =====================================================================
 
-    /// A figure and its resolved revision from the current extraction of an
-    /// active document. If supplied, `revision` must match that extraction.
+    /// A figure and its source revision from an active document’s main extraction.
     pub async fn figure(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: Option<&str>,
         occurrence: usize,
     ) -> Result<(String, FigurePayload), ResearchError> {
-        let (_, root) = self
-            .checked_selection(collection, document_id, revision)
-            .await?;
+        let (_, root) = self.main_extraction(collection, document_id).await?;
         let payload = self
             .figure_payload(collection, document_id, root, occurrence)
             .await?;
@@ -800,13 +769,11 @@ impl Research {
         Ok((record, root))
     }
 
-    /// Resolve active membership and the current extraction, checking the
-    /// caller's revision before any offsets or figure occurrences are used.
-    async fn checked_selection(
+    /// Resolve the main extraction of an active document.
+    async fn main_extraction(
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: Option<&str>,
     ) -> Result<(DocumentRecord, Hash), ResearchError> {
         let missing = || ResearchError::NotFound {
             document_id: document_id.to_owned(),
@@ -830,12 +797,6 @@ impl Research {
             Selection::Waiting => return Err(waiting(document_id)),
             Selection::Known(selection) => selection,
         };
-        if let Some(expected) = revision.filter(|expected| *expected != selection.root) {
-            return Err(ResearchError::StaleRevision {
-                document_id: document_id.to_string(),
-                revision: expected.to_string(),
-            });
-        }
         Ok((record, selection.root.parse().map_err(anyhow::Error::from)?))
     }
 
@@ -844,11 +805,8 @@ impl Research {
         &self,
         collection: NamespaceId,
         document_id: &str,
-        revision: Option<&str>,
     ) -> Result<(DocumentRecord, String, Evidence), ResearchError> {
-        let (record, root) = self
-            .checked_selection(collection, document_id, revision)
-            .await?;
+        let (record, root) = self.main_extraction(collection, document_id).await?;
         let evidence = self
             .storage
             .artifact_evidence(collection, document_id, root)

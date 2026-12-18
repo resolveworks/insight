@@ -340,7 +340,7 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaults_untouched() {
+fn reextraction_changes_the_main_extraction_but_not_import_defaults() {
     let boundary = Boundary::new();
     let defaults = boundary.call("get_ocr_settings", json!({})).unwrap();
     assert_eq!(
@@ -397,31 +397,17 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
     assert_eq!(history[0]["revision"], revision);
     assert_eq!(history[0]["ocr"], rerun_preferences);
     assert_eq!(history[0]["available"], true);
-    assert_eq!(history[0]["current"], false);
+    assert_eq!(history[0]["current"], true);
     assert!(history[0]["created_at"]
         .as_str()
         .unwrap()
         .ends_with("+00:00"));
     assert_eq!(history[1]["revision"], first);
     assert_eq!(history[1]["ocr"], import_preferences);
-    assert_eq!(history[1]["current"], true);
+    assert_eq!(history[1]["current"], false);
     assert_eq!(
         boundary.extraction(&collection, document)["revision"],
-        first
-    );
-
-    let next = &history[0]["revision"];
-    boundary
-        .call(
-            "select_extraction",
-            json!({
-                "collectionId": collection, "documentId": document, "revision": next,
-            }),
-        )
-        .unwrap();
-    assert_eq!(
-        boundary.extraction(&collection, document)["revision"],
-        *next
+        revision
     );
     let original = boundary
         .call(
@@ -436,6 +422,18 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
         "previous saved version stays readable"
     );
 
+    boundary
+        .call(
+            "select_extraction",
+            json!({
+                "collectionId": collection, "documentId": document, "revision": first,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        boundary.extraction(&collection, document)["revision"],
+        first
+    );
     let later_collection = boundary.create_collection("Later imports");
     let later_note = boundary.write_file("later.txt", b"More research evidence");
     boundary.import(&later_collection, &[later_note]);
@@ -1196,17 +1194,16 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
         1,
         "duplicates run once"
     );
-    assert_eq!(
-        pending_history[0]["current"], false,
-        "no new default for a source without one"
-    );
+    assert_eq!(pending_history[0]["current"], true);
     assert_eq!(pending_history[0]["ocr"], preferences);
     let selected_history = history(selected_id);
     assert_eq!(selected_history.as_array().unwrap().len(), 2);
     assert_eq!(selected_history[0]["ocr"], preferences);
+    assert_eq!(selected_history[1]["revision"], original_selection);
+    assert_eq!(selected_history[1]["current"], false);
     assert_eq!(
         boundary.extraction(&collection, selected_id)["revision"],
-        original_selection
+        selected_history[0]["revision"]
     );
     assert_eq!(
         boundary.call("get_ocr_settings", json!({})).unwrap(),

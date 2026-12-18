@@ -87,13 +87,17 @@
 	{#if paddleOnly}
 		<Select
 			label="OCR language"
+			hint="Languages aren’t detected automatically."
 			value={preferences.languages[0] ?? ''}
 			options={[{ value: '', label: 'Default (English)' }, ...languageOptions]}
 			onchange={(value) => edit({ languages: value ? [value] : [] })}
 		/>
 	{:else}
 		<div class="flex flex-col gap-2">
-			<Field label="Add an OCR language">
+			<Field
+				label="Add an OCR language"
+				hint="English is used by default. Add the primary language first. Languages aren’t detected automatically."
+			>
 				{#snippet children(field)}
 					<select
 						{...field}
@@ -154,11 +158,6 @@
 			{/if}
 		</div>
 	{/if}
-	<p class="text-sm text-neutral-500">
-		English is used by default.
-		{#if !paddleOnly}Add the primary language first.{/if}
-		Languages aren’t detected automatically.
-	</p>
 
 	{#if !paddleOnly}
 		<Select
@@ -175,7 +174,6 @@
 	{#if preferences.engine !== 'tesseract'}
 		<Select
 			label={automatic ? 'PaddleOCR fallback model' : 'PaddleOCR model'}
-			hint="PP-OCRv6 Tiny supports fewer languages."
 			value={preferences.paddle_model ?? 'default'}
 			options={options(ocrPaddleModelLabels)}
 			onchange={(value) =>

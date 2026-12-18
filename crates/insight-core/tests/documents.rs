@@ -122,7 +122,7 @@ async fn same_original_in_two_collections_is_independent() {
         assert_eq!(page.documents[0].id, document_id);
         let passage = app
             .research()
-            .read(namespace, &document_id, None, 0, usize::MAX)
+            .read(namespace, &document_id, 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(passage.text(), expected);
@@ -142,12 +142,12 @@ async fn same_original_in_two_collections_is_independent() {
         Some(TEXT_PDF.to_vec())
     );
     assert!(matches!(
-        app.research().read(left, &document_id, None, 0, 100).await,
+        app.research().read(left, &document_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(
         app.research()
-            .read(right, &document_id, None, 0, usize::MAX)
+            .read(right, &document_id, 0, usize::MAX)
             .await
             .unwrap()
             .text(),
@@ -191,7 +191,7 @@ async fn a_blank_document_is_readable() {
     assert_eq!(extraction.markdown, "", "no text was invented");
     let passage = app
         .research()
-        .read(namespace, &blank, None, 0, 1_000)
+        .read(namespace, &blank, 0, 1_000)
         .await
         .unwrap();
     assert_eq!(passage.text(), "");
@@ -210,11 +210,7 @@ async fn canonical_image_reference_resolves_to_a_figure() {
     let extraction = app.extraction(namespace, &unicode).await;
     assert_eq!(extraction.figures[0].occurrence, 0);
     assert_eq!(extraction.figures[0].mime, "image/jpeg");
-    let (revision, figure) = app
-        .research()
-        .figure(namespace, &unicode, None, 0)
-        .await
-        .unwrap();
+    let (revision, figure) = app.research().figure(namespace, &unicode, 0).await.unwrap();
     assert_eq!(revision, extraction.revision);
     assert!(!figure.bytes.is_empty());
 
@@ -292,11 +288,7 @@ async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() 
         .map(|f| (f.occurrence, f.href.as_str()))
         .collect();
     assert_eq!(figures, [(0, "a.png"), (1, "b.png")]);
-    let (_, second) = app
-        .research()
-        .figure(ns, &id, Some(&read.revision), 1)
-        .await
-        .unwrap();
+    let (_, second) = app.research().figure(ns, &id, 1).await.unwrap();
     assert_eq!(second.bytes, b"picture");
     app.stop().await;
 }
@@ -330,9 +322,7 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
         Some(MembershipView::Trashed { .. })
     ));
     assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, None, 0, 100)
-            .await,
+        app.research().read(namespace, &document_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(app.original(namespace, &document_id).await.is_none());
@@ -351,7 +341,7 @@ async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     assert_eq!(head.selection.revision(), Some(revision.as_str()));
     let passage = app
         .research()
-        .read(namespace, &document_id, Some(&revision), 0, usize::MAX)
+        .read(namespace, &document_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(passage.text(), "evidence that must survive trash");

@@ -387,7 +387,6 @@ describe('Chat', () => {
 					toolCall('1-0', 'find_in_document', {
 						query,
 						document: 'doc-1',
-						revision,
 						offset: 25,
 					}),
 					toolResult('2-0', 'find_in_document', {

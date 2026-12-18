@@ -3,8 +3,8 @@
 //! Each tool implements rig's [`Tool`] trait with typed
 //! arguments and model-facing JSON schemas. Every tool is fixed to the
 //! conversation's collection and calls the same operations the desktop reader
-//! uses ([`crate::research`]): documents are addressed by their id and evidence
-//! by its revision, never by a blob hash, path or URL.
+//! uses ([`crate::research`]). Tools address documents by ID; results record
+//! the exact extraction that supplied each passage or figure.
 //!
 //! Search, find and text reads return bounded passages with conversation-scoped
 //! handles. The transcript uses these stored tool outputs to resolve quotes.
@@ -100,7 +100,6 @@ fn research_error(error: ResearchError) -> ToolExecutionError {
         ResearchError::SearchChecking
         | ResearchError::NotExtracted { .. }
         | ResearchError::WaitingForContent { .. }
-        | ResearchError::StaleRevision { .. }
         | ResearchError::ArtifactNotFound { .. } => ToolExecutionError::other(error.to_string()),
         ResearchError::Storage(error) => {
             ToolExecutionError::from_error(std::io::Error::other(error.to_string()))
@@ -166,7 +165,7 @@ impl Tool for SearchCollection {
 
     fn description(&self) -> String {
         format!(
-            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` and `revision` with `find_in_document` for more keyword matches or `read_document` for more context."
+            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` with `find_in_document` for more keyword matches or `read_document` for more context."
         )
     }
 
@@ -236,8 +235,6 @@ pub struct FindArgs {
     pub document: String,
     /// Keywords or a double-quoted phrase, as in `search_collection`.
     pub query: String,
-    /// Use the citation's revision when available, including for the next page.
-    pub revision: Option<String>,
     /// Occurrences to skip (default 0); use the previous page's `next_offset`.
     pub offset: Option<usize>,
 }
@@ -280,7 +277,6 @@ impl Tool for FindInDocument {
             .find(
                 namespace(&self.state)?,
                 &args.document,
-                args.revision.as_deref(),
                 &args.query,
                 args.offset.unwrap_or(0),
             )
@@ -321,9 +317,6 @@ impl ReadDocument {
 pub struct ReadArgs {
     /// The document id from a search hit, listing or citation.
     pub document: String,
-    /// The evidence revision from a citation. Omit to read the current
-    /// revision.
-    pub revision: Option<String>,
     /// UTF-8 byte offset to start reading at (default 0). Use a passage's
     /// `citation.start_byte`.
     pub offset: Option<usize>,
@@ -381,7 +374,7 @@ impl Tool for ReadDocument {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. Pass the revision when you have it: offsets and figures belong to one extraction. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
+        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -397,12 +390,7 @@ impl Tool for ReadDocument {
 
         if let Some(occurrence) = args.figure {
             return self
-                .open_figure(
-                    namespace,
-                    &args.document,
-                    args.revision.as_deref(),
-                    occurrence,
-                )
+                .open_figure(namespace, &args.document, occurrence)
                 .await;
         }
 
@@ -412,7 +400,6 @@ impl Tool for ReadDocument {
             .read(
                 namespace,
                 &args.document,
-                args.revision.as_deref(),
                 args.offset.unwrap_or(0),
                 args.max_bytes.unwrap_or(DEFAULT_READ_BYTES),
             )
@@ -435,13 +422,12 @@ impl ReadDocument {
         &self,
         namespace: iroh_docs::NamespaceId,
         document: &str,
-        revision: Option<&str>,
         occurrence: usize,
     ) -> Result<ToolOutput, ToolExecutionError> {
         let (revision, figure) = self
             .state
             .research()
-            .figure(namespace, document, revision, occurrence)
+            .figure(namespace, document, occurrence)
             .await
             .map_err(research_error)?;
 
@@ -635,7 +621,6 @@ mod tests {
             &state,
             ReadArgs {
                 document: quote.document_id,
-                revision: Some(quote.revision),
                 offset: Some(quote.start_byte),
                 max_bytes: Some(32),
                 figure: None,
@@ -682,7 +667,6 @@ mod tests {
             &text_state,
             ReadArgs {
                 document: document_id.clone(),
-                revision: None,
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -699,12 +683,11 @@ mod tests {
             .text()
             .contains(&format!("]({})", passage.figures[0].href)));
 
-        // An omitted revision still yields a reference to the exact extraction.
+        // The result identifies the exact extraction for later viewing.
         let output = read(
             &text_state,
             ReadArgs {
                 document: document_id.clone(),
-                revision: None,
                 offset: None,
                 max_bytes: None,
                 figure: Some(0),
@@ -731,7 +714,6 @@ mod tests {
             &image_state,
             ReadArgs {
                 document: document_id,
-                revision: Some(reference.figure.revision),
                 offset: None,
                 max_bytes: None,
                 figure: Some(0),
@@ -741,73 +723,6 @@ mod tests {
         .unwrap();
         let bytes = image_bytes(&output).expect("a vision model receives the image");
         assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "the source's JPEG");
-    }
-
-    /// A citation's offsets are never applied to a different extraction.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stale_citation_is_refused() {
-        let (temp, app) = app().await;
-        let path = temp.path().join("text.pdf");
-        std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
-        let state = scope(&app, namespace, false);
-
-        let response = search(&state, "digital").await.unwrap();
-        let (quote, _) = response.hits[0]
-            .passage
-            .passage
-            .quote()
-            .expect("a body match has a quote");
-        // Publish different evidence and select it, as a peer's re-extraction
-        // would.
-        let new_root = app
-            .storage
-            .publish_extraction(
-                namespace,
-                &document_id,
-                crate::Extraction {
-                    parser: Default::default(),
-                    mime: "application/pdf".into(),
-                    text: "completely different evidence".into(),
-                    resources: Vec::new(),
-                    diagnostics: Default::default(),
-                },
-            )
-            .await
-            .unwrap();
-        app.storage
-            .select_extraction(namespace, &document_id, &new_root)
-            .await
-            .unwrap();
-
-        let error = read(
-            &state,
-            ReadArgs {
-                document: document_id.clone(),
-                revision: Some(quote.revision.clone()),
-                offset: Some(quote.start_byte),
-                max_bytes: Some(16),
-                figure: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("no longer its evidence"));
-
-        let err = read(
-            &state,
-            ReadArgs {
-                document: document_id,
-                revision: Some("not-a-retained-root".into()),
-                offset: Some(0),
-                max_bytes: Some(16),
-                figure: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.kind(), ToolErrorKind::Other);
-        assert!(err.to_string().contains("no longer its evidence"), "{err}");
     }
 
     /// A trashed document is not searchable and cannot be read.
@@ -830,7 +745,6 @@ mod tests {
             &state,
             ReadArgs {
                 document: document_id,
-                revision: None,
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -857,7 +771,6 @@ mod tests {
             &state,
             ReadArgs {
                 document: document_id,
-                revision: None,
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -940,7 +853,7 @@ mod tests {
             revision,
             state
                 .research()
-                .read(namespace, &document_id, None, 0, 1)
+                .read(namespace, &document_id, 0, 1)
                 .await
                 .unwrap()
                 .citation

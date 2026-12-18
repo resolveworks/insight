@@ -27,14 +27,16 @@
 			providerError={data.providerError}
 		/>
 	</CardSection>
-	<CardSection
-		title="Optical Character Recognition (OCR)"
-		description="Choose how Insight reads scanned documents. OCR runs on your device and downloads any required files on first use."
-	>
-		{#if data.ocr}
-			<OcrSettingsForm settings={data.ocr} />
-		{:else}
-			<Alert>Couldn’t load OCR preferences: {data.ocrError}</Alert>
-		{/if}
-	</CardSection>
+	<section id="ocr" class="scroll-mt-6">
+		<CardSection
+			title="Optical Character Recognition (OCR)"
+			description="Choose how Insight reads scanned documents. OCR runs on your device and downloads any required files on first use."
+		>
+			{#if data.ocr}
+				<OcrSettingsForm settings={data.ocr} />
+			{:else}
+				<Alert>Couldn’t load OCR preferences: {data.ocrError}</Alert>
+			{/if}
+		</CardSection>
+	</section>
 </Page>

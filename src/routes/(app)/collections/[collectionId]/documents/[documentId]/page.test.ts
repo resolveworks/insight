@@ -640,12 +640,15 @@ describe('Extractions', () => {
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 	});
 
-	it('shows progress and opens the returned revision without making it main or changing defaults', async () => {
+	it('shows progress and opens the new main extraction without changing defaults', async () => {
 		const job = Promise.withResolvers<string>();
 		const calls = serve({ reextract_documents: () => job.promise });
 		page.state = { documentListHref: '/collections/col1/documents?q=notes' };
 		await openReader();
 		const dialog = await openReextract();
+		expect(
+			dialog.getByRole('link', { name: 'Change defaults' }),
+		).toHaveAttribute('href', '/settings#ocr');
 		expect(dialog.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
 		expect(
 			dialog.getByLabelText('Tesseract language packs'),

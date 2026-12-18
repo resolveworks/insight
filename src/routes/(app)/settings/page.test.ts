@@ -64,9 +64,6 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 	);
 	const paddleModel = screen.getByLabelText('PaddleOCR fallback model');
 	expect(paddleModel).toHaveDisplayValue('PP-OCRv5 Server');
-	expect(paddleModel).toHaveAccessibleDescription(
-		/PP-OCRv6 Tiny supports fewer languages/,
-	);
 	expect(
 		within(paddleModel)
 			.getAllByRole('option')
@@ -86,8 +83,10 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 	expect(primary).toHaveTextContent('Chinese (Simplified) [chi_sim]');
 	expect(secondary).toHaveTextContent('English');
 	expect(
-		screen.getByText(/Add the primary language first/),
-	).toBeInTheDocument();
+		screen.getByLabelText('Add an OCR language'),
+	).toHaveAccessibleDescription(
+		/English is used by default. Add the primary language first/,
+	);
 });
 
 it('switches the applicable model fields and uses the Paddle-only language catalog', async () => {
