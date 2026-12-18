@@ -213,6 +213,10 @@ pub struct DocumentHead {
     pub id: String,
     /// Name, import author and membership, once the record's content is local.
     pub record: Option<DocumentRecord>,
+    /// Identity of the membership record actually read, never a placeholder.
+    pub(crate) membership_hash: Option<Hash>,
+    /// Identity of the selection record actually read, not the extraction root.
+    pub(crate) selection_hash: Option<Hash>,
     /// The document's selected extraction.
     pub selection: Selection,
 }

@@ -219,3 +219,66 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     assert_eq!(app.search(left, "kestrel", 10).await.coverage.waiting, 0);
     app.stop().await;
 }
+
+#[tokio::test]
+async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_source() {
+    use insight_core::storage::extraction_key_parts;
+    use insight_core::ResearchError;
+    use xberg_support::text_extraction;
+
+    let temp = tempfile::tempdir().unwrap();
+    let app = App::at(temp.path()).await;
+    let ns = app.collection("Notes").await;
+    let text = format!("Peregrine {}", "word ".repeat(66_000));
+    let id = app
+        .known_document(ns, "note.txt", NOTE_TXT, text_extraction(&text))
+        .await;
+    let revision = app.wait_for_hits(ns, "peregrine", 1).await.hits[0]
+        .revision
+        .clone();
+
+    // Keep the replica and milli but drop the blobs. Matching entries must
+    // suffice even without the membership and selection records' bytes.
+    let storage = &app.state.storage;
+    let mut records = Vec::new();
+    for entry in storage.catalog_entries(ns).await.unwrap() {
+        if extraction_key_parts(std::str::from_utf8(entry.key()).unwrap()).is_none() {
+            records.push(storage.blobs.get_bytes(entry.content_hash()).await.unwrap());
+        }
+    }
+    let blobs = app.config.iroh_dir.join("blobs");
+    app.stop().await;
+    std::fs::remove_dir_all(blobs).unwrap();
+    let app = App::at(temp.path()).await;
+    app.state.restore_configs_from_settings().await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
+    let results = app.search(ns, "peregrine", 10).await;
+    assert_eq!(results.coverage.partial, 1);
+    assert_eq!(results.coverage.waiting, 0);
+    assert_eq!(results.hits[0].revision, revision);
+    assert_eq!(
+        app.documents(ns, false, 0, 10).documents[0].partially_indexed,
+        Some(true)
+    );
+
+    // Restore only the records and original. A membership edit must reuse
+    // the indexed text, while a direct read still reports missing evidence.
+    for bytes in records {
+        app.state.storage.blobs.add_slice(bytes).await.unwrap();
+    }
+    app.state.storage.blobs.add_slice(NOTE_TXT).await.unwrap();
+    assert!(matches!(
+        app.research().read(ns, &id, Some(&revision), 0, 100).await,
+        Err(ResearchError::WaitingForContent { .. })
+    ));
+    app.state.pipeline.trash_document(ns, &id).await.unwrap();
+    assert_eq!(app.search(ns, "peregrine", 10).await.total_hits, 0);
+    app.state.pipeline.restore_document(ns, &id).await.unwrap();
+    app.state.watch_namespace(ns).await.unwrap();
+    app.wait_for_pipeline_idle(ns).await;
+    let results = app.search(ns, "peregrine", 10).await;
+    assert_eq!(results.coverage.evidence, SearchState::Ready);
+    assert_eq!(results.coverage.partial, 1);
+    assert_eq!(results.hits[0].revision, revision);
+    app.stop().await;
+}

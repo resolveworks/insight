@@ -10,7 +10,6 @@ mod coverage;
 mod imports;
 mod index_queue;
 mod progress;
-mod types;
 mod watcher;
 mod workers;
 
@@ -21,9 +20,8 @@ pub use progress::{
     ExtractionProgress, PipelineProgress, ProgressTracker, ReadingProgress, SearchCoverage,
     SearchState,
 };
-pub use types::IndexJob;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::{future::join_all, StreamExt};
@@ -34,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::SettingsFile;
-use crate::search::SearchIndex;
+use crate::search::{catalog_inventory, SearchIndex};
 use crate::storage::Storage;
 use admission::LocalOperations;
 use imports::ImportAdmission;
@@ -63,9 +61,7 @@ pub struct Pipeline {
     settings: Arc<SettingsFile>,
     index_queue: IndexQueue,
     search_index: SearchIndex,
-    // Serializes observing storage and writing the result, not queue admission.
-    index_lane: Arc<Mutex<()>>,
-    watchers: RwLock<std::collections::HashMap<NamespaceId, CollectionWatcher>>,
+    watchers: RwLock<HashMap<NamespaceId, CollectionWatcher>>,
     progress: ProgressTracker,
     events: mpsc::UnboundedSender<AppEvent>,
     operations: LocalOperations,
@@ -89,15 +85,12 @@ impl Pipeline {
         let operations = LocalOperations::new(local_cancel.clone());
         let progress = ProgressTracker::new(events.clone(), cancel.child_token());
         let index_queue = IndexQueue::new(progress.clone());
-        let index_lane = Arc::new(Mutex::new(()));
         let relay =
             spawn_relay_watcher(storage.clone(), events.clone(), local_cancel.child_token());
         let index = workers::spawn_index_reconciler(
             index_queue.clone(),
             storage.clone(),
             search_index.clone(),
-            index_lane.clone(),
-            progress.clone(),
             cancel.child_token(),
         );
         (
@@ -106,8 +99,7 @@ impl Pipeline {
                 settings,
                 index_queue,
                 search_index,
-                index_lane,
-                watchers: RwLock::new(std::collections::HashMap::new()),
+                watchers: RwLock::new(HashMap::new()),
                 progress,
                 events,
                 operations,
@@ -123,32 +115,18 @@ impl Pipeline {
     /// Mark existing catalogs unverified before the first desktop read, even
     /// though subscription and verification run after the app opens.
     pub(crate) async fn checking(&self, namespace: NamespaceId) {
-        self.progress
-            .update_search(&namespace.to_string(), |s| s.scanning = true)
+        self.index_queue
+            .update(namespace, |c| c.scanning = true)
             .await;
     }
 
     pub(crate) async fn scan_failed(&self) {
-        self.progress.scan_failed().await;
+        self.index_queue.scan_failed().await;
     }
 
-    /// Subscribe before sync starts. Joining again also verifies existing rows.
+    /// Subscribe before comparing the local inventories. Changes during the
+    /// comparison stay dirty until the worker has read the current winners.
     pub async fn watch(&self, namespace: NamespaceId) -> anyhow::Result<()> {
-        let ids =
-            crate::search::indexed_document_ids(self.search_index.reader(), &namespace.to_string())
-                .ok();
-        self.watch_and_verify(namespace, ids).await
-    }
-
-    /// The startup caller enumerates milli once across all collections. A failed
-    /// enumeration still verifies known members but leaves coverage incomplete.
-    /// The iroh scan also seeds acquisition, but local search never waits on peers.
-    pub(crate) async fn watch_and_verify(
-        &self,
-        namespace: NamespaceId,
-        indexed: Option<HashSet<String>>,
-    ) -> anyhow::Result<()> {
-        self.checking(namespace).await;
         let mut watchers = self.watchers.write().await;
         anyhow::ensure!(
             !self.local_cancel.is_cancelled(),
@@ -161,13 +139,15 @@ impl Pipeline {
             let watcher = watchers.remove(&namespace).expect("finished watcher");
             let _ = watcher.shutdown().await;
         }
-        let collection = namespace.to_string();
-        self.progress
-            .update_search(&collection, |s| s.observing_failed = false)
+        self.index_queue.open_collection(namespace).await;
+        self.index_queue
+            .update(namespace, |c| {
+                c.scanning = true;
+                c.observing_failed = false;
+            })
             .await;
         let observation = async {
             if let std::collections::hash_map::Entry::Vacant(slot) = watchers.entry(namespace) {
-                self.index_queue.open_collection(namespace).await;
                 let watcher = CollectionWatcher::spawn(
                     namespace,
                     self.storage.clone(),
@@ -185,40 +165,42 @@ impl Pipeline {
             Ok(())
         }
         .await;
-        let mut failed = indexed.is_none();
-        let mut ids = indexed.unwrap_or_default();
-        match self.storage.catalog_entries(namespace).await {
-            Ok(entries) => {
-                for entry in &entries {
-                    let Ok(key) = std::str::from_utf8(entry.key()) else {
-                        failed = true;
-                        continue;
-                    };
-                    if let Some(id) = key.strip_prefix(crate::storage::DOC_PREFIX) {
-                        ids.insert(id.to_owned());
-                    }
-                }
-                if let Some(watcher) = watchers.get(&namespace) {
-                    watcher.initial_catalog(entries);
-                }
-            }
-            Err(_) => {
-                log::error!("Unable to verify all collection members");
-                failed = true;
-            }
-        }
-        // Scan results are identities only: a concurrent update cannot be
-        // overwritten by an old snapshot, including when removing extra rows.
-        for id in ids {
-            self.index_queue.enqueue(namespace, id).await;
-        }
-        self.progress
-            .update_search(&collection, |s| {
-                s.scanning = false;
-                s.scan_failed = failed;
-                s.observing_failed |= observation.is_err();
+        let comparison = async {
+            let entries = self.storage.catalog_entries(namespace).await?;
+            let _writer = self.index_queue.writer.lock().await;
+            let index = self.search_index.reader().clone();
+            let (verified, entries) = tokio::task::spawn_blocking(move || {
+                let rows = catalog_inventory(&index, &namespace.to_string());
+                (
+                    rows.and_then(|rows| coverage::Coverage::compare(&entries, rows)),
+                    entries,
+                )
             })
-            .await;
+            .await?;
+            if let Some(watcher) = watchers.get(&namespace) {
+                watcher.initial_catalog(entries);
+            }
+            let mut verified = verified?;
+            self.index_queue
+                .update(namespace, |c| {
+                    verified.dirty.append(&mut c.dirty);
+                    verified.checking = true;
+                    verified.observing_failed = c.observing_failed || observation.is_err();
+                    *c = verified;
+                })
+                .await;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = comparison {
+            log::error!("Unable to verify collection members: {error:#}");
+            self.index_queue
+                .update(namespace, |c| {
+                    c.scanning = false;
+                    c.scan_failed = true;
+                })
+                .await;
+        }
         observation
     }
 
@@ -227,16 +209,16 @@ impl Pipeline {
     pub async fn unwatch(&self, namespace_id: &NamespaceId) -> anyhow::Result<()> {
         let closed = self.operations.close_collection(*namespace_id);
         let watcher = self.watchers.write().await.remove(namespace_id);
-        let (stopped, (), ()) = tokio::join!(
+        let (stopped, ()) = tokio::join!(
             async {
                 if let Some(watcher) = watcher {
                     watcher.shutdown().await?;
                 }
                 Ok::<_, anyhow::Error>(())
             },
-            self.index_queue.close_collection(*namespace_id),
             closed.wait(),
         );
+        self.index_queue.close_collection(*namespace_id).await;
         stopped?;
         self.progress
             .forget_collection(&namespace_id.to_string())
@@ -323,19 +305,16 @@ impl Pipeline {
         if document_ids.is_empty() {
             return;
         }
-        self.progress
-            .update_search(&namespace_id.to_string(), |s| {
-                s.pending += document_ids.len()
-            })
+        let _writer = self.index_queue.writer.lock().await;
+        self.index_queue
+            .update(namespace_id, |c| c.writing = true)
             .await;
-        let _lane = self.index_lane.lock().await;
         workers::reconcile(
             &self.storage,
             &self.search_index,
-            &self.progress,
+            &self.index_queue,
             namespace_id,
             document_ids,
-            Some(&self.index_queue),
         )
         .await;
     }

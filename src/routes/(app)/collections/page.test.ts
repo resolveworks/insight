@@ -17,6 +17,7 @@ import { load as loadCoverage } from './+page';
 import {
 	importing,
 	pipelineProgress,
+	reextracting,
 	searchCoverage,
 } from '../../../tests/fixtures/pipeline';
 import type { Collection, PipelineProgress } from '#lib/types/documents.js';
@@ -186,62 +187,78 @@ describe('Collections landing page', () => {
 		expect(screen.getByText('2 documents')).toBeInTheDocument();
 	});
 
-	it('shows ongoing imports instead of a changing document count', () => {
-		const target = { ...collection, id: 'importing' };
-		renderPage([target], [importing(target.id)]);
-		expect(screen.getByText('Importing files…')).toBeVisible();
+	it.each([
+		['Importing files…', importing('importing')],
+		['Re-extracting documents…', reextracting('reextracting')],
+	])('shows %s instead of the document list status', (label, activity) => {
+		const target = { ...collection, id: activity.collection_id };
+		renderPage(
+			[target],
+			[{ ...activity, search: searchCoverage({ catalog: 'updating' }) }],
+		);
+		expect(screen.getByText(label)).toBeVisible();
+		expect(
+			screen.queryByText('Updating the document list…'),
+		).not.toBeInTheDocument();
 		expect(screen.queryByText('2 documents')).not.toBeInTheDocument();
 	});
 
-	it('shows counts only for collections with a complete filename listing on first open', async () => {
-		const checking = {
-			...collection,
-			id: 'checking',
-			name: 'Checking documents',
-		};
-		const syncing = { ...collection, id: 'syncing', name: 'Syncing documents' };
-		const textOnly = { ...collection, id: 'text-only', name: 'Updating text' };
+	it('explains unavailable counts per collection on first open', async () => {
+		const cases = [
+			['checking', { catalog: 'checking' }, 'Checking the document list…'],
+			['updating', { catalog: 'updating' }, 'Updating the document list…'],
+			[
+				'incomplete',
+				{ catalog: 'incomplete' },
+				'The document list may be incomplete or out of date.',
+			],
+			[
+				'syncing',
+				{ unnamed: 1 },
+				'Waiting for filenames to sync for 1 document.',
+			],
+			['text', { evidence: 'updating' }, '2 documents'],
+		] as const;
 		mockIPC(
 			(cmd) => {
 				if (cmd === 'get_pipeline_progress')
-					return [
-						pipelineProgress(checking.id, {
-							search: searchCoverage({ catalog: 'checking' }),
-						}),
-						pipelineProgress(syncing.id, {
-							search: searchCoverage({ unnamed: 1 }),
-						}),
-						pipelineProgress(textOnly.id, {
-							search: searchCoverage({ evidence: 'updating' }),
-						}),
-					];
+					return cases.map(([id, search]) =>
+						pipelineProgress(id, { search: searchCoverage(search) }),
+					);
 			},
 			{ shouldMockEvents: true },
 		);
-
 		const { progress } = await loadCoverage();
-		renderPage([checking, syncing, textOnly, collection], progress);
-		expect(
-			screen.getByRole('link', { name: 'Checking documents' }),
-		).not.toHaveTextContent('2 documents');
-		expect(
-			screen.getByRole('link', { name: 'Syncing documents' }),
-		).not.toHaveTextContent('2 documents');
-		expect(
-			screen.getByRole('link', { name: /Updating text/ }),
-		).toHaveTextContent('2 documents');
-		expect(
-			screen.getByRole('link', { name: /Climate Research/ }),
-		).toHaveTextContent('2 documents');
+		renderPage(
+			cases.map(([id]) => ({ ...collection, id, name: id })),
+			progress,
+		);
+		for (const [id, , label] of cases) {
+			expect(
+				screen.getByRole('link', { name: `${id} ${label}` }),
+			).toBeVisible();
+		}
 	});
 
 	it('shows a pending collection waiting for its first sync', () => {
-		renderPage([{ ...collection, name: null, document_count: 0 }]);
+		const target = {
+			...collection,
+			id: 'pending',
+			name: null,
+			document_count: 0,
+		};
+		renderPage(
+			[target],
+			[pipelineProgress(target.id, { search: searchCoverage({ unnamed: 1 }) })],
+		);
 
 		expect(
-			screen.getByRole('heading', { name: 'Shared collection col1' }),
+			screen.getByRole('heading', { name: 'Shared collection pending' }),
 		).toBeInTheDocument();
 		expect(screen.getByText('Waiting for first sync')).toBeInTheDocument();
+		expect(
+			screen.queryByText('Waiting for filenames to sync for 1 document.'),
+		).not.toBeInTheDocument();
 		expect(screen.queryByText('0 documents')).not.toBeInTheDocument();
 	});
 

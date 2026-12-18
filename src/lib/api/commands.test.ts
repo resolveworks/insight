@@ -68,7 +68,7 @@ const documentSummary = {
 	id: 'doc1',
 	...documentMetadata,
 	status: {
-		status: 'ready',
+		status: 'selected',
 		mime: 'application/pdf',
 	},
 	partially_indexed: false,

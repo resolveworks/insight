@@ -67,8 +67,11 @@ impl SearchIndex {
             .await
     }
 
-    /// Index whole bodies in one transaction.
-    pub(crate) async fn index_bodies(&self, documents: Vec<DocumentBody>) -> anyhow::Result<()> {
+    /// Index whole bodies in one transaction and return the IDs with partial coverage.
+    pub(crate) async fn index_bodies(
+        &self,
+        documents: Vec<DocumentBody>,
+    ) -> anyhow::Result<Vec<String>> {
         self.write(move |index, config| index_bodies_batch(index, config, documents))
             .await
     }
@@ -105,7 +108,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
     use crate::search;
+    use iroh_blobs::Hash;
     use tempfile::tempdir;
 
     fn test_index() -> (tempfile::TempDir, SearchIndex) {
@@ -115,17 +120,18 @@ mod tests {
     }
 
     fn document(collection_id: &str, document_id: &str) -> CatalogDocument {
-        use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
         CatalogDocument {
             collection_id: collection_id.to_string(),
             selected_revision: Some("test-revision".to_string()),
+            membership_hash: Some(Hash::new(b"membership")),
+            selection_hash: Some(Hash::new(b"selection")),
             summary: DocumentSummary {
                 id: document_id.to_string(),
                 name: Some("test.pdf".to_string()),
                 membership: Some(MembershipView::Active),
                 imported_by: None,
                 imported_at: None,
-                status: DocumentStatus::Ready {
+                status: DocumentStatus::Selected {
                     mime: "text/plain".to_string(),
                 },
                 partially_indexed: None,
@@ -137,9 +143,40 @@ mod tests {
         DocumentBody {
             document_id: document_id.to_string(),
             content: "indexed evidence".to_string(),
-            result_revision: revision.to_string(),
+            selected_revision: revision.to_string(),
             collection_id: "col".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_member_hides_but_does_not_discard_its_indexed_revision() {
+        let (_dir, index) = test_index();
+        let visible = || {
+            search::catalog_window(index.reader(), "col", false, "", 0, 10, None)
+                .unwrap()
+                .documents
+        };
+        index
+            .write_catalog(vec![document("col", "doc")])
+            .await
+            .unwrap();
+        index
+            .index_bodies(vec![body("doc", "test-revision")])
+            .await
+            .unwrap();
+        let mut unresolved = document("col", "doc");
+        unresolved.summary.name = None;
+        unresolved.summary.membership = None;
+        unresolved.summary.status = DocumentStatus::WaitingForContent;
+        unresolved.membership_hash = None;
+        index.write_catalog(vec![unresolved]).await.unwrap();
+        assert_eq!(visible()[0].name, None);
+        assert_eq!(visible()[0].partially_indexed, None);
+        index
+            .write_catalog(vec![document("col", "doc")])
+            .await
+            .unwrap();
+        assert_eq!(visible()[0].partially_indexed, Some(false));
     }
 
     #[tokio::test]

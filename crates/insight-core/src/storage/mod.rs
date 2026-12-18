@@ -791,18 +791,18 @@ impl Storage {
             .open_collection(namespace)
             .await?
             .context("Collection not found")?;
-        let selection = self.selection_on(&doc, id).await;
+        let selection = self.selection_record_on(&doc, id).await;
         doc.close().await?;
-        Ok(selection?.revision().map(str::to_owned))
+        Ok(selection?.0.revision().map(str::to_owned))
     }
 
-    pub(crate) async fn selection_on(&self, doc: &Doc, id: &str) -> Result<Selection> {
+    async fn selection_record_on(&self, doc: &Doc, id: &str) -> Result<(Selection, Option<Hash>)> {
         let Some(hash) = entry_hash(doc, selection_key(id)).await? else {
-            return Ok(Selection::Absent);
+            return Ok((Selection::Absent, None));
         };
         Ok(match self.read_record(hash).await? {
-            Some(record) => Selection::Known(record),
-            None => Selection::Waiting,
+            Some(record) => (Selection::Known(record), Some(hash)),
+            None => (Selection::Waiting, None),
         })
     }
 
@@ -822,24 +822,14 @@ impl Storage {
         validate_extraction_entry(&entry, document_id, revision).map(Some)
     }
 
-    /// Whether the member and all bytes of its selected extraction are local.
-    pub(crate) async fn evidence_available(&self, head: &DocumentHead) -> Result<bool> {
-        match head.selection.revision().filter(|_| head.record.is_some()) {
-            Some(revision) => self.artifact_complete(revision).await,
-            None => Ok(false),
-        }
-    }
-
-    /// A document's evidence, when its selected extraction is complete locally.
+    /// Read the evidence of a resolved selection, if the artifact is local.
     pub async fn evidence(
         &self,
         namespace_id: NamespaceId,
-        head: &DocumentHead,
+        id: &str,
+        revision: &str,
     ) -> Result<Option<Evidence>> {
-        let Some(revision) = head.selection.revision() else {
-            return Ok(None);
-        };
-        self.artifact_evidence(namespace_id, &head.id, parse_blob_hash(revision)?)
+        self.artifact_evidence(namespace_id, id, parse_blob_hash(revision)?)
             .await
     }
 
@@ -1322,7 +1312,7 @@ impl Storage {
             Self::has_membership_entry(&doc, document_id).await?,
             "Document not found"
         );
-        let selection = self.selection_on(&doc, document_id).await?;
+        let (selection, _) = self.selection_record_on(&doc, document_id).await?;
         let prefix = format!("{EXTRACTION_PREFIX}{document_id}/");
         let stream = doc
             .get_many(Query::single_latest_per_key().key_prefix(prefix.as_bytes()))

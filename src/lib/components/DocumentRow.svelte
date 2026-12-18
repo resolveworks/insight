@@ -82,8 +82,10 @@
 				</span>
 			{/if}
 		</div>
-		{#if document.status.status !== 'ready'}
+		{#if document.status.status === 'waiting_for_content'}
 			<p class="truncate text-xs text-neutral-500">Waiting for content</p>
+		{:else if document.partially_indexed === null}
+			<p class="truncate text-xs text-neutral-500">Text not indexed</p>
 		{/if}
 	{/if}
 	{#snippet actions()}

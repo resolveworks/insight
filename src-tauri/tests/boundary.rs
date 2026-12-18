@@ -586,7 +586,7 @@ fn collections_report_visible_catalog_counts() {
     // A successful blank extraction is a member.
     boundary.import(&collection, &[fixture_path("blank.pdf")]);
     let document = boundary.only_document(&collection);
-    assert_eq!(document["status"]["status"], "ready");
+    assert_eq!(document["status"]["status"], "selected");
     let blank_id = document["id"].as_str().unwrap();
 
     let other = boundary.create_collection("Other");
@@ -628,7 +628,7 @@ fn collections_report_visible_catalog_counts() {
         .expect("reextract_documents should accept a ready document");
     assert_eq!(
         boundary.only_document(&collection)["status"]["status"],
-        "ready"
+        "selected"
     );
 }
 

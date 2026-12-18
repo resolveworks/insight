@@ -45,10 +45,12 @@ impl Storage {
         let Some(membership) = entry_hash(doc, doc_key(id)).await? else {
             return Ok(None);
         };
-        let selection = self.selection_on(doc, id).await?;
+        let (selection, selection_hash) = self.selection_record_on(doc, id).await?;
         let record = self.read_record(membership).await?;
         Ok(Some(DocumentHead {
             id: id.to_owned(),
+            membership_hash: record.as_ref().map(|_| membership),
+            selection_hash,
             record,
             selection,
         }))

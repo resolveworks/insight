@@ -1,261 +1,205 @@
 //! Batched reconciliation of the disposable search index.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use iroh_docs::NamespaceId;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::index_queue::{IndexQueue, Work};
 use crate::research::summary_of;
 use crate::search::{self, CatalogDocument, DocumentBody, SearchIndex};
 use crate::storage::{DocumentHead, Storage};
-
-use super::coverage::Outcome;
-use super::index_queue::IndexQueue;
-use super::progress::ProgressTracker;
 
 // A single oversized extraction still goes through intact.
 const INDEX_BATCH: usize = 20;
 const BODY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Start the sole consumer. Each batch reads current winners inside the same
-/// lane as the immediate membership updates. A later change gets another turn.
-pub fn spawn_index_reconciler(
+pub(super) fn spawn_index_reconciler(
     queue: IndexQueue,
     storage: Arc<Storage>,
-    search_index: SearchIndex,
-    index_lane: Arc<Mutex<()>>,
-    progress: ProgressTracker,
+    index: SearchIndex,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(jobs) = queue.recv_batch(INDEX_BATCH, &cancel).await {
-            let _lane = index_lane.lock().await;
-            let mut groups = HashMap::<_, Vec<_>>::new();
-            for job in &jobs {
-                groups
-                    .entry(job.namespace_id)
-                    .or_default()
-                    .push(job.document_id.as_str());
+        loop {
+            let writer = queue.writer.lock().await;
+            if cancel.is_cancelled() {
+                queue.cancel().await;
+                return;
             }
-            for (namespace, ids) in groups {
-                reconcile(&storage, &search_index, &progress, namespace, &ids, None).await;
+            match queue.next(INDEX_BATCH).await {
+                Work::Catalog(ns, ids) => {
+                    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+                    reconcile(&storage, &index, &queue, ns, &ids).await;
+                }
+                Work::Text(ns, revisions) => {
+                    index_text(&storage, &index, &queue, ns, revisions).await
+                }
+                Work::Stop => return,
+                Work::Idle => {
+                    drop(writer);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = queue.ready.notified() => {},
+                    }
+                }
             }
         }
-        queue.shutdown().await;
     })
 }
 
-/// For a local membership action, commit the visible row now but hand off
-/// any required body to the queue. Otherwise settle both stages here.
+/// Re-read winners under the writer lock. The scan or notification that
+/// identified the difference may already be out of date.
 pub(super) async fn reconcile(
     storage: &Storage,
-    search_index: &SearchIndex,
-    progress: &ProgressTracker,
-    namespace: NamespaceId,
+    index: &SearchIndex,
+    queue: &IndexQueue,
+    ns: NamespaceId,
     ids: &[&str],
-    defer: Option<&IndexQueue>,
 ) {
-    let collection = namespace.to_string();
+    let collection = ns.to_string();
     let mut work = vec![ids];
+    let mut applied = Vec::new();
+    let mut failed = Vec::new();
+    let mut changed = false;
     while let Some(batch) = work.pop() {
-        let mut outcomes = vec![Outcome::CatalogFailed; batch.len()];
-        let result = project(
-            storage,
-            search_index,
-            progress,
-            namespace,
-            batch,
-            &mut outcomes,
-            defer.is_some(),
-        )
-        .await;
-        if let Err(error) = &result {
-            // A rejected input aborts its entire milli transaction. Split only
-            // document errors, never fan out a disk or writer failure.
-            if batch.len() > 1 && search::document_error(error) {
-                let (left, right) = batch.split_at(batch.len() / 2);
-                work.extend([right, left]);
-                continue;
-            }
-        }
-        if outcomes.iter().any(Outcome::failed) {
-            log::error!("Search reconciliation incomplete");
-        }
-        for (&id, outcome) in batch.iter().zip(outcomes) {
-            if let (Some(queue), Outcome::NeedsBody) = (defer, outcome) {
-                queue.enqueue(namespace, id.to_owned()).await;
-            }
-            progress.finish_index(&collection, id, outcome).await;
-        }
-    }
-}
-
-/// Outcomes start unverified. Only a successful catalog commit can advance
-/// them; an evidence failure cannot undo that commit or hide other members.
-async fn project(
-    storage: &Storage,
-    search_index: &SearchIndex,
-    progress: &ProgressTracker,
-    namespace: NamespaceId,
-    ids: &[&str],
-    outcomes: &mut [Outcome],
-    defer: bool,
-) -> anyhow::Result<()> {
-    let collection = namespace.to_string();
-    let mut members = Vec::new();
-    let mut catalog = Vec::new();
-    let mut absent = Vec::new();
-    for (i, head) in storage
-        .document_heads_for(namespace, ids)
-        .await?
-        .into_iter()
-        .enumerate()
-    {
-        match head {
-            Ok(Some(head)) => {
-                let (row, outcome) = catalog_document(storage, namespace, &head).await;
-                catalog.push(row);
-                members.push((i, head, outcome));
-            }
-            Ok(None) => absent.push(i),
-            Err(_) => {} // A read error is not proof of absence.
-        }
-    }
-    if !absent.is_empty() {
-        let remove = absent.iter().map(|&i| ids[i].to_owned()).collect();
-        if let Ok(changed) = search_index
-            .delete_documents(collection.clone(), remove)
-            .await
-        {
-            if changed {
-                progress.catalog_changed(&collection).await;
-            }
-            for i in absent {
-                outcomes[i] = Outcome::Current;
-            }
-        }
-    }
-    if members.is_empty() {
-        return Ok(());
-    }
-    let commit = search_index.write_catalog(catalog).await?;
-    if !commit.changed_collections.is_empty() {
-        progress.catalog_changed(&collection).await;
-    }
-    let mut searchable = Vec::new();
-    for ((i, head, state), needs_body) in members.iter().zip(commit.needs_body) {
-        if *state != Outcome::Current || !head.is_active() {
-            outcomes[*i] = *state;
-        } else if needs_body && defer {
-            outcomes[*i] = Outcome::NeedsBody;
-        } else {
-            outcomes[*i] = Outcome::EvidenceFailed;
-            searchable.push((*i, head, needs_body));
-        }
-    }
-    if searchable.is_empty() {
-        return Ok(());
-    }
-    // A failed write does not invalidate bodies from previous transactions.
-    let write = write_bodies(
-        storage,
-        search_index,
-        progress,
-        namespace,
-        &collection,
-        searchable
-            .iter()
-            .filter_map(|&(_, head, needed)| needed.then_some(head)),
-    )
-    .await;
-    // Read only revision and coverage flags, for both reused and new bodies.
-    let indexed = search::extractions_index_coverage(
-        search_index.reader(),
-        &collection,
-        searchable.iter().map(|(_, head, _)| {
-            (
-                head.id.as_str(),
-                head.selection.revision().expect("readable selection"),
-            )
-        }),
-    )?;
-    for (i, head, _) in searchable {
-        if let Some(partial) = indexed.get(&head.id) {
-            outcomes[i] = if *partial {
-                Outcome::Partial
-            } else {
-                Outcome::Current
-            };
-        }
-    }
-    write
-}
-
-async fn write_bodies<'a>(
-    storage: &Storage,
-    search_index: &SearchIndex,
-    progress: &ProgressTracker,
-    namespace: NamespaceId,
-    collection: &str,
-    heads: impl Iterator<Item = &'a DocumentHead>,
-) -> anyhow::Result<()> {
-    let mut bodies = Vec::new();
-    let mut size = 0;
-    for head in heads {
-        let Ok(Some(evidence)) = storage.evidence(namespace, head).await else {
+        let Ok(heads) = storage.document_heads_for(ns, batch).await else {
+            failed.extend_from_slice(batch);
             continue;
         };
-        size += evidence.text.len();
-        bodies.push(DocumentBody {
-            result_revision: head
-                .selection
-                .revision()
-                .expect("readable selection")
-                .to_owned(),
-            document_id: head.id.clone(),
-            content: evidence.text,
-            collection_id: collection.to_owned(),
-        });
-        if size >= BODY_BATCH_BYTES {
-            search_index
-                .index_bodies(std::mem::take(&mut bodies))
-                .await?;
-            progress.catalog_changed(collection).await;
-            size = 0;
+        let mut catalog = Vec::new();
+        let mut members = Vec::new();
+        let mut absent = Vec::new();
+        for (&id, head) in batch.iter().zip(heads) {
+            match head {
+                Ok(Some(head)) => {
+                    catalog.push(catalog_document(&collection, &head));
+                    members.push(id);
+                }
+                Ok(None) => absent.push(id),
+                Err(_) => failed.push(id), // A read failure is not proof of absence.
+            }
+        }
+        if !absent.is_empty() {
+            let remove = absent.iter().map(|&id| id.to_owned()).collect();
+            match index.delete_documents(collection.clone(), remove).await {
+                Ok(deleted) => {
+                    changed |= deleted;
+                }
+                Err(_) => failed.extend(absent),
+            }
+        }
+        if catalog.is_empty() {
+            continue;
+        }
+        match index.write_catalog(catalog).await {
+            Ok(commit) => {
+                changed |= commit.changed;
+                applied.extend(members.into_iter().zip(commit.rows));
+            }
+            // A malformed document can abort a whole transaction. Don't
+            // multiply disk or writer failures into per-document retries.
+            Err(error) if batch.len() > 1 && search::document_error(&error) => {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                work.extend([right, left]);
+            }
+            Err(_) => failed.extend(members),
         }
     }
-    if !bodies.is_empty() {
-        search_index.index_bodies(bodies).await?;
-        progress.catalog_changed(collection).await;
+    if changed {
+        queue.progress.catalog_changed(&collection).await;
     }
-    Ok(())
+    if !failed.is_empty() {
+        log::error!("Search catalog reconciliation incomplete");
+    }
+    queue
+        .update(ns, |c| {
+            for id in ids {
+                c.forget(id);
+            }
+            for (id, row) in applied {
+                c.record(id.to_owned(), row);
+            }
+            for id in failed {
+                c.catalog_failed.insert(id.to_owned());
+            }
+            c.writing = false;
+        })
+        .await;
 }
 
-async fn catalog_document(
+fn catalog_document(collection: &str, head: &DocumentHead) -> CatalogDocument {
+    CatalogDocument {
+        collection_id: collection.to_owned(),
+        summary: summary_of(head),
+        selected_revision: head.selection.revision().map(str::to_owned),
+        membership_hash: head.membership_hash,
+        selection_hash: head.selection_hash,
+    }
+}
+
+/// Only an active selection missing from milli requires opening an extraction.
+async fn index_text(
     storage: &Storage,
-    namespace: NamespaceId,
-    head: &DocumentHead,
-) -> (CatalogDocument, Outcome) {
-    let complete = storage.evidence_available(head).await;
-    let outcome = if head.record.is_none() {
-        Outcome::Unnamed
-    } else if complete.is_err() {
-        Outcome::EvidenceFailed
-    } else if head.is_active() && matches!(complete, Ok(false)) {
-        Outcome::Waiting
-    } else {
-        Outcome::Current
-    };
-    (
-        CatalogDocument {
-            collection_id: namespace.to_string(),
-            summary: summary_of(head, matches!(complete, Ok(true))),
-            selected_revision: head.selection.revision().map(str::to_owned),
-        },
-        outcome,
-    )
+    index: &SearchIndex,
+    queue: &IndexQueue,
+    ns: NamespaceId,
+    revisions: Vec<(String, String)>,
+) {
+    let collection = ns.to_string();
+    let mut bodies = Vec::new();
+    let mut ids = Vec::new();
+    let mut waiting = Vec::new();
+    let mut failed = Vec::new();
+    let mut size = 0;
+    for (id, revision) in revisions {
+        match storage.evidence(ns, &id, &revision).await {
+            Ok(Some(evidence)) => {
+                size += evidence.text.len();
+                ids.push(id.clone());
+                bodies.push(DocumentBody {
+                    selected_revision: revision,
+                    document_id: id,
+                    content: evidence.text,
+                    collection_id: collection.clone(),
+                });
+                if size >= BODY_BATCH_BYTES {
+                    break;
+                }
+            }
+            Ok(None) => waiting.push(id),
+            Err(_) => failed.push(id),
+        }
+    }
+    let mut partial = Vec::new();
+    if !bodies.is_empty() {
+        match index.index_bodies(bodies).await {
+            Ok(partial_ids) => {
+                queue.progress.catalog_changed(&collection).await;
+                partial = partial_ids;
+            }
+            Err(_) => failed.append(&mut ids),
+        }
+    }
+    if !failed.is_empty() {
+        log::error!("Search text indexing incomplete");
+    }
+    queue
+        .update(ns, |c| {
+            c.partial.extend(partial);
+            for id in ids {
+                c.missing.remove(&id);
+            }
+            for id in waiting {
+                let revision = c.missing.remove(&id).expect("missing text");
+                c.waiting.insert(id, revision);
+            }
+            for id in failed {
+                let revision = c.missing.remove(&id).expect("missing text");
+                c.evidence_failed.insert(id, revision);
+            }
+        })
+        .await;
 }
 
 #[cfg(test)]
@@ -267,7 +211,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use crate::pipeline::progress::{ExtractionKind, ExtractionOutcome};
+    use crate::pipeline::progress::{ExtractionKind, ExtractionOutcome, ProgressTracker};
     use crate::research::DocumentStatus;
     use crate::storage::{doc_key, selection_key, SelectionRecord};
     use crate::{search, AppEvent, Diagnostics, Extraction, PipelineProgress};
@@ -412,8 +356,6 @@ mod tests {
                 self.queue.clone(),
                 self.storage.clone(),
                 self.search_index.clone(),
-                Arc::default(),
-                self.progress.clone(),
                 self.cancel.child_token(),
             )
         }
@@ -495,46 +437,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evidence_commit_refreshes_coverage_while_busy() {
+    async fn unfinished_text_commit_refreshes_coverage_without_blocking_the_list() {
+        use crate::pipeline::SearchState;
         let mut test = Fixture::new().await;
-        let namespace = test.namespace;
-        let collection = namespace.to_string();
-        let (id, revision) = test.publish(namespace).await;
-        let head = test
-            .storage
-            .document_head(namespace, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        // Start with a catalog row whose selected evidence still needs indexing.
+        let ns = test.namespace;
+        let collection = ns.to_string();
+        let (id, _) = test.publish(ns).await;
+        let head = test.storage.document_head(ns, &id).await.unwrap().unwrap();
+        // Stop at the transaction boundary between catalog and text.
         test.search_index
-            .write_catalog(vec![CatalogDocument {
-                collection_id: collection.clone(),
-                summary: summary_of(&head, true),
-                selected_revision: Some(revision),
-            }])
+            .write_catalog(vec![catalog_document(&collection, &head)])
             .await
             .unwrap();
-        let page =
-            search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
-        assert_eq!(page.documents[0].partially_indexed, None);
-
-        let worker = test.start();
-        let import = test
+        let settings = crate::config::SettingsFile::new(test.dir.path().join("settings.json"));
+        let (pipeline, events) = crate::Pipeline::new(
+            test.storage.clone(),
+            test.search_index.clone(),
+            Arc::new(settings),
+        );
+        test.events = events;
+        let import = pipeline
             .progress
             .begin(&collection, ExtractionKind::Import, 1)
             .await;
-        test.queue.enqueue(namespace, id).await;
-        let coverage = test
-            .wait_progress(namespace, |p| p.listing_revision > 0)
+        pipeline.watch(ns).await.unwrap();
+        test.wait_progress(ns, |p| {
+            p.search.catalog == SearchState::Ready && p.search.evidence == SearchState::Updating
+        })
+        .await;
+        assert_eq!(
+            search::catalog_counts(&test.index, [collection.as_str()]).unwrap(),
+            [1]
+        );
+        let committed = test
+            .wait_progress(ns, |p| {
+                p.listing_revision > 0 && p.search.evidence == SearchState::Ready
+            })
             .await;
-        assert!(coverage.is_active());
+        assert!(committed.is_active());
         let page =
             search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.documents[0].partially_indexed, Some(false));
         import.settle(ExtractionOutcome::Completed).await;
-        test.wait_idle(namespace).await;
-        test.stop(worker).await;
+        test.wait_idle(ns).await;
+        pipeline.shutdown_and_join().await.unwrap();
+        test.cancel.cancel();
+        test.progress.shutdown().await.unwrap();
+        test.storage.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -586,19 +535,12 @@ mod tests {
             .await;
         test.queue.enqueue(unrelated, other.clone()).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
-        let queue = test.queue.clone();
-        let close = queue.close_collection(test.namespace);
-        tokio::pin!(close);
-        assert!(futures::poll!(&mut close).is_pending());
-
-        // The unrelated job cannot commit while this LMDB writer is held.
-        // Closing must discard the target job without waiting for that commit.
-        let index = test.index.clone();
-        let writer_gate = index.write_txn().unwrap();
-        let worker = test.start();
-        timeout(DEADLINE, close).await.unwrap();
+        // Closing one collection need not wait for the worker to process another.
+        timeout(DEADLINE, test.queue.close_collection(test.namespace))
+            .await
+            .unwrap();
         assert!(test.is_active(unrelated).await);
-        drop(writer_gate);
+        let worker = test.start();
         test.wait_idle(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);

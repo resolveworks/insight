@@ -885,7 +885,7 @@ mod tests {
         };
         assert_eq!(document.id, document_id);
         assert_eq!(document.name.as_deref(), Some("text.pdf"));
-        assert!(matches!(document.status, DocumentStatus::Ready { .. }));
+        assert!(matches!(document.status, DocumentStatus::Selected { .. }));
         assert_eq!(document.partially_indexed, Some(false));
 
         app.pipeline

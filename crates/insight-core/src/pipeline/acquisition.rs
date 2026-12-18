@@ -130,6 +130,8 @@ pub(super) async fn run(
                     acquire(&doc, &storage, &index, &peers, group)
                 })
                 .await;
+            // A newly available artifact can fill a gap in any collection.
+            // Only the catalog decides which revision needs indexing.
             index.content_changed().await;
             let _ = events.send(AppEvent::CollectionInvalidated { namespace });
         };
@@ -160,15 +162,6 @@ async fn acquire(
         }
         if let Some(id) = document_id_from_key(key) {
             index.enqueue(doc.id(), id.to_owned()).await;
-        } else if let Some((id, root)) = extraction_key_parts(key) {
-            // Alternatives are shared in full but never replace the indexed default.
-            match storage.selection_on(doc, id).await {
-                Ok(selection) if selection.revision() == Some(root) => {
-                    index.enqueue(doc.id(), id.to_owned()).await;
-                }
-                Ok(_) => {}
-                Err(_) => log::warn!("Cannot read shared selection"),
-            }
         }
     }
 }

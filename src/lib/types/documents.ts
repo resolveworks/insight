@@ -41,16 +41,14 @@ export type MembershipView =
 	{ state: 'active' } | { state: 'trashed'; by: string; at: string };
 
 /**
- * What a reader can honestly say about a document's content right now.
+ * The selection known to the catalog, not a guarantee of readability.
  *
  * A document is never shown with a false blank name or a fabricated state:
  * `waiting_for_content` means a record has not arrived, not that the file is
  * empty or broken.
  */
 export type DocumentStatus =
-	| { status: 'waiting_for_content' }
-	| { status: 'waiting_for_evidence' }
-	| { status: 'ready'; mime: string };
+	{ status: 'waiting_for_content' } | { status: 'selected'; mime: string };
 
 /** One document as a listing reports it. */
 export interface DocumentSummary {
@@ -63,7 +61,7 @@ export interface DocumentSummary {
 	imported_by: string | null;
 	imported_at: string | null;
 	status: DocumentStatus;
-	/** `null` while the document has no index record. */
+	/** `null` while the selected revision is not searchable. */
 	partially_indexed: boolean | null;
 }
 

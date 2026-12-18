@@ -169,18 +169,14 @@ impl From<DocumentRecord> for DocumentMetadata {
     }
 }
 
-/// What a reader can honestly say about a document's content right now.
+/// What the catalog knows about a document’s selection, not its readability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DocumentStatus {
-    /// The document is known, but content it needs has not arrived yet: its
-    /// membership record, or the extraction an import or a peer published.
+    /// The membership or selection record has not arrived yet.
     WaitingForContent,
-    /// The document's extraction is published, but its artifact is not
-    /// complete locally.
-    WaitingForEvidence,
-    /// The document's extraction is published and readable.
-    Ready {
+    /// The selected revision is known. Only a read establishes availability.
+    Selected {
         /// The MIME type the extractor detected for the original.
         mime: String,
     },
@@ -893,21 +889,17 @@ fn figure_handles(resources: &[ResourceRef]) -> Vec<FigureHandle> {
         .collect()
 }
 
-/// Build one document's listing summary.
-///
-/// `evidence_available` is whether the selected extraction's whole artifact is
-/// complete locally. Search coverage is supplied separately by the index.
-pub(crate) fn summary_of(head: &DocumentHead, evidence_available: bool) -> DocumentSummary {
+/// Build the listing from the two published records, without opening the extraction.
+pub(crate) fn summary_of(head: &DocumentHead) -> DocumentSummary {
     let membership = head
         .record
         .as_ref()
         .map(|record| MembershipView::from(&record.membership));
 
     let status = match (&head.record, &head.selection) {
-        (Some(_), Selection::Known(selection)) if evidence_available => DocumentStatus::Ready {
+        (Some(_), Selection::Known(selection)) => DocumentStatus::Selected {
             mime: selection.mime.clone(),
         },
-        (Some(_), Selection::Known(_)) => DocumentStatus::WaitingForEvidence,
         _ => DocumentStatus::WaitingForContent,
     };
 

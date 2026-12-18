@@ -63,7 +63,7 @@ function summary(overrides: Partial<DocumentSummary> = {}): DocumentSummary {
 		imported_by: 'a1b2c3d4e5f6',
 		imported_at: '2024-01-15T10:30:00Z',
 		status: {
-			status: 'ready',
+			status: 'selected',
 			mime: 'application/pdf',
 		},
 		partially_indexed: false,
@@ -484,6 +484,16 @@ describe('Collection documents page', () => {
 		expect(
 			screen.queryByText('Partial search coverage'),
 		).not.toBeInTheDocument();
+	});
+
+	it('distinguishes unindexed text from a missing record', () => {
+		renderPage({ documents: [summary({ partially_indexed: null })], total: 1 });
+		expect(screen.getByText('Text not indexed')).toBeVisible();
+		expect(screen.queryByText('Waiting for content')).not.toBeInTheDocument();
+		expect(screen.getByRole('link', { name: /report\.pdf/ })).toHaveAttribute(
+			'href',
+			'/collections/col1/documents/doc1',
+		);
 	});
 
 	it('renders a known document whose name and membership have not arrived', () => {

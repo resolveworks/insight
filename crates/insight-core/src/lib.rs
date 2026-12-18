@@ -480,17 +480,8 @@ impl AppState {
             self.pipeline.scan_failed().await;
             return;
         };
-        let mut indexed = search::catalog_ids(self.search_index.reader()).ok();
         for namespace_id in &collections {
-            let ids = indexed
-                .as_mut()
-                .map(|all| all.remove(&namespace_id.to_string()).unwrap_or_default());
-            if self
-                .pipeline
-                .watch_and_verify(*namespace_id, ids)
-                .await
-                .is_err()
-            {
+            if self.pipeline.watch(*namespace_id).await.is_err() {
                 log::error!("Failed to watch collection at startup");
                 continue;
             }
@@ -502,17 +493,21 @@ impl AppState {
 
         // A crash between removing a namespace and deleting its index rows
         // leaves records that no live collection scan can discover.
-        for (collection, ids) in indexed.unwrap_or_default() {
-            let ids: Vec<_> = ids.into_iter().collect();
-            for chunk in ids.chunks(128) {
+        let index = self.search_index.reader().clone();
+        if let Ok(Ok(mut indexed)) =
+            tokio::task::spawn_blocking(move || search::indexed_collections(&index)).await
+        {
+            for namespace in &collections {
+                indexed.remove(&namespace.to_string());
+            }
+            for collection in indexed {
                 if self
                     .search_index
-                    .delete_documents(collection.clone(), chunk.to_vec())
+                    .delete_collection_documents(collection)
                     .await
                     .is_err()
                 {
                     log::error!("Failed to remove obsolete search records");
-                    break;
                 }
             }
         }

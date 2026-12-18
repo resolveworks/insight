@@ -264,7 +264,11 @@ async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() 
     let id = app.known_document(ns, "source.txt", b"source", run).await;
     let storage = &app.state.storage;
     let head = app.head(ns, &id).await;
-    let evidence = storage.evidence(ns, &head).await.unwrap().unwrap();
+    let evidence = storage
+        .evidence(ns, &id, head.selection.revision().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let links: Vec<_> = evidence
         .resources
         .iter()

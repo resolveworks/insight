@@ -1,88 +1,129 @@
-//! Only exceptions to full local coverage need to be remembered. Reconstructed
-//! on every open; these sets are not an inventory or a second work queue.
+//! Per-collection differences between the catalog, indexed text and storage.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{SearchCoverage, SearchState};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
-    Current,
-    NeedsBody,
-    Unnamed,
-    Waiting,
-    Partial,
-    CatalogFailed,
-    EvidenceFailed,
-}
-
-impl Outcome {
-    pub fn failed(&self) -> bool {
-        matches!(self, Self::CatalogFailed | Self::EvidenceFailed)
-    }
-}
+use crate::search::IndexedEntry;
+use crate::storage::{DOC_PREFIX, SELECTION_PREFIX};
 
 #[derive(Default)]
 pub(super) struct Coverage {
     pub scanning: bool,
     pub scan_failed: bool,
     pub observing_failed: bool,
-    checking: bool,
-    pub pending: usize,
+    pub checking: bool,
+    // Changes arriving while a batch is running stay dirty for the next read.
+    pub dirty: BTreeSet<String>,
+    pub writing: bool,
+    // Only active selections without indexed text. A new catalog observation
+    // replaces the revision here, so no stale text jobs can outlive it.
+    pub missing: BTreeMap<String, String>,
     unnamed: HashSet<String>,
-    waiting: HashSet<String>,
-    partial: HashSet<String>,
-    catalog_failed: HashSet<String>,
-    evidence_failed: HashSet<String>,
+    unselected: HashSet<String>,
+    pub waiting: BTreeMap<String, String>,
+    pub partial: HashSet<String>,
+    pub catalog_failed: HashSet<String>,
+    pub evidence_failed: BTreeMap<String, String>,
 }
 
 impl Coverage {
-    pub fn record(&mut self, id: &str, outcome: Outcome) {
-        for (set, condition) in [
-            (&mut self.unnamed, Outcome::Unnamed),
-            (&mut self.waiting, Outcome::Waiting),
-            (&mut self.partial, Outcome::Partial),
-            (&mut self.catalog_failed, Outcome::CatalogFailed),
-            (&mut self.evidence_failed, Outcome::EvidenceFailed),
-        ] {
-            if outcome == condition {
-                set.insert(id.to_owned());
-            } else {
-                set.remove(id);
+    pub fn forget(&mut self, id: &str) {
+        self.unnamed.remove(id);
+        self.unselected.remove(id);
+        self.waiting.remove(id);
+        self.partial.remove(id);
+        self.missing.remove(id);
+        self.catalog_failed.remove(id);
+        self.evidence_failed.remove(id);
+    }
+
+    /// Compare the two inventories. A selection without a membership entry
+    /// is not a document. Anything left over in milli may need removing.
+    pub fn compare(
+        entries: &[iroh_docs::Entry],
+        mut rows: HashMap<String, IndexedEntry>,
+    ) -> anyhow::Result<Self> {
+        let mut selections = HashMap::new();
+        let mut members = Vec::new();
+        for entry in entries {
+            let key = std::str::from_utf8(entry.key())?;
+            if let Some(id) = key.strip_prefix(DOC_PREFIX) {
+                members.push((id, entry.content_hash()));
+            } else if let Some(id) = key.strip_prefix(SELECTION_PREFIX) {
+                selections.insert(id, entry.content_hash());
+            }
+        }
+        let mut coverage = Self::default();
+        for (id, membership) in members {
+            match rows.remove_entry(id) {
+                Some((id, row))
+                    if row.membership_hash == Some(membership)
+                        && row.selection_hash == selections.get(id.as_str()).copied() =>
+                {
+                    coverage.record(id, row);
+                }
+                _ => {
+                    coverage.dirty.insert(id.to_owned());
+                }
+            }
+        }
+        coverage.dirty.extend(rows.into_keys());
+        Ok(coverage)
+    }
+
+    pub fn record(&mut self, id: String, row: IndexedEntry) {
+        if row.membership_hash.is_none() {
+            self.unnamed.insert(id);
+        } else if row.active {
+            match (row.selected_revision, row.indexed) {
+                (None, _) => {
+                    self.unselected.insert(id);
+                }
+                (Some(revision), None) => {
+                    self.missing.insert(id, revision);
+                }
+                (_, Some(true)) => {
+                    self.partial.insert(id);
+                }
+                (_, Some(false)) => {}
             }
         }
     }
 
-    pub fn unresolved(&self) -> impl Iterator<Item = &String> {
-        self.unnamed
-            .iter()
-            .chain(&self.waiting)
-            .chain(&self.catalog_failed)
-            .chain(&self.evidence_failed)
+    pub fn content_changed(&mut self) {
+        for ids in [&self.unnamed, &self.unselected, &self.catalog_failed] {
+            self.dirty.extend(ids.iter().cloned());
+        }
+        self.missing.append(&mut self.waiting);
+        self.missing.append(&mut self.evidence_failed);
+    }
+
+    pub fn busy(&self) -> bool {
+        self.scanning || self.writing || !self.dirty.is_empty() || !self.missing.is_empty()
     }
 
     pub fn snapshot(&mut self) -> SearchCoverage {
-        // A live update queued during a scan must settle before we certify it.
-        self.checking = self.scanning || (self.checking && self.pending != 0);
+        let updating = self.writing || !self.dirty.is_empty();
+        self.checking = self.scanning || (self.checking && updating);
         let catalog = if self.checking {
             SearchState::Checking
         } else if self.scan_failed || self.observing_failed || !self.catalog_failed.is_empty() {
             SearchState::Incomplete
-        } else if self.pending != 0 {
+        } else if updating {
             SearchState::Updating
         } else {
             SearchState::Ready
         };
-        let evidence = if catalog == SearchState::Ready && !self.evidence_failed.is_empty() {
-            SearchState::Incomplete
-        } else {
-            catalog
+        let evidence = match catalog {
+            SearchState::Ready if !self.evidence_failed.is_empty() => SearchState::Incomplete,
+            SearchState::Ready if !self.missing.is_empty() => SearchState::Updating,
+            state => state,
         };
         SearchCoverage {
             catalog,
             evidence,
             unnamed: self.unnamed.len(),
-            waiting: self.waiting.len(),
+            waiting: self.unselected.len() + self.waiting.len(),
             partial: self.partial.len(),
         }
     }

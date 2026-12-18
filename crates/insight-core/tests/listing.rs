@@ -141,7 +141,7 @@ async fn list_documents_reports_coverage_for_the_indexed_revision() {
     let page = list_documents(&app, ns).await;
     let document = &page.documents[0];
     assert_eq!(document.id, id);
-    assert!(matches!(document.status, DocumentStatus::Ready { .. }));
+    assert!(matches!(document.status, DocumentStatus::Selected { .. }));
     assert_eq!(document.partially_indexed, Some(false));
 
     // A peer's selection can arrive before the artifact it names.
@@ -165,7 +165,11 @@ async fn list_documents_reports_coverage_for_the_indexed_revision() {
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
     let page = list_documents(&app, ns).await;
-    assert_eq!(page.documents[0].status, DocumentStatus::WaitingForEvidence);
+    assert!(matches!(
+        page.documents[0].status,
+        DocumentStatus::Selected { .. }
+    ));
+    assert_eq!(page.coverage.waiting, 1);
     assert_eq!(page.documents[0].partially_indexed, None);
     app.stop().await;
 }

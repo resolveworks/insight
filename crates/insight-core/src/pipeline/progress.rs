@@ -11,7 +11,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::coverage::{Coverage, Outcome};
 use super::{AppEvent, FailedFile};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -126,7 +125,7 @@ struct Reader {
 #[derive(Default)]
 struct CollectionProgress {
     snapshot: PipelineProgress,
-    coverage: Coverage,
+    indexing: bool,
     last_emitted_revision: u64,
     outstanding: HashMap<u64, usize>,
     failures: Vec<FailedFile>,
@@ -136,8 +135,7 @@ struct CollectionProgress {
 
 impl CollectionProgress {
     fn refresh_active(&mut self) -> bool {
-        let active =
-            !self.outstanding.is_empty() || self.coverage.pending > 0 || self.coverage.scanning;
+        let active = !self.outstanding.is_empty() || self.indexing;
         let changed = self.snapshot.active != active;
         self.snapshot.active = active;
         changed
@@ -285,11 +283,10 @@ impl ProgressTracker {
         Ok(())
     }
 
-    pub(super) async fn update_search(&self, id: &str, change: impl FnOnce(&mut Coverage)) {
+    pub(super) async fn update_search(&self, id: &str, next: SearchCoverage, indexing: bool) {
         let mut state = self.state.lock().await;
         let collection = state.collection_or_insert(id);
-        change(&mut collection.coverage);
-        let next = collection.coverage.snapshot();
+        collection.indexing = indexing;
         let active_changed = collection.refresh_active();
         let previous = collection.snapshot.search;
         if active_changed || previous != next {
@@ -302,44 +299,6 @@ impl ProgressTracker {
                     || previous.evidence != next.evidence,
             );
         }
-    }
-
-    pub(super) async fn scan_failed(&self) {
-        let mut state = self.state.lock().await;
-        let ids = state
-            .collections
-            .iter()
-            .filter(|(_, c)| c.coverage.scanning)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in ids {
-            let collection = state.collection_mut(&id);
-            collection.coverage.scanning = false;
-            collection.coverage.scan_failed = true;
-            collection.snapshot.search = collection.coverage.snapshot();
-            collection.refresh_active();
-            self.changed(&mut state, &id, true);
-        }
-    }
-
-    pub(super) async fn finish_index(&self, collection: &str, id: &str, outcome: Outcome) {
-        self.update_search(collection, |search| {
-            search.record(id, outcome);
-            search.pending -= 1;
-        })
-        .await;
-    }
-
-    pub(super) async fn unresolved(&self) -> Vec<(iroh_docs::NamespaceId, String)> {
-        let state = self.state.lock().await;
-        let mut unresolved = Vec::new();
-        for (collection, progress) in &state.collections {
-            let Ok(ns) = collection.parse::<iroh_docs::NamespaceId>() else {
-                continue;
-            };
-            unresolved.extend(progress.coverage.unresolved().map(|id| (ns, id.clone())));
-        }
-        unresolved
     }
 
     /// Join outstanding requests of the same kind, or start a fresh period.
@@ -729,7 +688,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn catalog_changes_coalesce_without_delaying_snapshot_reads() {
         let (progress, mut events) = tracker();
-        progress.update_search(COLLECTION, |c| c.pending += 1).await;
+        progress
+            .update_search(COLLECTION, SearchCoverage::default(), true)
+            .await;
         let started = snapshot(events.try_recv().unwrap());
         progress.catalog_changed(COLLECTION).await;
         let first = progress.get(COLLECTION).await.unwrap();
@@ -742,7 +703,9 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         // A milestone can overtake deferred updates, but events remain ordered.
-        progress.update_search("other", |c| c.pending += 1).await;
+        progress
+            .update_search("other", SearchCoverage::default(), true)
+            .await;
         let other = snapshot(events.try_recv().unwrap());
         let emitted = next_progress(&mut events).await;
         assert!(emitted.revision > other.revision);
@@ -825,7 +788,9 @@ mod tests {
         assert!(progress.get(COLLECTION).await.is_none());
         assert!(progress.get_all_active().await.is_empty());
 
-        progress.update_search("other", |c| c.pending += 1).await;
+        progress
+            .update_search("other", SearchCoverage::default(), true)
+            .await;
         progress.catalog_changed("other").await;
         let other = progress.get("other").await.unwrap();
         assert!(other.listing_revision > before.listing_revision);

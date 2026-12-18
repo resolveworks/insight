@@ -4,10 +4,7 @@
 		collectionDisplayName,
 		documentCountLabel,
 	} from '#lib/api/collection.js';
-	import {
-		isCatalogComplete,
-		pipelineProgressFor,
-	} from '#lib/pipeline.svelte.js';
+	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import type { Collection } from '#lib/types/documents.js';
 
 	interface Props {
@@ -16,22 +13,29 @@
 	}
 
 	let { collection, href }: Props = $props();
-	const progress = $derived(pipelineProgressFor(collection.id));
+	const status = $derived.by(() => {
+		if (collection.name === null) return 'Waiting for first sync';
+		const progress = pipelineProgressFor(collection.id);
+		if (progress?.import?.active) return 'Importing files…';
+		if (progress?.reextraction?.active) return 'Re-extracting documents…';
+		const search = progress?.search;
+		switch (search?.catalog) {
+			case 'checking':
+				return 'Checking the document list…';
+			case 'updating':
+				return 'Updating the document list…';
+			case 'incomplete':
+				return 'The document list may be incomplete or out of date.';
+		}
+		if (search?.unnamed)
+			return `Waiting for filenames to sync for ${documentCountLabel(search.unnamed)}.`;
+		return documentCountLabel(collection.document_count);
+	});
 </script>
 
 <Card {href} padding="sm">
 	<h3 class="text-sm font-semibold text-neutral-800">
 		{collectionDisplayName(collection)}
 	</h3>
-	{#if collection.name === null}
-		<p class="mt-1 text-sm text-neutral-500">Waiting for first sync</p>
-	{:else if progress?.import?.active}
-		<p class="mt-1 text-sm text-neutral-500">Importing files…</p>
-	{:else if progress?.reextraction?.active}
-		<p class="mt-1 text-sm text-neutral-500">Re-extracting documents…</p>
-	{:else if isCatalogComplete(progress?.search)}
-		<p class="mt-1 text-sm text-neutral-500">
-			{documentCountLabel(collection.document_count)}
-		</p>
-	{/if}
+	<p class="mt-1 text-sm text-neutral-500">{status}</p>
 </Card>

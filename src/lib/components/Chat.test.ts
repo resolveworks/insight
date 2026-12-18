@@ -617,7 +617,7 @@ describe('Chat', () => {
 								id: 'doc-1',
 								name: 'Report.docx',
 								membership: { state: 'active' },
-								status: { status: 'waiting_for_evidence' },
+								status: { status: 'selected', mime: 'text/plain' },
 								imported_at: null,
 								imported_by: null,
 								partially_indexed: null,
