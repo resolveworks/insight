@@ -61,7 +61,7 @@
 		hideRows
 			? 'Checking the document list…'
 			: search?.catalog === 'incomplete'
-				? 'The document list is incomplete. Some documents may be missing from search results.'
+				? 'The document list may be incomplete or out of date.'
 				: null,
 	);
 

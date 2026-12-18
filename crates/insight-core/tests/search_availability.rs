@@ -93,37 +93,40 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
         wait_for_coverage(&app, namespace, SearchState::Ready).await;
     }
 
-    let broken = app
-        .import_file(left, "before.txt", b"obsolete canary")
-        .await;
+    let broken = app.import_file(left, "before.txt", b"obsolete text").await;
     app.wait_for_hits(left, "obsolete", 1).await;
     write_membership(&app, left, &broken, b"not valid JSON".to_vec()).await;
     wait_for_coverage(&app, left, SearchState::Incomplete).await;
 
-    // A previous searchable revision must not survive a failed membership update.
-    assert!(app.search(left, "obsolete", 10).await.hits.is_empty());
-    assert!(matches!(
-        app.research()
-            .find(left, &broken, None, "obsolete", 0)
-            .await,
-        Err(insight_core::research::ResearchError::NotFound { .. })
-    ));
+    // A failed update leaves the last indexed version visible with a warning.
+    let stale = app.search(left, "obsolete", 10).await;
+    assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
+    assert!(matches!(stale.hits.as_slice(), [hit] if hit.document_id == broken));
+
+    let found = app
+        .research()
+        .find(left, &broken, None, "obsolete", 0)
+        .await
+        .unwrap();
+    assert_eq!(found.coverage.evidence, SearchState::Incomplete);
+    assert_eq!(found.passages.len(), 1);
 
     // Healthy evidence can still be updated in the affected collection.
     app.commit_text(left, &left_id, "Updated canary evidence")
         .await;
     app.wait_for_hits(left, "updated", 1).await;
     wait_for_coverage(&app, left, SearchState::Incomplete).await;
-    for (namespace, id, state) in [
-        (left, &left_id, SearchState::Incomplete),
-        (right, &right_id, SearchState::Ready),
+    for (namespace, id, state, total) in [
+        (left, &left_id, SearchState::Incomplete, 2),
+        (right, &right_id, SearchState::Ready, 1),
     ] {
         let results = app.search(namespace, "canary", 10).await;
         assert_eq!(results.coverage.evidence, state);
         assert!(matches!(results.hits.as_slice(), [hit] if &hit.document_id == id));
         let page = app.research().documents(namespace, 10).await.unwrap();
         assert_eq!(page.coverage.catalog, state);
-        assert!(matches!(page.documents.as_slice(), [row] if &row.id == id));
+        assert_eq!(page.total, total);
+        assert!(page.documents.iter().any(|row| &row.id == id));
     }
 
     let record = DocumentRecord {

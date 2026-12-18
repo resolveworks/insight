@@ -410,7 +410,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 		}),
 	);
 	expect(screen.getByRole('status')).toHaveTextContent(
-		'Document search is incomplete.',
+		'Search results may be incomplete or out of date.',
 	);
 });
 
@@ -473,7 +473,9 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 			search: searchCoverage({ evidence: 'incomplete', partial: 1 }),
 		}),
 	);
-	expect(notice).toHaveTextContent('Document search is incomplete.');
+	expect(notice).toHaveTextContent(
+		'Search results may be incomplete or out of date.',
+	);
 	expect(notice).toHaveTextContent(
 		'Only part of the text is searchable for 1 document.',
 	);

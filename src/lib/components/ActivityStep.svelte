@@ -13,7 +13,9 @@
 {#snippet coverageNote(coverage: SearchCoverage)}
 	{#if coverage.catalog !== 'ready' || coverage.evidence !== 'ready' || coverage.waiting || coverage.unnamed || coverage.partial}
 		<p class="text-sm text-amber-800">
-			Search coverage was incomplete.
+			{coverage.catalog === 'incomplete'
+				? 'Search results may have been incomplete or out of date.'
+				: 'Search coverage was incomplete.'}
 			{#if coverage.unnamed}Awaiting filenames: {coverage.unnamed}.{/if}
 			{#if coverage.waiting}Awaiting content: {coverage.waiting}.{/if}
 			{#if coverage.partial}Partially indexed: {coverage.partial}.{/if}

@@ -55,7 +55,7 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
             SearchState::Ready => "ready",
             SearchState::Checking => "being checked (coverage not yet verified)",
             SearchState::Updating => "updating (results may be incomplete)",
-            SearchState::Incomplete => "incomplete (some changes could not be indexed)",
+            SearchState::Incomplete => "incomplete (results may be missing or out of date)",
         }
     }
 

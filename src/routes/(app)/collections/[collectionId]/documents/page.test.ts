@@ -330,7 +330,9 @@ describe('Filename search coverage', () => {
 		).toBeDisabled();
 		await publish({ catalog: 'incomplete' });
 		await act(() => matches.resolve(['doc1']));
-		expect(screen.getByText(/The document list is incomplete/)).toBeVisible();
+		expect(
+			screen.getByText('The document list may be incomplete or out of date.'),
+		).toBeVisible();
 		expect(selectAll()).toBeDisabled();
 		expect(
 			screen.getByRole('checkbox', { name: 'Select report.pdf' }),

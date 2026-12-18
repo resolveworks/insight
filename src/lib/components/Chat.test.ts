@@ -434,7 +434,10 @@ describe('Chat', () => {
 						hits: [],
 						total_hits: 0,
 						more: false,
-						coverage: searchCoverage({ evidence: 'incomplete' }),
+						coverage: searchCoverage({
+							catalog: 'incomplete',
+							evidence: 'incomplete',
+						}),
 					}),
 					item('2-1', 'tool_result', {
 						name: 'search_collection',
@@ -448,7 +451,11 @@ describe('Chat', () => {
 		expect(empty).toBeVisible();
 		expect(screen.getByText('No results')).toBeVisible();
 		expect(screen.getByText('Search interrupted')).toBeVisible();
-		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
+		expect(
+			screen.getByText(
+				'Search results may have been incomplete or out of date.',
+			),
+		).toBeVisible();
 		expect(screen.queryByRole('link')).not.toBeInTheDocument();
 	});
 

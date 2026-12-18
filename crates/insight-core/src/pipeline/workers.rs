@@ -80,56 +80,12 @@ pub(super) async fn reconcile(
                 continue;
             }
         }
-        if defer.is_none() && outcomes.iter().any(|o| o.failed()) {
-            // One fresh observation after a failed attempt. Never run a
-            // self-reenqueuing job when the failure persists.
-            let retry: Vec<_> = batch
-                .iter()
-                .zip(&outcomes)
-                .filter_map(|(&id, o)| o.failed().then_some(id))
-                .collect();
-            let mut retried = vec![Outcome::CatalogFailed; retry.len()];
-            let _ = project(
-                storage,
-                search_index,
-                progress,
-                namespace,
-                &retry,
-                &mut retried,
-                false,
-            )
-            .await;
-            for (old, new) in outcomes.iter_mut().filter(|o| o.failed()).zip(retried) {
-                *old = new;
-            }
-        }
-        if outcomes.iter().any(|o| o.failed()) {
+        if outcomes.iter().any(Outcome::failed) {
             log::error!("Search reconciliation incomplete");
-            // Discovery trusts milli. A catalog failure can leave an earlier
-            // membership or selection visible. Evict only those rows; retain
-            // their failed coverage so the next reconciliation restores them.
-            let stale: Vec<_> = batch
-                .iter()
-                .zip(&outcomes)
-                .filter(|(_, outcome)| **outcome == Outcome::CatalogFailed)
-                .map(|(&id, _)| id.to_owned())
-                .collect();
-            if !stale.is_empty() {
-                match search_index
-                    .delete_documents(collection.clone(), stale)
-                    .await
-                {
-                    Ok(true) => progress.catalog_changed(&collection).await,
-                    Ok(false) => (),
-                    Err(_) => log::error!("Could not evict unverified catalog rows"),
-                }
-            }
         }
         for (&id, outcome) in batch.iter().zip(outcomes) {
-            if let Some(queue) = defer {
-                if outcome.failed() || outcome == Outcome::NeedsBody {
-                    queue.enqueue(namespace, id.to_owned()).await;
-                }
+            if let (Some(queue), Outcome::NeedsBody) = (defer, outcome) {
+                queue.enqueue(namespace, id.to_owned()).await;
             }
             progress.finish_index(&collection, id, outcome).await;
         }
@@ -203,7 +159,6 @@ async fn project(
         return Ok(());
     }
     // A failed write does not invalidate bodies from previous transactions.
-    // Confirm coverage even on error so only missing bodies need a retry.
     let write = write_bodies(
         storage,
         search_index,

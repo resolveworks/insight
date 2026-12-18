@@ -27,8 +27,7 @@
 	const search = $derived(progress?.search);
 	const evidenceNotices = {
 		checking: 'Checking document search… Results aren’t ready yet.',
-		incomplete:
-			'Document search is incomplete. Some available text couldn’t be made searchable.',
+		incomplete: 'Search results may be incomplete or out of date.',
 	} as const;
 	const evidenceNotice = $derived.by(() => {
 		if (!search || search.evidence === 'ready') return null;
