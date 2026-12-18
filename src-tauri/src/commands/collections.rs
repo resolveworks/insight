@@ -1,7 +1,7 @@
 //! Collection commands: list, create, share, join and remove.
 //!
 //! Collection identity and metadata come from iroh; the sidebar's visible
-//! document counts come from the local search catalog.
+//! file counts come from the local search catalog.
 
 use serde::Serialize;
 use tauri::State;
@@ -21,7 +21,7 @@ pub struct SharingStatusChanged {
     pub namespace: Option<String>,
 }
 
-/// Get every collection with its visible document count.
+/// Get every collection with its visible file count.
 ///
 /// Counts reflect the catalog, including unnamed members but not trash.
 #[tauri::command]
@@ -43,7 +43,7 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
     Ok(collections
         .into_iter()
         .zip(counts)
-        .map(|((id, metadata), document_count)| {
+        .map(|((id, metadata), file_count)| {
             let (name, created_at) = match metadata {
                 Some(metadata) => (Some(metadata.name), Some(metadata.created_at)),
                 None => (None, None),
@@ -51,7 +51,7 @@ pub async fn get_collections(state: State<'_, AppState>) -> CommandResult<Vec<Co
             CollectionInfo {
                 id,
                 name,
-                document_count,
+                file_count,
                 created_at,
             }
         })
@@ -72,7 +72,7 @@ pub async fn create_collection(
     Ok(CollectionInfo {
         id: namespace_id.to_string(),
         name: Some(metadata.name),
-        document_count: 0,
+        file_count: 0,
         created_at: Some(metadata.created_at),
     })
 }
@@ -116,7 +116,7 @@ pub async fn share_collection(
 }
 
 /// Join a collection using an invitation from [`share_collection`].
-/// Returns the collection ID when sync starts, before all documents arrive.
+/// Returns the collection ID when sync starts, before all files arrive.
 #[tauri::command]
 pub async fn join_collection(
     invitation: String,

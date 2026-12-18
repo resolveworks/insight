@@ -26,7 +26,7 @@ import type {
 const collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 const props = {
@@ -66,8 +66,8 @@ function evidenceRef(
 	return {
 		citation: {
 			collection_id: 'col1',
-			document_id: 'doc-1',
-			document_name: 'report.pdf',
+			file_id: 'doc-1',
+			file_name: 'report.pdf',
 			revision: 'rev-1',
 			start_byte: 100,
 			end_byte: 120,
@@ -92,10 +92,10 @@ function read(key: string, text: string, citation: Partial<Citation> = {}) {
 	const passage = evidenceRef(citation);
 	passage.segments = [{ text, highlight: false }];
 	return [
-		toolCall(`${key}-0`, 'read_document', {
-			document: passage.citation.document_id,
+		toolCall(`${key}-0`, 'read_file', {
+			file: passage.citation.file_id,
 		}),
-		toolResult(`${key}-1`, 'read_document', { kind: 'read', passage }),
+		toolResult(`${key}-1`, 'read_file', { kind: 'read', passage }),
 	];
 }
 
@@ -130,14 +130,15 @@ async function renderChat(
 }
 
 describe('Chat', () => {
-	it('directs an empty collection to Documents before model setup', async () => {
+	it('directs an empty collection to Files before model setup', async () => {
 		await renderChat('empty-state', {
-			collection: { ...collection, document_count: 0 },
+			collection: { ...collection, file_count: 0 },
 			providerReady: false,
 		});
-		expect(
-			screen.getByRole('link', { name: 'Open Documents' }),
-		).toHaveAttribute('href', '/collections/col1/documents');
+		expect(screen.getByRole('link', { name: 'Open Files' })).toHaveAttribute(
+			'href',
+			'/collections/col1/files',
+		);
 		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 
@@ -242,7 +243,7 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: 'The document says [[insight-citation:0]]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
+						text: 'The file says [[insight-citation:0]]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
 						answer_citations: [
 							{ quote, verified: false, citation, ranges: [citation] },
 						],
@@ -289,15 +290,15 @@ describe('Chat', () => {
 			},
 		);
 		const label = await screen.findByText('Searched “climate budget”');
-		expect(screen.getByText('1 of 81 documents')).toBeVisible();
+		expect(screen.getByText('1 of 81 files')).toBeVisible();
 		expect(screen.getByText('report.pdf')).not.toBeVisible();
 		await fireEvent.click(label);
 		expect(
 			screen.getByRole('link', { name: /report.pdf.*600 matches/ }),
 		).toBeVisible();
 		expect(screen.queryByText('the climate budget')).not.toBeInTheDocument();
-		expect(screen.getByText(/Ranked documents skipped: 25/)).toBeVisible();
-		expect(screen.getByText(/More documents were available/)).toBeVisible();
+		expect(screen.getByText(/Ranked files skipped: 25/)).toBeVisible();
+		expect(screen.getByText(/More files were available/)).toBeVisible();
 		expect(screen.getByText(/Search coverage was incomplete/)).toBeVisible();
 		expect(screen.queryByText(/query:|offset:/)).not.toBeInTheDocument();
 	});
@@ -309,14 +310,14 @@ describe('Chat', () => {
 			quote,
 		);
 		const filenameMatch = evidenceRef({
-			document_id: 'doc-2',
-			document_name: 'notes.txt',
+			file_id: 'doc-2',
+			file_name: 'notes.txt',
 			revision: 'rev-2',
 			start_byte: 0,
 			end_byte: 0,
 		});
 		await renderChat(
-			'document-links',
+			'file-links',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
@@ -384,12 +385,12 @@ describe('Chat', () => {
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'find_in_document', {
+					toolCall('1-0', 'find_in_file', {
 						query,
-						document: 'doc-1',
+						file: 'doc-1',
 						offset: 25,
 					}),
-					toolResult('2-0', 'find_in_document', {
+					toolResult('2-0', 'find_in_file', {
 						kind: 'find',
 						partially_indexed: true,
 						coverage: searchCoverage({ partial: 1 }),
@@ -405,7 +406,7 @@ describe('Chat', () => {
 		await fireEvent.click(label);
 		expect(screen.getByText('Matches skipped: 25')).toBeVisible();
 		expect(
-			screen.getByText('Only part of this document was indexed.'),
+			screen.getByText('Only part of this file was indexed.'),
 		).toBeVisible();
 		const links = screen.getAllByRole('link');
 		expect(links[0]).toHaveTextContent('Thread the needle carefully.');
@@ -516,9 +517,9 @@ describe('Chat', () => {
 						end_byte: 21,
 					}),
 					...read('3', 'Other extraction', { revision: 'rev-2' }),
-					...read('4', 'Same name, different document', {
+					...read('4', 'Same name, different file', {
 						revision: 'rev-2',
-						document_id: 'other',
+						file_id: 'other',
 					}),
 				],
 			},
@@ -553,21 +554,21 @@ describe('Chat', () => {
 					...read('1', 'One'),
 					item('2', 'reasoning', { text: 'Compare estimates.' }),
 					...read('3', 'Two'),
-					toolCall('4', 'read_document', { document: 'doc-1', figure: 1 }),
-					toolResult('5', 'read_document', {
+					toolCall('4', 'read_file', { file: 'doc-1', figure: 1 }),
+					toolResult('5', 'read_file', {
 						kind: 'figure',
 						figure: {
 							collection_id: 'col1',
-							document_id: 'doc-1',
+							file_id: 'doc-1',
 							revision: 'rev-1',
 							occurrence: 1,
 						},
 						image_supplied: false,
 					}),
 					...read('6', 'Three'),
-					toolCall('7', 'read_document', { document: 'doc-1' }),
+					toolCall('7', 'read_file', { file: 'doc-1' }),
 					item('8', 'tool_result', {
-						name: 'read_document',
+						name: 'read_file',
 						is_error: true,
 						text: 'Could not read the passage',
 					}),
@@ -599,19 +600,19 @@ describe('Chat', () => {
 		);
 	});
 
-	it('lists filenames without per-document statuses or identifiers', async () => {
+	it('lists filenames without per-file statuses or identifiers', async () => {
 		await renderChat(
 			'list-preview',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1', 'list_documents', {}),
-					toolResult('2', 'list_documents', {
+					toolCall('1', 'list_files', {}),
+					toolResult('2', 'list_files', {
 						kind: 'list',
 						total: 37,
 						coverage: searchCoverage({ waiting: 1 }),
-						documents: [
+						files: [
 							{
 								id: 'doc-1',
 								name: 'Report.docx',
@@ -626,8 +627,8 @@ describe('Chat', () => {
 				],
 			},
 		);
-		expect(await screen.findByText('1 of 37 documents')).toBeVisible();
-		await fireEvent.click(screen.getByText('Listed documents'));
+		expect(await screen.findByText('1 of 37 files')).toBeVisible();
+		await fireEvent.click(screen.getByText('Listed files'));
 		expect(screen.getByText('Report.docx')).toBeVisible();
 		expect(screen.queryByText('Waiting for content')).not.toBeInTheDocument();
 		expect(screen.getByText(/Awaiting content: 1/)).toBeVisible();
@@ -642,7 +643,7 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					...read('previous', 'Earlier passage', {
-						document_name: 'earlier.pdf',
+						file_name: 'earlier.pdf',
 					}),
 					item('answer', 'assistant_text', { text: 'Earlier answer' }),
 				],

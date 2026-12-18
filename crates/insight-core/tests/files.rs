@@ -1,6 +1,6 @@
-//! Collection documents: import, duplicates, originals, figures, trash and
+//! Collection files: import, duplicates, originals, figures, trash and
 //! restore, and what a reader is told about blank, partial and unreadable
-//! documents.
+//! files.
 //!
 //! Everything here goes through public app, storage, research and catalog
 //! operations and asserts what a caller observes: collection membership,
@@ -18,18 +18,18 @@ use iroh_blobs::{hashseq::HashSeq, Hash};
 use xberg_support::{text_extraction, App, BLANK_PDF, NOTE_TXT, TEXT_PDF, UNICODE_PDF, WAIT};
 
 /// Importing the same bytes under a new name neither renames the existing
-/// document nor restores it from the trash.
+/// file nor restores it from the trash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_identity_survives_renames_trash_and_duplicates() {
     let app = App::new().await;
-    let namespace = app.collection("Documents").await;
+    let namespace = app.collection("Files").await;
 
-    let document_id = app.import_file(namespace, "first-name.pdf", TEXT_PDF).await;
-    let revision = app.extraction(namespace, &document_id).await.revision;
+    let file_id = app.import_file(namespace, "first-name.pdf", TEXT_PDF).await;
+    let revision = app.extraction(namespace, &file_id).await.revision;
 
     // The original is byte-identical to what was imported.
     assert_eq!(
-        app.original(namespace, &document_id).await,
+        app.original(namespace, &file_id).await,
         Some(TEXT_PDF.to_vec())
     );
 
@@ -38,24 +38,24 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
         .await;
 
     app.wait_for_pipeline_idle(namespace).await;
-    let page = app.documents(namespace, false, 0, 10);
+    let page = app.files(namespace, false, 0, 10);
     assert_eq!(page.total, 1);
-    assert_eq!(page.documents[0].name.as_deref(), Some("first-name.pdf"));
-    assert!(page.documents[0].is_active());
+    assert_eq!(page.files[0].name.as_deref(), Some("first-name.pdf"));
+    assert!(page.files[0].is_active());
 
     // Trash it, then import the same bytes under a third name.
     app.state
         .pipeline
-        .trash_document(namespace, &document_id)
+        .trash_file(namespace, &file_id)
         .await
         .unwrap();
 
     app.import_file(namespace, "third-name.pdf", TEXT_PDF).await;
 
-    let head = app.head(namespace, &document_id).await;
+    let head = app.head(namespace, &file_id).await;
     assert!(
         !head.is_active(),
-        "a duplicate import does not restore a trashed document"
+        "a duplicate import does not restore a trashed file"
     );
     assert_eq!(
         head.selection.revision(),
@@ -66,30 +66,27 @@ async fn original_identity_survives_renames_trash_and_duplicates() {
     assert_eq!(record.name, "first-name.pdf", "and does not rename it");
     assert!(matches!(record.membership, Membership::Trashed { .. }));
 
-    let trash = app.documents(namespace, true, 0, 10);
+    let trash = app.files(namespace, true, 0, 10);
     assert_eq!(trash.total, 1);
-    assert_eq!(trash.documents[0].name.as_deref(), Some("first-name.pdf"));
+    assert_eq!(trash.files[0].name.as_deref(), Some("first-name.pdf"));
     assert!(matches!(
-        trash.documents[0].membership,
+        trash.files[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     assert!(
-        app.original(namespace, &document_id).await.is_none(),
-        "a trashed document is not readable as an active original"
+        app.original(namespace, &file_id).await.is_none(),
+        "a trashed file is not readable as an active original"
     );
 
     // Restore exposes the same evidence and the same original.
     app.state
         .pipeline
-        .restore_document(namespace, &document_id)
+        .restore_file(namespace, &file_id)
         .await
         .unwrap();
+    assert_eq!(app.extraction(namespace, &file_id).await.revision, revision);
     assert_eq!(
-        app.extraction(namespace, &document_id).await.revision,
-        revision
-    );
-    assert_eq!(
-        app.original(namespace, &document_id).await,
+        app.original(namespace, &file_id).await,
         Some(TEXT_PDF.to_vec())
     );
     app.stop().await;
@@ -112,42 +109,35 @@ async fn same_original_in_two_collections_is_independent() {
             .await
             .unwrap();
     }
-    let document_id = iroh_blobs::Hash::new(TEXT_PDF).to_hex();
+    let file_id = iroh_blobs::Hash::new(TEXT_PDF).to_hex();
 
     let expected = "This is a test document with enough characters to count as digital\n";
     for namespace in [left, right] {
         app.wait_for_pipeline_idle(namespace).await;
-        let page = app.documents(namespace, false, 0, 10);
+        let page = app.files(namespace, false, 0, 10);
         assert_eq!(page.total, 1);
-        assert_eq!(page.documents[0].id, document_id);
+        assert_eq!(page.files[0].id, file_id);
         let passage = app
             .research()
-            .read(namespace, &document_id, 0, usize::MAX)
+            .read(namespace, &file_id, 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(passage.text(), expected);
     }
 
-    app.state
-        .pipeline
-        .trash_document(left, &document_id)
-        .await
-        .unwrap();
+    app.state.pipeline.trash_file(left, &file_id).await.unwrap();
 
-    assert_eq!(app.documents(left, false, 0, 10).total, 0);
-    assert_eq!(app.documents(right, false, 0, 10).total, 1);
-    assert!(app.original(left, &document_id).await.is_none());
-    assert_eq!(
-        app.original(right, &document_id).await,
-        Some(TEXT_PDF.to_vec())
-    );
+    assert_eq!(app.files(left, false, 0, 10).total, 0);
+    assert_eq!(app.files(right, false, 0, 10).total, 1);
+    assert!(app.original(left, &file_id).await.is_none());
+    assert_eq!(app.original(right, &file_id).await, Some(TEXT_PDF.to_vec()));
     assert!(matches!(
-        app.research().read(left, &document_id, 0, 100).await,
+        app.research().read(left, &file_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(
         app.research()
-            .read(right, &document_id, 0, usize::MAX)
+            .read(right, &file_id, 0, usize::MAX)
             .await
             .unwrap()
             .text(),
@@ -156,10 +146,10 @@ async fn same_original_in_two_collections_is_independent() {
 
     app.state
         .pipeline
-        .restore_document(left, &document_id)
+        .restore_file(left, &file_id)
         .await
         .unwrap();
-    assert_eq!(app.documents(left, false, 0, 10).total, 1);
+    assert_eq!(app.files(left, false, 0, 10).total, 1);
     app.stop().await;
 }
 
@@ -168,12 +158,12 @@ async fn same_original_in_two_collections_is_independent() {
 async fn plain_text_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Notes").await;
-    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
+    let file_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
 
-    let extraction = app.extraction(namespace, &document_id).await;
-    assert_eq!(extraction.document.name, "note.txt");
+    let extraction = app.extraction(namespace, &file_id).await;
+    assert_eq!(extraction.file.name, "note.txt");
     assert_eq!(
-        app.full_text(namespace, &document_id).await,
+        app.full_text(namespace, &file_id).await,
         "first line of the note second line of the note\n"
     );
 
@@ -182,7 +172,7 @@ async fn plain_text_is_readable() {
 
 /// A blank extraction is published and readable as empty evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_blank_document_is_readable() {
+async fn a_blank_file_is_readable() {
     let app = App::new().await;
     let namespace = app.collection("Outcomes").await;
     let blank = app.import_file(namespace, "blank.pdf", BLANK_PDF).await;
@@ -257,7 +247,7 @@ async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() 
         resource("attachment", "text/plain", "note.txt", b"note"),
         resource("figure", "image/png", "b.png", b"picture"),
     ];
-    let id = app.known_document(ns, "source.txt", b"source", run).await;
+    let id = app.known_file(ns, "source.txt", b"source", run).await;
     let storage = &app.state.storage;
     let head = app.head(ns, &id).await;
     let evidence = storage
@@ -293,69 +283,69 @@ async fn resource_links_survive_unfamiliar_parser_settings_and_repeated_blobs() 
     app.stop().await;
 }
 
-/// Trashing hides a document immediately and restoring exposes the very same
+/// Trashing hides a file immediately and restoring exposes the very same
 /// evidence without extracting anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trash_and_restore_expose_the_same_evidence_without_extraction() {
     let app = App::new().await;
     let namespace = app.collection("Reversible").await;
-    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
+    let file_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
 
     // Known evidence: an extraction would replace it with the real note text,
     // so the exact bytes prove that trash and restore never extract.
     let revision = app
-        .commit_text(namespace, &document_id, "evidence that must survive trash")
+        .commit_text(namespace, &file_id, "evidence that must survive trash")
         .await;
     app.wait_for_hits(namespace, "survive", 1).await;
 
     app.state
         .pipeline
-        .trash_document(namespace, &document_id)
+        .trash_file(namespace, &file_id)
         .await
         .unwrap();
 
-    assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
-    let trash = app.documents(namespace, true, 0, 10);
+    assert_eq!(app.files(namespace, false, 0, 10).total, 0);
+    let trash = app.files(namespace, true, 0, 10);
     assert_eq!(trash.total, 1);
     assert!(matches!(
-        trash.documents[0].membership,
+        trash.files[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     assert!(matches!(
-        app.research().read(namespace, &document_id, 0, 100).await,
+        app.research().read(namespace, &file_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
-    assert!(app.original(namespace, &document_id).await.is_none());
+    assert!(app.original(namespace, &file_id).await.is_none());
     // Even a local index record that still holds the old evidence cannot
-    // disclose a trashed document.
+    // disclose a trashed file.
     assert!(app.search(namespace, "survive", 10).await.hits.is_empty());
 
     app.state
         .pipeline
-        .restore_document(namespace, &document_id)
+        .restore_file(namespace, &file_id)
         .await
         .unwrap();
 
-    let head = app.head(namespace, &document_id).await;
+    let head = app.head(namespace, &file_id).await;
     assert!(head.is_active());
     assert_eq!(head.selection.revision(), Some(revision.as_str()));
     let passage = app
         .research()
-        .read(namespace, &document_id, 0, usize::MAX)
+        .read(namespace, &file_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(passage.text(), "evidence that must survive trash");
     assert_eq!(
-        app.original(namespace, &document_id).await,
+        app.original(namespace, &file_id).await,
         Some(NOTE_TXT.to_vec())
     );
 
     app.wait_for_hits(namespace, "survive", 1).await;
-    assert_eq!(app.documents(namespace, true, 0, 10).total, 0);
+    assert_eq!(app.files(namespace, true, 0, 10).total, 0);
     app.stop().await;
 }
 
-/// Documents and Trash are disjoint views of the collection.
+/// Files and Trash are disjoint views of the collection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listing_separates_active_and_trashed_members() {
     let app = App::new().await;
@@ -368,23 +358,23 @@ async fn listing_separates_active_and_trashed_members() {
     app.wait_for_pipeline_idle(namespace).await;
     app.state
         .pipeline
-        .trash_document(namespace, &trashed)
+        .trash_file(namespace, &trashed)
         .await
         .unwrap();
 
-    let documents = app.documents(namespace, false, 0, 10);
-    assert_eq!(documents.total, 1);
-    assert_eq!(documents.documents[0].id, active);
+    let files = app.files(namespace, false, 0, 10);
+    assert_eq!(files.total, 1);
+    assert_eq!(files.files[0].id, active);
     assert!(matches!(
-        documents.documents[0].membership,
+        files.files[0].membership,
         Some(MembershipView::Active)
     ));
 
-    let trash = app.documents(namespace, true, 0, 10);
+    let trash = app.files(namespace, true, 0, 10);
     assert_eq!(trash.total, 1);
-    assert_eq!(trash.documents[0].id, trashed);
+    assert_eq!(trash.files[0].id, trashed);
     assert!(matches!(
-        trash.documents[0].membership,
+        trash.files[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
     app.stop().await;
@@ -482,7 +472,7 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
 
     let app = App::at(&data).await;
     let namespace = app.collection("Concurrent shutdown").await;
-    let document_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
+    let file_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
 
     let state = app.state.clone();
     let (first, second) = tokio::join!(state.shutdown(), state.shutdown());
@@ -492,15 +482,15 @@ async fn concurrent_shutdowns_all_wait_for_the_same_durable_shutdown() {
     drop(app);
 
     let reopened = App::at(&data).await;
-    let head = reopened.head(namespace, &document_id).await;
+    let head = reopened.head(namespace, &file_id).await;
     assert!(head.is_active(), "membership survived the concurrent stop");
     assert_eq!(
-        reopened.original(namespace, &document_id).await,
+        reopened.original(namespace, &file_id).await,
         Some(TEXT_PDF.to_vec()),
         "the accepted original is flushed before every shutdown caller returns"
     );
     assert_eq!(
-        reopened.full_text(namespace, &document_id).await,
+        reopened.full_text(namespace, &file_id).await,
         "This is a test document with enough characters to count as digital\n"
     );
     reopened.stop().await;

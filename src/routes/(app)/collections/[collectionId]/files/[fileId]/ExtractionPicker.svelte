@@ -16,17 +16,17 @@
 		ocrTessdataLabels,
 	} from '#lib/ocr-labels.js';
 	import type {
-		DocumentExtraction,
+		FileExtraction,
 		ExtractionHistoryEntry,
-	} from '#lib/types/documents.js';
+	} from '#lib/types/files.js';
 	import type { OcrPreferences } from '#lib/types/ocr.js';
 	import type { PageData } from './$types';
 
 	interface Props {
 		history: NonNullable<PageData['history']>;
-		extraction: DocumentExtraction | null;
+		extraction: FileExtraction | null;
 		collectionId: string;
-		documentId: string;
+		fileId: string;
 		readerHref: string;
 		followDetailLink: (event: MouseEvent, href: string) => void;
 	}
@@ -35,7 +35,7 @@
 		history,
 		extraction,
 		collectionId,
-		documentId,
+		fileId,
 		readerHref,
 		followDetailLink,
 	}: Props = $props();
@@ -53,7 +53,7 @@
 	function showCreated(revision: string) {
 		// A completed request must not bring the user back to a reader they left.
 		if (closed || navigating.complete) return;
-		// readerHref is already resolved. Keep the document list behind the reader.
+		// readerHref is already resolved. Keep the file list behind the reader.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
 		void goto(revisionHref(revision), { replace: true, state: page.state });
 	}
@@ -182,9 +182,9 @@
 
 {#if confirming}
 	<ReextractDialog
-		title="Re-extract document"
+		title="Re-extract file"
 		{collectionId}
-		documentIds={[documentId]}
+		fileIds={[fileId]}
 		onClose={() => (confirming = false)}
 		onError={(error) => (actionError = error)}
 		onCreated={showCreated}

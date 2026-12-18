@@ -13,12 +13,12 @@ export function isNormalClick(event: MouseEvent): boolean {
 	);
 }
 
-/** Keep the Documents listing, including its filters, behind the file detail. */
-export function followFromDocumentList(event: MouseEvent, href: string): void {
+/** Keep the Files listing, including its filters, behind the file detail. */
+export function followFromFileList(event: MouseEvent, href: string): void {
 	if (!isNormalClick(event)) return;
 	event.preventDefault();
 	const { pathname, search, hash } = page.url;
 	// The caller passes the href of a resolved route.
 	// eslint-disable-next-line svelte/no-navigation-without-resolve
-	void goto(href, { state: { documentListHref: pathname + search + hash } });
+	void goto(href, { state: { fileListHref: pathname + search + hash } });
 }

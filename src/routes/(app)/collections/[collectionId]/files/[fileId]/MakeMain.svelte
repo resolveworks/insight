@@ -1,16 +1,16 @@
 <script lang="ts">
-	import { selectExtraction } from '#lib/api/document.js';
+	import { selectExtraction } from '#lib/api/file.js';
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 
 	interface Props {
 		collectionId: string;
-		documentId: string;
+		fileId: string;
 		revision: string;
 	}
 
-	let { collectionId, documentId, revision }: Props = $props();
+	let { collectionId, fileId, revision }: Props = $props();
 	let selecting = $state(false);
 	let selectError = $state<string | null>(null);
 
@@ -18,7 +18,7 @@
 		selecting = true;
 		selectError = null;
 		try {
-			await selectExtraction(collectionId, documentId, revision);
+			await selectExtraction(collectionId, fileId, revision);
 		} catch (error) {
 			selectError = `Failed to make extraction main: ${describeError(error)}`;
 		} finally {

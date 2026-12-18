@@ -5,7 +5,7 @@
 	import EvidenceReferences from './EvidenceReferences.svelte';
 	import type { ActivityStep } from '#lib/chat/activity.js';
 	import { citationHref, figureHref } from '#lib/chat/citation-link.js';
-	import type { SearchCoverage } from '#lib/types/documents.js';
+	import type { SearchCoverage } from '#lib/types/files.js';
 
 	let { step }: { step: ActivityStep } = $props();
 </script>
@@ -87,19 +87,19 @@
 	{:else}
 		{@const results =
 			outcome.kind === 'list'
-				? outcome.documents
+				? outcome.files
 				: outcome.kind === 'search'
 					? outcome.hits
 					: outcome.passages}
 		{#snippet notes()}
 			{@render coverageNote(outcome.coverage)}
 			{#if outcome.kind === 'find' && outcome.partially_indexed}
-				<p>Only part of this document was indexed.</p>
+				<p>Only part of this file was indexed.</p>
 			{/if}
 			{#if step.offset > 0}
 				<p>
 					{outcome.kind === 'search'
-						? 'Ranked documents skipped'
+						? 'Ranked files skipped'
 						: 'Matches skipped'}: {step.offset}
 				</p>
 			{/if}
@@ -115,9 +115,9 @@
 					{@render notes()}
 					{#if outcome.kind === 'list'}
 						<ul>
-							{#each outcome.documents as doc (doc.id)}
-								<li class="truncate py-1" title={doc.name ?? undefined}>
-									{doc.name ?? 'Waiting for filename'}
+							{#each outcome.files as file (file.id)}
+								<li class="truncate py-1" title={file.name ?? undefined}>
+									{file.name ?? 'Waiting for filename'}
 								</li>
 							{/each}
 						</ul>
@@ -129,7 +129,7 @@
 						/>
 						{#if outcome.more}
 							<p>
-								More {outcome.kind === 'search' ? 'documents' : 'matches'} were available.
+								More {outcome.kind === 'search' ? 'files' : 'matches'} were available.
 							</p>
 						{/if}
 					{/if}

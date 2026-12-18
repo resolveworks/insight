@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer};
 
 pub mod collections;
 pub mod conversations;
-pub mod documents;
+pub mod files;
 pub mod models;
 pub mod ocr;
 pub mod providers;

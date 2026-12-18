@@ -8,18 +8,18 @@ import { createRawSnippet } from 'svelte';
 import { page } from '$app/state';
 import Layout from './+layout.svelte';
 import { load } from './+layout';
-import type { Collection } from '#lib/types/documents.js';
+import type { Collection } from '#lib/types/files.js';
 import type { LayoutProps } from './$types';
 
 const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 describe('Collection workspace shell', () => {
-	it('leaves navigation to the document page when reading a document', () => {
-		renderWorkspace('documents/[documentId]', {
+	it('leaves navigation to the file page when reading a file', () => {
+		renderWorkspace('files/[fileId]', {
 			collection,
 			progress: undefined,
 		});
@@ -33,7 +33,7 @@ describe('Collection workspace shell', () => {
 
 	it.each([
 		['/(app)/collections/[collectionId]/research', 'Research'],
-		['/(app)/collections/[collectionId]/documents', 'Documents'],
+		['/(app)/collections/[collectionId]/files', 'Files'],
 		['/(app)/collections/[collectionId]/settings', 'Settings'],
 	] as const)('renders one persistent shell for %s', (routeId, activeLabel) => {
 		page.route.id = routeId;
@@ -69,8 +69,8 @@ describe('Collection workspace shell', () => {
 
 describe('Pending collection workspace shell', () => {
 	it('names the collection after its id until metadata arrives', () => {
-		page.route.id = '/(app)/collections/[collectionId]/documents';
-		const pending = { ...collection, name: null, document_count: 0 };
+		page.route.id = '/(app)/collections/[collectionId]/files';
+		const pending = { ...collection, name: null, file_count: 0 };
 		const children = createRawSnippet(() => ({
 			render: () => '<p>Route content</p>',
 		}));
@@ -123,9 +123,9 @@ describe('Collection workspace load', () => {
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
 		expect(data.collection).toEqual(collection);
 		expect(data.progress).toEqual(progress);
-		expect(data).not.toHaveProperty('documents');
+		expect(data).not.toHaveProperty('files');
 		const bar = await screen.findByRole('progressbar', {
-			name: 'Files finished',
+			name: 'Importing files',
 		});
 		expect(bar).toHaveAttribute('value', '421');
 		expect(bar).toHaveAttribute('max', '1000');
@@ -152,7 +152,7 @@ function workspaceData(data: WorkspaceData): LayoutProps['data'] {
 }
 
 function renderWorkspace(
-	section: 'research' | 'documents' | 'documents/[documentId]',
+	section: 'research' | 'files' | 'files/[fileId]',
 	data: WorkspaceData,
 ) {
 	page.route.id = `/(app)/collections/[collectionId]/${section}`;
@@ -178,7 +178,7 @@ function finished(
 	};
 }
 
-describe('Document import activity across collection pages', () => {
+describe('File import activity across collection pages', () => {
 	it('announces import completion while background work is still active', async ({
 		onTestFinished,
 	}) => {
@@ -188,7 +188,7 @@ describe('Document import activity across collection pages', () => {
 		});
 		const current = { ...collection, id: 'clean' };
 		const progress = importing(current.id);
-		const workspace = renderWorkspace('documents', {
+		const workspace = renderWorkspace('files', {
 			collection: current,
 			progress,
 		});
@@ -243,14 +243,14 @@ it('reports re-extraction separately from a simultaneous import and retains skip
 			reading: { name: 'survey.pdf', pages_read: 17 },
 		},
 	};
-	const workspace = renderWorkspace('documents', {
+	const workspace = renderWorkspace('files', {
 		collection: current,
 		progress,
 	});
 	expect(
-		screen.getByRole('progressbar', { name: 'Files finished' }),
+		screen.getByRole('progressbar', { name: 'Importing files' }),
 	).toHaveAttribute('max', '1000');
-	const bar = screen.getByRole('progressbar', { name: 'Documents finished' });
+	const bar = screen.getByRole('progressbar', { name: 'Re-extracting files' });
 	expect(bar).toHaveAttribute('value', '1');
 	expect(bar).toHaveAttribute('max', '4');
 	expect(screen.getByText('Reading survey.pdf · 17 pages read')).toBeVisible();

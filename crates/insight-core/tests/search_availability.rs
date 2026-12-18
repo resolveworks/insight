@@ -5,7 +5,7 @@ mod xberg_support;
 use std::time::Duration;
 
 use insight_core::pipeline::SearchState;
-use insight_core::storage::{doc_key, DocumentRecord, Membership};
+use insight_core::storage::{membership_key, FileRecord, Membership};
 use insight_core::{AppState, SearchIndexOpenError};
 use iroh_docs::NamespaceId;
 use tokio::time::{sleep, Instant};
@@ -55,7 +55,7 @@ async fn blocked_index_stops_startup_and_a_fresh_start_recovers_stored_evidence(
     wait_for_coverage(&app, notes, SearchState::Ready).await;
     let result = app.search(notes, "peregrine", 10).await;
     assert!(
-        matches!(result.hits.as_slice(), [hit] if hit.document_id == id && hit.revision == revision)
+        matches!(result.hits.as_slice(), [hit] if hit.file_id == id && hit.revision == revision)
     );
     assert_eq!(app.original(notes, &id).await.as_deref(), Some(NOTE_TXT));
     app.stop().await;
@@ -66,7 +66,7 @@ async fn write_membership(app: &App, namespace: NamespaceId, id: &str, body: Vec
     let doc = storage.docs().open(namespace).await.unwrap().unwrap();
     doc.set_bytes(
         storage.docs().author_default().await.unwrap(),
-        doc_key(id),
+        membership_key(id),
         body,
     )
     .await
@@ -101,7 +101,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
     // A failed update leaves the last indexed version visible with a warning.
     let stale = app.search(left, "obsolete", 10).await;
     assert_eq!(stale.coverage.evidence, SearchState::Incomplete);
-    assert!(matches!(stale.hits.as_slice(), [hit] if hit.document_id == broken));
+    assert!(matches!(stale.hits.as_slice(), [hit] if hit.file_id == broken));
 
     let found = app
         .research()
@@ -122,14 +122,14 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
     ] {
         let results = app.search(namespace, "canary", 10).await;
         assert_eq!(results.coverage.evidence, state);
-        assert!(matches!(results.hits.as_slice(), [hit] if &hit.document_id == id));
-        let page = app.research().documents(namespace, 10).await.unwrap();
+        assert!(matches!(results.hits.as_slice(), [hit] if &hit.file_id == id));
+        let page = app.research().files(namespace, 10).await.unwrap();
         assert_eq!(page.coverage.catalog, state);
         assert_eq!(page.total, total);
-        assert!(page.documents.iter().any(|row| &row.id == id));
+        assert!(page.files.iter().any(|row| &row.id == id));
     }
 
-    let record = DocumentRecord {
+    let record = FileRecord {
         name: "corrected.txt".into(),
         imported_by: app.state.storage.docs().author_default().await.unwrap(),
         imported_at: "2026-01-01T00:00:00Z".into(),
@@ -137,15 +137,15 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
     };
     write_membership(&app, left, &broken, serde_json::to_vec(&record).unwrap()).await;
     wait_for_coverage(&app, left, SearchState::Ready).await;
-    let page = app.research().documents(left, 10).await.unwrap();
+    let page = app.research().files(left, 10).await.unwrap();
     assert_eq!(page.total, 2);
     assert_eq!(
-        app.search(left, "obsolete", 10).await.hits[0].document_id,
+        app.search(left, "obsolete", 10).await.hits[0].file_id,
         broken
     );
-    assert!(page.documents.iter().any(|row| row.id == left_id));
+    assert!(page.files.iter().any(|row| row.id == left_id));
     assert!(page
-        .documents
+        .files
         .iter()
         .any(|row| { row.id == broken && row.name.as_deref() == Some("corrected.txt") }));
     app.stop().await;
@@ -202,10 +202,8 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     let before = app.search(left, "note", 10).await;
     assert_eq!(before.total_hits, 0, "even a filename match needs evidence");
     assert_eq!(before.coverage.waiting, 1);
-    let page = app.research().documents(left, 10).await.unwrap();
-    assert!(
-        matches!(page.documents.as_slice(), [item] if item.name.as_deref() == Some("note.txt"))
-    );
+    let page = app.research().files(left, 10).await.unwrap();
+    assert!(matches!(page.files.as_slice(), [item] if item.name.as_deref() == Some("note.txt")));
     // Only the other collection publishes an entry. Its selection supplies
     // exactly the bytes missing from this device's shared blob store.
     app.state
@@ -231,7 +229,7 @@ async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_so
     let ns = app.collection("Notes").await;
     let text = format!("Peregrine {}", "word ".repeat(66_000));
     let id = app
-        .known_document(ns, "note.txt", NOTE_TXT, text_extraction(&text))
+        .known_file(ns, "note.txt", NOTE_TXT, text_extraction(&text))
         .await;
     let revision = app.wait_for_hits(ns, "peregrine", 1).await.hits[0]
         .revision
@@ -257,7 +255,7 @@ async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_so
     assert_eq!(results.coverage.waiting, 0);
     assert_eq!(results.hits[0].revision, revision);
     assert_eq!(
-        app.documents(ns, false, 0, 10).documents[0].partially_indexed,
+        app.files(ns, false, 0, 10).files[0].partially_indexed,
         Some(true)
     );
 
@@ -271,9 +269,9 @@ async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_so
         app.research().read(ns, &id, 0, 100).await,
         Err(ResearchError::WaitingForContent { .. })
     ));
-    app.state.pipeline.trash_document(ns, &id).await.unwrap();
+    app.state.pipeline.trash_file(ns, &id).await.unwrap();
     assert_eq!(app.search(ns, "peregrine", 10).await.total_hits, 0);
-    app.state.pipeline.restore_document(ns, &id).await.unwrap();
+    app.state.pipeline.restore_file(ns, &id).await.unwrap();
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
     let results = app.search(ns, "peregrine", 10).await;

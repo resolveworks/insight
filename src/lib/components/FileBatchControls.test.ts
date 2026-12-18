@@ -7,11 +7,11 @@ import {
 } from '@testing-library/svelte';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { expect, it, vi } from 'vitest';
-import { createDocumentSelection } from '#lib/document-selection.svelte.js';
+import { createFileSelection } from '#lib/file-selection.svelte.js';
 import { observePipelineProgress } from '#lib/invalidation.js';
 import { reextracting } from '../../tests/fixtures/pipeline';
 import type { OcrSettings } from '#lib/types/ocr.js';
-import DocumentBatchControls from './DocumentBatchControls.svelte';
+import FileBatchControls from './FileBatchControls.svelte';
 
 const ocr: OcrSettings = {
 	preferences: {
@@ -32,13 +32,13 @@ function listing({
 	trashed = false,
 	ids = ['doc1', 'doc2'],
 } = {}) {
-	const selection = createDocumentSelection(collectionId, trashed, query);
+	const selection = createFileSelection(collectionId, trashed, query);
 	for (const id of ids) selection.set(id, true);
 	return {
 		selection,
 		collectionName,
 		total: ids.length,
-		summary: '2 matching documents',
+		summary: '2 matching files',
 		disabled: false,
 		selectAllDisabled: false,
 		focusSearch: vi.fn(),
@@ -50,9 +50,9 @@ const trash = () => screen.getByRole('button', { name: 'Move to Trash' });
 
 it('keeps the selection available for retry if bulk restore fails', async () => {
 	mockIPC((command) => {
-		if (command === 'restore_documents') throw new Error('not writable');
+		if (command === 'restore_files') throw new Error('not writable');
 	});
-	render(DocumentBatchControls, { props: listing({ trashed: true }) });
+	render(FileBatchControls, { props: listing({ trashed: true }) });
 	const restore = screen.getByRole('button', { name: 'Restore' });
 	await fireEvent.click(restore);
 	expect(await screen.findByRole('alert')).toHaveTextContent('not writable');
@@ -66,10 +66,10 @@ it('can cancel while OCR settings load without a late response reopening the dia
 		if (command === 'get_ocr_settings') return settings.promise;
 	});
 	mockIPC(ipc);
-	render(DocumentBatchControls, { props: listing() });
+	render(FileBatchControls, { props: listing() });
 	await fireEvent.click(reextract());
 	const dialog = within(
-		screen.getByRole('dialog', { name: 'Re-extract selected documents' }),
+		screen.getByRole('dialog', { name: 'Re-extract selected files' }),
 	);
 	expect(dialog.getByText('Loading OCR settings…')).toBeVisible();
 	expect(
@@ -92,10 +92,10 @@ it('shows a settings failure in the open dialog and allows cancelling', async ()
 		if (command === 'get_ocr_settings') return settings.promise;
 	});
 	mockIPC(ipc);
-	render(DocumentBatchControls, { props: listing() });
+	render(FileBatchControls, { props: listing() });
 	await fireEvent.click(reextract());
 	const dialog = within(
-		screen.getByRole('dialog', { name: 'Re-extract selected documents' }),
+		screen.getByRole('dialog', { name: 'Re-extract selected files' }),
 	);
 	await act(() => settings.reject('OCR preferences are unavailable'));
 
@@ -117,13 +117,13 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 	const settings = Promise.withResolvers<OcrSettings>();
 	const ipc = vi.fn((command) => {
 		if (command === 'get_ocr_settings') return settings.promise;
-		if (command === 'reextract_documents') return null;
+		if (command === 'reextract_files') return null;
 	});
 	mockIPC(ipc);
-	const rendered = render(DocumentBatchControls, { props: listing() });
+	const rendered = render(FileBatchControls, { props: listing() });
 	await fireEvent.click(reextract());
 	const dialog = screen.getByRole('dialog', {
-		name: 'Re-extract selected documents',
+		name: 'Re-extract selected files',
 	});
 	await rendered.rerender(
 		listing({
@@ -137,15 +137,15 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 	await act(() => settings.resolve(ocr));
 
 	expect(dialog).toHaveTextContent(
-		'Re-extract 2 selected documents in “Research”?',
+		'Re-extract 2 selected files in “Research”?',
 	);
 	expect(dialog).toHaveTextContent('Search: “survey”');
 	await fireEvent.click(
 		within(dialog).getByRole('button', { name: 'Re-extract' }),
 	);
-	expect(ipc).toHaveBeenCalledWith('reextract_documents', {
+	expect(ipc).toHaveBeenCalledWith('reextract_files', {
 		collectionId: 'research',
-		documentIds: ['doc1', 'doc2'],
+		fileIds: ['doc1', 'doc2'],
 		preferences: ocr.preferences,
 	});
 	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -153,13 +153,13 @@ it('re-extracts the original IDs if the listing changes while settings are loadi
 
 it('uses the collection’s pipeline activity across unmounts without blocking another collection', async () => {
 	const research = { collectionId: 'long-run' };
-	const first = render(DocumentBatchControls, { props: listing(research) });
+	const first = render(FileBatchControls, { props: listing(research) });
 	const progress = reextracting(research.collectionId, 2);
 	await act(() => observePipelineProgress(progress));
 	expect(reextract()).toBeDisabled();
 	first.unmount();
 
-	const returned = render(DocumentBatchControls, { props: listing(research) });
+	const returned = render(FileBatchControls, { props: listing(research) });
 	expect(reextract()).toBeDisabled();
 	expect(trash()).toBeDisabled();
 	await returned.rerender(listing({ collectionId: 'independent' }));

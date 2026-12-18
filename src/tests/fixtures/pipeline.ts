@@ -2,7 +2,7 @@ import type {
 	ExtractionProgress,
 	PipelineProgress,
 	SearchCoverage,
-} from '#lib/types/documents.js';
+} from '#lib/types/files.js';
 
 export function searchCoverage(
 	overrides: Partial<SearchCoverage> = {},

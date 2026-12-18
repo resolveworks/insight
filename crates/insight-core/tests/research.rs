@@ -4,7 +4,7 @@
 //!
 //! Assertions use the public research, storage and catalog operations: ranked
 //! hits, the exact bytes a citation resolves to, figures carried by an
-//! extraction, document summaries, and errors for out-of-range or
+//! extraction, file summaries, and errors for out-of-range or
 //! unauthorised requests. The extractor is the real Xberg profile on real
 //! fixtures; a known extraction is published through the public
 //! `Storage::publish_extraction` operation when a test needs exact bytes or text
@@ -14,10 +14,10 @@ mod xberg_support;
 
 use insight_core::pipeline::SearchState;
 use insight_core::research::{
-    Citation, DocumentExtraction, DocumentStatus, ExtractionRange, ResearchError, MAX_PASSAGE_BYTES,
+    Citation, ExtractionRange, FileExtraction, FileStatus, ResearchError, MAX_PASSAGE_BYTES,
 };
 use insight_core::runtime::create_conversation;
-use insight_core::search::indexed_document_ids;
+use insight_core::search::indexed_file_ids;
 use insight_core::{MembershipView, BASE_SYSTEM_PROMPT};
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
@@ -26,11 +26,11 @@ use xberg_support::{
 };
 
 /// Open a search result's exact range in the desktop reader.
-async fn open_quote(app: &App, namespace: NamespaceId, quote: &Citation) -> DocumentExtraction {
+async fn open_quote(app: &App, namespace: NamespaceId, quote: &Citation) -> FileExtraction {
     app.research()
         .extraction(
             namespace,
-            &quote.document_id,
+            &quote.file_id,
             Some(&quote.revision),
             &[ExtractionRange {
                 start_byte: quote.start_byte,
@@ -42,8 +42,8 @@ async fn open_quote(app: &App, namespace: NamespaceId, quote: &Citation) -> Docu
 }
 
 /// The exact canonical Markdown served by the ordinary reader.
-async fn full_text(app: &App, namespace: NamespaceId, document_id: &str) -> String {
-    app.extraction(namespace, document_id).await.markdown
+async fn full_text(app: &App, namespace: NamespaceId, file_id: &str) -> String {
+    app.extraction(namespace, file_id).await.markdown
 }
 
 // =============================================================================
@@ -55,16 +55,16 @@ async fn full_text(app: &App, namespace: NamespaceId, document_id: &str) -> Stri
 async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     let app = App::new().await;
     let namespace = app.collection("Unicode").await;
-    let document_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
+    let file_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
 
     let response = app.wait_for_hits(namespace, "euros", 1).await;
     assert_eq!(response.total_hits, 1);
     let hit = &response.hits[0];
-    assert_eq!(hit.document_id, document_id);
-    assert_eq!(hit.document_name, "unicode.pdf");
+    assert_eq!(hit.file_id, file_id);
+    assert_eq!(hit.file_name, "unicode.pdf");
     assert!(!hit.partially_indexed);
 
-    let extraction = app.extraction(namespace, &document_id).await;
+    let extraction = app.extraction(namespace, &file_id).await;
     assert_eq!(
         hit.revision, extraction.revision,
         "the hit names the revision it was indexed from"
@@ -74,11 +74,11 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
         .passage
         .quote()
         .expect("a content match has an exact quote");
-    assert_eq!(quote.document_id, document_id);
+    assert_eq!(quote.file_id, file_id);
     assert_eq!(quote.collection_id, namespace.to_string());
     assert_eq!(quote.revision, extraction.revision);
 
-    let text = full_text(&app, namespace, &document_id).await;
+    let text = full_text(&app, namespace, &file_id).await;
     assert_eq!(
         &text[quote.start_byte..quote.end_byte],
         "euros",
@@ -94,12 +94,12 @@ async fn ranked_hit_resolves_to_the_exact_unicode_passage() {
     let opened = open_quote(&app, namespace, &quote).await;
     assert_eq!(opened.markdown, text);
     assert_eq!(opened.revision, extraction.revision);
-    assert_eq!(opened.document_id, document_id);
+    assert_eq!(opened.file_id, file_id);
 
     // Reading the same range at the same revision returns the same text.
     let exact = app
         .research()
-        .read(namespace, &document_id, quote.start_byte, 5)
+        .read(namespace, &file_id, quote.start_byte, 5)
         .await
         .unwrap();
     assert_eq!(exact.text(), "euros");
@@ -117,19 +117,19 @@ async fn search_hits_cite_their_own_extractions() {
     let namespace = app.collection("Ranked").await;
 
     let sparse = app
-        .known_document(
+        .known_file(
             namespace,
             "sparse.txt",
             b"the sparse original",
-            text_extraction("evidence appears exactly once in this document"),
+            text_extraction("evidence appears exactly once in this file"),
         )
         .await;
     let dense = app
-        .known_document(
+        .known_file(
             namespace,
             "dense.txt",
             b"the dense original",
-            text_extraction("evidence evidence evidence evidence evidence fills this document"),
+            text_extraction("evidence evidence evidence evidence evidence fills this file"),
         )
         .await;
     let response = app.wait_for_hits(namespace, "evidence", 2).await;
@@ -138,14 +138,14 @@ async fn search_hits_cite_their_own_extractions() {
         response
             .hits
             .iter()
-            .map(|hit| hit.document_id.clone())
+            .map(|hit| hit.file_id.clone())
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from([sparse, dense])
     );
 
     for hit in &response.hits {
         assert!(hit.score > 0.0);
-        let extraction = app.extraction(namespace, &hit.document_id).await;
+        let extraction = app.extraction(namespace, &hit.file_id).await;
         assert_eq!(hit.revision, extraction.revision);
         let matches: Vec<_> = extraction.markdown.match_indices("evidence").collect();
         assert_eq!(hit.match_count, matches.len());
@@ -161,9 +161,9 @@ async fn search_hits_cite_their_own_extractions() {
     app.stop().await;
 }
 
-/// Search pages count ranked documents even when they contain many matches.
+/// Search pages count ranked files even when they contain many matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn search_tool_pages_documents_not_passages() {
+async fn search_tool_pages_files_not_passages() {
     use insight_core::tools::{SearchArgs, SearchCollection, ToolState};
     use rig::tool::{Tool, ToolContext};
     use std::collections::{BTreeMap, BTreeSet};
@@ -175,7 +175,7 @@ async fn search_tool_pages_documents_not_passages() {
         let name = format!("report-{i}.txt");
         let count = if i == 0 { 1_000 } else { 2 };
         let id = app
-            .known_document(
+            .known_file(
                 namespace,
                 &name,
                 name.as_bytes(),
@@ -207,7 +207,7 @@ async fn search_tool_pages_documents_not_passages() {
     assert_eq!(last.next_offset, None);
     let mut handles = BTreeSet::new();
     for hit in first.hits.iter().chain(&last.hits) {
-        let id = &hit.passage.passage.citation.document_id;
+        let id = &hit.passage.passage.citation.file_id;
         assert_eq!(expected.remove(id), Some(hit.match_count));
         assert!(handles.insert(&hit.passage.handle));
     }
@@ -227,7 +227,7 @@ async fn frequent_keyword_returns_one_bounded_preview() {
     let app = App::new().await;
     let namespace = app.collection("Minutes").await;
     let text = "The board approved the tender on Monday.\n".repeat(10_000);
-    app.known_document(namespace, "minutes.txt", b"meeting", text_extraction(&text))
+    app.known_file(namespace, "minutes.txt", b"meeting", text_extraction(&text))
         .await;
     app.wait_for_pipeline_idle(namespace).await;
     let search = SearchCollection::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
@@ -253,30 +253,26 @@ async fn frequent_keyword_returns_one_bounded_preview() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn find_pages_the_same_keyword_matches_as_search_in_document_order() {
-    use insight_core::tools::{FindArgs, FindInDocument, ToolState};
+async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
+    use insight_core::tools::{FindArgs, FindInFile, ToolState};
     use rig::tool::{Tool, ToolContext};
     let app = App::new().await;
     let namespace = app.collection("Find").await;
     let text = format!("{}Café", "東京 café. Tea. ".repeat(25));
-    let document = app
-        .known_document(namespace, "find.txt", b"find", text_extraction(&text))
+    let file = app
+        .known_file(namespace, "find.txt", b"find", text_extraction(&text))
         .await;
-    app.known_document(namespace, "other.txt", b"other", text_extraction("cafe"))
+    app.known_file(namespace, "other.txt", b"other", text_extraction("cafe"))
         .await;
     let search = app.wait_for_hits(namespace, "cafe", 2).await;
-    let hit = search
-        .hits
-        .iter()
-        .find(|hit| hit.document_id == document)
-        .unwrap();
+    let hit = search.hits.iter().find(|hit| hit.file_id == file).unwrap();
     let revision = hit.revision.clone();
-    let find = FindInDocument::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let find = FindInFile::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
     let page = async |offset| {
         find.call(
             &mut ToolContext::new(),
             FindArgs {
-                document: document.clone(),
+                file: file.clone(),
                 query: "cafe".into(),
                 offset,
             },
@@ -302,13 +298,13 @@ async fn find_pages_the_same_keyword_matches_as_search_in_document_order() {
         assert_eq!(quote.start_byte, start);
         assert_eq!(quote.end_byte, start + spelling.len());
         assert_eq!(quote.revision, revision);
-        assert_eq!(quote.document_id, document);
+        assert_eq!(quote.file_id, file);
         assert!(handles.insert(&result.handle));
     }
     assert!(expected.next().is_none());
     assert!(page(Some(26)).await.passages.is_empty());
     assert!(matches!(
-        app.research().find(namespace, &document, "", 0).await,
+        app.research().find(namespace, &file, "", 0).await,
         Err(ResearchError::EmptyFindQuery)
     ));
     app.stop().await;
@@ -319,8 +315,8 @@ async fn find_uses_search_matching_and_cites_the_original_spelling() {
     let app = App::new().await;
     let namespace = app.collection("Keywords").await;
     let text = "Préface. Investigation of the state-of-the-art system.";
-    let document = app
-        .known_document(namespace, "note.txt", b"keywords", text_extraction(text))
+    let file = app
+        .known_file(namespace, "note.txt", b"keywords", text_extraction(text))
         .await;
     app.wait_for_pipeline_idle(namespace).await;
     for (query, expected) in [
@@ -331,7 +327,7 @@ async fn find_uses_search_matching_and_cites_the_original_spelling() {
         let search = app.search(namespace, query, 10).await;
         let found = app
             .research()
-            .find(namespace, &document, query, 0)
+            .find(namespace, &file, query, 0)
             .await
             .unwrap();
         let (quote, matched) = found.passages[0].quote().unwrap();
@@ -348,17 +344,17 @@ async fn find_uses_search_matching_and_cites_the_original_spelling() {
 async fn filename_only_hit_has_no_body_quote() {
     let app = App::new().await;
     let namespace = app.collection("Names").await;
-    let document_id = app
+    let file_id = app
         .import_file(namespace, "quarterly_report.pdf", TEXT_PDF)
         .await;
 
     let response = app.wait_for_hits(namespace, "quarterly", 1).await;
     let hit = &response.hits[0];
-    assert_eq!(hit.document_id, document_id);
-    assert_eq!(hit.document_name, "quarterly_report.pdf");
+    assert_eq!(hit.file_id, file_id);
+    assert_eq!(hit.file_name, "quarterly_report.pdf");
     let within = app
         .research()
-        .find(namespace, &document_id, "quarterly", 0)
+        .find(namespace, &file_id, "quarterly", 0)
         .await
         .unwrap();
     assert!(within.passages.is_empty());
@@ -373,7 +369,7 @@ async fn filename_only_hit_has_no_body_quote() {
         "there is no highlighted body text: {:?}",
         passage.segments
     );
-    let text = full_text(&app, namespace, &document_id).await;
+    let text = full_text(&app, namespace, &file_id).await;
     assert!(
         !text.to_lowercase().contains("quarterly"),
         "the body really does not contain the query"
@@ -393,8 +389,8 @@ async fn filename_only_passage_preserves_the_unicode_opening() {
     let app = App::new().await;
     let namespace = app.collection("Name with Unicode body").await;
     let text = format!("{}end", "délibérations ".repeat(300));
-    let document_id = app
-        .known_document(
+    let file_id = app
+        .known_file(
             namespace,
             "apricot.txt",
             b"original for the UTF-8 passage test",
@@ -404,7 +400,7 @@ async fn filename_only_passage_preserves_the_unicode_opening() {
 
     let response = app.wait_for_hits(namespace, "apricot", 1).await;
     let hit = &response.hits[0];
-    assert_eq!(hit.document_id, document_id);
+    assert_eq!(hit.file_id, file_id);
     let passage = &hit.passage;
     assert!(passage.quote().is_none());
     assert!(passage.segments.iter().all(|segment| !segment.highlight));
@@ -423,9 +419,9 @@ async fn filename_only_passage_preserves_the_unicode_opening() {
 async fn repeated_passages_keep_distinct_utf8_citations() {
     let app = App::new().await;
     let namespace = app.collection("Repeated").await;
-    let document_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
-    let text = full_text(&app, namespace, &document_id).await;
-    let extraction = app.extraction(namespace, &document_id).await;
+    let file_id = app.import_file(namespace, "unicode.pdf", UNICODE_PDF).await;
+    let text = full_text(&app, namespace, &file_id).await;
+    let extraction = app.extraction(namespace, &file_id).await;
 
     let ranges: Vec<_> = text
         .match_indices(UNICODE_PDF_REPEATED)
@@ -437,7 +433,7 @@ async fn repeated_passages_keep_distinct_utf8_citations() {
     assert_eq!(ranges.len(), 3);
     let opened = app
         .research()
-        .extraction(namespace, &document_id, Some(&extraction.revision), &ranges)
+        .extraction(namespace, &file_id, Some(&extraction.revision), &ranges)
         .await
         .unwrap();
     assert_eq!(opened.markdown, text);
@@ -445,31 +441,31 @@ async fn repeated_passages_keep_distinct_utf8_citations() {
     app.stop().await;
 }
 
-/// A document past milli's per-field position limit is marked partial, yet its
+/// A file past milli's per-field position limit is marked partial, yet its
 /// whole text is retained and the tail is readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_text_tail_is_readable_beyond_the_index() {
     let app = App::new().await;
     let namespace = app.collection("Long").await;
     let text = format!("{}tailmarker at the very end", "word ".repeat(66_000));
-    let document_id = app
-        .known_document(
+    let file_id = app
+        .known_file(
             namespace,
             "long.txt",
             b"an original whose text is synthetic",
             text_extraction(&text),
         )
         .await;
-    // Early content is indexed and the document is marked partial.
+    // Early content is indexed and the file is marked partial.
     let response = app.wait_for_hits(namespace, "word", 1).await;
     assert!(
         response.hits[0].partially_indexed,
         "the tail is outside milli's coverage"
     );
-    let extraction = app.extraction(namespace, &document_id).await;
+    let extraction = app.extraction(namespace, &file_id).await;
     assert_eq!(extraction.markdown, text);
-    let listing = app.documents(namespace, false, 0, 10);
-    assert_eq!(listing.documents[0].partially_indexed, Some(true));
+    let listing = app.files(namespace, false, 0, 10);
+    assert_eq!(listing.files[0].partially_indexed, Some(true));
 
     // The indexed coverage really does end before the tail.
     assert!(
@@ -482,7 +478,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
 
     let found = app
         .research()
-        .find(namespace, &document_id, "TailMarker", 0)
+        .find(namespace, &file_id, "TailMarker", 0)
         .await
         .unwrap();
     assert!(found.passages.is_empty());
@@ -495,7 +491,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
         .research()
         .extraction(
             namespace,
-            &document_id,
+            &file_id,
             Some(&extraction.revision),
             &[
                 ExtractionRange {
@@ -513,7 +509,7 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     assert_eq!(cited.markdown, text);
     let tail_read = app
         .research()
-        .read(namespace, &document_id, tail, 100)
+        .read(namespace, &file_id, tail, 100)
         .await
         .unwrap();
     assert_eq!(tail_read.text(), "tailmarker at the very end");
@@ -521,10 +517,10 @@ async fn full_text_tail_is_readable_beyond_the_index() {
     assert_eq!(tail_read.citation.end_byte, text.len());
     assert!(tail_read.has_more_before);
 
-    // A whole-document read is bounded, and says more follows.
+    // A whole-file read is bounded, and says more follows.
     let head = app
         .research()
-        .read(namespace, &document_id, 0, usize::MAX)
+        .read(namespace, &file_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(head.citation.end_byte, MAX_PASSAGE_BYTES);
@@ -534,14 +530,14 @@ async fn full_text_tail_is_readable_beyond_the_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reextraction_updates_reads_and_search_only_for_successful_documents() {
+async fn reextraction_updates_reads_and_search_only_for_successful_files() {
     let app = App::new().await;
     let ns = app.collection("Re-extract").await;
     let note = app
-        .known_document(ns, "note.txt", NOTE_TXT, text_extraction("garbled wording"))
+        .known_file(ns, "note.txt", NOTE_TXT, text_extraction("garbled wording"))
         .await;
     let broken = app
-        .known_document(
+        .known_file(
             ns,
             "broken.pdf",
             b"Not a PDF.",
@@ -554,7 +550,7 @@ async fn reextraction_updates_reads_and_search_only_for_successful_documents() {
 
     app.state
         .pipeline
-        .reextract_documents(ns, vec![note.clone(), broken.clone()], Default::default())
+        .reextract_files(ns, vec![note.clone(), broken.clone()], Default::default())
         .await
         .unwrap();
 
@@ -581,7 +577,7 @@ async fn reextraction_updates_reads_and_search_only_for_successful_documents() {
 async fn retained_citations_survive_selection_and_trash() {
     let app = App::new().await;
     let namespace = app.collection("Retained").await;
-    let document_id = app
+    let file_id = app
         .import_file(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
 
@@ -590,7 +586,7 @@ async fn retained_citations_survive_selection_and_trash() {
         .passage
         .quote()
         .expect("a body match has a quote");
-    let old = app.extraction(namespace, &document_id).await;
+    let old = app.extraction(namespace, &file_id).await;
     assert_eq!(old.figures.len(), 1);
     assert!(response.hits[0].passage.figures.is_empty());
 
@@ -601,13 +597,13 @@ async fn retained_citations_survive_selection_and_trash() {
     let new_revision = storage
         .publish_extraction(
             namespace,
-            &document_id,
+            &file_id,
             text_extraction("replacement evidence for the reader"),
         )
         .await
         .unwrap();
     storage
-        .select_extraction(namespace, &document_id, &new_revision)
+        .select_extraction(namespace, &file_id, &new_revision)
         .await
         .unwrap();
     assert_ne!(old.revision, new_revision);
@@ -617,13 +613,13 @@ async fn retained_citations_survive_selection_and_trash() {
     assert_eq!(stale.hits[0].passage, response.hits[0].passage);
     let found = app
         .research()
-        .find(namespace, &document_id, "figure", 0)
+        .find(namespace, &file_id, "figure", 0)
         .await
         .unwrap();
     assert_eq!(found.passages.len(), stale.hits[0].match_count);
     assert_eq!(found.passages[0].citation.revision, old.revision);
     assert_eq!(
-        full_text(&app, namespace, &document_id).await,
+        full_text(&app, namespace, &file_id).await,
         "replacement evidence for the reader"
     );
 
@@ -635,15 +631,15 @@ async fn retained_citations_survive_selection_and_trash() {
         Some(new_revision.as_str())
     );
     assert!(matches!(
-        app.research().figure(namespace, &document_id, 0).await,
+        app.research().figure(namespace, &file_id, 0).await,
         Err(ResearchError::InvalidRange { .. })
     ));
 
-    // A revision the document does not retain is refused, not applied to the
+    // A revision the file does not retain is refused, not applied to the
     // current text.
     assert!(matches!(
         app.research()
-            .extraction(namespace, &document_id, Some("not-a-retained-root"), &[])
+            .extraction(namespace, &file_id, Some("not-a-retained-root"), &[])
             .await,
         Err(ResearchError::ArtifactNotFound { .. })
     ));
@@ -655,7 +651,7 @@ async fn retained_citations_survive_selection_and_trash() {
     assert_eq!(refreshed.hits[0].revision, new_revision);
     let found = app
         .research()
-        .find(namespace, &document_id, "replacement", 0)
+        .find(namespace, &file_id, "replacement", 0)
         .await
         .unwrap();
     assert_eq!(found.passages[0].citation.revision, new_revision);
@@ -672,12 +668,12 @@ async fn retained_citations_survive_selection_and_trash() {
 
     let research = app.research();
     let before_trash = research
-        .extraction_figure(namespace, &document_id, &old.revision, 0)
+        .extraction_figure(namespace, &file_id, &old.revision, 0)
         .await
         .unwrap();
     app.state
         .pipeline
-        .trash_document(namespace, &document_id)
+        .trash_file(namespace, &file_id)
         .await
         .unwrap();
     let opened = open_quote(&app, namespace, &old_quote).await;
@@ -688,33 +684,31 @@ async fn retained_citations_survive_selection_and_trash() {
     );
     assert_eq!(opened.created_at, old.created_at);
     assert!(matches!(
-        opened.document.membership,
+        opened.file.membership,
         MembershipView::Trashed { .. }
     ));
     assert_eq!(
         research
-            .extraction_figure(namespace, &document_id, &old.revision, 0)
+            .extraction_figure(namespace, &file_id, &old.revision, 0)
             .await
             .unwrap(),
         before_trash,
     );
     let current = research
-        .extraction(namespace, &document_id, Some(&new_revision), &[])
+        .extraction(namespace, &file_id, Some(&new_revision), &[])
         .await
         .unwrap();
     assert_eq!(current.markdown, "replacement evidence for the reader");
     assert!(matches!(
-        research
-            .extraction(namespace, &document_id, None, &[])
-            .await,
+        research.extraction(namespace, &file_id, None, &[]).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(matches!(
-        research.original(namespace, &document_id, None).await,
+        research.original(namespace, &file_id, None).await,
         Err(ResearchError::NotFound { .. })
     ));
     let mut original = research
-        .original(namespace, &document_id, Some(&old.revision))
+        .original(namespace, &file_id, Some(&old.revision))
         .await
         .unwrap();
     assert_eq!(original.name, "resource.pdf");
@@ -732,13 +726,13 @@ async fn retained_citations_survive_selection_and_trash() {
 async fn invalid_ranges_are_refused() {
     let app = App::new().await;
     let namespace = app.collection("Ranges").await;
-    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
+    let file_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
     // Multi-byte text so a byte offset can fall inside a character: `é` is two
     // bytes, so offset 1 is not a boundary.
     let revision = app
-        .commit_text(namespace, &document_id, "éclat de preuve")
+        .commit_text(namespace, &file_id, "éclat de preuve")
         .await;
-    let text = full_text(&app, namespace, &document_id).await;
+    let text = full_text(&app, namespace, &file_id).await;
     assert_eq!(text, "éclat de preuve");
     let len = text.len();
     assert_eq!(
@@ -762,7 +756,7 @@ async fn invalid_ranges_are_refused() {
         assert!(
             matches!(
                 research
-                    .extraction(namespace, &document_id, Some(&revision), &ranges)
+                    .extraction(namespace, &file_id, Some(&revision), &ranges)
                     .await,
                 Err(ResearchError::InvalidRange { .. })
             ),
@@ -773,7 +767,7 @@ async fn invalid_ranges_are_refused() {
         research
             .extraction(
                 namespace,
-                &document_id,
+                &file_id,
                 None,
                 &[ExtractionRange {
                     start_byte: 0,
@@ -785,21 +779,19 @@ async fn invalid_ranges_are_refused() {
     ));
     // A read starting past the end.
     assert!(matches!(
-        app.research()
-            .read(namespace, &document_id, len + 1, 10)
-            .await,
+        app.research().read(namespace, &file_id, len + 1, 10).await,
         Err(ResearchError::InvalidRange { .. })
     ));
     // A read starting inside a multi-byte character.
     assert!(matches!(
-        app.research().read(namespace, &document_id, 1, 10).await,
+        app.research().read(namespace, &file_id, 1, 10).await,
         Err(ResearchError::InvalidRange { .. })
     ));
 
     // A huge `max_bytes` is clamped to the largest window, not honoured.
     let bounded = app
         .research()
-        .read(namespace, &document_id, 0, usize::MAX)
+        .read(namespace, &file_id, 0, usize::MAX)
         .await
         .unwrap();
     assert_eq!(bounded.citation.start_byte, 0);
@@ -811,54 +803,48 @@ async fn invalid_ranges_are_refused() {
 
 /// Trash updates the index before returning; restore reuses the extraction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trash_hides_a_document_from_discovery_and_direct_reads() {
+async fn trash_hides_a_file_from_discovery_and_direct_reads() {
     let app = App::new().await;
     let namespace = app.collection("Hidden").await;
-    let document_id = app
+    let file_id = app
         .import_file(namespace, "resource.pdf", RESOURCE_PDF)
         .await;
     let response = app.wait_for_hits(namespace, "figure", 1).await;
     let (quote, _) = response.hits[0].passage.quote().expect("a body match");
-    let extraction = app.extraction(namespace, &document_id).await;
+    let extraction = app.extraction(namespace, &file_id).await;
     assert_eq!(extraction.figures.len(), 1);
 
     app.state
         .pipeline
-        .trash_document(namespace, &document_id)
+        .trash_file(namespace, &file_id)
         .await
         .unwrap();
     assert!(matches!(
-        app.research()
-            .find(namespace, &document_id, "figure", 0)
-            .await,
+        app.research().find(namespace, &file_id, "figure", 0).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(app.search(namespace, "figure", 10).await.total_hits, 0);
     assert!(matches!(
-        app.research().figure(namespace, &document_id, 0).await,
+        app.research().figure(namespace, &file_id, 0).await,
         Err(ResearchError::NotFound { .. })
     ));
     assert!(matches!(
-        app.research().read(namespace, &document_id, 0, 100).await,
+        app.research().read(namespace, &file_id, 0, 100).await,
         Err(ResearchError::NotFound { .. })
     ));
-    assert_eq!(app.documents(namespace, false, 0, 10).total, 0);
-    let research = app.research().documents(namespace, 10).await.unwrap();
+    assert_eq!(app.files(namespace, false, 0, 10).total, 0);
+    let research = app.research().files(namespace, 10).await.unwrap();
     assert_eq!(research.total, 0);
-    assert!(research.documents.is_empty());
+    assert!(research.files.is_empty());
 
     app.state
         .pipeline
-        .restore_document(namespace, &document_id)
+        .restore_file(namespace, &file_id)
         .await
         .unwrap();
 
     // Reading and figures are served from the unchanged result immediately.
-    let (_, figure) = app
-        .research()
-        .figure(namespace, &document_id, 0)
-        .await
-        .unwrap();
+    let (_, figure) = app.research().figure(namespace, &file_id, 0).await.unwrap();
     assert_eq!(figure.mime, "image/jpeg");
     let cited = open_quote(&app, namespace, &quote).await;
     assert_eq!(cited.revision, extraction.revision);
@@ -869,7 +855,7 @@ async fn trash_hides_a_document_from_discovery_and_direct_reads() {
 }
 
 /// Two collections that share an original stay scoped: search, citations and
-/// figures only serve documents of the collection they were asked about.
+/// figures only serve files of the collection they were asked about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_collections_scope_citations_and_figure_access() {
     let app = App::new().await;
@@ -900,11 +886,11 @@ async fn two_collections_scope_citations_and_figure_access() {
     app.wait_for_hits(right, "beta", 1).await;
     assert!(
         app.search(left, "beta", 10).await.hits.is_empty(),
-        "the right collection's document is not visible here"
+        "the right collection's file is not visible here"
     );
     assert!(
         app.search(right, "second", 10).await.hits.is_empty(),
-        "the left collection's document is not visible here"
+        "the left collection's file is not visible here"
     );
 
     // Live figure reads resolve the main extraction in the requested collection.
@@ -948,7 +934,7 @@ async fn two_collections_scope_citations_and_figure_access() {
             Err(ResearchError::ArtifactNotFound { .. })
         ));
     }
-    // A document only in one collection is not reachable through the other.
+    // A file only in one collection is not reachable through the other.
     assert!(matches!(
         app.research().find(right, &left_only, "figure", 0).await,
         Err(ResearchError::NotFound { .. })
@@ -959,11 +945,7 @@ async fn two_collections_scope_citations_and_figure_access() {
     ));
 
     // Trash in one collection hides it there and leaves the other readable.
-    app.state
-        .pipeline
-        .trash_document(left, &shared)
-        .await
-        .unwrap();
+    app.state.pipeline.trash_file(left, &shared).await.unwrap();
     assert!(matches!(
         app.research().figure(left, &shared, 0).await,
         Err(ResearchError::NotFound { .. })
@@ -992,16 +974,16 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     let temp = tempfile::tempdir().unwrap();
     let app = App::at(temp.path()).await;
     let namespace = app.collection("Repair").await;
-    let document_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
+    let file_id = app.import_file(namespace, "text.pdf", TEXT_PDF).await;
 
     // A parser would produce different text from this PDF.
     let known = "known evidence that only storage holds";
-    let revision = app.commit_text(namespace, &document_id, known).await;
+    let revision = app.commit_text(namespace, &file_id, known).await;
     app.wait_for_pipeline_idle(namespace).await;
     assert!(app
         .state
         .search_index
-        .delete_documents(namespace.to_string(), vec![document_id.clone()])
+        .delete_rows(namespace.to_string(), vec![file_id.clone()])
         .await
         .unwrap());
 
@@ -1014,14 +996,14 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
         let doc = storage.docs().open(other).await.unwrap().unwrap();
         doc.del(
             storage.docs().author_default().await.unwrap(),
-            insight_core::storage::doc_key(&extra),
+            insight_core::storage::membership_key(&extra),
         )
         .await
         .unwrap();
         doc.close().await.unwrap();
     }
     assert!(app.maybe_head(other, &extra).await.is_none());
-    assert_eq!(app.documents(other, false, 0, 10).total, 1);
+    assert_eq!(app.files(other, false, 0, 10).total, 1);
 
     // A row can also outlive the entire collection.
     let obsolete = app.collection("Removed from storage").await;
@@ -1030,11 +1012,9 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_hits(obsolete, "obsolete", 1).await;
     app.state.storage.remove_collection(obsolete).await.unwrap();
     let orphan = obsolete.to_string();
-    assert!(
-        !indexed_document_ids(app.state.search_index.reader(), &orphan)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!indexed_file_ids(app.state.search_index.reader(), &orphan)
+        .unwrap()
+        .is_empty());
     app.stop().await;
 
     let app = App::at(temp.path()).await;
@@ -1042,12 +1022,10 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.wait_for_pipeline_idle(namespace).await;
     app.wait_for_pipeline_idle(other).await;
 
-    assert!(
-        indexed_document_ids(app.state.search_index.reader(), &orphan)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(app.documents(other, false, 0, 10).total, 0);
+    assert!(indexed_file_ids(app.state.search_index.reader(), &orphan)
+        .unwrap()
+        .is_empty());
+    assert_eq!(app.files(other, false, 0, 10).total, 0);
     let repaired = app.search(namespace, "known", 10).await;
     assert_eq!(repaired.hits.len(), 1);
     assert_eq!(
@@ -1057,14 +1035,14 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     let (quote, _) = repaired.hits[0].passage.quote().expect("a body match");
     let cited = open_quote(&app, namespace, &quote).await;
     assert_eq!(&cited.markdown[quote.start_byte..quote.end_byte], "known");
-    assert_eq!(full_text(&app, namespace, &document_id).await, known);
+    assert_eq!(full_text(&app, namespace, &file_id).await, known);
     assert_eq!(
-        app.head(namespace, &document_id).await.selection.revision(),
+        app.head(namespace, &file_id).await.selection.revision(),
         Some(revision.as_str()),
         "the selected extraction was not rewritten"
     );
     assert_eq!(
-        app.original(namespace, &document_id).await,
+        app.original(namespace, &file_id).await,
         Some(TEXT_PDF.to_vec()),
         "the original is untouched"
     );
@@ -1074,7 +1052,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
 
 /// Blank-query catalog windows keep a stable order and clamp past-end offsets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn documents_pagination_is_bounded_and_ordered() {
+async fn files_pagination_is_bounded_and_ordered() {
     let app = App::new().await;
     let namespace = app.collection("Pages").await;
 
@@ -1087,27 +1065,27 @@ async fn documents_pagination_is_bounded_and_ordered() {
     ];
     let mut ids = Vec::new();
     for (index, name) in names.iter().enumerate() {
-        let bytes = format!("document number {index} in the paging test");
+        let bytes = format!("file number {index} in the paging test");
         ids.push(app.import_file(namespace, name, bytes.as_bytes()).await);
     }
     app.wait_for_pipeline_idle(namespace).await;
     app.state
         .pipeline
-        .trash_document(namespace, &ids[2])
+        .trash_file(namespace, &ids[2])
         .await
         .unwrap();
 
-    let first = app.documents(namespace, false, 0, 2);
-    assert_eq!(first.total, 4, "the trashed document is not listed");
-    assert_eq!(first.documents.len(), 2);
-    assert_eq!(first.documents[0].name.as_deref(), Some("alpha.txt"));
-    assert_eq!(first.documents[1].name.as_deref(), Some("bravo.txt"));
+    let first = app.files(namespace, false, 0, 2);
+    assert_eq!(first.total, 4, "the trashed file is not listed");
+    assert_eq!(first.files.len(), 2);
+    assert_eq!(first.files[0].name.as_deref(), Some("alpha.txt"));
+    assert_eq!(first.files[1].name.as_deref(), Some("bravo.txt"));
 
-    let second = app.documents(namespace, false, 2, 2);
+    let second = app.files(namespace, false, 2, 2);
     assert_eq!(second.total, 4);
     assert_eq!(
         second
-            .documents
+            .files
             .iter()
             .map(|summary| summary.name.as_deref().unwrap())
             .collect::<Vec<_>>(),
@@ -1115,21 +1093,21 @@ async fn documents_pagination_is_bounded_and_ordered() {
         "the next page continues the order"
     );
 
-    let last = app.documents(namespace, false, 4, 2);
+    let last = app.files(namespace, false, 4, 2);
     assert_eq!(last.total, 4);
     assert_eq!(last.offset, 3, "a past-end offset starts at the last row");
-    assert_eq!(last.documents.len(), 1);
-    assert_eq!(last.documents[0].name.as_deref(), Some("echo.txt"));
-    let zero_limit = app.documents(namespace, false, 0, 0);
+    assert_eq!(last.files.len(), 1);
+    assert_eq!(last.files[0].name.as_deref(), Some("echo.txt"));
+    let zero_limit = app.files(namespace, false, 0, 0);
     assert_eq!(zero_limit.total, 4);
-    assert!(zero_limit.documents.is_empty());
+    assert!(zero_limit.files.is_empty());
 
-    let trash = app.documents(namespace, true, usize::MAX, 2);
+    let trash = app.files(namespace, true, usize::MAX, 2);
     assert_eq!(trash.total, 1);
     assert_eq!(trash.offset, 0);
-    assert_eq!(trash.documents[0].name.as_deref(), Some("charlie.txt"));
+    assert_eq!(trash.files[0].name.as_deref(), Some("charlie.txt"));
     assert!(matches!(
-        trash.documents[0].membership,
+        trash.files[0].membership,
         Some(MembershipView::Trashed { .. })
     ));
 
@@ -1137,28 +1115,28 @@ async fn documents_pagination_is_bounded_and_ordered() {
 }
 
 /// Content a peer has not delivered yet is reported as waiting, never as empty
-/// text or a missing document.
+/// text or a missing file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_states_describe_missing_content() {
     let app = App::new().await;
     let namespace = app.collection("Waiting").await;
 
-    // A membership key whose record content has not arrived: the document is a
+    // A membership key whose record content has not arrived: the file is a
     // member, but nothing can yet be said about it.
     let unknown_membership = app
         .membership_without_content(namespace, "unreadable.pdf")
         .await;
     assert!(matches!(
-        app.research().document(namespace, &unknown_membership).await,
-        Err(ResearchError::WaitingForContent { document_id }) if document_id == unknown_membership
+        app.research().file(namespace, &unknown_membership).await,
+        Err(ResearchError::WaitingForContent { file_id }) if file_id == unknown_membership
     ));
 
     // Starting observation includes existing members, even unnamed ones.
     app.state.watch_namespace(namespace).await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
-    let documents = app.documents(namespace, false, 0, 10);
-    assert_eq!(documents.total, 1);
-    let [summary] = documents.documents.as_slice() else {
+    let files = app.files(namespace, false, 0, 10);
+    assert_eq!(files.total, 1);
+    let [summary] = files.files.as_slice() else {
         panic!("the known member is listed");
     };
     assert_eq!(summary.id, unknown_membership);
@@ -1166,10 +1144,10 @@ async fn waiting_states_describe_missing_content() {
     assert_eq!(summary.membership, None);
     assert_eq!(summary.imported_by, None);
     assert_eq!(summary.imported_at, None);
-    assert!(matches!(summary.status, DocumentStatus::WaitingForContent));
+    assert!(matches!(summary.status, FileStatus::WaitingForContent));
     assert_eq!(summary.partially_indexed, None);
     assert_eq!(
-        app.documents(namespace, true, 0, 10).total,
+        app.files(namespace, true, 0, 10).total,
         0,
         "a known entry whose membership is still arriving is not in Trash"
     );
@@ -1179,7 +1157,7 @@ async fn waiting_states_describe_missing_content() {
         .await;
     assert!(
         matches!(&read, Err(ResearchError::WaitingForContent { .. })),
-        "a missing download is waiting for content, not a missing document: {read:?}"
+        "a missing download is waiting for content, not a missing file: {read:?}"
     );
     assert!(matches!(
         app.research()
@@ -1212,8 +1190,8 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
     let namespace = app.collection("Quotes").await;
     let text = "Résumé déjà vu: le café de l'Œuvre, ﬁnalement, à Tokyo et 東京, \
                 the state-of-the-art system.";
-    let document_id = app
-        .known_document(
+    let file_id = app
+        .known_file(
             namespace,
             "unicode.txt",
             b"original bytes for the quote test",
@@ -1230,7 +1208,7 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
     ] {
         let response = app.wait_for_hits(namespace, query, 1).await;
         let hit = &response.hits[0];
-        assert_eq!(hit.document_id, document_id, "{query:?}");
+        assert_eq!(hit.file_id, file_id, "{query:?}");
         let (quote, _) = hit
             .passage
             .quote()
@@ -1255,8 +1233,8 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
     // quote: the quote is the stored bytes of the matched word, and the
     // citation resolves to them.
     let combining = "Le cafe\u{301} est bon.";
-    let combining_document = app
-        .known_document(
+    let combining_file = app
+        .known_file(
             namespace,
             "combining.txt",
             b"original bytes with a decomposed accent",
@@ -1267,13 +1245,13 @@ async fn ranked_unicode_quotes_resolve_to_the_matched_bytes() {
     let hit = response
         .hits
         .iter()
-        .find(|hit| hit.document_id == combining_document)
+        .find(|hit| hit.file_id == combining_file)
         .expect("the decomposed word matched");
     let (quote, _) = hit.passage.quote().expect("a body match");
     assert_eq!(&combining[quote.start_byte..quote.end_byte], "cafe");
     let opened = open_quote(&app, namespace, &quote).await;
     assert_eq!(opened.markdown, combining);
-    assert_eq!(opened.document_id, combining_document);
+    assert_eq!(opened.file_id, combining_file);
 
     app.stop().await;
 }
@@ -1288,11 +1266,11 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
 
     let app = App::new().await;
     let namespace = app.collection("Partial download").await;
-    let document_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
-    let retained = app.extraction(namespace, &document_id).await;
+    let file_id = app.import_file(namespace, "note.txt", NOTE_TXT).await;
+    let retained = app.extraction(namespace, &file_id).await;
     app.state
         .pipeline
-        .trash_document(namespace, &document_id)
+        .trash_file(namespace, &file_id)
         .await
         .unwrap();
 
@@ -1301,12 +1279,9 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
     let storage = &app.state.storage;
     let doc = storage.docs().open(namespace).await.unwrap().unwrap();
     for (key, hash) in [
+        (extraction_key(&file_id, &missing_revision), missing_root),
         (
-            extraction_key(&document_id, &missing_revision),
-            missing_root,
-        ),
-        (
-            selection_key(&document_id),
+            selection_key(&file_id),
             Hash::new(b"selection still arriving"),
         ),
     ] {
@@ -1323,30 +1298,30 @@ async fn cataloged_but_unavailable_extraction_leaves_original_openable() {
 
     let research = app.research();
     let opened = research
-        .extraction(namespace, &document_id, Some(&retained.revision), &[])
+        .extraction(namespace, &file_id, Some(&retained.revision), &[])
         .await
         .unwrap();
     assert_eq!(opened.markdown, retained.markdown);
     assert_eq!(opened.current_revision, None);
     assert_eq!(
-        research.document(namespace, &document_id).await.unwrap(),
-        opened.document,
+        research.file(namespace, &file_id).await.unwrap(),
+        opened.file,
         "metadata is available even when the selection has not synced"
     );
     assert!(matches!(
         research
-            .extraction(namespace, &document_id, Some(&missing_revision), &[])
+            .extraction(namespace, &file_id, Some(&missing_revision), &[])
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));
     assert!(matches!(
         research
-            .extraction_figure(namespace, &document_id, &missing_revision, 0)
+            .extraction_figure(namespace, &file_id, &missing_revision, 0)
             .await,
         Err(ResearchError::WaitingForContent { .. })
     ));
     let mut original = research
-        .original(namespace, &document_id, Some(&missing_revision))
+        .original(namespace, &file_id, Some(&missing_revision))
         .await
         .unwrap();
     let mut bytes = Vec::new();

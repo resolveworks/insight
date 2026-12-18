@@ -25,7 +25,7 @@ import type {
 	ConversationView,
 	TranscriptItem,
 } from '#lib/types/chat.js';
-import type { DocumentExtraction } from '#lib/types/documents.js';
+import type { FileExtraction } from '#lib/types/files.js';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { registerListeners } from '#lib/invalidation.js';
@@ -43,7 +43,7 @@ import type { PageProps } from './$types';
 const collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 const conversations = [{ id: 'c1', title: 'Local history' }];
@@ -121,7 +121,7 @@ describe('Pending collection research workspace', () => {
 			...collection,
 			id: 'pending1',
 			name: null,
-			document_count: 0,
+			file_count: 0,
 		};
 		renderPage({
 			collections: [pending],
@@ -160,7 +160,7 @@ describe('Research workspace without a chat provider', () => {
 			await screen.findByRole('link', { name: 'Open Settings' }),
 		).toHaveAttribute('href', '/settings');
 		expect(
-			screen.queryByRole('textbox', { name: 'Ask about your documents' }),
+			screen.queryByRole('textbox', { name: 'Ask about your files' }),
 		).not.toBeInTheDocument();
 	});
 
@@ -172,7 +172,7 @@ describe('Research workspace without a chat provider', () => {
 			if (cmd === 'get_provider_status')
 				return { family: null, model: null, error: null };
 			if (cmd === 'get_collections') return [collection];
-			if (cmd === 'get_documents') return [];
+			if (cmd === 'get_files') return [];
 			if (cmd === 'list_providers') return [];
 		});
 		const depends = vi.fn();
@@ -190,7 +190,7 @@ describe('Research workspace without a chat provider', () => {
 			await screen.findByRole('link', { name: 'Open Settings' }),
 		).toHaveAttribute('href', '/settings');
 		expect(
-			screen.queryByRole('textbox', { name: 'Ask about your documents' }),
+			screen.queryByRole('textbox', { name: 'Ask about your files' }),
 		).not.toBeInTheDocument();
 	});
 });
@@ -255,7 +255,7 @@ it('sends multiline questions with Enter and retains the text when sending fails
 		progress: undefined,
 	});
 	const field = await screen.findByRole('textbox', {
-		name: 'Ask about your documents',
+		name: 'Ask about your files',
 	});
 	expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
 	await user.type(
@@ -316,7 +316,7 @@ it('streams two conversations independently and cancels only the selected run', 
 	);
 	const log = screen.getByRole('log');
 	const prompt = () =>
-		screen.getByRole('textbox', { name: 'Ask about your documents' });
+		screen.getByRole('textbox', { name: 'Ask about your files' });
 	const cancel = () => screen.getByRole('button', { name: 'Stop' });
 	await fireEvent.input(prompt(), { target: { value: 'A new question' } });
 	await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
@@ -399,7 +399,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 		progress: undefined,
 	});
 	expect(
-		await screen.findByRole('textbox', { name: 'Ask about your documents' }),
+		await screen.findByRole('textbox', { name: 'Ask about your files' }),
 	).toBeEnabled();
 	expect(screen.queryByRole('status')).not.toBeInTheDocument();
 	await act(() =>
@@ -417,7 +417,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 it('distinguishes sync, incomplete search, and partial text without blocking conversation', async () => {
 	mockIPC(() => null, { shouldMockEvents: true });
 	await registerListeners();
-	const target = { ...collection, id: 'coverage', document_count: 0 };
+	const target = { ...collection, id: 'coverage', file_count: 0 };
 	const progress = pipelineProgress(target.id, {
 		search: searchCoverage({
 			catalog: 'checking',
@@ -439,11 +439,11 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 	});
 
 	expect(
-		await screen.findByRole('textbox', { name: 'Ask about your documents' }),
+		await screen.findByRole('textbox', { name: 'Ask about your files' }),
 	).toBeEnabled();
 	const notice = screen.getByRole('status');
 	expect(notice).toHaveTextContent(
-		'Checking document search… Results aren’t ready yet.',
+		'Checking file search… Results aren’t ready yet.',
 	);
 
 	await act(() =>
@@ -454,16 +454,14 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 		}),
 	);
 	expect(notice).toHaveTextContent(
-		'Updating document search… Results may be incomplete.',
+		'Updating file search… Results may be incomplete.',
+	);
+	expect(notice).toHaveTextContent('Waiting for filenames to sync for 1 file.');
+	expect(notice).toHaveTextContent(
+		'Text for 2 files isn’t available on this device yet.',
 	);
 	expect(notice).toHaveTextContent(
-		'Waiting for filenames to sync for 1 document.',
-	);
-	expect(notice).toHaveTextContent(
-		'Text for 2 documents isn’t available on this device yet.',
-	);
-	expect(notice).toHaveTextContent(
-		'Only part of the text is searchable for 3 documents.',
+		'Only part of the text is searchable for 3 files.',
 	);
 
 	await act(() =>
@@ -477,7 +475,7 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 		'Search results may be incomplete or out of date.',
 	);
 	expect(notice).toHaveTextContent(
-		'Only part of the text is searchable for 1 document.',
+		'Only part of the text is searchable for 1 file.',
 	);
 	expect(notice).not.toHaveTextContent('Waiting for filenames');
 
@@ -516,11 +514,11 @@ function range(prefix: string, word: string) {
 
 function extraction(
 	markdown: string,
-	overrides: Partial<DocumentExtraction> = {},
-): DocumentExtraction {
+	overrides: Partial<FileExtraction> = {},
+): FileExtraction {
 	return {
-		document_id: 'doc-1',
-		document: {
+		file_id: 'doc-1',
+		file: {
 			name: 'Report',
 			membership: { state: 'active' },
 			imported_by: 'Reporter',
@@ -683,16 +681,16 @@ describe('Research source preview', () => {
 		];
 		const citation: Citation = {
 			collection_id: collectionId,
-			document_id: 'doc-1',
-			document_name: 'Report',
+			file_id: 'doc-1',
+			file_name: 'Report',
 			revision: 'retained-root',
 			...range('', markdown),
 		};
-		const first = Promise.withResolvers<DocumentExtraction>();
-		const next = Promise.withResolvers<DocumentExtraction>();
+		const first = Promise.withResolvers<FileExtraction>();
+		const next = Promise.withResolvers<FileExtraction>();
 		const calls = mockResearchIPC(
 			(cmd, args) => {
-				if (cmd === 'get_document_extraction') {
+				if (cmd === 'get_file_extraction') {
 					return (args as { ranges: typeof selected }).ranges[0].start_byte ===
 						0
 						? first.promise
@@ -731,7 +729,7 @@ describe('Research source preview', () => {
 		const external = screen.getByRole('link', { name: 'External link' });
 		const log = screen.getByRole('log');
 		const prompt = screen.getByRole('textbox', {
-			name: 'Ask about your documents',
+			name: 'Ask about your files',
 		});
 		log.scrollTop = 321;
 		await fireEvent.input(prompt, { target: { value: 'A pending question' } });
@@ -764,20 +762,20 @@ describe('Research source preview', () => {
 		const expectedReads = [
 			{
 				collectionId,
-				documentId: 'doc-1',
+				fileId: 'doc-1',
 				revision: 'retained-root',
 				ranges: [firstRange],
 			},
 			{
 				collectionId,
-				documentId: 'doc-1',
+				fileId: 'doc-1',
 				revision: 'retained-root',
 				ranges: selected,
 			},
 		];
 		expect(
 			calls.mock.calls
-				.filter(([cmd]) => cmd === 'get_document_extraction')
+				.filter(([cmd]) => cmd === 'get_file_extraction')
 				.map(([, args]) => args),
 		).toEqual(expectedReads);
 		next.resolve(extraction(markdown));
@@ -824,10 +822,10 @@ describe('Research source preview', () => {
 		const collectionId = 'pending-history';
 		const other = { id: 'c2', title: 'Another conversation' };
 		const pending = Promise.withResolvers<ConversationView>();
-		const source = Promise.withResolvers<DocumentExtraction>();
+		const source = Promise.withResolvers<FileExtraction>();
 		mockIPC((cmd, args) => {
 			if (cmd === 'list_conversations') return [...conversations, other];
-			if (cmd === 'get_document_extraction') return source.promise;
+			if (cmd === 'get_file_extraction') return source.promise;
 			if (cmd === 'load_conversation') {
 				if ((args as { conversationId: string }).conversationId === other.id)
 					return pending.promise;
@@ -838,21 +836,21 @@ describe('Research source preview', () => {
 						item({
 							key: '0-0',
 							kind: 'tool_call',
-							name: 'read_document',
-							text: JSON.stringify({ document: 'doc-1' }),
+							name: 'read_file',
+							text: JSON.stringify({ file: 'doc-1' }),
 						}),
 						item({
 							key: '0-1',
 							kind: 'tool_result',
-							name: 'read_document',
+							name: 'read_file',
 							text: '',
 							activity: {
 								kind: 'read',
 								passage: {
 									citation: {
 										collection_id: collectionId,
-										document_id: 'doc-1',
-										document_name: 'Report',
+										file_id: 'doc-1',
+										file_name: 'Report',
 										revision: 'retained-root',
 										...range('', 'Report'),
 									},
@@ -897,7 +895,7 @@ describe('Research source preview', () => {
 	it('reports a retained extraction read failure in the pane without starting another read', async () => {
 		const calls = mockResearchIPC(
 			(cmd) => {
-				if (cmd === 'get_document_extraction')
+				if (cmd === 'get_file_extraction')
 					throw { code: 'internal', message: 'could not read retained bytes' };
 			},
 			[item({ key: '0-0', kind: 'user_text', text: 'Earlier question' })],
@@ -914,13 +912,13 @@ describe('Research source preview', () => {
 			screen.queryByRole('button', { name: 'Local history' }),
 		).not.toBeInTheDocument();
 		expect(
-			calls.mock.calls.filter(([cmd]) => cmd.startsWith('get_document')),
+			calls.mock.calls.filter(([cmd]) => cmd.startsWith('get_file')),
 		).toEqual([
 			[
-				'get_document_extraction',
+				'get_file_extraction',
 				{
 					collectionId: 'source-read-error',
-					documentId: 'doc-1',
+					fileId: 'doc-1',
 					revision: 'retained-root',
 					ranges: [{ start_byte: 0, end_byte: 3 }],
 				},
@@ -938,11 +936,11 @@ describe('Research source preview', () => {
 		const prefix = '![Above the quote](image_0.png)\n\n';
 		const citation = range(prefix, 'The cited sentence');
 		const calls = mockResearchIPC((cmd) => {
-			if (cmd === 'get_document_extraction')
+			if (cmd === 'get_file_extraction')
 				return extraction(prefix + 'The cited sentence has context.', {
 					figures: [{ occurrence: 0, href: 'image_0.png', mime: 'image/png' }],
 				});
-			if (cmd === 'get_document_figure') return new Uint8Array([0]).buffer;
+			if (cmd === 'get_file_figure') return new Uint8Array([0]).buffer;
 		});
 		let growth = 0;
 		previewGeometry((element) =>
@@ -966,9 +964,9 @@ describe('Research source preview', () => {
 		await waitFor(() =>
 			expect(image).toHaveAttribute('src', 'blob:retained-figure'),
 		);
-		expect(calls).toHaveBeenCalledWith('get_document_figure', {
+		expect(calls).toHaveBeenCalledWith('get_file_figure', {
 			collectionId: 'stable-landing',
-			documentId: 'doc-1',
+			fileId: 'doc-1',
 			revision: 'retained-root',
 			occurrence: 0,
 		});
@@ -995,13 +993,13 @@ describe('Research source preview', () => {
 		const collectionId = 'with-figure';
 		const figure = {
 			collection_id: collectionId,
-			document_id: 'doc-1',
+			file_id: 'doc-1',
 			revision: 'retained-root',
 			occurrence: 1,
 		};
 		const calls = mockResearchIPC(
 			(cmd) => {
-				if (cmd === 'get_document_extraction')
+				if (cmd === 'get_file_extraction')
 					return extraction('![First](image_1.png)\n\n![Second](diagram)', {
 						figures: ['image_1.png', 'diagram'].map((href, occurrence) => ({
 							href,
@@ -1009,15 +1007,15 @@ describe('Research source preview', () => {
 							mime: 'image/png',
 						})),
 					});
-				if (cmd === 'get_document_figure') return new Uint8Array([0]).buffer;
+				if (cmd === 'get_file_figure') return new Uint8Array([0]).buffer;
 			},
 			[
 				item({
 					key: '0-0',
 					kind: 'tool_call',
-					name: 'read_document',
+					name: 'read_file',
 					text: JSON.stringify({
-						document: figure.document_id,
+						file: figure.file_id,
 						revision: figure.revision,
 						figure: figure.occurrence,
 					}),
@@ -1025,7 +1023,7 @@ describe('Research source preview', () => {
 				item({
 					key: '0-1',
 					kind: 'tool_result',
-					name: 'read_document',
+					name: 'read_file',
 					text: '',
 					activity: { kind: 'figure', figure, image_supplied: true },
 				}),
@@ -1041,20 +1039,20 @@ describe('Research source preview', () => {
 		await waitFor(() =>
 			expect(target).toHaveAttribute('src', 'blob:retained-figure'),
 		);
-		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_file_extraction', {
 			collectionId,
-			documentId: 'doc-1',
+			fileId: 'doc-1',
 			revision: 'retained-root',
 			ranges: [],
 		});
 		expect(
-			calls.mock.calls.filter(([cmd]) => cmd === 'get_document_figure'),
+			calls.mock.calls.filter(([cmd]) => cmd === 'get_file_figure'),
 		).toEqual([
 			[
-				'get_document_figure',
+				'get_file_figure',
 				{
 					collectionId,
-					documentId: 'doc-1',
+					fileId: 'doc-1',
 					revision: 'retained-root',
 					occurrence: 1,
 				},

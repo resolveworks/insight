@@ -14,12 +14,11 @@
 		untrack(() => observePipelineProgress(progress));
 	});
 
-	const documentRoute =
-		'/(app)/collections/[collectionId]/documents/[documentId]';
+	const fileRoute = '/(app)/collections/[collectionId]/files/[fileId]';
 	const sectionByRoute: Record<string, Section> = {
 		'/(app)/collections/[collectionId]/research': 'research',
-		'/(app)/collections/[collectionId]/documents': 'documents',
-		[documentRoute]: 'documents',
+		'/(app)/collections/[collectionId]/files': 'files',
+		[fileRoute]: 'files',
 		'/(app)/collections/[collectionId]/settings': 'settings',
 	};
 
@@ -32,7 +31,7 @@
 	});
 </script>
 
-{#if page.route.id === documentRoute && !page.error}
+{#if page.route.id === fileRoute && !page.error}
 	{@render children()}
 {:else}
 	<div class="flex h-full flex-col">

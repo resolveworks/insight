@@ -1,14 +1,14 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { followFromDocumentList } from '#lib/navigation/links.js';
-	import { documentName as displayName, formatTimestamp } from '#lib/format.js';
-	import type { DocumentSummary } from '#lib/types/documents.js';
+	import { followFromFileList } from '#lib/navigation/links.js';
+	import { fileName as displayName, formatTimestamp } from '#lib/format.js';
+	import type { FileSummary } from '#lib/types/files.js';
 	import Button from './Button.svelte';
 	import Icon from './Icon.svelte';
 	import ListRow from './ListRow.svelte';
 
 	interface Props {
-		document: DocumentSummary;
+		file: FileSummary;
 		collectionId: string;
 		onMove: () => void;
 		busy?: boolean;
@@ -22,7 +22,7 @@
 	}
 
 	let {
-		document,
+		file,
 		collectionId,
 		onMove,
 		busy = false,
@@ -35,13 +35,11 @@
 		inert,
 	}: Props = $props();
 
-	const name = $derived(displayName(document.id, document.name));
-	const membership = $derived(
-		document.name === null ? null : document.membership,
-	);
+	const name = $derived(displayName(file.id, file.name));
+	const membership = $derived(file.name === null ? null : file.membership);
 	const active = $derived(membership?.state === 'active');
 	const href = $derived(
-		resolve(`collections/${collectionId}/documents/${document.id}`),
+		resolve(`collections/${collectionId}/files/${file.id}`),
 	);
 </script>
 
@@ -49,11 +47,11 @@
 	{selected}
 	{style}
 	{inert}
-	data-document-id={document.id}
+	data-file-id={file.id}
 	aria-posinset={rank + 1}
 	aria-setsize={total ?? -1}
 	href={active ? href : undefined}
-	onlinkclick={(event) => followFromDocumentList(event, href)}
+	onlinkclick={(event) => followFromFileList(event, href)}
 >
 	{#snippet leading()}
 		<input
@@ -65,15 +63,15 @@
 			onchange={(event) => onSelect(event.currentTarget.checked)}
 		/>
 	{/snippet}
-	{#if document.membership?.state === 'trashed'}
+	{#if file.membership?.state === 'trashed'}
 		<p class="truncate text-sm text-neutral-800" title={name}>{name}</p>
 		<p class="truncate text-xs text-neutral-500">
-			Trashed {formatTimestamp(document.membership.at)}
+			Trashed {formatTimestamp(file.membership.at)}
 		</p>
 	{:else}
 		<div class="flex items-center gap-2">
 			<span class="truncate text-sm text-neutral-800" title={name}>{name}</span>
-			{#if document.partially_indexed === true}
+			{#if file.partially_indexed === true}
 				<span
 					class="max-w-1/2 shrink-0 truncate rounded-sm bg-neutral-100 px-2 py-0.5 text-xs text-neutral-700"
 					title="Partial search coverage"
@@ -82,9 +80,9 @@
 				</span>
 			{/if}
 		</div>
-		{#if document.status.status === 'waiting_for_content'}
+		{#if file.status.status === 'waiting_for_content'}
 			<p class="truncate text-xs text-neutral-500">Waiting for content</p>
-		{:else if document.partially_indexed === null}
+		{:else if file.partially_indexed === null}
 			<p class="truncate text-xs text-neutral-500">Text not indexed</p>
 		{/if}
 	{/if}

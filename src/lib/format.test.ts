@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { documentName, formatTimestamp, shortenId } from './format';
+import { fileName, formatTimestamp, shortenId } from './format';
 
 describe('shortenId', () => {
 	it('leaves an id shorter than the limit unchanged', () => {
@@ -15,13 +15,13 @@ describe('shortenId', () => {
 	});
 });
 
-describe('documentName', () => {
+describe('fileName', () => {
 	it('uses the imported basename', () => {
-		expect(documentName('abcdefghijkl', 'report.pdf')).toBe('report.pdf');
+		expect(fileName('abcdefghijkl', 'report.pdf')).toBe('report.pdf');
 	});
 
-	it('names a known document whose membership has not arrived', () => {
-		expect(documentName('abcdefghijkl', null)).toBe('Document abcdefgh…');
+	it('names a known file whose membership has not arrived', () => {
+		expect(fileName('abcdefghijkl', null)).toBe('File abcdefgh…');
 	});
 });
 

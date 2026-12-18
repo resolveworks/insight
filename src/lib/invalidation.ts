@@ -5,7 +5,7 @@ import {
 	isCatalogComplete,
 	mergePipelineProgress,
 } from '#lib/pipeline.svelte.js';
-import type { PipelineProgress } from '#lib/types/documents.js';
+import type { PipelineProgress } from '#lib/types/files.js';
 
 interface CollectionInvalidated {
 	collection_id: string;
@@ -46,8 +46,8 @@ export async function refreshCollections(): Promise<void> {
 	await invalidateData(dataKeys.collections);
 }
 
-/** Re-read a collection and its document list. */
-export async function refreshDocuments(collectionId: string): Promise<void> {
+/** Re-read a collection and its file list. */
+export async function refreshFiles(collectionId: string): Promise<void> {
 	await invalidateData(dataKeys.collection(collectionId));
 }
 

@@ -18,17 +18,17 @@ import {
 	refreshCollection,
 } from '#lib/invalidation.js';
 import type {
-	DocumentExtraction,
-	DocumentMetadata,
+	FileExtraction,
+	FileMetadata,
 	ExtractionHistoryEntry,
-} from '#lib/types/documents.js';
+} from '#lib/types/files.js';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import { load } from './+page';
-import DocumentPage from './+page@[collectionId].svelte';
+import FilePage from './+page@[collectionId].svelte';
 import type { PageProps } from './$types';
 
-const params = { collectionId: 'col1', documentId: 'doc1' };
-const readerPath = '/collections/col1/documents/doc1';
+const params = { collectionId: 'col1', fileId: 'doc1' };
+const readerPath = '/collections/col1/files/doc1';
 const ocrSettings: OcrSettings = {
 	preferences: {
 		engine: 'automatic',
@@ -40,24 +40,24 @@ const ocrSettings: OcrSettings = {
 	tesseract_languages: ['eng', 'deu'],
 	paddle_languages: ['eng', 'deu'],
 };
-const metadata: DocumentMetadata = {
+const metadata: FileMetadata = {
 	name: 'notes.pdf',
 	membership: { state: 'active' },
 	imported_by: 'Reporter',
 	imported_at: '2024-01-15T10:30:00Z',
 };
-const trashed: DocumentMetadata = {
+const trashed: FileMetadata = {
 	...metadata,
 	membership: { state: 'trashed', by: 'Reporter', at: '2024-03-10T01:00:00Z' },
 };
 
 function extraction(
 	markdown = '# Beginning\n\nFull **canonical** text.\n\n## End',
-	overrides: Partial<DocumentExtraction> = {},
-): DocumentExtraction {
+	overrides: Partial<FileExtraction> = {},
+): FileExtraction {
 	return {
-		document_id: params.documentId,
-		document: metadata,
+		file_id: params.fileId,
+		file: metadata,
 		revision: currentEntry.revision,
 		current_revision: currentEntry.revision,
 		created_at: currentEntry.created_at,
@@ -74,15 +74,15 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 	const call = vi.fn((command: string, payload: unknown) => {
 		if (Object.hasOwn(overrides, command)) return overrides[command](payload);
 		switch (command) {
-			case 'get_document':
+			case 'get_file':
 				return metadata;
-			case 'get_document_extraction':
+			case 'get_file_extraction':
 				return extraction();
 			case 'get_extraction_history':
 				return [];
 			case 'get_ocr_settings':
 				return ocrSettings;
-			case 'open_document_original':
+			case 'open_file_original':
 				return undefined;
 			default:
 				throw new Error(`Unexpected command ${command}`);
@@ -93,9 +93,9 @@ function serve(overrides: Record<string, (payload: unknown) => unknown> = {}) {
 }
 
 async function loadData(query = '', target = params) {
-	const { collectionId, documentId } = target;
+	const { collectionId, fileId } = target;
 	page.url = new URL(
-		`/collections/${collectionId}/documents/${documentId}${query}`,
+		`/collections/${collectionId}/files/${fileId}${query}`,
 		'http://localhost',
 	);
 	const depends = vi.fn();
@@ -109,7 +109,7 @@ async function loadData(query = '', target = params) {
 
 async function openReader(query = '') {
 	const { data, depends } = await loadData(query);
-	return { depends, ...render(DocumentPage, { props: { data, params } }) };
+	return { depends, ...render(FilePage, { props: { data, params } }) };
 }
 
 beforeEach(() => {
@@ -159,7 +159,7 @@ async function openPicker() {
 async function openReextract() {
 	await openPicker();
 	await userEvent.click(screen.getByRole('button', { name: reextractLabel }));
-	return within(screen.getByRole('dialog', { name: 'Re-extract document' }));
+	return within(screen.getByRole('dialog', { name: 'Re-extract file' }));
 }
 
 function savedVersions() {
@@ -169,11 +169,11 @@ function savedVersions() {
 }
 
 describe('Read', () => {
-	it('keeps collection navigation in the header and document actions with the main extraction', async () => {
+	it('keeps collection navigation in the header and file actions with the main extraction', async () => {
 		const calls = serve();
 		const { depends } = await openReader();
 		expect(depends).toHaveBeenCalledWith('app:collection:col1');
-		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_file_extraction', {
 			...params,
 			revision: null,
 			ranges: [],
@@ -192,7 +192,7 @@ describe('Read', () => {
 			'href',
 			'/collections/col1/research',
 		);
-		expect(nav.getByRole('link', { name: 'Documents' })).toHaveAttribute(
+		expect(nav.getByRole('link', { name: 'Files' })).toHaveAttribute(
 			'aria-current',
 			'page',
 		);
@@ -211,32 +211,33 @@ describe('Read', () => {
 			screen.queryByRole('button', { name: 'Make main' }),
 		).not.toBeInTheDocument();
 		const article = within(
-			screen.getByRole('article', { name: 'Document extraction' }),
+			screen.getByRole('article', { name: 'File extraction' }),
 		);
 		expect(article.getByRole('heading', { name: 'Beginning' })).toBeVisible();
 		expect(article.getByRole('heading', { name: 'End' })).toBeVisible();
 		expect(article.getByText('canonical').tagName).toBe('STRONG');
 		expect(screen.getByText('A page has low contrast.')).toBeVisible();
-		expect(
-			header.getByRole('link', { name: 'Back to documents' }),
-		).toHaveAttribute('href', '/collections/col1/documents');
+		expect(header.getByRole('link', { name: 'Back to files' })).toHaveAttribute(
+			'href',
+			'/collections/col1/files',
+		);
 
 		await userEvent.click(
 			screen.getByRole('button', { name: 'Open original' }),
 		);
-		expect(calls).toHaveBeenCalledWith('open_document_original', {
+		expect(calls).toHaveBeenCalledWith('open_file_original', {
 			...params,
 			revision: null,
 		});
 	});
 
 	it('returns through history to the filtered list after the collection refreshes', async () => {
-		const listHref = '/collections/col1/documents?q=notes';
-		page.state = { documentListHref: listHref };
+		const listHref = '/collections/col1/files?q=notes';
+		page.state = { fileListHref: listHref };
 		let name = metadata.name;
 		serve({
-			get_document_extraction: () =>
-				extraction(undefined, { document: { ...metadata, name } }),
+			get_file_extraction: () =>
+				extraction(undefined, { file: { ...metadata, name } }),
 		});
 		const reader = await openReader();
 		const back = vi.spyOn(history, 'back').mockImplementation(() => {});
@@ -251,14 +252,14 @@ describe('Read', () => {
 			screen.getByRole('heading', { name: 'updated-notes.pdf' }),
 		).toBeVisible();
 
-		const link = screen.getByRole('link', { name: 'Back to documents' });
+		const link = screen.getByRole('link', { name: 'Back to files' });
 		expect(link).toHaveAttribute('href', listHref);
 		await userEvent.click(link);
 		expect(back).toHaveBeenCalledOnce();
 	});
 
 	it('keeps the original action available when Read has no extracted text', async () => {
-		const calls = serve({ get_document_extraction: () => extraction('') });
+		const calls = serve({ get_file_extraction: () => extraction('') });
 		await openReader();
 		expect(screen.getByText('No extractable text')).toBeVisible();
 		expect(screen.queryByRole('article')).not.toBeInTheDocument();
@@ -266,7 +267,7 @@ describe('Read', () => {
 		await userEvent.click(
 			screen.getByRole('button', { name: 'Open original' }),
 		);
-		expect(calls).toHaveBeenCalledWith('open_document_original', {
+		expect(calls).toHaveBeenCalledWith('open_file_original', {
 			...params,
 			revision: null,
 		});
@@ -274,15 +275,15 @@ describe('Read', () => {
 
 	it('reads named revisions in trash and can open their original, but offers no mutations', async () => {
 		const calls = serve({
-			get_document_extraction: () =>
+			get_file_extraction: () =>
 				extraction('# Retained text', {
-					document: trashed,
+					file: trashed,
 					revision: 'retained-root',
 					created_at: '2024-01-15T10:33:00Z',
 				}),
 		});
 		await openReader('?rev=retained-root');
-		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_file_extraction', {
 			...params,
 			revision: 'retained-root',
 			ranges: [],
@@ -309,7 +310,7 @@ describe('Read', () => {
 		await userEvent.click(
 			screen.getByRole('button', { name: 'Open original' }),
 		);
-		expect(calls).toHaveBeenCalledWith('open_document_original', {
+		expect(calls).toHaveBeenCalledWith('open_file_original', {
 			...params,
 			revision: 'retained-root',
 		});
@@ -317,15 +318,15 @@ describe('Read', () => {
 
 	it('keeps the trash header but offers no original or extraction history without an active member', async () => {
 		const calls = serve({
-			get_document: () => trashed,
-			get_document_extraction: () => {
-				throw { code: 'document_not_found', message: 'Not an active member' };
+			get_file: () => trashed,
+			get_file_extraction: () => {
+				throw { code: 'file_not_found', message: 'Not an active member' };
 			},
 		});
 		await openReader();
 		expect(screen.getByRole('heading', { name: metadata.name })).toBeVisible();
 		expect(screen.getByText('In trash')).toBeVisible();
-		expect(screen.getByText('This document is not available')).toBeVisible();
+		expect(screen.getByText('This file is not available')).toBeVisible();
 		expect(
 			screen.queryByRole('button', { name: /extraction/i }),
 		).not.toBeInTheDocument();
@@ -345,7 +346,7 @@ describe('Read', () => {
 			).toBeVisible();
 			expect(screen.getByText('Invalid extraction link')).toBeVisible();
 			expect(calls).not.toHaveBeenCalledWith(
-				'get_document_extraction',
+				'get_file_extraction',
 				expect.anything(),
 			);
 			expect(
@@ -357,12 +358,12 @@ describe('Read', () => {
 	it.each([
 		['artifact_not_found', 'This extraction is not retained'],
 		['waiting_for_content', 'Waiting for content'],
-		['not_extracted', 'This document has no readable extraction'],
+		['not_extracted', 'This file has no readable extraction'],
 	])(
 		'shows %s distinctly, without falling back to main',
 		async (code, message) => {
 			const calls = serve({
-				get_document_extraction: () => {
+				get_file_extraction: () => {
 					throw { code, message: 'Read refused' };
 				},
 			});
@@ -373,13 +374,13 @@ describe('Read', () => {
 				screen.queryByRole('button', { name: 'Make main' }),
 			).not.toBeInTheDocument();
 			expect(calls).not.toHaveBeenCalledWith(
-				'get_document_extraction',
+				'get_file_extraction',
 				expect.objectContaining({ revision: null }),
 			);
 			await userEvent.click(
 				screen.getByRole('button', { name: 'Open original' }),
 			);
-			expect(calls).toHaveBeenCalledWith('open_document_original', {
+			expect(calls).toHaveBeenCalledWith('open_file_original', {
 				...params,
 				revision: 'exact',
 			});
@@ -387,17 +388,17 @@ describe('Read', () => {
 	);
 
 	it.each([
-		['document_not_found', 'This document is not available'],
+		['file_not_found', 'This file is not available'],
 		['waiting_for_content', 'Waiting for content'],
 	])(
 		'keeps the pinned %s error even if membership is missing',
 		async (code, title) => {
 			serve({
-				get_document_extraction: () => {
+				get_file_extraction: () => {
 					throw { code, message: 'Cannot read this revision yet' };
 				},
-				get_document: () => {
-					throw { code: 'document_not_found', message: 'Not a member' };
+				get_file: () => {
+					throw { code: 'file_not_found', message: 'Not a member' };
 				},
 			});
 			await openReader('?rev=exact');
@@ -412,12 +413,12 @@ describe('Read', () => {
 	it('propagates operational extraction errors without fetching metadata', async () => {
 		const error = { code: 'io', message: 'Cannot read extraction' };
 		const calls = serve({
-			get_document_extraction: () => {
+			get_file_extraction: () => {
 				throw error;
 			},
 		});
 		await expect(loadData()).rejects.toEqual(error);
-		expect(calls).toHaveBeenCalledExactlyOnceWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledExactlyOnceWith('get_file_extraction', {
 			...params,
 			revision: null,
 			ranges: [],
@@ -427,13 +428,13 @@ describe('Read', () => {
 	it('propagates operational metadata errors even when the extraction is waiting', async () => {
 		const error = { code: 'io', message: 'Cannot read metadata' };
 		serve({
-			get_document_extraction: () => {
+			get_file_extraction: () => {
 				throw {
 					code: 'waiting_for_content',
 					message: 'Extraction is still syncing',
 				};
 			},
-			get_document: () => {
+			get_file: () => {
 				throw error;
 			},
 		});
@@ -452,7 +453,7 @@ describe('Extractions', () => {
 		};
 		const calls = serve({
 			get_extraction_history: () => [newEntry, currentEntry, unavailable],
-			get_document_extraction: (payload) =>
+			get_file_extraction: (payload) =>
 				(payload as { revision: string | null }).revision === newEntry.revision
 					? extraction('# Exact retained text', {
 							revision: newEntry.revision,
@@ -465,9 +466,9 @@ describe('Extractions', () => {
 						})
 					: extraction(),
 		});
-		const listHref = '/collections/col1/documents?q=notes';
+		const listHref = '/collections/col1/files?q=notes';
 		page.state = {
-			documentListHref: listHref,
+			fileListHref: listHref,
 		};
 		const detail = await openReader();
 		const options = { replace: true, state: page.state };
@@ -536,7 +537,7 @@ describe('Extractions', () => {
 		await detail.rerender({ data: (await loadData()).data, params });
 		expect(screen.getByRole('heading', { name: 'Beginning' })).toBeVisible();
 
-		const backLink = screen.getByRole('link', { name: 'Back to documents' });
+		const backLink = screen.getByRole('link', { name: 'Back to files' });
 		expect(backLink).toHaveAttribute('href', listHref);
 		const back = vi.spyOn(history, 'back').mockImplementation(() => {});
 		await userEvent.click(backLink);
@@ -545,7 +546,7 @@ describe('Extractions', () => {
 
 	it('reports Open original failures without leaving the reader', async () => {
 		serve({
-			open_document_original: () => {
+			open_file_original: () => {
 				throw { code: 'io', message: 'Cannot open file' };
 			},
 		});
@@ -563,7 +564,7 @@ describe('Extractions', () => {
 
 	it('offers re-extraction without claiming a main version when none exists', async () => {
 		serve({
-			get_document_extraction: () => {
+			get_file_extraction: () => {
 				throw { code: 'not_extracted', message: 'No text yet' };
 			},
 		});
@@ -608,7 +609,7 @@ describe('Extractions', () => {
 	});
 
 	it('discards canceled edits and lets the user re-extract with the saved defaults unchanged', async () => {
-		const calls = serve({ reextract_documents: () => newEntry.revision });
+		const calls = serve({ reextract_files: () => newEntry.revision });
 		await openReader();
 		let dialog = await openReextract();
 		await userEvent.selectOptions(
@@ -622,7 +623,7 @@ describe('Extractions', () => {
 		await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(calls).not.toHaveBeenCalledWith(
-			'reextract_documents',
+			'reextract_files',
 			expect.anything(),
 		);
 
@@ -632,9 +633,9 @@ describe('Extractions', () => {
 			dialog.getByLabelText('PaddleOCR fallback model'),
 		).toHaveDisplayValue('Default');
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
-		expect(calls).toHaveBeenCalledWith('reextract_documents', {
+		expect(calls).toHaveBeenCalledWith('reextract_files', {
 			collectionId: params.collectionId,
-			documentIds: [params.documentId],
+			fileIds: [params.fileId],
 			preferences: ocrSettings.preferences,
 		});
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -642,8 +643,8 @@ describe('Extractions', () => {
 
 	it('shows progress and opens the new main extraction without changing defaults', async () => {
 		const job = Promise.withResolvers<string>();
-		const calls = serve({ reextract_documents: () => job.promise });
-		page.state = { documentListHref: '/collections/col1/documents?q=notes' };
+		const calls = serve({ reextract_files: () => job.promise });
+		page.state = { fileListHref: '/collections/col1/files?q=notes' };
 		await openReader();
 		const dialog = await openReextract();
 		expect(
@@ -670,9 +671,9 @@ describe('Extractions', () => {
 		);
 		await userEvent.click(dialog.getByLabelText('Detect page orientation'));
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
-		expect(calls).toHaveBeenCalledWith('reextract_documents', {
+		expect(calls).toHaveBeenCalledWith('reextract_files', {
 			collectionId: params.collectionId,
-			documentIds: [params.documentId],
+			fileIds: [params.fileId],
 			preferences: newEntry.ocr,
 		});
 		expect(calls).not.toHaveBeenCalledWith(
@@ -683,7 +684,9 @@ describe('Extractions', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 		const progress = reextracting(params.collectionId);
 		await act(() => observePipelineProgress(progress));
-		const bar = screen.getByRole('progressbar', { name: 'Documents finished' });
+		const bar = screen.getByRole('progressbar', {
+			name: 'Re-extracting files',
+		});
 		expect(bar).toHaveAttribute('value', '0');
 		expect(bar).toHaveAttribute('max', '1');
 		expect(screen.getByRole('article')).toBeVisible();
@@ -713,10 +716,10 @@ describe('Extractions', () => {
 		);
 	});
 
-	it('does not pull the reader back after navigating to another document', async () => {
+	it('does not pull the reader back after navigating to another file', async () => {
 		const first = Promise.withResolvers<string>();
-		const other = { ...params, documentId: 'doc2' };
-		serve({ reextract_documents: () => first.promise });
+		const other = { ...params, fileId: 'doc2' };
+		serve({ reextract_files: () => first.promise });
 		const reader = await openReader();
 		const dialog = await openReextract();
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
@@ -731,7 +734,7 @@ describe('Extractions', () => {
 
 	it('reports a rejected request after the dialog closes without navigating', async () => {
 		serve({
-			reextract_documents: () => {
+			reextract_files: () => {
 				throw { code: 'external_error', message: 'Invalid OCR settings' };
 			},
 		});
@@ -751,7 +754,7 @@ describe('Make main', () => {
 		const job = Promise.withResolvers<void>();
 		let selected = currentEntry.revision;
 		const calls = serve({
-			get_document_extraction: () =>
+			get_file_extraction: () =>
 				extraction('# Named extraction', {
 					revision: newEntry.revision,
 					current_revision: selected,
@@ -760,7 +763,7 @@ describe('Make main', () => {
 			select_extraction: () => job.promise,
 		});
 		const reader = await openReader(revisionQuery);
-		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_file_extraction', {
 			...params,
 			revision: newEntry.revision,
 			ranges: [],
@@ -811,7 +814,7 @@ describe('Make main', () => {
 
 	it('reports selection errors without navigating or replacing the text', async () => {
 		serve({
-			get_document_extraction: () =>
+			get_file_extraction: () =>
 				extraction('# Named extraction', {
 					revision: newEntry.revision,
 					created_at: newEntry.created_at,
@@ -863,7 +866,7 @@ describe('Canonical Markdown in Read', () => {
 		const list = '> - [x] same\n>   - [same](https://example.test/same)\n\n';
 		const table = '| same | same |\n| --- | --- |\n| a\\|b | **same** |\n\n';
 		const code = '` same `, ` same `\n';
-		serve({ get_document_extraction: () => extraction(list + table + code) });
+		serve({ get_file_extraction: () => extraction(list + table + code) });
 		const { container } = await openReader();
 		const link = screen.getByRole('link', { name: 'same' });
 		expect(link).toHaveAttribute('href', 'https://example.test/same');
@@ -878,7 +881,7 @@ describe('Canonical Markdown in Read', () => {
 	it('preserves lazy nested quotes, entities and astral characters', async () => {
 		const markdown =
 			'> > same\nsame\n> > same\n\n🪶 &amp; 🪶 &#x1F9EA; <span>safe</span>';
-		serve({ get_document_extraction: () => extraction(markdown) });
+		serve({ get_file_extraction: () => extraction(markdown) });
 		await openReader();
 		const article = screen.getByRole('article');
 		expect(article.querySelector('blockquote blockquote')).toHaveTextContent(
@@ -897,7 +900,7 @@ describe('Canonical Markdown in Read', () => {
 			'![remote](https://remote.test/image_0.jpeg) ![peer](//peer.test/image_0.jpeg) ![relative](other/image_0.jpeg) ![inline](data:image/png;base64,abc)',
 		].join('\n\n');
 		const calls = serve({
-			get_document_extraction: () =>
+			get_file_extraction: () =>
 				extraction(markdown, {
 					revision: 'retained-root',
 					figures: [
@@ -906,7 +909,7 @@ describe('Canonical Markdown in Read', () => {
 						{ occurrence: 2, href: 'image_2.png', mime: 'text/html' },
 					],
 				}),
-			get_document_figure: () => new Uint8Array([0xff, 0xd8]).buffer,
+			get_file_figure: () => new Uint8Array([0xff, 0xd8]).buffer,
 		});
 		const show = showInViewport();
 		const create = vi.fn(() => 'blob:retained-figure');
@@ -935,7 +938,7 @@ describe('Canonical Markdown in Read', () => {
 		const first = screen.getByRole('img', { name: 'retained' });
 		const repeat = screen.getByRole('img', { name: 'repeat' });
 		expect(screen.getAllByRole('img')).toEqual([first, repeat]);
-		expect(calls).toHaveBeenCalledWith('get_document_extraction', {
+		expect(calls).toHaveBeenCalledWith('get_file_extraction', {
 			...params,
 			revision: 'retained-root',
 			ranges: [],
@@ -943,7 +946,7 @@ describe('Canonical Markdown in Read', () => {
 		expect(container.querySelector('mark')).not.toBeInTheDocument();
 		expect(scroll).not.toHaveBeenCalled();
 		expect(calls).not.toHaveBeenCalledWith(
-			'get_document_figure',
+			'get_file_figure',
 			expect.anything(),
 		);
 
@@ -954,10 +957,10 @@ describe('Canonical Markdown in Read', () => {
 		);
 		expect(first).toHaveAttribute('src', 'blob:retained-figure');
 		expect(
-			calls.mock.calls.filter(([cmd]) => cmd === 'get_document_figure'),
+			calls.mock.calls.filter(([cmd]) => cmd === 'get_file_figure'),
 		).toEqual([
 			[
-				'get_document_figure',
+				'get_file_figure',
 				{ ...params, revision: 'retained-root', occurrence: 0 },
 			],
 		]);

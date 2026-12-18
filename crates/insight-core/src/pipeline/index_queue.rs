@@ -1,4 +1,4 @@
-//! Coalesce changes by document. One writer observes storage, updates milli
+//! Coalesce changes by file. One writer observes storage, updates milli
 //! and records the result before the next batch can be chosen.
 
 use std::collections::{HashMap, HashSet};
@@ -51,7 +51,7 @@ impl IndexQueue {
         self.ready.notify_one();
     }
 
-    /// Queue a document for reconciliation unless one is already waiting.
+    /// Queue a file for reconciliation unless one is already waiting.
     pub async fn enqueue(&self, ns: NamespaceId, id: String) {
         self.update(ns, |c| {
             c.dirty.insert(id);

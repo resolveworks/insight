@@ -1,6 +1,6 @@
 <script lang="ts">
 	import Button from '#lib/components/Button.svelte';
-	import type { ImportFailure } from '#lib/types/documents.js';
+	import type { ImportFailure } from '#lib/types/files.js';
 
 	let { failures }: { failures: ImportFailure[] } = $props();
 	const pageSize = 5;

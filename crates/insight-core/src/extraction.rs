@@ -2,7 +2,7 @@
 //! app-owned evidence out.
 //!
 //! [`extract`] calls Xberg directly with the profile the app ships. There is no
-//! subprocess, no format router and no second extraction path: a document's
+//! subprocess, no format router and no second extraction path: a file's
 //! stored bytes are handed over exactly as they were stored, together with the
 //! basename it was imported under, and the result is projected onto the small
 //! evidence projection the rest of the app stores and reads.
@@ -20,7 +20,7 @@
 //!   repairing: a warning about what could not be read is carried as a
 //!   diagnostic alongside the text that was read.
 //! - milli indexes at most 65,536 token positions per field. That caps *search
-//!   coverage*, not what is stored or read: a document's whole evidence text
+//!   coverage*, not what is stored or read: a file's whole evidence text
 //!   stays readable and findable, and is reported as partially indexed.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,7 +113,7 @@ pub enum Method {
 
 /// What the extractor reported about the evidence it produced.
 ///
-/// These describe the document's extraction, not the state of a local job: a
+/// These describe the file's extraction, not the state of a local job: a
 /// readable passage and a warning that other pages could not be read are both
 /// true at once.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +167,7 @@ impl Default for ParserProvenance {
     }
 }
 
-/// What one document's stored bytes yield, before the resources are stored.
+/// What one file's stored bytes yield, before the resources are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extraction {
     /// The parser and settings used for this run.
@@ -188,7 +188,7 @@ pub enum ExtractionError {
     /// The extraction operation itself could not run or failed the input.
     #[error("extracting {basename} failed: {source}")]
     Failed {
-        /// The imported basename of the document being extracted.
+        /// The imported basename of the file being extracted.
         basename: String,
         /// The extractor's error.
         #[source]
@@ -196,10 +196,10 @@ pub enum ExtractionError {
     },
 }
 
-/// Extract `source`, the stored bytes of a document imported as `basename`.
+/// Extract `source`, the stored bytes of a file imported as `basename`.
 ///
 /// `source` is moved into the extractor rather than copied, so a caller holding
-/// a document's bytes hands them over once.
+/// a file's bytes hands them over once.
 ///
 /// `basename` only names the file: the extractor detects the format from the
 /// bytes and the name, and never reads a path or a URL.

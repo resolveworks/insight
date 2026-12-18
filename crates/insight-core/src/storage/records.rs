@@ -1,6 +1,6 @@
 //! The collection's stored records.
 //!
-//! One iroh-docs namespace is one collection. Within it, a document is the
+//! One iroh-docs namespace is one collection. Within it, a file is the
 //! original blob's hash, and four kinds of entry describe the collection:
 //!
 //! | key | value | written by |
@@ -8,7 +8,7 @@
 //! | `collection` | collection display metadata | collection editor |
 //! | `doc/<source>` | name, import author and time, and active/trashed membership | import, trash, restore |
 //! | `extraction/<source>/<root>` | a HashSeq root, referenced directly by the entry | extraction |
-//! | `selection/<source>` | the root this document presents | import, selection |
+//! | `selection/<source>` | the root this file presents | import, selection |
 //!
 //! An extraction is an immutable `HashSeq`: JSON metadata, source bytes,
 //! canonical Markdown, then one blob per resource in metadata order. The
@@ -33,8 +33,8 @@ use crate::ocr::OcrPreferences;
 /// Key for the collection's display metadata.
 pub const COLLECTION_KEY: &[u8] = b"collection";
 
-/// Prefix for document membership records.
-pub const DOC_PREFIX: &str = "doc/";
+/// Prefix for file membership records.
+pub const MEMBERSHIP_PREFIX: &str = "doc/";
 
 /// Prefix for extraction catalog entries.
 pub const EXTRACTION_PREFIX: &str = "extraction/";
@@ -42,9 +42,9 @@ pub const EXTRACTION_PREFIX: &str = "extraction/";
 /// Prefix for the mutable selection record.
 pub const SELECTION_PREFIX: &str = "selection/";
 
-/// Build the key for a document's membership record.
-pub fn doc_key(document_id: &str) -> String {
-    format!("{DOC_PREFIX}{document_id}")
+/// Build the key for a file's membership record.
+pub fn membership_key(file_id: &str) -> String {
+    format!("{MEMBERSHIP_PREFIX}{file_id}")
 }
 
 /// Build the key for one extraction root of a source.
@@ -52,15 +52,15 @@ pub fn extraction_key(source: &str, root: &str) -> String {
     format!("{EXTRACTION_PREFIX}{source}/{root}")
 }
 
-/// Build the key for a document's selection.
+/// Build the key for a file's selection.
 pub fn selection_key(source: &str) -> String {
     format!("{SELECTION_PREFIX}{source}")
 }
 
-/// The document id a key names, when the key is a membership or selection
+/// The file id a key names, when the key is a membership or selection
 /// entry.
-pub fn document_id_from_key(key: &str) -> Option<&str> {
-    key.strip_prefix(DOC_PREFIX)
+pub fn file_id_from_key(key: &str) -> Option<&str> {
+    key.strip_prefix(MEMBERSHIP_PREFIX)
         .or_else(|| key.strip_prefix(SELECTION_PREFIX))
 }
 
@@ -86,13 +86,13 @@ pub struct CollectionMetadata {
     pub created_at: String,
 }
 
-/// Whether a document is a visible member of the collection.
+/// Whether a file is a visible member of the collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Membership {
-    /// The document is visible to listings, search and research tools.
+    /// The file is visible to listings, search and research tools.
     Active,
-    /// The document is retained but hidden until it is restored.
+    /// The file is retained but hidden until it is restored.
     Trashed {
         /// Author that trashed it.
         by: AuthorId,
@@ -101,9 +101,9 @@ pub enum Membership {
     },
 }
 
-/// A document's membership record, stored under `doc/<id>`.
+/// A file's membership record, stored under `doc/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentRecord {
+pub struct FileRecord {
     /// The basename the original was imported under.
     pub name: String,
     /// Author that imported the original.
@@ -114,14 +114,14 @@ pub struct DocumentRecord {
     pub membership: Membership,
 }
 
-impl DocumentRecord {
-    /// Whether the document is an active member.
+impl FileRecord {
+    /// Whether the file is an active member.
     pub fn is_active(&self) -> bool {
         matches!(self.membership, Membership::Active)
     }
 }
 
-/// A document's current extraction choice, stored under `selection/<id>`.
+/// A file's current extraction choice, stored under `selection/<id>`.
 ///
 /// The root names an immutable extraction; the media type is also carried here so a
 /// listing can report it without opening the extraction.
@@ -165,7 +165,7 @@ pub struct ExtractionVersion {
 pub struct Evidence {
     /// When this extraction was created.
     pub created_at: String,
-    /// The document's text, verbatim.
+    /// The file's text, verbatim.
     pub text: String,
     /// Linked blobs in occurrence order.
     pub resources: Vec<ResourceRef>,
@@ -182,7 +182,7 @@ pub struct ResourceRef {
     pub metadata: ResourceMetadata,
 }
 
-/// What a collection knows about a document's selected extraction.
+/// What a collection knows about a file's selected extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     /// No selection entry has been published.
@@ -203,27 +203,27 @@ impl Selection {
     }
 }
 
-/// A document as the collection currently records it.
+/// A file as the collection currently records it.
 ///
 /// `record` is `None` when the `doc/` entry exists but its content has not
-/// synced yet: membership is visible, the document is not yet readable.
+/// synced yet: membership is visible, the file is not yet readable.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DocumentHead {
+pub struct FileHead {
     /// The original's blob hash, as a hex string.
     pub id: String,
     /// Name, import author and membership, once the record's content is local.
-    pub record: Option<DocumentRecord>,
+    pub record: Option<FileRecord>,
     /// Identity of the membership record actually read, never a placeholder.
     pub(crate) membership_hash: Option<Hash>,
     /// Identity of the selection record actually read, not the extraction root.
     pub(crate) selection_hash: Option<Hash>,
-    /// The document's selected extraction.
+    /// The file's selected extraction.
     pub selection: Selection,
 }
 
-impl DocumentHead {
+impl FileHead {
     /// Active membership, when the record's content is local.
     pub fn is_active(&self) -> bool {
-        self.record.as_ref().is_some_and(DocumentRecord::is_active)
+        self.record.as_ref().is_some_and(FileRecord::is_active)
     }
 }

@@ -14,7 +14,7 @@ use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{Citation, DocumentPage, TextSegment};
+use crate::research::{Citation, FilePage, TextSegment};
 use crate::tools::{
     FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput, ToolPassage,
 };
@@ -45,7 +45,7 @@ pub struct PassageRef {
     pub segments: Vec<TextSegment>,
 }
 
-/// One ranked document returned to the agent.
+/// One ranked file returned to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchPreview {
     /// Citable preview, including for filename-only hits.
@@ -61,9 +61,9 @@ pub struct SearchPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolActivity {
-    /// A page of ranked documents.
+    /// A page of ranked files.
     Search {
-        /// Indexed document count before pagination.
+        /// Indexed file count before pagination.
         total_hits: usize,
         /// Previews in rank order.
         hits: Vec<SearchPreview>,
@@ -74,11 +74,11 @@ pub enum ToolActivity {
     },
     /// Keyword matches in a single indexed extraction.
     Find {
-        /// Whether only part of this document was indexed.
+        /// Whether only part of this file was indexed.
         partially_indexed: bool,
         /// Index coverage at the time of this call.
         coverage: SearchCoverage,
-        /// Matches in document order.
+        /// Matches in reading order.
         passages: Vec<PassageRef>,
         /// Whether another page was available.
         more: bool,
@@ -95,8 +95,8 @@ pub enum ToolActivity {
         /// Whether the image itself accompanied the tool response.
         image_supplied: bool,
     },
-    /// The catalog preview as it was when the agent listed the documents.
-    List(DocumentPage),
+    /// The catalog preview as it was when the agent listed the files.
+    List(FilePage),
 }
 
 /// A half-open UTF-8 byte range in a citation's immutable evidence text.
@@ -661,7 +661,7 @@ impl Passages {
                     more: output.next_offset.is_some(),
                 }
             }
-            "find_in_document" => {
+            "find_in_file" => {
                 let output = FindOutput::deserialize(value).expect("invalid find result");
                 ToolActivity::Find {
                     partially_indexed: output.partially_indexed,
@@ -674,8 +674,7 @@ impl Passages {
                     more: output.next_offset.is_some(),
                 }
             }
-            "read_document" => match ReadEvidence::deserialize(value).expect("invalid read result")
-            {
+            "read_file" => match ReadEvidence::deserialize(value).expect("invalid read result") {
                 ReadEvidence::Passage(passage) => ToolActivity::Read {
                     passage: self.record(passage),
                 },
@@ -686,9 +685,9 @@ impl Passages {
                         .any(|part| matches!(part, ToolResultContent::Image(_))),
                 },
             },
-            "list_documents" => ToolActivity::List(
-                DocumentPage::deserialize(value).expect("invalid document listing"),
-            ),
+            "list_files" => {
+                ToolActivity::List(FilePage::deserialize(value).expect("invalid file listing"))
+            }
             name => panic!("unexpected research tool: {name}"),
         })
     }
@@ -878,10 +877,10 @@ mod tests {
         let messages = [Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("figure-1"),
-                name: ToolName::new("read_document").unwrap(),
+                name: ToolName::new("read_file").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
-                        "figure": { "collection_id": "col", "document_id": "source", "revision": "artifact", "occurrence": 2 },
+                        "figure": { "collection_id": "col", "file_id": "source", "revision": "artifact", "occurrence": 2 },
                         "description": "Figure 2 of the extraction."
                     }),
                 }],
@@ -895,7 +894,7 @@ mod tests {
                 image_supplied: false,
                 figure: FigureReference {
                     collection_id: "col".into(),
-                    document_id: "source".into(),
+                    file_id: "source".into(),
                     revision: "artifact".into(),
                     occurrence: 2,
                 },
@@ -966,14 +965,14 @@ mod tests {
         let tool_result = Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("read-1"),
-                name: ToolName::new("read_document").unwrap(),
+                name: ToolName::new("read_file").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
                         "handle": "p0-1",
                         "citation": {
                             "collection_id": "collection",
-                            "document_id": "document",
-                            "document_name": "Source.pdf",
+                            "file_id": "file",
+                            "file_name": "Source.pdf",
                             "revision": "root",
                             "start_byte": 20,
                             "end_byte": 20 + passage_text.len(),

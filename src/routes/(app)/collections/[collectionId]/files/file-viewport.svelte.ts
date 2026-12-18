@@ -1,10 +1,10 @@
 import { tick, untrack } from 'svelte';
-import { listDocuments } from '#lib/api/document.js';
+import { listFiles } from '#lib/api/file.js';
 import { describeError } from '#lib/api/provider.js';
-import type { DocumentWindow } from '#lib/types/documents.js';
+import type { FileWindow } from '#lib/types/files.js';
 
-export const DOCUMENT_WINDOW_SIZE = 80;
-export const DOCUMENT_ROW_PITCH = 56;
+export const FILE_WINDOW_SIZE = 80;
+export const FILE_ROW_PITCH = 56;
 const OVERSCAN = 5;
 const WINDOW_STEP = 20;
 
@@ -13,7 +13,7 @@ interface RouteListing {
 	collectionId: string;
 	trashed: boolean;
 	query: string;
-	listing: DocumentWindow;
+	listing: FileWindow;
 }
 
 interface Elements {
@@ -37,13 +37,13 @@ interface ReadIntent {
 }
 
 /** One route seed and one replaceable viewport window; never stitch catalog versions. */
-export function createDocumentViewport(
+export function createFileViewport(
 	getRoute: () => RouteListing,
 	getElements: () => Elements,
 	paused: () => boolean,
 ) {
 	let route: RouteListing | undefined;
-	let current = $state.raw<DocumentWindow>();
+	let current = $state.raw<FileWindow>();
 	const listing = $derived(current ?? getRoute().listing);
 	let range = $state.raw<Range>({ start: 0, end: 1 });
 	let loading = $state(false);
@@ -58,11 +58,11 @@ export function createDocumentViewport(
 
 	const start = $derived(Math.max(listing.offset, range.start - OVERSCAN));
 	const end = $derived(
-		Math.min(listing.offset + listing.documents.length, range.end + OVERSCAN),
+		Math.min(listing.offset + listing.files.length, range.end + OVERSCAN),
 	);
 	const rows = $derived(
 		end > start
-			? listing.documents.slice(start - listing.offset, end - listing.offset)
+			? listing.files.slice(start - listing.offset, end - listing.offset)
 			: [],
 	);
 
@@ -84,7 +84,7 @@ export function createDocumentViewport(
 		if (!scroll || !region || !total) return { start: 0, end: 1 };
 		const start = Math.max(
 			0,
-			Math.min(total - 1, Math.floor(relative / DOCUMENT_ROW_PITCH)),
+			Math.min(total - 1, Math.floor(relative / FILE_ROW_PITCH)),
 		);
 		return {
 			start,
@@ -92,7 +92,7 @@ export function createDocumentViewport(
 				total,
 				Math.max(
 					start + 1,
-					Math.ceil((relative + scroll.clientHeight) / DOCUMENT_ROW_PITCH),
+					Math.ceil((relative + scroll.clientHeight) / FILE_ROW_PITCH),
 				),
 			),
 		};
@@ -105,12 +105,12 @@ export function createDocumentViewport(
 		if (!scroll || !region || !listing.total) return { scope, scrollTop };
 		const relative = scrollTop - listTop(scroll, region);
 		if (relative < 0) return { scope, scrollTop };
-		const rank = Math.floor(relative / DOCUMENT_ROW_PITCH);
+		const rank = Math.floor(relative / FILE_ROW_PITCH);
 		return {
 			scope,
-			id: listing.documents[rank - listing.offset]?.id ?? null,
+			id: listing.files[rank - listing.offset]?.id ?? null,
 			rank: Math.min(listing.total - 1, rank),
-			withinRow: relative - rank * DOCUMENT_ROW_PITCH,
+			withinRow: relative - rank * FILE_ROW_PITCH,
 		};
 	}
 
@@ -144,12 +144,12 @@ export function createDocumentViewport(
 	}
 
 	function read(target: RouteListing, offset: number, anchor?: string | null) {
-		return listDocuments(
+		return listFiles(
 			target.collectionId,
 			target.query.trim(),
 			target.trashed,
 			offset,
-			DOCUMENT_WINDOW_SIZE,
+			FILE_WINDOW_SIZE,
 			anchor,
 		);
 	}
@@ -172,7 +172,7 @@ export function createDocumentViewport(
 		if (
 			!needsRefresh &&
 			listing.offset <= wantedStart &&
-			listing.offset + listing.documents.length >= wantedEnd
+			listing.offset + listing.files.length >= wantedEnd
 		) {
 			// Remeasuring doesn't cancel an in-flight prefetch for the same view.
 			if (prefetch || !intent) clearIntent();
@@ -180,7 +180,7 @@ export function createDocumentViewport(
 		}
 		// Align nearby requests so thumb dragging and small scrolls can share an in-flight read.
 		const offset = Math.min(
-			Math.max(0, listing.total - DOCUMENT_WINDOW_SIZE),
+			Math.max(0, listing.total - FILE_WINDOW_SIZE),
 			Math.max(
 				0,
 				Math.floor((range.start - WINDOW_STEP) / WINDOW_STEP) * WINDOW_STEP,
@@ -220,12 +220,12 @@ export function createDocumentViewport(
 			pending.scrollTop = getElements().scroll?.scrollTop ?? 0;
 			let rank = 0;
 			if (position && 'rank' in position && result.total > 0) {
-				const { id: documentId } = position;
+				const { id: fileId } = position;
 				const index =
-					documentId === null
+					fileId === null
 						? position.rank - result.offset
-						: result.documents.findIndex(({ id }) => id === documentId);
-				if (index >= 0 && index < result.documents.length) {
+						: result.files.findIndex(({ id }) => id === fileId);
+				if (index >= 0 && index < result.files.length) {
 					rank = result.offset + index;
 				} else {
 					loading = true;
@@ -250,7 +250,7 @@ export function createDocumentViewport(
 					scroll.scrollTop =
 						result.total > 0
 							? listTop(scroll, region) +
-								rank * DOCUMENT_ROW_PITCH +
+								rank * FILE_ROW_PITCH +
 								position.withinRow
 							: 0;
 				}
@@ -332,8 +332,8 @@ export function createDocumentViewport(
 			region.contains(focused) &&
 			(index < visible.start ||
 				index >= visible.end ||
-				window.documents[index - window.offset]?.id !==
-					focused.getAttribute('data-document-id'))
+				window.files[index - window.offset]?.id !==
+					focused.getAttribute('data-file-id'))
 		) {
 			entry?.focus({ preventScroll: true });
 		}
@@ -347,26 +347,20 @@ export function createDocumentViewport(
 		let top: number;
 		switch (event.key) {
 			case 'ArrowDown':
-				top = scroll.scrollTop + DOCUMENT_ROW_PITCH;
+				top = scroll.scrollTop + FILE_ROW_PITCH;
 				break;
 			case 'ArrowUp':
-				top = scroll.scrollTop - DOCUMENT_ROW_PITCH;
+				top = scroll.scrollTop - FILE_ROW_PITCH;
 				break;
 			case 'PageDown':
 				top =
 					scroll.scrollTop +
-					Math.max(
-						DOCUMENT_ROW_PITCH,
-						scroll.clientHeight - DOCUMENT_ROW_PITCH,
-					);
+					Math.max(FILE_ROW_PITCH, scroll.clientHeight - FILE_ROW_PITCH);
 				break;
 			case 'PageUp':
 				top =
 					scroll.scrollTop -
-					Math.max(
-						DOCUMENT_ROW_PITCH,
-						scroll.clientHeight - DOCUMENT_ROW_PITCH,
-					);
+					Math.max(FILE_ROW_PITCH, scroll.clientHeight - FILE_ROW_PITCH);
 				break;
 			case 'Home':
 				top = 0;
@@ -397,7 +391,7 @@ export function createDocumentViewport(
 		},
 		get hasVisibleRows() {
 			return (
-				range.start < listing.offset + listing.documents.length &&
+				range.start < listing.offset + listing.files.length &&
 				range.end > listing.offset
 			);
 		},

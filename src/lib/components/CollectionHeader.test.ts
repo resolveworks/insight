@@ -27,26 +27,26 @@ describe('CollectionHeader', () => {
 		const links = sectionLinks();
 		expect(links.map((link) => link.textContent?.trim())).toEqual([
 			'Research',
-			'Documents',
+			'Files',
 			'Settings',
 		]);
 		expect(links.map((link) => link.getAttribute('href'))).toEqual([
 			'/collections/col1/research',
-			'/collections/col1/documents',
+			'/collections/col1/files',
 			'/collections/col1/settings',
 		]);
 	});
 
 	it.each([
 		['research', 'Research'],
-		['documents', 'Documents'],
+		['files', 'Files'],
 		['settings', 'Settings'],
 	] as const)(
 		'marks only %s current when it is the active section',
 		(active, activeLabel) => {
 			render(CollectionHeader, { props: { collection, active } });
 
-			for (const label of ['Research', 'Documents', 'Settings']) {
+			for (const label of ['Research', 'Files', 'Settings']) {
 				const link = screen.getByRole('link', { name: label });
 				if (label === activeLabel) {
 					expect(link).toHaveAttribute('aria-current', 'page');

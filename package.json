@@ -1,7 +1,7 @@
 {
 	"name": "insight",
 	"version": "0.5.1",
-	"description": "Local-first P2P document search for journalists",
+	"description": "Local-first P2P file search for journalists",
 	"type": "module",
 	"imports": {
 		"#lib/*": "./src/lib/*"

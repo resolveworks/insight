@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{SearchCoverage, SearchState};
 use crate::search::IndexedEntry;
-use crate::storage::{DOC_PREFIX, SELECTION_PREFIX};
+use crate::storage::{MEMBERSHIP_PREFIX, SELECTION_PREFIX};
 
 #[derive(Default)]
 pub(super) struct Coverage {
@@ -38,7 +38,7 @@ impl Coverage {
     }
 
     /// Compare the two inventories. A selection without a membership entry
-    /// is not a document. Anything left over in milli may need removing.
+    /// is not a file. Anything left over in milli may need removing.
     pub fn compare(
         entries: &[iroh_docs::Entry],
         mut rows: HashMap<String, IndexedEntry>,
@@ -47,7 +47,7 @@ impl Coverage {
         let mut members = Vec::new();
         for entry in entries {
             let key = std::str::from_utf8(entry.key())?;
-            if let Some(id) = key.strip_prefix(DOC_PREFIX) {
+            if let Some(id) = key.strip_prefix(MEMBERSHIP_PREFIX) {
                 members.push((id, entry.content_hash()));
             } else if let Some(id) = key.strip_prefix(SELECTION_PREFIX) {
                 selections.insert(id, entry.content_hash());

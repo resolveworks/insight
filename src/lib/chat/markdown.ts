@@ -60,7 +60,7 @@ export function renderChatMarkdown(
 					renderer(token) {
 						const entry = citations[token.index];
 						const href = escapeHtml(citationHref(entry.citation, entry.ranges));
-						const source = escapeHtml(entry.citation.document_name);
+						const source = escapeHtml(entry.citation.file_name);
 						const label = entry.verified ? '' : ' (Unverified)';
 						const status = entry.verified ? 'verified' : 'unverified';
 						return `<a data-answer-citation="${status}" href="${href}" title="${source}">“${escapeHtml(entry.quote)}”${label}</a>`;

@@ -1,5 +1,5 @@
 import { Lexer, Parser, Renderer, type Tokens } from 'marked';
-import type { FigureHandle, SourceRange } from '#lib/types/documents.js';
+import type { FigureHandle, SourceRange } from '#lib/types/files.js';
 import { locateTokens, sourceRanges, type Source } from './markdown-source.js';
 
 const rasterMime = new Set([

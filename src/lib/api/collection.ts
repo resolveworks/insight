@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollections, refreshSharing } from '#lib/invalidation.js';
 import { forgetCollection } from '#lib/stores/conversations.svelte.js';
-import type { Collection } from '#lib/types/documents.js';
+import type { Collection } from '#lib/types/files.js';
 import type { CollectionSharingStatus } from '#lib/types/sharing.js';
 
 /** List every collection. */
@@ -55,7 +55,7 @@ export function collectionDisplayName(
 	return collection.name ?? `Shared collection ${collection.id.slice(0, 8)}`;
 }
 
-/** A collection's document count with its unit, e.g. "1 document". */
-export function documentCountLabel(count: number): string {
-	return `${count} ${count === 1 ? 'document' : 'documents'}`;
+/** A collection's file count with its unit, e.g. "1 file". */
+export function fileCountLabel(count: number): string {
+	return `${count} ${count === 1 ? 'file' : 'files'}`;
 }

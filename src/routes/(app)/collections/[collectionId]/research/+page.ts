@@ -1,6 +1,6 @@
-import { getDocumentExtraction } from '#lib/api/document.js';
+import { getFileExtraction } from '#lib/api/file.js';
 import { describeError } from '#lib/api/provider.js';
-import type { SourceRange } from '#lib/types/documents.js';
+import type { SourceRange } from '#lib/types/files.js';
 import type { PageLoad } from './$types';
 
 function parseSource(params: URLSearchParams) {
@@ -20,7 +20,7 @@ function parseSource(params: URLSearchParams) {
 		return value;
 	};
 
-	const documentId = one('source');
+	const fileId = one('source');
 	const revision = one('rev');
 	const figure = params.has('figure') ? number(one('figure')) : null;
 	const ranges: SourceRange[] = [];
@@ -37,15 +37,15 @@ function parseSource(params: URLSearchParams) {
 		}
 	}
 	if (start !== null) throw invalid();
-	return { documentId, revision, ranges, figure };
+	return { fileId, revision, ranges, figure };
 }
 
 async function readSource(collectionId: string, params: URLSearchParams) {
 	try {
-		const { documentId, revision, ranges, figure } = parseSource(params);
-		const extraction = await getDocumentExtraction(
+		const { fileId, revision, ranges, figure } = parseSource(params);
+		const extraction = await getFileExtraction(
 			collectionId,
-			documentId,
+			fileId,
 			revision,
 			ranges,
 		);

@@ -2,18 +2,18 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { openDocumentOriginal } from '#lib/api/document.js';
+	import { openFileOriginal } from '#lib/api/file.js';
 	import { describeError } from '#lib/api/provider.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import ButtonLink from '#lib/components/ButtonLink.svelte';
 	import CollectionNav from '#lib/components/CollectionNav.svelte';
-	import DocumentDiagnostics from '#lib/components/DocumentDiagnostics.svelte';
+	import FileDiagnostics from '#lib/components/FileDiagnostics.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import ExtractionActivity from '#lib/components/ExtractionActivity.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
-	import { documentName, formatTimestamp } from '#lib/format.js';
+	import { fileName, formatTimestamp } from '#lib/format.js';
 	import { isNormalClick } from '#lib/navigation/links.js';
 	import CanonicalMarkdown from '#lib/reading/CanonicalMarkdown.svelte';
 	import ExtractionPicker from './ExtractionPicker.svelte';
@@ -23,23 +23,23 @@
 	interface Props {
 		data: PageData;
 		collectionId: string;
-		documentId: string;
+		fileId: string;
 	}
 
-	let { data, collectionId, documentId }: Props = $props();
+	let { data, collectionId, fileId }: Props = $props();
 	const { view } = $derived(data);
-	const { document, revision } = $derived(view);
+	const { file, revision } = $derived(view);
 	const extraction = $derived(view.kind === 'read' ? view.extraction : null);
 	const nonmain = $derived(
 		extraction !== null && extraction.revision !== extraction.current_revision,
 	);
-	const documentListHref = $derived(page.state.documentListHref);
-	const listHref = $derived(resolve(`collections/${collectionId}/documents`));
+	const fileListHref = $derived(page.state.fileListHref);
+	const listHref = $derived(resolve(`collections/${collectionId}/files`));
 	const readerHref = $derived(
-		resolve(`collections/${collectionId}/documents/${documentId}`),
+		resolve(`collections/${collectionId}/files/${fileId}`),
 	);
 	const trashed = $derived(
-		document?.membership.state === 'trashed' ? document.membership : null,
+		file?.membership.state === 'trashed' ? file.membership : null,
 	);
 
 	let scrollElement = $state<HTMLElement>();
@@ -53,14 +53,14 @@
 	});
 
 	function goBack(event: MouseEvent) {
-		if (documentListHref && isNormalClick(event)) {
+		if (fileListHref && isNormalClick(event)) {
 			event.preventDefault();
 			history.back();
 		}
 	}
 
 	function followDetailLink(event: MouseEvent, href: string) {
-		if (documentListHref && isNormalClick(event)) {
+		if (fileListHref && isNormalClick(event)) {
 			event.preventDefault();
 			// Keep the list and its scroll snapshot immediately behind this detail view.
 			// eslint-disable-next-line svelte/no-navigation-without-resolve
@@ -72,7 +72,7 @@
 		openingOriginal = true;
 		originalError = null;
 		try {
-			await openDocumentOriginal(collectionId, documentId, revision);
+			await openFileOriginal(collectionId, fileId, revision);
 		} catch (error) {
 			originalError = `Failed to open original: ${describeError(error)}`;
 		} finally {
@@ -84,30 +84,30 @@
 <Page measure="prose" bind:scrollElement>
 	{#snippet header()}
 		<PageHeader
-			title={documentName(documentId, document?.name ?? null)}
+			title={fileName(fileId, file?.name ?? null)}
 			back={{
-				href: documentListHref ?? listHref,
-				label: 'Back to documents',
+				href: fileListHref ?? listHref,
+				label: 'Back to files',
 				onclick: goBack,
 			}}
 		>
 			{#snippet actions()}
-				<CollectionNav {collectionId} active="documents" />
+				<CollectionNav {collectionId} active="files" />
 			{/snippet}
 		</PageHeader>
 		<ExtractionActivity {collectionId} />
 	{/snippet}
 
-	{#if document !== null}
+	{#if file !== null}
 		<div class="space-y-3">
 			<p class="text-sm wrap-anywhere text-neutral-500">
-				Added {formatTimestamp(document.imported_at)}
+				Added {formatTimestamp(file.imported_at)}
 			</p>
 			<div class="flex flex-wrap items-center gap-2">
 				{#if data.history !== null}
 					<ExtractionPicker
 						{collectionId}
-						{documentId}
+						{fileId}
 						{readerHref}
 						{followDetailLink}
 						{extraction}
@@ -117,7 +117,7 @@
 						{#key extraction.revision}
 							<MakeMain
 								{collectionId}
-								{documentId}
+								{fileId}
 								revision={extraction.revision}
 							/>
 						{/key}
@@ -183,14 +183,14 @@
 				<Alert variant="warning">
 					<p class="font-medium">No extractable text</p>
 					<p>
-						The extractor returned no text for this document. The original is
-						still available.
+						The extractor returned no text for this file. The original is still
+						available.
 					</p>
 				</Alert>
 			{:else}
 				<CanonicalMarkdown {collectionId} {extraction} />
 			{/if}
-			<DocumentDiagnostics diagnostics={extraction.diagnostics} />
+			<FileDiagnostics diagnostics={extraction.diagnostics} />
 		{/key}
 	{/if}
 </Page>

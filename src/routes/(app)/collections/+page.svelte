@@ -69,7 +69,7 @@
 		onClose={() => (dialog = null)}
 		onComplete={(collectionId) => {
 			dialog = null;
-			goto(resolve(`collections/${collectionId}/documents`));
+			goto(resolve(`collections/${collectionId}/files`));
 		}}
 	/>
 {/if}

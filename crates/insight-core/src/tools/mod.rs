@@ -3,7 +3,7 @@
 //! Each tool implements rig's [`Tool`] trait with typed
 //! arguments and model-facing JSON schemas. Every tool is fixed to the
 //! conversation's collection and calls the same operations the desktop reader
-//! uses ([`crate::research`]). Tools address documents by ID; results record
+//! uses ([`crate::research`]). Tools address files by ID; results record
 //! the exact extraction that supplied each passage or figure.
 //!
 //! Search, find and text reads return bounded passages with conversation-scoped
@@ -18,15 +18,15 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{DocumentPage, Passage, Research, ResearchError, FIND_LIMIT};
+use crate::research::{FilePage, Passage, Research, ResearchError, FIND_LIMIT};
 
 use crate::AppState;
 
-/// Maximum number of documents [`SearchCollection`] returns.
+/// Maximum number of files [`SearchCollection`] returns.
 const SEARCH_LIMIT: usize = 25;
-/// Maximum number of documents [`ListDocuments`] shows.
-const MAX_DOCUMENTS_TO_SHOW: usize = 25;
-/// Bytes read by [`ReadDocument`] when `max_bytes` is omitted.
+/// Maximum number of files [`ListFiles`] shows.
+const MAX_FILES_TO_SHOW: usize = 25;
+/// Bytes read by [`ReadFile`] when `max_bytes` is omitted.
 const DEFAULT_READ_BYTES: usize = 4_000;
 
 /// Per-run state shared by the research tools.
@@ -126,7 +126,7 @@ impl SearchCollection {
 pub struct SearchArgs {
     /// The keyword search query.
     pub query: String,
-    /// Number of ranked documents to skip (default 0). For another page,
+    /// Number of ranked files to skip (default 0). For another page,
     /// use `next_offset` from a search with the same query.
     pub offset: Option<usize>,
 }
@@ -136,24 +136,24 @@ pub struct SearchArgs {
 pub struct SearchOutput {
     /// Count in the index snapshot, before the tool's limit.
     pub total_hits: usize,
-    /// Offset for the next page of documents, or null at the end.
+    /// Offset for the next page of files, or null at the end.
     pub next_offset: Option<usize>,
-    /// The returned documents in rank order.
+    /// The returned files in rank order.
     pub hits: Vec<SearchToolHit>,
     /// Search completeness, even when no matches are returned.
     pub coverage: SearchCoverage,
 }
 
-/// One ranked document with a citable preview.
+/// One ranked file with a citable preview.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchToolHit {
-    /// The document's relevance score.
+    /// The file's relevance score.
     pub score: f64,
     /// Whether only part of the text is indexed for discovery.
     pub partially_indexed: bool,
     /// Individual body hits, not a count of literal occurrences of the query.
     pub match_count: usize,
-    /// A single citable preview of this document.
+    /// A single citable preview of this file.
     pub passage: ToolPassage,
 }
 
@@ -165,7 +165,7 @@ impl Tool for SearchCollection {
 
     fn description(&self) -> String {
         format!(
-            "Discover documents by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked documents with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more documents, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `document_id` with `find_in_document` for more keyword matches or `read_document` for more context."
+            "Discover files by keyword in their text and filenames. Returns up to {SEARCH_LIMIT} ranked files with one citable preview each (the opening for filename-only hits). `match_count` counts individual keyword matches, not exact phrases. For more files, pass a non-null `next_offset` as `offset`. Check `coverage` even on empty pages. Use the preview citation's `file_id` with `find_in_file` for more keyword matches or `read_file` for more context."
         )
     }
 
@@ -214,52 +214,52 @@ impl Tool for SearchCollection {
     }
 }
 
-// ==================== find_in_document ====================
+// ==================== find_in_file ====================
 
-/// Keyword search within one indexed document.
-pub struct FindInDocument {
+/// Keyword search within one indexed file.
+pub struct FindInFile {
     state: ToolState,
 }
 
-impl FindInDocument {
+impl FindInFile {
     /// Build the tool over one run's state.
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
-/// Arguments of [`FindInDocument`].
+/// Arguments of [`FindInFile`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct FindArgs {
-    /// Document ID from a search, listing or citation.
-    pub document: String,
+    /// File ID from a search, listing or citation.
+    pub file: String,
     /// Keywords or a double-quoted phrase, as in `search_collection`.
     pub query: String,
     /// Occurrences to skip (default 0); use the previous page's `next_offset`.
     pub offset: Option<usize>,
 }
 
-/// One page of citable matches within a document.
+/// One page of citable matches within a file.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FindOutput {
-    /// Whether only part of this document was indexed.
+    /// Whether only part of this file was indexed.
     pub partially_indexed: bool,
     /// Collection index coverage, even on an empty page.
     pub coverage: SearchCoverage,
-    /// Matches in document order.
+    /// Matches in reading order.
     pub passages: Vec<ToolPassage>,
     /// Occurrences to skip, or null at the end.
     pub next_offset: Option<usize>,
 }
 
-impl Tool for FindInDocument {
-    const NAME: &'static str = "find_in_document";
+impl Tool for FindInFile {
+    const NAME: &'static str = "find_in_file";
     type Args = FindArgs;
     type Output = FindOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        format!("Find body matches within one indexed document using the same keywords, prefixes, typo tolerance and quoted phrases as `search_collection`. Returns up to {FIND_LIMIT} matches in document order with citable context. Check `coverage` and `partially_indexed` even on empty pages. For more matches, pass a non-null `next_offset` as `offset`. To read further, use `read_document` with the citation's start_byte, not this tool's offset.")
+        format!("Find body matches within one indexed file using the same keywords, prefixes, typo tolerance and quoted phrases as `search_collection`. Returns up to {FIND_LIMIT} matches in reading order with citable context. Check `coverage` and `partially_indexed` even on empty pages. For more matches, pass a non-null `next_offset` as `offset`. To read further, use `read_file` with the citation's start_byte, not this tool's offset.")
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -276,7 +276,7 @@ impl Tool for FindInDocument {
             .research()
             .find(
                 namespace(&self.state)?,
-                &args.document,
+                &args.file,
                 &args.query,
                 args.offset.unwrap_or(0),
             )
@@ -298,25 +298,25 @@ impl Tool for FindInDocument {
     }
 }
 
-// ==================== read_document ====================
+// ==================== read_file ====================
 
-/// Read a bounded passage, or a figure, of one document.
-pub struct ReadDocument {
+/// Read a bounded passage, or a figure, of one file.
+pub struct ReadFile {
     state: ToolState,
 }
 
-impl ReadDocument {
+impl ReadFile {
     /// Build the tool over one run's state.
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
-/// Arguments of [`ReadDocument`].
+/// Arguments of [`ReadFile`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ReadArgs {
-    /// The document id from a search hit, listing or citation.
-    pub document: String,
+    /// The file id from a search hit, listing or citation.
+    pub file: String,
     /// UTF-8 byte offset to start reading at (default 0). Use a passage's
     /// `citation.start_byte`.
     pub offset: Option<usize>,
@@ -343,7 +343,7 @@ pub struct FigureReference {
     /// Collection in which the source was read.
     pub collection_id: String,
     /// Hash of the original source bytes.
-    pub document_id: String,
+    pub file_id: String,
     /// The immutable extraction root.
     pub revision: String,
     /// The zero-based figure occurrence.
@@ -359,7 +359,7 @@ pub struct ReadFigure {
     pub description: String,
 }
 
-/// The structured source data in a successful `read_document` result.
+/// The structured source data in a successful `read_file` result.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ReadEvidence {
@@ -367,14 +367,14 @@ pub(crate) enum ReadEvidence {
     Figure(ReadFigure),
 }
 
-impl Tool for ReadDocument {
-    const NAME: &'static str = "read_document";
+impl Tool for ReadFile {
+    const NAME: &'static str = "read_file";
     type Args = ReadArgs;
     type Output = ToolOutput;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded passage of a document's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
+        "Read a bounded passage of a file's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -389,9 +389,7 @@ impl Tool for ReadDocument {
         let namespace = namespace(&self.state)?;
 
         if let Some(occurrence) = args.figure {
-            return self
-                .open_figure(namespace, &args.document, occurrence)
-                .await;
+            return self.open_figure(namespace, &args.file, occurrence).await;
         }
 
         let passage = self
@@ -399,7 +397,7 @@ impl Tool for ReadDocument {
             .research()
             .read(
                 namespace,
-                &args.document,
+                &args.file,
                 args.offset.unwrap_or(0),
                 args.max_bytes.unwrap_or(DEFAULT_READ_BYTES),
             )
@@ -415,19 +413,19 @@ impl Tool for ReadDocument {
     }
 }
 
-impl ReadDocument {
+impl ReadFile {
     /// Open one figure, as an image for a vision-capable model and as an
     /// honest description otherwise.
     async fn open_figure(
         &self,
         namespace: iroh_docs::NamespaceId,
-        document: &str,
+        file: &str,
         occurrence: usize,
     ) -> Result<ToolOutput, ToolExecutionError> {
         let (revision, figure) = self
             .state
             .research()
-            .figure(namespace, document, occurrence)
+            .figure(namespace, file, occurrence)
             .await
             .map_err(research_error)?;
 
@@ -444,7 +442,7 @@ impl ReadDocument {
         let reference = ReadFigure {
             figure: FigureReference {
                 collection_id: namespace.to_string(),
-                document_id: document.to_string(),
+                file_id: file.to_string(),
                 revision,
                 occurrence,
             },
@@ -461,50 +459,50 @@ impl ReadDocument {
     }
 }
 
-// ==================== list_documents ====================
+// ==================== list_files ====================
 
-/// List the conversation's collection documents.
-pub struct ListDocuments {
+/// List the conversation's collection files.
+pub struct ListFiles {
     state: ToolState,
 }
 
-impl ListDocuments {
+impl ListFiles {
     /// Build the tool over one run's state.
     pub fn new(state: ToolState) -> Self {
         Self { state }
     }
 }
 
-/// Arguments of [`ListDocuments`].
+/// Arguments of [`ListFiles`].
 #[derive(Deserialize, schemars::JsonSchema)]
-pub struct ListDocumentsArgs {}
+pub struct ListFilesArgs {}
 
-impl Tool for ListDocuments {
-    const NAME: &'static str = "list_documents";
-    type Args = ListDocumentsArgs;
-    type Output = DocumentPage;
+impl Tool for ListFiles {
+    const NAME: &'static str = "list_files";
+    type Args = ListFilesArgs;
+    type Output = FilePage;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
         format!(
-            "List up to {MAX_DOCUMENTS_TO_SHOW} visible documents by name with their extraction status. `total` counts visible documents in the local catalog, which can lag during indexing or sync; check `coverage`. Use `search_collection` to find indexed evidence beyond this preview."
+            "List up to {MAX_FILES_TO_SHOW} visible files by name with their extraction status. `total` counts visible files in the local catalog, which can lag during indexing or sync; check `coverage`. Use `search_collection` to find indexed evidence beyond this preview."
         )
     }
 
     fn parameters(&self) -> serde_json::Value {
-        args_schema::<ListDocumentsArgs>()
+        args_schema::<ListFilesArgs>()
     }
 
     async fn call(
         &self,
         _context: &mut ToolContext,
-        _args: ListDocumentsArgs,
-    ) -> Result<DocumentPage, ToolExecutionError> {
+        _args: ListFilesArgs,
+    ) -> Result<FilePage, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
         let page = self
             .state
             .research()
-            .documents(namespace, MAX_DOCUMENTS_TO_SHOW)
+            .files(namespace, MAX_FILES_TO_SHOW)
             .await
             .map_err(research_error)?;
         Ok(page)
@@ -517,7 +515,7 @@ mod tests {
     use rig::tool::{Tool, ToolContext, ToolErrorKind};
 
     use super::*;
-    use crate::research::{Citation, DocumentStatus};
+    use crate::research::{Citation, FileStatus};
 
     const TEXT_PDF: &[u8] = include_bytes!("../../tests/fixtures/text.pdf");
     const RESOURCE_PDF: &[u8] = include_bytes!("../../tests/fixtures/resource.pdf");
@@ -538,7 +536,7 @@ mod tests {
     }
 
     /// Create a collection, import one fixture into it, and wait until the
-    /// document is searchable.
+    /// file is searchable.
     async fn import_and_wait(
         app: &crate::AppState,
         path: &std::path::Path,
@@ -551,19 +549,19 @@ mod tests {
             .unwrap();
 
         let research = app.research();
-        let document_id = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let file_id = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
                 let result = research.search(namespace, query, 0, 10).await.unwrap();
                 if let Some(hit) = result.hits.into_iter().next() {
-                    break hit.document_id;
+                    break hit.file_id;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the imported document never became searchable");
+        .expect("the imported file never became searchable");
 
-        (namespace, document_id)
+        (namespace, file_id)
     }
 
     fn scope(app: &crate::AppState, namespace: iroh_docs::NamespaceId, images: bool) -> ToolState {
@@ -583,7 +581,7 @@ mod tests {
     }
 
     async fn read(state: &ToolState, args: ReadArgs) -> Result<ToolOutput, ToolExecutionError> {
-        ReadDocument::new(state.clone())
+        ReadFile::new(state.clone())
             .call(&mut ToolContext::new(), args)
             .await
     }
@@ -598,19 +596,19 @@ mod tests {
         })
     }
 
-    /// A search hit's citation resolves to the same text through `read_document`.
+    /// A search hit's citation resolves to the same text through `read_file`.
     #[tokio::test(flavor = "multi_thread")]
     async fn search_hit_citation_reads_the_same_text() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
+        let (namespace, file_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
         let ToolPassage { handle, passage } = &response.hits[0].passage;
         let (quote, text) = passage.quote().expect("a body match has a quote");
-        assert_eq!(quote.document_id, document_id);
+        assert_eq!(quote.file_id, file_id);
         assert_eq!(text, "digital");
         assert_eq!(
             quote.start_byte,
@@ -620,7 +618,7 @@ mod tests {
         let output = read(
             &state,
             ReadArgs {
-                document: quote.document_id,
+                file: quote.file_id,
                 offset: Some(quote.start_byte),
                 max_bytes: Some(32),
                 figure: None,
@@ -658,15 +656,15 @@ mod tests {
         let (temp, app) = app().await;
         let path = temp.path().join("resource.pdf");
         std::fs::write(&path, RESOURCE_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "Figure evidence").await;
+        let (namespace, file_id) = import_and_wait(&app, &path, "Figure evidence").await;
 
         // The figure is discoverable from a plain text passage: the passage
-        // carries the document's occurrence list, not a unit association.
+        // carries the file's occurrence list, not a unit association.
         let text_state = scope(&app, namespace, false);
         let output = read(
             &text_state,
             ReadArgs {
-                document: document_id.clone(),
+                file: file_id.clone(),
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -687,7 +685,7 @@ mod tests {
         let output = read(
             &text_state,
             ReadArgs {
-                document: document_id.clone(),
+                file: file_id.clone(),
                 offset: None,
                 max_bytes: None,
                 figure: Some(0),
@@ -702,7 +700,7 @@ mod tests {
             reference.figure,
             FigureReference {
                 collection_id: namespace.to_string(),
-                document_id: document_id.clone(),
+                file_id: file_id.clone(),
                 revision: passage.citation.revision,
                 occurrence: 0,
             }
@@ -713,7 +711,7 @@ mod tests {
         let output = read(
             &image_state,
             ReadArgs {
-                document: document_id,
+                file: file_id,
                 offset: None,
                 max_bytes: None,
                 figure: Some(0),
@@ -725,26 +723,23 @@ mod tests {
         assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "the source's JPEG");
     }
 
-    /// A trashed document is not searchable and cannot be read.
+    /// A trashed file is not searchable and cannot be read.
     #[tokio::test(flavor = "multi_thread")]
-    async fn trashed_document_is_hidden_and_unreadable() {
+    async fn trashed_file_is_hidden_and_unreadable() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
+        let (namespace, file_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
-        app.pipeline
-            .trash_document(namespace, &document_id)
-            .await
-            .unwrap();
+        app.pipeline.trash_file(namespace, &file_id).await.unwrap();
         let response = search(&state, "digital").await.unwrap();
         assert!(response.hits.is_empty());
         assert_eq!(response.total_hits, 0);
         let err = read(
             &state,
             ReadArgs {
-                document: document_id,
+                file: file_id,
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -756,13 +751,13 @@ mod tests {
     }
 
     /// The collection scope is the conversation's: another collection's
-    /// document does not exist for these tools.
+    /// file does not exist for these tools.
     #[tokio::test(flavor = "multi_thread")]
-    async fn documents_outside_the_scope_are_not_found() {
+    async fn files_outside_the_scope_are_not_found() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
-        let (_, document_id) = import_and_wait(&app, &path, "digital").await;
+        let (_, file_id) = import_and_wait(&app, &path, "digital").await;
         let other = app.storage.create_collection("Other").await.unwrap().0;
         let state = scope(&app, other, false);
 
@@ -770,7 +765,7 @@ mod tests {
         let err = read(
             &state,
             ReadArgs {
-                document: document_id,
+                file: file_id,
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -782,35 +777,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn list_documents_reports_status_and_totals() {
+    async fn list_files_reports_status_and_totals() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
+        let (namespace, file_id) = import_and_wait(&app, &path, "digital").await;
 
-        let page = ListDocuments::new(scope(&app, namespace, false))
-            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+        let page = ListFiles::new(scope(&app, namespace, false))
+            .call(&mut ToolContext::new(), ListFilesArgs {})
             .await
             .unwrap();
         assert_eq!(page.total, 1);
-        let [document] = page.documents.as_slice() else {
-            panic!("expected one listed document: {page:?}");
+        let [file] = page.files.as_slice() else {
+            panic!("expected one listed file: {page:?}");
         };
-        assert_eq!(document.id, document_id);
-        assert_eq!(document.name.as_deref(), Some("text.pdf"));
-        assert!(matches!(document.status, DocumentStatus::Selected { .. }));
-        assert_eq!(document.partially_indexed, Some(false));
+        assert_eq!(file.id, file_id);
+        assert_eq!(file.name.as_deref(), Some("text.pdf"));
+        assert!(matches!(file.status, FileStatus::Selected { .. }));
+        assert_eq!(file.partially_indexed, Some(false));
 
-        app.pipeline
-            .trash_document(namespace, &document_id)
-            .await
-            .unwrap();
-        let list = ListDocuments::new(scope(&app, namespace, false));
+        app.pipeline.trash_file(namespace, &file_id).await.unwrap();
+        let list = ListFiles::new(scope(&app, namespace, false));
         let page = list
-            .call(&mut ToolContext::new(), ListDocumentsArgs {})
+            .call(&mut ToolContext::new(), ListFilesArgs {})
             .await
             .unwrap();
-        assert!(page.documents.is_empty());
+        assert!(page.files.is_empty());
         assert_eq!(page.total, 0);
     }
 
@@ -824,36 +816,36 @@ mod tests {
             serde_json::json!(["query"])
         );
         assert_eq!(
-            ReadDocument::new(state.clone()).parameters()["required"],
-            serde_json::json!(["document"])
+            ReadFile::new(state.clone()).parameters()["required"],
+            serde_json::json!(["file"])
         );
-        assert_eq!(ListDocuments::NAME, "list_documents");
+        assert_eq!(ListFiles::NAME, "list_files");
     }
 
-    /// The citation a hit carries is the exact document and revision that the
+    /// The citation a hit carries is the exact file and revision that the
     /// passage was sliced from.
     #[tokio::test(flavor = "multi_thread")]
-    async fn citations_name_the_document_and_revision() {
+    async fn citations_name_the_file_and_revision() {
         let (temp, app) = app().await;
         let path = temp.path().join("text.pdf");
         std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, document_id) = import_and_wait(&app, &path, "digital").await;
+        let (namespace, file_id) = import_and_wait(&app, &path, "digital").await;
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
         let Citation {
             collection_id,
-            document_id: cited,
+            file_id: cited,
             revision,
             ..
         } = response.hits[0].passage.passage.citation.clone();
         assert_eq!(collection_id, namespace.to_string());
-        assert_eq!(cited, document_id);
+        assert_eq!(cited, file_id);
         assert_eq!(
             revision,
             state
                 .research()
-                .read(namespace, &document_id, 0, 1)
+                .read(namespace, &file_id, 0, 1)
                 .await
                 .unwrap()
                 .citation

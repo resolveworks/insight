@@ -28,8 +28,8 @@
 			</Button>
 		</div>
 		<p class="text-xs text-neutral-600">
-			Anyone with this invitation can view and change all documents, including
-			those in Trash. Access cannot be revoked.
+			Anyone with this invitation can view and change all files, including those
+			in Trash. Access cannot be revoked.
 		</p>
 		{#if copyError}
 			<Alert>{copyError}</Alert>

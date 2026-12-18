@@ -20,12 +20,12 @@ import {
 	reextracting,
 	searchCoverage,
 } from '../../../tests/fixtures/pipeline';
-import type { Collection, PipelineProgress } from '#lib/types/documents.js';
+import type { Collection, PipelineProgress } from '#lib/types/files.js';
 
 const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 const providerStatus = { family: null, model: null, error: null };
@@ -84,7 +84,7 @@ describe('Joining a collection', () => {
 		);
 	}
 
-	it('explains first sync and navigates to the joined collection’s documents', async () => {
+	it('explains first sync and navigates to the joined collection’s files', async () => {
 		mockIPC((cmd) => {
 			if (cmd === 'join_collection') return collection.id;
 		});
@@ -99,7 +99,7 @@ describe('Joining a collection', () => {
 		await clickJoin(dialog);
 
 		await waitFor(() =>
-			expect(goto).toHaveBeenCalledWith('/collections/col1/documents'),
+			expect(goto).toHaveBeenCalledWith('/collections/col1/files'),
 		);
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 	});
@@ -184,13 +184,13 @@ describe('Collections landing page', () => {
 			name: /Climate Research/,
 		});
 		expect(workspaceLink).toHaveAttribute('href', '/collections/col1');
-		expect(screen.getByText('2 documents')).toBeInTheDocument();
+		expect(screen.getByText('2 files')).toBeInTheDocument();
 	});
 
 	it.each([
 		['Importing files…', importing('importing')],
-		['Re-extracting documents…', reextracting('reextracting')],
-	])('shows %s instead of the document list status', (label, activity) => {
+		['Re-extracting files…', reextracting('reextracting')],
+	])('shows %s instead of the file list status', (label, activity) => {
 		const target = { ...collection, id: activity.collection_id };
 		renderPage(
 			[target],
@@ -198,26 +198,22 @@ describe('Collections landing page', () => {
 		);
 		expect(screen.getByText(label)).toBeVisible();
 		expect(
-			screen.queryByText('Updating the document list…'),
+			screen.queryByText('Updating the file list…'),
 		).not.toBeInTheDocument();
-		expect(screen.queryByText('2 documents')).not.toBeInTheDocument();
+		expect(screen.queryByText('2 files')).not.toBeInTheDocument();
 	});
 
 	it('explains unavailable counts per collection on first open', async () => {
 		const cases = [
-			['checking', { catalog: 'checking' }, 'Checking the document list…'],
-			['updating', { catalog: 'updating' }, 'Updating the document list…'],
+			['checking', { catalog: 'checking' }, 'Checking the file list…'],
+			['updating', { catalog: 'updating' }, 'Updating the file list…'],
 			[
 				'incomplete',
 				{ catalog: 'incomplete' },
-				'The document list may be incomplete or out of date.',
+				'The file list may be incomplete or out of date.',
 			],
-			[
-				'syncing',
-				{ unnamed: 1 },
-				'Waiting for filenames to sync for 1 document.',
-			],
-			['text', { evidence: 'updating' }, '2 documents'],
+			['syncing', { unnamed: 1 }, 'Waiting for filenames to sync for 1 file.'],
+			['text', { evidence: 'updating' }, '2 files'],
 		] as const;
 		mockIPC(
 			(cmd) => {
@@ -245,7 +241,7 @@ describe('Collections landing page', () => {
 			...collection,
 			id: 'pending',
 			name: null,
-			document_count: 0,
+			file_count: 0,
 		};
 		renderPage(
 			[target],
@@ -257,9 +253,9 @@ describe('Collections landing page', () => {
 		).toBeInTheDocument();
 		expect(screen.getByText('Waiting for first sync')).toBeInTheDocument();
 		expect(
-			screen.queryByText('Waiting for filenames to sync for 1 document.'),
+			screen.queryByText('Waiting for filenames to sync for 1 file.'),
 		).not.toBeInTheDocument();
-		expect(screen.queryByText('0 documents')).not.toBeInTheDocument();
+		expect(screen.queryByText('0 files')).not.toBeInTheDocument();
 	});
 
 	it('shows a collection list load failure and retries it', async () => {
@@ -286,7 +282,7 @@ describe('Collection creation', () => {
 		return within(screen.getByRole('dialog', { name: 'Create collection' }));
 	}
 
-	it('keeps the name on failure and opens Documents after a successful retry', async () => {
+	it('keeps the name on failure and opens Files after a successful retry', async () => {
 		const retry = Promise.withResolvers<Collection>();
 		let attempts = 0;
 		mockIPC((cmd) => {
@@ -314,9 +310,9 @@ describe('Collection creation', () => {
 		await user.click(create);
 		expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
 		expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled();
-		retry.resolve({ id: 'new1', name: 'New research', document_count: 0 });
+		retry.resolve({ id: 'new1', name: 'New research', file_count: 0 });
 		await waitFor(() =>
-			expect(goto).toHaveBeenCalledWith('/collections/new1/documents'),
+			expect(goto).toHaveBeenCalledWith('/collections/new1/files'),
 		);
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
@@ -342,7 +338,7 @@ describe('Collection creation', () => {
 		});
 		await user.click(dialog.getByRole('button', { name: 'Close' }));
 		await user.click(screen.getByRole('button', { name: 'Join collection' }));
-		created.resolve({ id: 'new1', name: 'City spending', document_count: 0 });
+		created.resolve({ id: 'new1', name: 'City spending', file_count: 0 });
 		await waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('app:collections', true),
 		);

@@ -19,7 +19,7 @@ use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use insight_lib::commands;
 use insight_lib::core::ocr::OcrPreferences;
-use insight_lib::core::storage::{doc_key, DocumentRecord, Membership};
+use insight_lib::core::storage::{membership_key, FileRecord, Membership};
 use insight_lib::core::{AppEvent, AppState, Config};
 
 /// An app over a temporary data directory, with its invoke handler installed.
@@ -56,25 +56,25 @@ impl Boundary {
                 commands::collections::share_collection,
                 commands::collections::join_collection,
                 commands::collections::remove_collection,
-                commands::documents::get_documents,
-                commands::documents::get_matching_document_ids,
-                commands::documents::trash_documents,
-                commands::documents::restore_documents,
-                commands::documents::reextract_documents,
-                commands::documents::get_document,
-                commands::documents::get_document_extraction,
-                commands::documents::get_document_figure,
-                commands::documents::start_import,
-                commands::documents::get_import_failures,
-                commands::documents::get_import_capabilities,
-                commands::documents::trash_document,
-                commands::documents::restore_document,
-                commands::documents::get_pipeline_progress,
-                commands::documents::get_extraction_history,
-                commands::documents::select_extraction,
+                commands::files::get_files,
+                commands::files::get_matching_file_ids,
+                commands::files::trash_files,
+                commands::files::restore_files,
+                commands::files::reextract_files,
+                commands::files::get_file,
+                commands::files::get_file_extraction,
+                commands::files::get_file_figure,
+                commands::files::start_import,
+                commands::files::get_import_failures,
+                commands::files::get_import_capabilities,
+                commands::files::trash_file,
+                commands::files::restore_file,
+                commands::files::get_pipeline_progress,
+                commands::files::get_extraction_history,
+                commands::files::select_extraction,
                 commands::ocr::get_ocr_settings,
                 commands::ocr::set_ocr_preferences,
-                commands::documents::open_document_original,
+                commands::files::open_file_original,
             ])
             .build(mock_context(noop_assets()))
             .expect("mock app should build");
@@ -153,7 +153,7 @@ impl Boundary {
         .expect("start_import should succeed");
     }
 
-    fn documents(
+    fn files(
         &self,
         collection: &str,
         trashed: bool,
@@ -162,22 +162,22 @@ impl Boundary {
         limit: usize,
     ) -> Value {
         self.call(
-            "get_documents",
+            "get_files",
             json!({
                 "collectionId": collection, "trashed": trashed,
                 "query": query, "offset": offset, "limit": limit,
             }),
         )
-        .expect("get_documents should succeed")
+        .expect("get_files should succeed")
     }
 
-    /// Read the only active document after asynchronous indexing makes it visible.
-    fn only_document(&self, collection: &str) -> Value {
+    /// Read the only active file after asynchronous indexing makes it visible.
+    fn only_file(&self, collection: &str) -> Value {
         let page = eventually(
-            || self.documents(collection, false, "", 0, 10),
+            || self.files(collection, false, "", 0, 10),
             |page| page["total"] == 1,
         );
-        page["documents"][0].clone()
+        page["files"][0].clone()
     }
 
     fn collections(&self) -> Value {
@@ -229,14 +229,14 @@ impl Boundary {
         let state = self._app.state::<AppState>();
         tauri::async_runtime::block_on(async {
             let author = state.storage.docs().author_create().await.unwrap();
-            let body = serde_json::to_vec(&DocumentRecord {
+            let body = serde_json::to_vec(&FileRecord {
                 name: name.into(),
                 imported_by: author,
                 imported_at: "2024-01-01T00:00:00Z".into(),
                 membership,
             })
             .unwrap();
-            doc.set_bytes(author, doc_key(id).into_bytes(), body)
+            doc.set_bytes(author, membership_key(id).into_bytes(), body)
                 .await
                 .unwrap();
             doc.close().await.unwrap();
@@ -259,17 +259,17 @@ impl Boundary {
                 .await
                 .unwrap()
         });
-        self.write_membership(collection, &prepared.document_id, name, Membership::Active);
+        self.write_membership(collection, &prepared.file_id, name, Membership::Active);
         prepared
     }
 
-    /// Publish a durable membership entry for a document whose record content
+    /// Publish a durable membership entry for a file whose record content
     /// has not downloaded, as a peer's entry looks before its bytes arrive.
-    fn add_unknown_member(&self, collection: &str, document_id: &str) {
+    fn add_unknown_member(&self, collection: &str, file_id: &str) {
         let doc = self.collection_doc(collection);
         let author = self.author();
         tauri::async_runtime::block_on(async move {
-            doc.set_hash(author, doc_key(document_id), [0x42; 32].into(), 128)
+            doc.set_hash(author, membership_key(file_id), [0x42; 32].into(), 128)
                 .await
                 .expect("publishing the membership entry should succeed");
             doc.close()
@@ -278,13 +278,17 @@ impl Boundary {
         });
     }
 
-    fn extraction(&self, collection: &str, document_id: &str) -> Value {
-        self.call("get_document_extraction", json!({
-            "collectionId": collection, "documentId": document_id, "revision": null, "ranges": [],
-        })).expect("the current extraction should be readable")
+    fn extraction(&self, collection: &str, file_id: &str) -> Value {
+        self.call(
+            "get_file_extraction",
+            json!({
+                "collectionId": collection, "fileId": file_id, "revision": null, "ranges": [],
+            }),
+        )
+        .expect("the current extraction should be readable")
     }
 
-    fn publish_evidence(&self, collection: &str, document_id: &str, text: &str) -> String {
+    fn publish_evidence(&self, collection: &str, file_id: &str, text: &str) -> String {
         let namespace = NamespaceId::from_str(collection).unwrap();
         tauri::async_runtime::block_on(async {
             let state = self._app.state::<AppState>();
@@ -292,7 +296,7 @@ impl Boundary {
             let root = storage
                 .publish_extraction(
                     namespace,
-                    document_id,
+                    file_id,
                     insight_lib::core::Extraction {
                         parser: Default::default(),
                         mime: "text/plain".into(),
@@ -304,7 +308,7 @@ impl Boundary {
                 .await
                 .unwrap();
             storage
-                .select_extraction(namespace, document_id, &root)
+                .select_extraction(namespace, file_id, &root)
                 .await
                 .unwrap();
             root
@@ -372,10 +376,10 @@ fn reextraction_changes_the_main_extraction_but_not_import_defaults() {
     let collection = boundary.create_collection("OCR preferences");
     let note = boundary.write_file("note.txt", b"Local research evidence");
     boundary.import(&collection, &[note]);
-    let member = boundary.only_document(&collection);
-    let document = member["id"].as_str().unwrap();
-    let args = json!({"collectionId": collection, "documentId": document});
-    let first = boundary.extraction(&collection, document)["revision"].clone();
+    let member = boundary.only_file(&collection);
+    let file = member["id"].as_str().unwrap();
+    let args = json!({"collectionId": collection, "fileId": file});
+    let first = boundary.extraction(&collection, file)["revision"].clone();
 
     let rerun_preferences = json!({
         "engine": "paddleocr", "languages": ["jpn"], "tessdata": null, "paddle_model": "v5_mobile",
@@ -383,9 +387,9 @@ fn reextraction_changes_the_main_extraction_but_not_import_defaults() {
     });
     let revision = boundary
         .call(
-            "reextract_documents",
+            "reextract_files",
             json!({
-                "collectionId": collection, "documentIds": [document], "preferences": rerun_preferences,
+                "collectionId": collection, "fileIds": [file], "preferences": rerun_preferences,
             }),
         )
         .unwrap();
@@ -405,15 +409,12 @@ fn reextraction_changes_the_main_extraction_but_not_import_defaults() {
     assert_eq!(history[1]["revision"], first);
     assert_eq!(history[1]["ocr"], import_preferences);
     assert_eq!(history[1]["current"], false);
-    assert_eq!(
-        boundary.extraction(&collection, document)["revision"],
-        revision
-    );
+    assert_eq!(boundary.extraction(&collection, file)["revision"], revision);
     let original = boundary
         .call(
-            "get_document_extraction",
+            "get_file_extraction",
             json!({
-                "collectionId": collection, "documentId": document, "revision": first, "ranges": []
+                "collectionId": collection, "fileId": file, "revision": first, "ranges": []
             }),
         )
         .unwrap();
@@ -426,22 +427,19 @@ fn reextraction_changes_the_main_extraction_but_not_import_defaults() {
         .call(
             "select_extraction",
             json!({
-                "collectionId": collection, "documentId": document, "revision": first,
+                "collectionId": collection, "fileId": file, "revision": first,
             }),
         )
         .unwrap();
-    assert_eq!(
-        boundary.extraction(&collection, document)["revision"],
-        first
-    );
+    assert_eq!(boundary.extraction(&collection, file)["revision"], first);
     let later_collection = boundary.create_collection("Later imports");
     let later_note = boundary.write_file("later.txt", b"More research evidence");
     boundary.import(&later_collection, &[later_note]);
-    let later_member = boundary.only_document(&later_collection);
+    let later_member = boundary.only_file(&later_collection);
     let later_history = boundary
         .call(
             "get_extraction_history",
-            json!({"collectionId": later_collection, "documentId": later_member["id"]}),
+            json!({"collectionId": later_collection, "fileId": later_member["id"]}),
         )
         .unwrap();
     assert_eq!(later_history[0]["ocr"], import_preferences);
@@ -454,21 +452,21 @@ fn reextraction_requires_valid_explicit_ocr_preferences() {
     let collection = boundary.create_collection("Invalid OCR recipe");
     let note = boundary.write_file("note.txt", b"Local research evidence");
     boundary.import(&collection, &[note]);
-    let member = boundary.only_document(&collection);
-    let args = json!({"collectionId": collection, "documentId": member["id"]});
+    let member = boundary.only_file(&collection);
+    let args = json!({"collectionId": collection, "fileId": member["id"]});
     let history = boundary
         .call("get_extraction_history", args.clone())
         .unwrap();
     let missing = boundary.call_err(
-        "reextract_documents",
-        json!({"collectionId": collection, "documentIds": [member["id"]]}),
+        "reextract_files",
+        json!({"collectionId": collection, "fileIds": [member["id"]]}),
     );
     assert!(missing.as_str().unwrap().contains("preferences"));
 
     let invalid = boundary.call_err(
-        "reextract_documents",
+        "reextract_files",
         json!({
-            "collectionId": collection, "documentIds": [member["id"]],
+            "collectionId": collection, "fileIds": [member["id"]],
             "preferences": {
                 "engine": "paddleocr", "languages": ["jpn", "eng"],
                 "tessdata": null, "paddle_model": "v5_mobile",
@@ -569,7 +567,7 @@ fn collections_report_visible_catalog_counts() {
         .call("create_collection", json!({ "name": "Election files" }))
         .expect("create_collection should succeed");
     assert_eq!(created["name"], "Election files");
-    assert_eq!(created["document_count"], 0);
+    assert_eq!(created["file_count"], 0);
     let collection = created["id"].as_str().unwrap().to_string();
 
     let collections = boundary
@@ -578,54 +576,51 @@ fn collections_report_visible_catalog_counts() {
     assert_eq!(collections.as_array().unwrap().len(), 1);
     assert_eq!(collections[0]["id"], collection.as_str());
     assert_eq!(collections[0]["name"], "Election files");
-    assert_eq!(collections[0]["document_count"], 0);
+    assert_eq!(collections[0]["file_count"], 0);
     assert!(collections[0]["created_at"].is_string());
 
     // A successful blank extraction is a member.
     boundary.import(&collection, &[fixture_path("blank.pdf")]);
-    let document = boundary.only_document(&collection);
-    assert_eq!(document["status"]["status"], "selected");
-    let blank_id = document["id"].as_str().unwrap();
+    let file = boundary.only_file(&collection);
+    assert_eq!(file["status"]["status"], "selected");
+    let blank_id = file["id"].as_str().unwrap();
 
     let other = boundary.create_collection("Other");
     let counts = || boundary.collection_summary(&collection);
     let after_import = counts();
-    assert_eq!(
-        after_import["document_count"], 1,
-        "a blank document is a member"
-    );
-    assert_eq!(boundary.collection_summary(&other)["document_count"], 0);
+    assert_eq!(after_import["file_count"], 1, "a blank file is a member");
+    assert_eq!(boundary.collection_summary(&other)["file_count"], 0);
 
-    // Trash hides a document from the summary, restore brings it back; neither
+    // Trash hides a file from the summary, restore brings it back; neither
     // re-extracts anything.
     boundary
         .call(
-            "trash_document",
-            json!({ "collectionId": collection, "documentId": blank_id }),
+            "trash_file",
+            json!({ "collectionId": collection, "fileId": blank_id }),
         )
-        .expect("trash_document should succeed");
-    assert_eq!(counts()["document_count"], 0);
+        .expect("trash_file should succeed");
+    assert_eq!(counts()["file_count"], 0);
 
     boundary
         .call(
-            "restore_document",
-            json!({ "collectionId": collection, "documentId": blank_id }),
+            "restore_file",
+            json!({ "collectionId": collection, "fileId": blank_id }),
         )
-        .expect("restore_document should succeed");
+        .expect("restore_file should succeed");
     assert_eq!(counts(), after_import);
 
-    // Another extraction is explicit and leaves the document ready.
+    // Another extraction is explicit and leaves the file ready.
     boundary
         .call(
-            "reextract_documents",
+            "reextract_files",
             json!({
-                "collectionId": collection, "documentIds": [blank_id],
+                "collectionId": collection, "fileIds": [blank_id],
                 "preferences": OcrPreferences::default(),
             }),
         )
-        .expect("reextract_documents should accept a ready document");
+        .expect("reextract_files should accept a ready file");
     assert_eq!(
-        boundary.only_document(&collection)["status"]["status"],
+        boundary.only_file(&collection)["status"]["status"],
         "selected"
     );
 }
@@ -642,72 +637,72 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
     boundary.add_unknown_member(&collection, &arriving_id);
 
     let page = eventually(
-        || boundary.documents(&collection, false, "", 0, 10),
+        || boundary.files(&collection, false, "", 0, 10),
         |page| page["total"] == 2,
     );
     assert_eq!(
-        boundary.collection_summary(&collection)["document_count"],
+        boundary.collection_summary(&collection)["file_count"],
         2,
-        "a known document is visible before its record arrives"
+        "a known file is visible before its record arrives"
     );
-    let filtered = boundary.documents(&collection, false, "not", 0, 10);
+    let filtered = boundary.files(&collection, false, "not", 0, 10);
     assert_eq!(filtered["total"], 1);
-    assert_eq!(filtered["documents"][0]["name"], "note.txt");
+    assert_eq!(filtered["files"][0]["name"], "note.txt");
     assert_eq!(
-        boundary.collection_summary(&collection)["document_count"],
+        boundary.collection_summary(&collection)["file_count"],
         2,
         "filename filtering does not affect sidebar counts"
     );
-    let arriving = page["documents"]
+    let arriving = page["files"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|document| document["id"] == arriving_id.as_str())
-        .expect("the waiting document is listed");
+        .find(|file| file["id"] == arriving_id.as_str())
+        .expect("the waiting file is listed");
     assert_eq!(
         arriving["status"],
         json!({ "status": "waiting_for_content" })
     );
     assert_eq!(arriving["name"], Value::Null, "no name is invented");
     assert_eq!(arriving["membership"], Value::Null, "no state is invented");
-    let trash = boundary.documents(&collection, true, "", 0, 10);
+    let trash = boundary.files(&collection, true, "", 0, 10);
     assert_eq!(trash["total"], 0);
-    assert_eq!(trash["documents"], json!([]));
+    assert_eq!(trash["files"], json!([]));
 
     let metadata = boundary.call_err(
-        "get_document",
-        json!({ "collectionId": collection, "documentId": arriving_id }),
+        "get_file",
+        json!({ "collectionId": collection, "fileId": arriving_id }),
     );
     assert_eq!(metadata["code"], "waiting_for_content");
-    assert_eq!(metadata["document_id"], arriving_id.as_str());
+    assert_eq!(metadata["file_id"], arriving_id.as_str());
 
     // Opening the original says the content is still coming: that is a
-    // document state, not a failed operation.
+    // file state, not a failed operation.
     let original = boundary.call_err(
-        "open_document_original",
-        json!({ "collectionId": collection, "documentId": arriving_id, "revision": null }),
+        "open_file_original",
+        json!({ "collectionId": collection, "fileId": arriving_id, "revision": null }),
     );
     assert_eq!(original["code"], "waiting_for_content");
-    assert_eq!(original["document_id"], arriving_id.as_str());
+    assert_eq!(original["file_id"], arriving_id.as_str());
 
-    // An unknown document is not a waiting one.
+    // An unknown file is not a waiting one.
     let missing = boundary.call_err(
-        "get_document",
-        json!({ "collectionId": collection, "documentId": "0".repeat(64) }),
+        "get_file",
+        json!({ "collectionId": collection, "fileId": "0".repeat(64) }),
     );
-    assert_eq!(missing["code"], "document_not_found");
+    assert_eq!(missing["code"], "file_not_found");
     let missing = boundary.call_err(
-        "open_document_original",
-        json!({ "collectionId": collection, "documentId": "0".repeat(64), "revision": null }),
+        "open_file_original",
+        json!({ "collectionId": collection, "fileId": "0".repeat(64), "revision": null }),
     );
-    assert_eq!(missing["code"], "document_not_found");
+    assert_eq!(missing["code"], "file_not_found");
 }
 
 #[test]
 fn import_ipc_retains_file_failures_only_in_their_collection() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unreadable");
-    let broken = boundary.write_file("broken.pdf", b"this is not a document");
+    let broken = boundary.write_file("broken.pdf", b"this is not a file");
     boundary.import(&collection, std::slice::from_ref(&broken));
 
     let failures = boundary.import_failures(&collection);
@@ -715,10 +710,7 @@ fn import_ipc_retains_file_failures_only_in_their_collection() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["path"], broken.to_str().unwrap());
     assert!(!failed[0]["message"].as_str().unwrap().is_empty());
-    assert_eq!(
-        boundary.documents(&collection, false, "", 0, 10)["total"],
-        0
-    );
+    assert_eq!(boundary.files(&collection, false, "", 0, 10)["total"], 0);
 
     let other = boundary.create_collection("Other collection");
     assert_eq!(boundary.import_failures(&other), json!([]));
@@ -759,17 +751,17 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
         "Préface: the Café agrees.\nAnother CAFÉ said so.\n".as_bytes(),
     );
     boundary.import(&collection, &[path]);
-    let document = boundary.only_document(&collection);
-    let document_id = document["id"].as_str().unwrap();
-    let current = boundary.extraction(&collection, document_id);
-    assert_eq!(current["document_id"], document_id);
-    let args = json!({ "collectionId": collection, "documentId": document_id });
-    let metadata = boundary.call("get_document", args.clone()).unwrap();
+    let file = boundary.only_file(&collection);
+    let file_id = file["id"].as_str().unwrap();
+    let current = boundary.extraction(&collection, file_id);
+    assert_eq!(current["file_id"], file_id);
+    let args = json!({ "collectionId": collection, "fileId": file_id });
+    let metadata = boundary.call("get_file", args.clone()).unwrap();
     assert_eq!(metadata["name"], "cafe.txt");
     assert_eq!(metadata["membership"]["state"], "active");
-    assert_eq!(metadata["imported_by"], document["imported_by"]);
-    assert_eq!(metadata["imported_at"], document["imported_at"]);
-    assert_eq!(current["document"], metadata);
+    assert_eq!(metadata["imported_by"], file["imported_by"]);
+    assert_eq!(metadata["imported_at"], file["imported_at"]);
+    assert_eq!(current["file"], metadata);
     assert_eq!(current["figures"], json!([]));
     assert!(current.get("parser").is_none());
     let revision = current["revision"].as_str().unwrap();
@@ -790,17 +782,17 @@ fn extraction_returns_complete_canonical_markdown_for_an_exact_root() {
             json!({ "start_byte": start, "end_byte": start + quote.len() })
         })
         .into();
-    let new_revision = boundary.publish_evidence(&collection, document_id, "Short replacement.");
-    let cited = boundary.call("get_document_extraction", json!({
-        "collectionId": collection, "documentId": document_id, "revision": revision, "ranges": ranges,
+    let new_revision = boundary.publish_evidence(&collection, file_id, "Short replacement.");
+    let cited = boundary.call("get_file_extraction", json!({
+        "collectionId": collection, "fileId": file_id, "revision": revision, "ranges": ranges,
     })).expect("both ranges belong to the old extraction");
     assert_eq!(cited["revision"], revision);
     assert_eq!(cited["current_revision"], new_revision);
     assert_eq!(cited["created_at"], current["created_at"]);
     assert_eq!(cited["markdown"], markdown);
 
-    let wrong = boundary.call_err("get_document_extraction", json!({
-        "collectionId": collection, "documentId": document_id, "revision": new_revision, "ranges": ranges,
+    let wrong = boundary.call_err("get_file_extraction", json!({
+        "collectionId": collection, "fileId": file_id, "revision": new_revision, "ranges": ranges,
     }));
     assert_eq!(wrong["code"], "invalid_range");
 }
@@ -811,31 +803,37 @@ fn unavailable_and_out_of_range_reads_are_structured_errors() {
     let collection = boundary.create_collection("Unavailable");
     let path = boundary.write_file("unavailable.txt", "éclair\n".as_bytes());
     boundary.import(&collection, &[path]);
-    let document = boundary.only_document(&collection);
-    let document_id = document["id"].as_str().unwrap();
-    let current = boundary.extraction(&collection, document_id);
+    let file = boundary.only_file(&collection);
+    let file_id = file["id"].as_str().unwrap();
+    let current = boundary.extraction(&collection, file_id);
     let revision = current["revision"].as_str().unwrap();
 
-    let unavailable = boundary.call_err("get_document_extraction", json!({
-        "collectionId": collection, "documentId": document_id, "revision": "not-retained", "ranges": [],
-    }));
+    let unavailable = boundary.call_err(
+        "get_file_extraction",
+        json!({
+            "collectionId": collection, "fileId": file_id, "revision": "not-retained", "ranges": [],
+        }),
+    );
     assert_eq!(unavailable["code"], "artifact_not_found");
-    assert_eq!(unavailable["document_id"], document_id);
+    assert_eq!(unavailable["file_id"], file_id);
     assert_eq!(unavailable["revision"], "not-retained");
 
     let out_of_range = boundary.call_err(
-        "get_document_extraction",
+        "get_file_extraction",
         json!({
-            "collectionId": collection, "documentId": document_id, "revision": revision,
+            "collectionId": collection, "fileId": file_id, "revision": revision,
             "ranges": [{ "start_byte": 1, "end_byte": 2 }],
         }),
     );
     assert_eq!(out_of_range["code"], "invalid_range");
 
-    let missing = boundary.call_err("get_document_extraction", json!({
-        "collectionId": collection, "documentId": "0".repeat(64), "revision": null, "ranges": [],
-    }));
-    assert_eq!(missing["code"], "document_not_found");
+    let missing = boundary.call_err(
+        "get_file_extraction",
+        json!({
+            "collectionId": collection, "fileId": "0".repeat(64), "revision": null, "ranges": [],
+        }),
+    );
+    assert_eq!(missing["code"], "file_not_found");
 }
 
 #[test]
@@ -844,57 +842,59 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
     let collection = boundary.create_collection("Trash");
     let path = boundary.write_file("trash.txt", "Kept for later.\n".as_bytes());
     boundary.import(&collection, &[path]);
-    let document = boundary.only_document(&collection);
-    let document_id = document["id"].as_str().unwrap();
-    let extraction = boundary.extraction(&collection, document_id);
+    let file = boundary.only_file(&collection);
+    let file_id = file["id"].as_str().unwrap();
+    let extraction = boundary.extraction(&collection, file_id);
     let revision = extraction["revision"].as_str().unwrap().to_string();
 
     boundary
         .call(
-            "trash_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
+            "trash_file",
+            json!({ "collectionId": collection, "fileId": file_id }),
         )
-        .expect("trash_document should succeed");
+        .expect("trash_file should succeed");
 
-    let active = boundary.documents(&collection, false, "tra", 0, 10);
+    let active = boundary.files(&collection, false, "tra", 0, 10);
     assert_eq!(active["total"], 0);
-    assert_eq!(active["documents"], json!([]));
-    let with_trashed = boundary.documents(&collection, true, "tra", 0, 10);
+    assert_eq!(active["files"], json!([]));
+    let with_trashed = boundary.files(&collection, true, "tra", 0, 10);
     assert_eq!(with_trashed["total"], 1);
-    assert_eq!(
-        with_trashed["documents"][0]["membership"]["state"],
-        "trashed"
-    );
-    assert!(with_trashed["documents"][0]["membership"]["at"].is_string());
+    assert_eq!(with_trashed["files"][0]["membership"]["state"], "trashed");
+    assert!(with_trashed["files"][0]["membership"]["at"].is_string());
     let trashed_read = boundary.call_err(
-        "get_document_extraction",
+        "get_file_extraction",
         json!({
-            "collectionId": collection, "documentId": document_id, "revision": null, "ranges": [],
+            "collectionId": collection, "fileId": file_id, "revision": null, "ranges": [],
         }),
     );
-    assert_eq!(trashed_read["code"], "document_not_found");
-    let named = boundary.call("get_document_extraction", json!({
-        "collectionId": collection, "documentId": document_id, "revision": revision, "ranges": [],
-    })).expect("a named extraction is readable in trash even without ranges");
+    assert_eq!(trashed_read["code"], "file_not_found");
+    let named = boundary
+        .call(
+            "get_file_extraction",
+            json!({
+                "collectionId": collection, "fileId": file_id, "revision": revision, "ranges": [],
+            }),
+        )
+        .expect("a named extraction is readable in trash even without ranges");
     assert_eq!(named["markdown"], "Kept for later.\n");
     assert_eq!(named["current_revision"], revision.as_str());
     assert_eq!(
-        named["document"]["membership"],
-        with_trashed["documents"][0]["membership"]
+        named["file"]["membership"],
+        with_trashed["files"][0]["membership"]
     );
 
     boundary
         .call(
-            "restore_document",
-            json!({ "collectionId": collection, "documentId": document_id }),
+            "restore_file",
+            json!({ "collectionId": collection, "fileId": file_id }),
         )
-        .expect("restore_document should succeed");
+        .expect("restore_file should succeed");
 
-    let active = boundary.documents(&collection, false, "tra", 0, 10);
+    let active = boundary.files(&collection, false, "tra", 0, 10);
     assert_eq!(active["total"], 1);
-    assert_eq!(active["documents"][0]["id"], document_id);
-    assert_eq!(active["documents"][0]["membership"]["state"], "active");
-    let restored = boundary.extraction(&collection, document_id);
+    assert_eq!(active["files"][0]["id"], file_id);
+    assert_eq!(active["files"][0]["membership"]["state"], "active");
+    let restored = boundary.extraction(&collection, file_id);
     assert_eq!(
         restored["revision"],
         revision.as_str(),
@@ -903,7 +903,7 @@ fn trash_hides_and_restore_exposes_the_same_evidence() {
 }
 
 #[test]
-fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
+fn file_batch_matching_ids_use_the_catalog_view_and_filename_query() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Filename selection");
     let other = boundary.create_collection("Not selected");
@@ -913,17 +913,17 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
     boundary.import(&collection, &[report.clone(), archive, distractor]);
     boundary.import(&other, &[report]);
     eventually(
-        || boundary.documents(&collection, false, "", 0, 10),
+        || boundary.files(&collection, false, "", 0, 10),
         |page| page["total"] == 3,
     );
-    let page = boundary.documents(&collection, false, " climate rep. ", 0, 10);
+    let page = boundary.files(&collection, false, " climate rep. ", 0, 10);
     assert_eq!(page["total"], 2);
-    let first = &page["documents"][0]["id"];
-    let second = &page["documents"][1]["id"];
+    let first = &page["files"][0]["id"];
+    let second = &page["files"][1]["id"];
     boundary
         .call(
-            "trash_document",
-            json!({"collectionId": collection, "documentId": second}),
+            "trash_file",
+            json!({"collectionId": collection, "fileId": second}),
         )
         .unwrap();
 
@@ -932,7 +932,7 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
             || {
                 boundary
                     .call(
-                        "get_matching_document_ids",
+                        "get_matching_file_ids",
                         json!({"collectionId": collection, "trashed": trashed, "query": query}),
                     )
                     .unwrap_or_else(|error| error)
@@ -953,25 +953,25 @@ fn document_batch_matching_ids_use_the_catalog_view_and_filename_query() {
     let unnamed = "a".repeat(64);
     boundary.add_unknown_member(&collection, &unnamed);
     eventually(
-        || boundary.documents(&collection, false, "", 0, 10),
+        || boundary.files(&collection, false, "", 0, 10),
         |page| page["total"] == 3,
     );
     let error = boundary.call_err(
-        "get_matching_document_ids",
+        "get_matching_file_ids",
         json!({
             "collectionId": collection, "trashed": true, "query": "climate",
         }),
     );
-    assert_eq!(error["message"], "The document list is incomplete");
+    assert_eq!(error["message"], "The file list is incomplete");
 }
 
 #[test]
-fn document_batch_trash_uses_current_membership_not_the_catalog() {
+fn file_batch_trash_uses_current_membership_not_the_catalog() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Trash selection");
     let note = boundary.write_file("Note.txt", b"Retained evidence.");
     boundary.import(&collection, &[note]);
-    let member = boundary.only_document(&collection);
+    let member = boundary.only_file(&collection);
     let id = member["id"].as_str().unwrap();
     let revision = boundary.extraction(&collection, id)["revision"].clone();
     let remote = "1".repeat(64);
@@ -1001,15 +1001,15 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
     );
     let report = boundary
         .call(
-            "trash_documents",
-            json!({"collectionId": collection, "documentIds": ids}),
+            "trash_files",
+            json!({"collectionId": collection, "fileIds": ids}),
         )
         .unwrap();
     assert_eq!(report, json!({"completed": 2, "skipped": 3, "failed": 0}));
     let peer = boundary
         .call(
-            "get_document",
-            json!({"collectionId": collection, "documentId": remote}),
+            "get_file",
+            json!({"collectionId": collection, "fileId": remote}),
         )
         .unwrap();
     assert_eq!(
@@ -1017,23 +1017,20 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
         "do not rewrite the winning trash record"
     );
     eventually(
-        || boundary.documents(&collection, true, "", 0, 10),
+        || boundary.files(&collection, true, "", 0, 10),
         |page| page["total"] == 3,
     );
-    let documents = eventually(
-        || boundary.documents(&collection, false, "", 0, 10),
+    let files = eventually(
+        || boundary.files(&collection, false, "", 0, 10),
         |page| page["total"] == 1,
     );
-    assert_eq!(documents["documents"][0]["id"], unreadable);
-    assert_eq!(
-        documents["documents"][0]["status"]["status"],
-        "waiting_for_content"
-    );
+    assert_eq!(files["files"][0]["id"], unreadable);
+    assert_eq!(files["files"][0]["status"]["status"], "waiting_for_content");
     let retained = boundary
         .call(
-            "get_document_extraction",
+            "get_file_extraction",
             json!({
-                "collectionId": collection, "documentId": id, "revision": revision, "ranges": [],
+                "collectionId": collection, "fileId": id, "revision": revision, "ranges": [],
             }),
         )
         .unwrap();
@@ -1041,7 +1038,7 @@ fn document_batch_trash_uses_current_membership_not_the_catalog() {
 }
 
 #[test]
-fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
+fn file_batch_restore_skips_ineligible_members_and_refreshes_search() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Restore selection");
     let first = boundary.write_file("Retained first.txt", b"Peregrine sighting.");
@@ -1049,25 +1046,22 @@ fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
     let active = boundary.write_file("Other.txt", b"Unrelated evidence.");
     boundary.import(&collection, &[first, second, active]);
     let page = eventually(
-        || boundary.documents(&collection, false, "", 0, 10),
+        || boundary.files(&collection, false, "", 0, 10),
         |page| page["total"] == 3,
     );
-    let rows = page["documents"].as_array().unwrap();
-    let document_id = |name| {
+    let rows = page["files"].as_array().unwrap();
+    let file_id = |name| {
         rows.iter().find(|row| row["name"] == name).unwrap()["id"]
             .as_str()
             .unwrap()
     };
-    let first = document_id("Retained first.txt");
-    let second = document_id("Retained second.txt");
-    let active = document_id("Other.txt");
+    let first = file_id("Retained first.txt");
+    let second = file_id("Retained second.txt");
+    let active = file_id("Other.txt");
     let revision = boundary.extraction(&collection, first)["revision"].clone();
     let batch = |command, ids| {
         boundary
-            .call(
-                command,
-                json!({"collectionId": collection, "documentIds": ids}),
-            )
+            .call(command, json!({"collectionId": collection, "fileIds": ids}))
             .unwrap()
     };
     let state = boundary._app.state::<AppState>();
@@ -1082,11 +1076,11 @@ fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
         })
     };
     assert_eq!(
-        batch("trash_documents", json!([first, second])),
+        batch("trash_files", json!([first, second])),
         json!({"completed": 2, "skipped": 0, "failed": 0})
     );
     assert_eq!(
-        boundary.documents(&collection, false, "retained", 0, 10)["total"],
+        boundary.files(&collection, false, "retained", 0, 10)["total"],
         0
     );
     assert_eq!(search().total_hits, 0);
@@ -1095,29 +1089,29 @@ fn document_batch_restore_skips_ineligible_members_and_refreshes_search() {
     let missing = "4".repeat(64);
     boundary.add_unknown_member(&collection, &unreadable);
     let report = batch(
-        "restore_documents",
+        "restore_files",
         json!([first, first, second, active, active, missing, unreadable]),
     );
     assert_eq!(report, json!({"completed": 2, "skipped": 3, "failed": 0}));
     assert_eq!(
-        boundary.documents(&collection, false, "retained", 0, 10)["total"],
+        boundary.files(&collection, false, "retained", 0, 10)["total"],
         2
     );
     let hits = search().hits;
     assert_eq!(hits.len(), 2);
     assert!(hits
         .iter()
-        .any(|hit| hit.document_id == first && revision == hit.revision));
-    assert!(hits.iter().any(|hit| hit.document_id == second));
+        .any(|hit| hit.file_id == first && revision == hit.revision));
+    assert!(hits.iter().any(|hit| hit.file_id == second));
 }
 
 #[test]
-fn document_batch_reextraction_uses_local_originals_and_reports_partial_success() {
+fn file_batch_reextraction_uses_local_originals_and_reports_partial_success() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Re-extract selection");
     let note = boundary.write_file("Selected.txt", b"Selected evidence.");
     boundary.import(&collection, &[note]);
-    let member = boundary.only_document(&collection);
+    let member = boundary.only_file(&collection);
     let selected_id = member["id"].as_str().unwrap();
     let original_selection = boundary.extraction(&collection, selected_id)["revision"].clone();
     let pending =
@@ -1137,23 +1131,23 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
             .call(
                 "get_extraction_history",
                 json!({
-                    "collectionId": collection, "documentId": id,
+                    "collectionId": collection, "fileId": id,
                 }),
             )
             .unwrap()
     };
-    assert_eq!(history(&pending.document_id), json!([]));
+    assert_eq!(history(&pending.file_id), json!([]));
     let ids = json!([
         selected_id,
-        &pending.document_id,
-        &broken.document_id,
-        &remote.document_id,
+        &pending.file_id,
+        &broken.file_id,
+        &remote.file_id,
         unavailable,
-        &pending.document_id
+        &pending.file_id
     ]);
     boundary.write_membership(
         &collection,
-        &remote.document_id,
+        &remote.file_id,
         "Peer.txt",
         Membership::Trashed {
             by: boundary.author(),
@@ -1167,9 +1161,9 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
     });
     boundary
         .call(
-            "reextract_documents",
+            "reextract_files",
             json!({
-                "collectionId": collection, "documentIds": ids, "preferences": preferences,
+                "collectionId": collection, "fileIds": ids, "preferences": preferences,
             }),
         )
         .unwrap();
@@ -1188,7 +1182,7 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
     assert_eq!(result["failed"], 1);
     assert!(!result["first_error"].as_str().unwrap().is_empty());
 
-    let pending_history = history(&pending.document_id);
+    let pending_history = history(&pending.file_id);
     assert_eq!(
         pending_history.as_array().unwrap().len(),
         1,
@@ -1209,8 +1203,8 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
         boundary.call("get_ocr_settings", json!({})).unwrap(),
         defaults
     );
-    assert_eq!(history(&broken.document_id), json!([]));
-    assert_eq!(history(&remote.document_id), json!([]));
+    assert_eq!(history(&broken.file_id), json!([]));
+    assert_eq!(history(&remote.file_id), json!([]));
 }
 
 #[test]
@@ -1221,16 +1215,16 @@ fn listing_pages_are_bounded() {
     boundary.import(&collection, &[path]);
 
     let empty = eventually(
-        || boundary.documents(&collection, false, "", 0, 0),
+        || boundary.files(&collection, false, "", 0, 0),
         |page| page["total"] == 1,
     );
     assert_eq!(empty["total"], 1);
-    assert_eq!(empty["documents"], json!([]));
+    assert_eq!(empty["files"], json!([]));
 
-    let beyond = boundary.documents(&collection, false, "", usize::MAX, 10);
+    let beyond = boundary.files(&collection, false, "", usize::MAX, 10);
     assert_eq!(beyond["total"], 1);
     assert_eq!(beyond["offset"], 0);
-    assert_eq!(beyond["documents"][0]["name"], "one.txt");
+    assert_eq!(beyond["files"][0]["name"], "one.txt");
 }
 
 #[test]
@@ -1240,10 +1234,10 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
     let window = |anchor: Option<&str>, query: &str, trashed: bool, offset: usize| {
         boundary
             .call(
-                "get_documents",
+                "get_files",
                 json!({
                     "collectionId": collection, "trashed": trashed,
-                    "query": query, "offset": offset, "limit": 2, "anchorDocumentId": anchor,
+                    "query": query, "offset": offset, "limit": 2, "anchorFileId": anchor,
                 }),
             )
             .unwrap()
@@ -1253,19 +1247,19 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
     let empty = window(None, "", false, usize::MAX);
     assert_eq!(empty["offset"], 0);
     assert_eq!(empty["total"], 0);
-    assert_eq!(empty["documents"], json!([]));
+    assert_eq!(empty["files"], json!([]));
 
     let bravo = boundary.write_file("Bravo.txt", b"Second source.");
     let charlie = boundary.write_file("Charlie.txt", b"Third source.");
     boundary.import(&collection, &[charlie, bravo]);
     let initial = eventually(|| window(None, "", false, 0), |page| page["total"] == 2);
     assert!(version(&initial) > version(&empty));
-    assert_eq!(initial["documents"][0]["name"], "Bravo.txt");
-    assert_eq!(initial["documents"][1]["name"], "Charlie.txt");
-    let anchor = initial["documents"][0]["id"].as_str().unwrap();
+    assert_eq!(initial["files"][0]["name"], "Bravo.txt");
+    assert_eq!(initial["files"][1]["name"], "Charlie.txt");
+    let anchor = initial["files"][0]["id"].as_str().unwrap();
     let anchored = window(Some(anchor), "", false, 1);
     assert_eq!(anchored["offset"], 0);
-    assert_eq!(anchored["documents"][0]["id"], anchor);
+    assert_eq!(anchored["files"][0]["id"], anchor);
 
     let alpha = boundary.write_file("Alpha.txt", b"First source.");
     boundary.import(&collection, &[alpha]);
@@ -1275,51 +1269,51 @@ fn listing_window_tracks_an_anchor_across_catalog_versions() {
     );
     assert!(version(&moved) > version(&anchored));
     assert_eq!(moved["offset"], 1);
-    assert_eq!(moved["documents"][0]["id"], anchor);
-    assert_eq!(moved["documents"][1]["name"], "Charlie.txt");
+    assert_eq!(moved["files"][0]["id"], anchor);
+    assert_eq!(moved["files"][1]["name"], "Charlie.txt");
 
     let missing = window(Some("missing"), "", false, usize::MAX);
     assert_eq!(missing["offset"], 2);
-    assert_eq!(missing["documents"].as_array().unwrap().len(), 1);
-    assert_eq!(missing["documents"][0]["name"], "Charlie.txt");
+    assert_eq!(missing["files"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["files"][0]["name"], "Charlie.txt");
     let filtered = window(Some(anchor), "Charlie", false, usize::MAX);
     assert_eq!(filtered["offset"], 0);
     assert_eq!(filtered["total"], 1);
-    assert_eq!(filtered["documents"][0]["name"], "Charlie.txt");
+    assert_eq!(filtered["files"][0]["name"], "Charlie.txt");
 
     boundary
         .call(
-            "trash_document",
-            json!({"collectionId": collection, "documentId": anchor}),
+            "trash_file",
+            json!({"collectionId": collection, "fileId": anchor}),
         )
         .unwrap();
     let active = window(Some(anchor), "", false, 0);
     assert_eq!(active["offset"], 0);
     assert_eq!(active["total"], 2);
-    assert_eq!(active["documents"][0]["name"], "Alpha.txt");
-    let alpha = active["documents"][0]["id"].as_str().unwrap();
-    let charlie = active["documents"][1]["id"].as_str().unwrap();
+    assert_eq!(active["files"][0]["name"], "Alpha.txt");
+    let alpha = active["files"][0]["id"].as_str().unwrap();
+    let charlie = active["files"][1]["id"].as_str().unwrap();
     boundary
         .call(
-            "trash_document",
-            json!({"collectionId": collection, "documentId": alpha}),
+            "trash_file",
+            json!({"collectionId": collection, "fileId": alpha}),
         )
         .unwrap();
     let trash = window(Some(anchor), "", true, 0);
     assert_eq!(trash["offset"], 1);
     assert_eq!(trash["total"], 2);
-    assert_eq!(trash["documents"].as_array().unwrap().len(), 1);
-    assert_eq!(trash["documents"][0]["id"], anchor);
+    assert_eq!(trash["files"].as_array().unwrap().len(), 1);
+    assert_eq!(trash["files"][0]["id"], anchor);
 
     let outside_trash = window(Some(charlie), "", true, 0);
     assert_eq!(outside_trash["offset"], 0);
     assert_eq!(outside_trash["total"], 2);
-    assert_eq!(outside_trash["documents"][0]["id"], alpha);
+    assert_eq!(outside_trash["files"][0]["id"], alpha);
 
     let filtered_trash = window(Some(anchor), "Alpha", true, usize::MAX);
     assert_eq!(filtered_trash["offset"], 0);
     assert_eq!(filtered_trash["total"], 1);
-    assert_eq!(filtered_trash["documents"][0]["id"], alpha);
+    assert_eq!(filtered_trash["files"][0]["id"], alpha);
 }
 
 #[test]
@@ -1328,7 +1322,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     let collection = boundary.create_collection("Removed");
     let path = boundary.write_file("note.txt", b"Stored before removal.");
     boundary.import(&collection, &[path]);
-    boundary.only_document(&collection);
+    boundary.only_file(&collection);
 
     // Simulate namespace removal with unsuccessful index cleanup.
     let state = boundary._app.state::<AppState>();
@@ -1339,7 +1333,7 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     });
 
     let error = boundary.call_err(
-        "get_documents",
+        "get_files",
         json!({
             "collectionId": collection, "trashed": true,
             "query": "", "offset": 0, "limit": 10,
@@ -1348,16 +1342,16 @@ fn orphaned_catalog_rows_do_not_expose_a_removed_collection() {
     assert_eq!(error["code"], "collection_not_found");
     for (command, args) in [
         (
-            "get_matching_document_ids",
+            "get_matching_file_ids",
             json!({"collectionId": collection, "trashed": true, "query": ""}),
         ),
         (
-            "trash_documents",
-            json!({"collectionId": collection, "documentIds": []}),
+            "trash_files",
+            json!({"collectionId": collection, "fileIds": []}),
         ),
         (
-            "reextract_documents",
-            json!({"collectionId": collection, "documentIds": [], "preferences": OcrPreferences::default()}),
+            "reextract_files",
+            json!({"collectionId": collection, "fileIds": [], "preferences": OcrPreferences::default()}),
         ),
     ] {
         assert_eq!(
@@ -1374,9 +1368,9 @@ fn figures_are_binary_responses() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Figures");
     boundary.import(&collection, &[fixture_path("resource.pdf")]);
-    let document = boundary.only_document(&collection);
-    let document_id = document["id"].as_str().unwrap();
-    let extraction = boundary.extraction(&collection, document_id);
+    let file = boundary.only_file(&collection);
+    let file_id = file["id"].as_str().unwrap();
+    let extraction = boundary.extraction(&collection, file_id);
     let figures = extraction["figures"].as_array().unwrap();
     assert_eq!(figures.len(), 1);
     assert_eq!(figures[0]["occurrence"], 0);
@@ -1385,15 +1379,15 @@ fn figures_are_binary_responses() {
 
     let body = boundary
         .invoke(
-            "get_document_figure",
+            "get_file_figure",
             json!({
                 "collectionId": collection,
-                "documentId": document_id,
+                "fileId": file_id,
                 "revision": revision,
                 "occurrence": 0,
             }),
         )
-        .expect("get_document_figure should succeed");
+        .expect("get_file_figure should succeed");
     let bytes = match body {
         InvokeResponseBody::Raw(bytes) => bytes,
         InvokeResponseBody::Json(_) => panic!("a figure is a binary response, not JSON"),
@@ -1404,10 +1398,10 @@ fn figures_are_binary_responses() {
     );
 
     let unavailable_figure = boundary.call_err(
-        "get_document_figure",
+        "get_file_figure",
         json!({
             "collectionId": collection,
-            "documentId": document_id,
+            "fileId": file_id,
             "revision": "not-the-current-revision",
             "occurrence": 0,
         }),
@@ -1415,10 +1409,10 @@ fn figures_are_binary_responses() {
     assert_eq!(unavailable_figure["code"], "artifact_not_found");
 
     let out_of_range = boundary.call_err(
-        "get_document_figure",
+        "get_file_figure",
         json!({
             "collectionId": collection,
-            "documentId": document_id,
+            "fileId": file_id,
             "revision": revision,
             "occurrence": 1,
         }),

@@ -2,7 +2,7 @@ import { searchCoverage } from '../tests/fixtures/pipeline';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { trashDocument } from './api/document';
+import { trashFile } from './api/file';
 import { invalidate } from '$app/navigation';
 import { navigating } from '$app/state';
 import {
@@ -10,7 +10,7 @@ import {
 	observePipelineProgress,
 	registerListeners,
 } from './invalidation';
-import type { PipelineProgress } from './types/documents';
+import type { PipelineProgress } from './types/files';
 
 function activeImport(
 	collectionId: string,
@@ -220,7 +220,7 @@ describe('Backend invalidation signals', () => {
 		const first = Promise.withResolvers<void>();
 		const second = Promise.withResolvers<void>();
 		navigating.complete = first.promise;
-		const changed = trashDocument('col6', 'doc1');
+		const changed = trashFile('col6', 'doc1');
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(invalidate).not.toHaveBeenCalled();
 		navigating.complete = second.promise;

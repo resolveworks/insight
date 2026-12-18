@@ -1,5 +1,5 @@
 import { error } from '@sveltejs/kit';
-import { getPipelineProgress } from '#lib/api/document.js';
+import { getPipelineProgress } from '#lib/api/file.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { LayoutLoad } from './$types';
 

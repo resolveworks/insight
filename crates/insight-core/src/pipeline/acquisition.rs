@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 
 use super::{AppEvent, IndexQueue};
-use crate::storage::{document_id_from_key, extraction_key_parts, Storage};
+use crate::storage::{extraction_key_parts, file_id_from_key, Storage};
 
 const CONCURRENT_ACQUISITIONS: usize = 4;
 
@@ -160,7 +160,7 @@ async fn acquire(
                 continue;
             }
         }
-        if let Some(id) = document_id_from_key(key) {
+        if let Some(id) = file_id_from_key(key) {
             index.enqueue(doc.id(), id.to_owned()).await;
         }
     }

@@ -1,5 +1,5 @@
 <script module lang="ts">
-	export type Section = 'research' | 'documents' | 'settings';
+	export type Section = 'research' | 'files' | 'settings';
 </script>
 
 <script lang="ts">
@@ -12,7 +12,7 @@
 	const sections = $derived(
 		[
 			{ id: 'research', label: 'Research' },
-			{ id: 'documents', label: 'Documents' },
+			{ id: 'files', label: 'Files' },
 			{ id: 'settings', label: 'Settings' },
 		].map((section) => ({
 			...section,

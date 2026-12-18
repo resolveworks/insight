@@ -1,14 +1,14 @@
-//! Collection storage: the original file is the document, iroh syncs it.
+//! Collection storage: iroh syncs files and their extractions.
 //!
 //! [`Storage`] owns the iroh endpoint, the blob store and the docs engine, and
 //! the collection operations built on top of them: import an original, trash
 //! and restore membership, publish and select an extraction, and read a
-//! document's original, evidence and figures. The key layout and the stored
+//! file's original, evidence and figures. The key layout and the stored
 //! record shapes live in the `records` module.
 //!
 //! An extraction's `HashSeq` links its JSON metadata, source bytes, canonical
 //! Markdown and ordered resource blobs. The collection's `extraction/`
-//! entries are the catalog of roots a document has ever produced, and the
+//! entries are the catalog of roots a file has ever produced, and the
 //! mutable `selection/` entry names the one the reader presents. Bytes belong to
 //! the collection while its catalog entries and retained roots name them, and
 //! removing a collection releases exactly its own tags. Garbage collection is
@@ -48,9 +48,9 @@ use iroh_docs::{AuthorId, DocTicket, Entry, NamespaceId};
 use iroh_gossip::net::{Gossip, GOSSIP_ALPN};
 
 pub use records::{
-    doc_key, document_id_from_key, extraction_key, extraction_key_parts, selection_key,
-    CollectionMetadata, DocumentHead, DocumentRecord, Evidence, ExtractionVersion, Membership,
-    ResourceRef, Selection, SelectionRecord, COLLECTION_KEY, DOC_PREFIX, EXTRACTION_PREFIX,
+    extraction_key, extraction_key_parts, file_id_from_key, membership_key, selection_key,
+    CollectionMetadata, Evidence, ExtractionVersion, FileHead, FileRecord, Membership, ResourceRef,
+    Selection, SelectionRecord, COLLECTION_KEY, EXTRACTION_PREFIX, MEMBERSHIP_PREFIX,
     SELECTION_PREFIX,
 };
 pub use sharing::{
@@ -108,8 +108,8 @@ pub enum ImportOutcome {
 pub struct PreparedImport {
     /// The basename the original was imported under.
     pub name: String,
-    /// The original's blob hash, as a hex string. This is the document id.
-    pub document_id: String,
+    /// The original's blob hash, as a hex string. This is the file id.
+    pub file_id: String,
     /// The size in bytes of the held original in the blob store.
     pub size: u64,
     /// Whether these bytes were already a member when they were stored.
@@ -144,7 +144,7 @@ fn resource_refs(hashes: HashSeq, metadata: Vec<ResourceMetadata>) -> Vec<Resour
 // Storage
 // =============================================================================
 
-/// A transition for a document's membership record.
+/// A transition for a file's membership record.
 #[derive(Clone, Copy)]
 pub(crate) enum MembershipChange {
     /// Move an active member to trash.
@@ -396,7 +396,7 @@ impl Storage {
     /// A blob's complete size, or `None` when its content is not local yet.
     ///
     /// A partially downloaded blob is not readable: iroh keeps it apart from
-    /// the complete data, so a caller that wants to read or extract a document
+    /// the complete data, so a caller that wants to read or extract a file
     /// waits until this reports a size.
     async fn blob_size(&self, hash: Hash) -> Result<Option<u64>> {
         match self.blobs.status(hash).await? {
@@ -454,7 +454,7 @@ impl Storage {
     async fn source_artifact(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         root: Hash,
     ) -> Result<Option<Artifact>> {
         if !self.artifact_complete(&root.to_hex()).await? {
@@ -468,8 +468,8 @@ impl Storage {
             anyhow::bail!("extraction {root} must link metadata, source and Markdown");
         };
         anyhow::ensure!(
-            source.to_hex() == document_id,
-            "extraction {root} belongs to {source}, not to {document_id} in collection {namespace_id}"
+            source.to_hex() == file_id,
+            "extraction {root} belongs to {source}, not to {file_id} in collection {namespace_id}"
         );
         let bytes = self.blobs.get_bytes(metadata).await?;
         let metadata: ArtifactMetadata = serde_json::from_slice(&bytes)
@@ -771,7 +771,7 @@ impl Storage {
         let Some(doc) = self.open_collection(namespace).await? else {
             return Ok((None, None));
         };
-        let member = entry_hash(&doc, doc_key(id)).await;
+        let member = entry_hash(&doc, membership_key(id)).await;
         let root = match revision {
             Some(revision) => self.extraction_entry(&doc, id, revision).await,
             None => Ok(None),
@@ -809,17 +809,17 @@ impl Storage {
     async fn extraction_entry(
         &self,
         doc: &Doc,
-        document_id: &str,
+        file_id: &str,
         revision: &str,
     ) -> Result<Option<Hash>> {
-        let key = extraction_key(document_id, revision);
+        let key = extraction_key(file_id, revision);
         let Some(entry) = doc
             .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
             .await?
         else {
             return Ok(None);
         };
-        validate_extraction_entry(&entry, document_id, revision).map(Some)
+        validate_extraction_entry(&entry, file_id, revision).map(Some)
     }
 
     /// Read the evidence of a resolved selection, if the artifact is local.
@@ -837,13 +837,10 @@ impl Storage {
     pub(crate) async fn artifact_evidence(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         root: Hash,
     ) -> Result<Option<Evidence>> {
-        let Some(artifact) = self
-            .source_artifact(namespace_id, document_id, root)
-            .await?
-        else {
+        let Some(artifact) = self.source_artifact(namespace_id, file_id, root).await? else {
             return Ok(None);
         };
         let bytes = self.blobs.get_bytes(artifact.content).await?.to_vec();
@@ -861,11 +858,11 @@ impl Storage {
     pub(crate) async fn artifact_resources(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         root: Hash,
     ) -> Result<Option<Vec<ResourceRef>>> {
         Ok(self
-            .source_artifact(namespace_id, document_id, root)
+            .source_artifact(namespace_id, file_id, root)
             .await?
             .map(|artifact| resource_refs(artifact.resource_hashes, artifact.metadata.resources)))
     }
@@ -874,37 +871,33 @@ impl Storage {
     // Membership
     // =========================================================================
 
-    /// Whether the collection records this document, even if it is trashed or
+    /// Whether the collection records this file, even if it is trashed or
     /// its membership record body has not arrived yet.
-    pub async fn has_document_member(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<bool> {
+    pub async fn has_file_member(&self, namespace_id: NamespaceId, file_id: &str) -> Result<bool> {
         let doc = self
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-        let exists = Self::has_membership_entry(&doc, document_id).await;
+        let exists = Self::has_membership_entry(&doc, file_id).await;
         doc.close().await?;
         exists
     }
 
-    async fn has_membership_entry(doc: &Doc, document_id: &str) -> Result<bool> {
-        Ok(entry_hash(doc, doc_key(document_id)).await?.is_some())
+    async fn has_membership_entry(doc: &Doc, file_id: &str) -> Result<bool> {
+        Ok(entry_hash(doc, membership_key(file_id)).await?.is_some())
     }
 
-    /// Trash a document: hide it from listings, search and research tools.
+    /// Trash a file: hide it from listings, search and research tools.
     ///
     /// Only the membership record changes; the original and every extraction
     /// root stay in the collection. Trash is reversible, not secure erasure.
-    pub async fn trash_document(&self, namespace_id: NamespaceId, document_id: &str) -> Result<()> {
+    pub async fn trash_file(&self, namespace_id: NamespaceId, file_id: &str) -> Result<()> {
         let outcomes = self
-            .change_members(namespace_id, &[document_id], MembershipChange::Trash)
+            .change_members(namespace_id, &[file_id], MembershipChange::Trash)
             .await?;
         anyhow::ensure!(
             outcomes.into_iter().next().expect("one trash outcome")?,
-            "Document {document_id} is not an active member"
+            "File {file_id} is not an active member"
         );
         Ok(())
     }
@@ -914,7 +907,7 @@ impl Storage {
     pub(crate) async fn change_members(
         &self,
         namespace_id: NamespaceId,
-        document_ids: &[&str],
+        file_ids: &[&str],
         change: MembershipChange,
     ) -> Result<Vec<Result<bool>>> {
         let _mutation = self.mutations.lock().await;
@@ -922,8 +915,8 @@ impl Storage {
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-        let mut outcomes = Vec::with_capacity(document_ids.len());
-        for &id in document_ids {
+        let mut outcomes = Vec::with_capacity(file_ids.len());
+        for &id in file_ids {
             // Read the winning record immediately before writing. The lock
             // excludes other local mutations, but not remote inserts.
             let outcome = match self.member_record(&doc, id).await {
@@ -942,8 +935,8 @@ impl Storage {
     async fn change_member(
         &self,
         doc: &Doc,
-        document_id: &str,
-        mut record: DocumentRecord,
+        file_id: &str,
+        mut record: FileRecord,
         change: MembershipChange,
     ) -> Result<bool> {
         record.membership = match (change, record.membership) {
@@ -954,18 +947,14 @@ impl Storage {
             (MembershipChange::Restore, Membership::Trashed { .. }) => Membership::Active,
             _ => return Ok(false),
         };
-        self.publish_record(doc, doc_key(document_id), &record)
+        self.publish_record(doc, membership_key(file_id), &record)
             .await?;
         Ok(true)
     }
 
-    /// Restore a trashed document: its selected extraction is exposed again
+    /// Restore a trashed file: its selected extraction is exposed again
     /// without extracting anything.
-    pub async fn restore_document(
-        &self,
-        namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<()> {
+    pub async fn restore_file(&self, namespace_id: NamespaceId, file_id: &str) -> Result<()> {
         let _mutation = self.mutations.lock().await;
         let doc = self
             .open_collection(namespace_id)
@@ -973,13 +962,13 @@ impl Storage {
             .context("Collection not found")?;
         let result = async {
             let record = self
-                .member_record(&doc, document_id)
+                .member_record(&doc, file_id)
                 .await?
-                .with_context(|| format!("Document {document_id} has no readable membership"))?;
+                .with_context(|| format!("File {file_id} has no readable membership"))?;
             anyhow::ensure!(
-                self.change_member(&doc, document_id, record, MembershipChange::Restore)
+                self.change_member(&doc, file_id, record, MembershipChange::Restore)
                     .await?,
-                "Document {document_id} is not trashed"
+                "File {file_id} is not trashed"
             );
             Ok(())
         }
@@ -989,31 +978,31 @@ impl Storage {
         closed
     }
 
-    async fn member_record(&self, doc: &Doc, document_id: &str) -> Result<Option<DocumentRecord>> {
-        match entry_hash(doc, doc_key(document_id)).await? {
+    async fn member_record(&self, doc: &Doc, file_id: &str) -> Result<Option<FileRecord>> {
+        match entry_hash(doc, membership_key(file_id)).await? {
             Some(hash) => self.read_record(hash).await,
             None => Ok(None),
         }
     }
 
-    async fn active_member(&self, doc: &Doc, document_id: &str) -> Result<Option<DocumentRecord>> {
+    async fn active_member(&self, doc: &Doc, file_id: &str) -> Result<Option<FileRecord>> {
         Ok(self
-            .member_record(doc, document_id)
+            .member_record(doc, file_id)
             .await?
-            .filter(DocumentRecord::is_active))
+            .filter(FileRecord::is_active))
     }
 
     /// Read active membership without reading the selection or any extraction.
-    pub(crate) async fn active_document(
+    pub(crate) async fn active_file(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
-    ) -> Result<Option<DocumentRecord>> {
+        file_id: &str,
+    ) -> Result<Option<FileRecord>> {
         let doc = self
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
-        let record = self.active_member(&doc, document_id).await;
+        let record = self.active_member(&doc, file_id).await;
         let closed = doc.close().await;
         let record = record?;
         closed?;
@@ -1037,14 +1026,13 @@ impl Storage {
     pub(crate) async fn source_reader(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         root: Option<Hash>,
     ) -> Result<Option<(u64, BlobReader)>> {
         if let Some(root) = root {
-            self.source_artifact(namespace_id, document_id, root)
-                .await?;
+            self.source_artifact(namespace_id, file_id, root).await?;
         }
-        let hash = parse_blob_hash(document_id)?;
+        let hash = parse_blob_hash(file_id)?;
         Ok(self
             .blob_size(hash)
             .await?
@@ -1058,7 +1046,7 @@ impl Storage {
     /// Store one original and wait for the parser before membership exists.
     ///
     /// The bytes are streamed into the blob store under a temporary hold, so a
-    /// large file is never held in memory. The document id is the original's
+    /// large file is never held in memory. The file id is the original's
     /// hash, so importing identical bytes again reports the existing member —
     /// even when it is trashed — without writing anything.
     pub async fn prepare_import(
@@ -1084,12 +1072,12 @@ impl Storage {
             .blob_size(temp.hash())
             .await?
             .context("a freshly stored original is complete")?;
-        let document_id = temp.hash().to_hex();
-        let duplicate = self.has_document_member(namespace_id, &document_id).await?;
+        let file_id = temp.hash().to_hex();
+        let duplicate = self.has_file_member(namespace_id, &file_id).await?;
 
         Ok(PreparedImport {
             name,
-            document_id,
+            file_id,
             size,
             duplicate,
             _original: temp,
@@ -1110,14 +1098,14 @@ impl Storage {
     ) -> Result<ImportOutcome> {
         let PreparedImport {
             name,
-            document_id,
+            file_id,
             duplicate,
             _original,
             ..
         } = prepared;
         anyhow::ensure!(
-            _original.hash().to_hex() == document_id,
-            "prepared original {} does not match document {document_id}",
+            _original.hash().to_hex() == file_id,
+            "prepared original {} does not match file {file_id}",
             _original.hash()
         );
         // Write the bulk blobs without the mutation lock, but don't add a
@@ -1126,7 +1114,7 @@ impl Storage {
             None
         } else {
             let mime = extraction.mime.clone();
-            let (root_hold, len) = self.store_extraction(&document_id, extraction).await?;
+            let (root_hold, len) = self.store_extraction(&file_id, extraction).await?;
             Some((root_hold, len, mime))
         };
 
@@ -1137,27 +1125,27 @@ impl Storage {
             .context("Collection not found")?;
 
         let result = async {
-            if Self::has_membership_entry(&doc, &document_id).await? {
+            if Self::has_membership_entry(&doc, &file_id).await? {
                 return Ok(ImportOutcome::Duplicate);
             }
 
             let (root, len, mime) = stored
-                .with_context(|| format!("previously observed member {document_id} is absent"))?;
+                .with_context(|| format!("previously observed member {file_id} is absent"))?;
             let selection = SelectionRecord {
                 root: root.hash().to_hex(),
                 mime,
             };
-            let record = DocumentRecord {
+            let record = FileRecord {
                 name,
                 imported_by: self.author_id,
                 imported_at: chrono::Utc::now().to_rfc3339(),
                 membership: Membership::Active,
             };
             let selected = self
-                .stage_record(selection_key(&document_id), &selection)
+                .stage_record(selection_key(&file_id), &selection)
                 .await?;
-            let member = self.stage_record(doc_key(&document_id), &record).await?;
-            let artifact = self.stage_artifact(&doc, &document_id, root, len).await?;
+            let member = self.stage_record(membership_key(&file_id), &record).await?;
+            let artifact = self.stage_artifact(&doc, &file_id, root, len).await?;
             // Membership is the duplicate check. Publish it last so an
             // interruption before selection cannot block a fresh import.
             self.publish_entries(&doc, artifact.into_iter().chain([selected, member]))
@@ -1172,7 +1160,7 @@ impl Storage {
     /// Publish one immutable extraction and catalog its root.
     ///
     /// Publishing never touches membership or selection: a late extraction
-    /// of a trashed document stays stored without making it visible again.
+    /// of a trashed file stays stored without making it visible again.
     ///
     /// The returned root is the extraction's `HashSeq` hash. Every completed
     /// run is independently identifiable — even identical output from the same
@@ -1181,10 +1169,10 @@ impl Storage {
     pub async fn publish_extraction(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         extraction: Extraction,
     ) -> Result<String> {
-        let (root_hold, len) = self.store_extraction(document_id, extraction).await?;
+        let (root_hold, len) = self.store_extraction(file_id, extraction).await?;
         let root = root_hold.hash();
         let _mutation = self.mutations.lock().await;
         let doc = self
@@ -1192,9 +1180,7 @@ impl Storage {
             .await?
             .context("Collection not found")?;
         let result = async {
-            let artifact = self
-                .stage_artifact(&doc, document_id, root_hold, len)
-                .await?;
+            let artifact = self.stage_artifact(&doc, file_id, root_hold, len).await?;
             self.publish_entries(&doc, artifact).await?;
             Ok(root.to_hex())
         }
@@ -1206,13 +1192,13 @@ impl Storage {
     /// Store the immutable extraction without publishing any collection entries.
     async fn store_extraction(
         &self,
-        document_id: &str,
+        file_id: &str,
         extraction: Extraction,
     ) -> Result<(TempTag, u64)> {
-        let source = parse_blob_hash(document_id)?;
+        let source = parse_blob_hash(file_id)?;
         self.blob_size(source)
             .await?
-            .with_context(|| format!("original {document_id} is not complete locally"))?;
+            .with_context(|| format!("original {file_id} is not complete locally"))?;
 
         // Keep the child tags alive until the HashSeq itself is held.
         let batch = self.blobs.batch().await?;
@@ -1249,7 +1235,7 @@ impl Storage {
         Ok((root, len))
     }
 
-    /// Select one cataloged extraction root as the document's current result.
+    /// Select one cataloged extraction root as the file's current result.
     ///
     /// The catalog entry is the collection's statement that this root belongs
     /// to this source, so selecting an uncataloged or mismatched root is an
@@ -1257,7 +1243,7 @@ impl Storage {
     pub async fn select_extraction(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         root: &str,
     ) -> Result<()> {
         let root = parse_blob_hash(root)?;
@@ -1269,12 +1255,12 @@ impl Storage {
             .open(namespace_id)
             .await?
             .context("Collection not found")?;
-        self.extraction_entry(&doc, document_id, &root.to_hex())
+        self.extraction_entry(&doc, file_id, &root.to_hex())
             .await?
-            .with_context(|| format!("extraction {root} is not cataloged for {document_id}"))?;
+            .with_context(|| format!("extraction {root} is not cataloged for {file_id}"))?;
 
         let artifact = self
-            .source_artifact(namespace_id, document_id, root)
+            .source_artifact(namespace_id, file_id, root)
             .await?
             .with_context(|| format!("extraction {root} is not complete locally"))?;
         let selection = SelectionRecord {
@@ -1282,7 +1268,7 @@ impl Storage {
             mime: artifact.metadata.mime,
         };
         let result = self
-            .publish_record(&doc, selection_key(document_id), &selection)
+            .publish_record(&doc, selection_key(file_id), &selection)
             .await;
         doc.close().await?;
         result?;
@@ -1290,30 +1276,27 @@ impl Storage {
         Ok(())
     }
 
-    /// One document's saved extractions, newest complete result first. This
+    /// One file's saved extractions, newest complete result first. This
     /// reads the artifact metadata but not the Markdown or figure bytes.
     pub async fn extraction_history(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
     ) -> Result<Vec<ExtractionVersion>> {
         use futures::StreamExt;
 
-        let document_id_hash = parse_blob_hash(document_id)?;
-        anyhow::ensure!(
-            document_id_hash.to_hex() == document_id,
-            "invalid document id"
-        );
+        let file_id_hash = parse_blob_hash(file_id)?;
+        anyhow::ensure!(file_id_hash.to_hex() == file_id, "invalid file id");
         let doc = self
             .open_collection(namespace_id)
             .await?
             .context("Collection not found")?;
         anyhow::ensure!(
-            Self::has_membership_entry(&doc, document_id).await?,
-            "Document not found"
+            Self::has_membership_entry(&doc, file_id).await?,
+            "File not found"
         );
-        let (selection, _) = self.selection_record_on(&doc, document_id).await?;
-        let prefix = format!("{EXTRACTION_PREFIX}{document_id}/");
+        let (selection, _) = self.selection_record_on(&doc, file_id).await?;
+        let prefix = format!("{EXTRACTION_PREFIX}{file_id}/");
         let stream = doc
             .get_many(Query::single_latest_per_key().key_prefix(prefix.as_bytes()))
             .await?;
@@ -1323,10 +1306,8 @@ impl Storage {
             let entry = entry?;
             let key = std::str::from_utf8(entry.key()).context("extraction key is not UTF-8")?;
             let (_, revision) = extraction_key_parts(key).context("invalid extraction key")?;
-            let root = validate_extraction_entry(&entry, document_id, revision)?;
-            let artifact = self
-                .source_artifact(namespace_id, document_id, root)
-                .await?;
+            let root = validate_extraction_entry(&entry, file_id, revision)?;
+            let artifact = self.source_artifact(namespace_id, file_id, root).await?;
             let available = artifact.is_some();
             let (created_at, ocr) = artifact.map_or((None, None), |artifact| {
                 (
@@ -1411,18 +1392,18 @@ impl Storage {
     async fn stage_artifact(
         &self,
         doc: &Doc,
-        document_id: &str,
+        file_id: &str,
         body: TempTag,
         len: u64,
     ) -> Result<Option<PendingEntry>> {
         let root = body.hash();
         let revision = root.to_hex();
-        let key = extraction_key(document_id, &revision);
+        let key = extraction_key(file_id, &revision);
         let existing = doc
             .get_one(Query::single_latest_per_key().key_exact(key.as_bytes()))
             .await?;
         if let Some(entry) = &existing {
-            validate_extraction_entry(entry, document_id, &revision)?;
+            validate_extraction_entry(entry, file_id, &revision)?;
             anyhow::ensure!(
                 entry.content_len() == len,
                 "extraction entry {key} is {} bytes, but the root is {len} bytes",
@@ -1549,7 +1530,7 @@ mod tests {
                 .prepare_import(self.namespace, &path)
                 .await
                 .unwrap();
-            let document_id = prepared.document_id.clone();
+            let file_id = prepared.file_id.clone();
             self.storage
                 .publish_import(
                     self.namespace,
@@ -1558,7 +1539,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            document_id
+            file_id
         }
 
         async fn tag_count(&self, namespace: NamespaceId) -> usize {
@@ -1584,27 +1565,27 @@ mod tests {
             .prepare_import(test.namespace, &path)
             .await
             .unwrap();
-        let document_id = &prepared.document_id;
+        let file_id = &prepared.file_id;
         assert!(!prepared.duplicate);
         std::fs::write(&path, b"different bytes at the picker path").unwrap();
         assert_eq!(prepared.size, b"rejected".len() as u64);
         assert_eq!(
-            test.storage.original_size(document_id).await.unwrap(),
+            test.storage.original_size(file_id).await.unwrap(),
             Some(prepared.size)
         );
         assert_eq!(
-            test.storage.blob(document_id).await.unwrap().unwrap(),
+            test.storage.blob(file_id).await.unwrap().unwrap(),
             b"rejected"
         );
         assert!(!test
             .storage
-            .has_document_member(test.namespace, document_id)
+            .has_file_member(test.namespace, file_id)
             .await
             .unwrap());
 
         assert!(test
             .storage
-            .document_head(test.namespace, document_id)
+            .file_head(test.namespace, file_id)
             .await
             .unwrap()
             .is_none());
@@ -1614,7 +1595,7 @@ mod tests {
     async fn a_membership_entry_counts_before_its_body_arrives() {
         let test = test_storage().await;
         let body = b"membership record held by a peer";
-        let document_id = Hash::new(b"original").to_hex();
+        let file_id = Hash::new(b"original").to_hex();
         let doc = test
             .storage
             .docs()
@@ -1624,7 +1605,7 @@ mod tests {
             .unwrap();
         doc.set_hash(
             test.storage.docs().author_default().await.unwrap(),
-            doc_key(&document_id).into_bytes(),
+            membership_key(&file_id).into_bytes(),
             Hash::new(body),
             body.len() as u64,
         )
@@ -1634,12 +1615,12 @@ mod tests {
 
         assert!(test
             .storage
-            .has_document_member(test.namespace, &document_id)
+            .has_file_member(test.namespace, &file_id)
             .await
             .unwrap());
         let head = test
             .storage
-            .document_head(test.namespace, &document_id)
+            .file_head(test.namespace, &file_id)
             .await
             .unwrap()
             .unwrap();
@@ -1677,14 +1658,14 @@ mod tests {
         );
     }
 
-    /// An extraction that finishes after the document was trashed stores its
-    /// root and selection without making the document visible again.
+    /// An extraction that finishes after the file was trashed stores its
+    /// root and selection without making the file visible again.
     #[tokio::test]
-    async fn a_late_extraction_does_not_restore_a_trashed_document() {
+    async fn a_late_extraction_does_not_restore_a_trashed_file() {
         let test = test_storage().await;
-        let document_id = test.import("hidden.txt", b"hidden bytes").await;
+        let file_id = test.import("hidden.txt", b"hidden bytes").await;
         test.storage
-            .trash_document(test.namespace, &document_id)
+            .trash_file(test.namespace, &file_id)
             .await
             .unwrap();
 
@@ -1692,19 +1673,19 @@ mod tests {
             .storage
             .publish_extraction(
                 test.namespace,
-                &document_id,
+                &file_id,
                 extraction("hidden text", "text/plain"),
             )
             .await
             .unwrap();
         test.storage
-            .select_extraction(test.namespace, &document_id, &root)
+            .select_extraction(test.namespace, &file_id, &root)
             .await
             .unwrap();
 
         let head = test
             .storage
-            .document_head(test.namespace, &document_id)
+            .file_head(test.namespace, &file_id)
             .await
             .unwrap()
             .unwrap();
@@ -1761,7 +1742,7 @@ mod tests {
             .prepare_import(test.namespace, &original)
             .await
             .unwrap();
-        let document_id = first.document_id.clone();
+        let file_id = first.file_id.clone();
         let published = test
             .storage
             .publish_import(test.namespace, first, extraction("text", "text/plain"))
@@ -1770,19 +1751,19 @@ mod tests {
         assert_eq!(published, ImportOutcome::Published);
         let head = test
             .storage
-            .document_head(test.namespace, &document_id)
+            .file_head(test.namespace, &file_id)
             .await
             .unwrap()
             .unwrap();
         let root = head.selection.revision().expect("first selection");
         test.storage
-            .trash_document(test.namespace, &document_id)
+            .trash_file(test.namespace, &file_id)
             .await
             .unwrap();
 
         assert!(test
             .storage
-            .has_document_member(test.namespace, &document_id)
+            .has_file_member(test.namespace, &file_id)
             .await
             .unwrap());
         let again = test
@@ -1805,7 +1786,7 @@ mod tests {
             assert_eq!(outcome, ImportOutcome::Duplicate);
             let head = test
                 .storage
-                .document_head(test.namespace, &document_id)
+                .file_head(test.namespace, &file_id)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1819,7 +1800,7 @@ mod tests {
             );
             assert_eq!(
                 test.storage
-                    .extraction_history(test.namespace, &document_id)
+                    .extraction_history(test.namespace, &file_id)
                     .await
                     .unwrap()
                     .len(),

@@ -10,7 +10,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::collections::SharingStatusChanged;
-use crate::commands::documents::CollectionInvalidated;
+use crate::commands::files::CollectionInvalidated;
 use crate::core::{AppEvent, AppState, Config, SearchIndexOpenError};
 
 /// Whether the app's background work has been stopped, so the exit the shutdown
@@ -123,7 +123,7 @@ async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R
     }
 }
 
-// Dependency events can contain input paths, document text and provider
+// Dependency events can contain input paths, file text and provider
 // responses. Only forward Insight's operational events to stdout and disk.
 fn desktop_log() -> tauri_plugin_log::Builder {
     tauri_plugin_log::Builder::new()
@@ -139,7 +139,7 @@ fn show_index_error(app: &tauri::AppHandle, error: &anyhow::Error) {
     app.dialog()
         .message(format!(
             "Insight couldn’t open the local search index.\n\n\
-             Your documents and extractions are stored separately and haven’t been deleted.\n\n\
+             Your files and extractions are stored separately and haven’t been deleted.\n\n\
              Details: {}\n\n\
              Check available disk space and file permissions, then try again to restart Insight.",
             error.root_cause()
@@ -212,23 +212,23 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::collections::get_collection_sharing_status,
             commands::collections::join_collection,
             commands::collections::remove_collection,
-            commands::documents::get_documents,
-            commands::documents::get_matching_document_ids,
-            commands::documents::trash_documents,
-            commands::documents::restore_documents,
-            commands::documents::reextract_documents,
-            commands::documents::get_document,
-            commands::documents::get_document_extraction,
-            commands::documents::get_extraction_history,
-            commands::documents::get_document_figure,
-            commands::documents::open_document_original,
-            commands::documents::start_import,
-            commands::documents::get_import_failures,
-            commands::documents::get_import_capabilities,
-            commands::documents::get_pipeline_progress,
-            commands::documents::select_extraction,
-            commands::documents::trash_document,
-            commands::documents::restore_document,
+            commands::files::get_files,
+            commands::files::get_matching_file_ids,
+            commands::files::trash_files,
+            commands::files::restore_files,
+            commands::files::reextract_files,
+            commands::files::get_file,
+            commands::files::get_file_extraction,
+            commands::files::get_extraction_history,
+            commands::files::get_file_figure,
+            commands::files::open_file_original,
+            commands::files::start_import,
+            commands::files::get_import_failures,
+            commands::files::get_import_capabilities,
+            commands::files::get_pipeline_progress,
+            commands::files::select_extraction,
+            commands::files::trash_file,
+            commands::files::restore_file,
             // Conversation commands
             commands::conversations::list_conversations,
             commands::conversations::load_conversation,
@@ -324,7 +324,7 @@ mod tests {
         let file = root.join("private-source.txt");
         std::fs::write(&file, "private-text").unwrap();
         let paths = [file, root.join("private-missing.txt")].map(|p| p.display().to_string());
-        commands::documents::start_import(paths.into(), id, state.clone())
+        commands::files::start_import(paths.into(), id, state.clone())
             .await
             .unwrap();
 

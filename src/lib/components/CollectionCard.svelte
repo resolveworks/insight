@@ -2,10 +2,10 @@
 	import Card from '#lib/components/Card.svelte';
 	import {
 		collectionDisplayName,
-		documentCountLabel,
+		fileCountLabel,
 	} from '#lib/api/collection.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
-	import type { Collection } from '#lib/types/documents.js';
+	import type { Collection } from '#lib/types/files.js';
 
 	interface Props {
 		collection: Collection;
@@ -17,19 +17,19 @@
 		if (collection.name === null) return 'Waiting for first sync';
 		const progress = pipelineProgressFor(collection.id);
 		if (progress?.import?.active) return 'Importing files…';
-		if (progress?.reextraction?.active) return 'Re-extracting documents…';
+		if (progress?.reextraction?.active) return 'Re-extracting files…';
 		const search = progress?.search;
 		switch (search?.catalog) {
 			case 'checking':
-				return 'Checking the document list…';
+				return 'Checking the file list…';
 			case 'updating':
-				return 'Updating the document list…';
+				return 'Updating the file list…';
 			case 'incomplete':
-				return 'The document list may be incomplete or out of date.';
+				return 'The file list may be incomplete or out of date.';
 		}
 		if (search?.unnamed)
-			return `Waiting for filenames to sync for ${documentCountLabel(search.unnamed)}.`;
-		return documentCountLabel(collection.document_count);
+			return `Waiting for filenames to sync for ${fileCountLabel(search.unnamed)}.`;
+		return fileCountLabel(collection.file_count);
 	});
 </script>
 

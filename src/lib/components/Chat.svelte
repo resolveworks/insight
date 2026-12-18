@@ -15,7 +15,7 @@
 		pipelineProgressFor,
 	} from '#lib/pipeline.svelte.js';
 	import { projectTranscript } from '#lib/chat/activity.js';
-	import type { Collection } from '#lib/types/documents.js';
+	import type { Collection } from '#lib/types/files.js';
 
 	type Props = {
 		collection: Collection;
@@ -44,7 +44,7 @@
 
 	const progress = $derived(pipelineProgressFor(collection.id));
 	const emptyCollection = $derived(
-		collection.document_count === 0 &&
+		collection.file_count === 0 &&
 			!progress?.import?.active &&
 			isCatalogComplete(progress?.search),
 	);
@@ -160,23 +160,23 @@
 			>
 				{#snippet action()}
 					<ButtonLink
-						href={resolve(`collections/${collection.id}/documents`)}
+						href={resolve(`collections/${collection.id}/files`)}
 						variant="solid"
 					>
-						Open Documents
+						Open Files
 					</ButtonLink>
 				{/snippet}
 			</EmptyState>
 		{:else if providerReady || isGenerating}
 			<form onsubmit={handleSubmit}>
 				<Textarea
-					label="Ask about your documents"
+					label="Ask about your files"
 					hideLabel
 					bind:element={composer}
 					bind:value={conversation.draft}
 					rows={1}
 					autoGrow
-					placeholder="Ask about your documents…"
+					placeholder="Ask about your files…"
 					readonly={isGenerating}
 					onkeydown={(event) => {
 						if (

@@ -1,7 +1,7 @@
 //! The local catalog and search index: one milli record per collection member.
 //!
 //! The index is disposable and local. Catalog metadata is keyed by collection
-//! and document and stored separately from optional evidence and its revision.
+//! and file and stored separately from optional evidence and its revision.
 //! Search previews and matches cite the indexed revision. Rebuilding the index
 //! does not run an extractor.
 
@@ -41,18 +41,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{window, DocumentSummary, MembershipView, Passage, SearchHit, FIND_LIMIT};
+use crate::research::{window, FileSummary, MembershipView, Passage, SearchHit, FIND_LIMIT};
 
 /// Fields indexed for keyword search, in relevance order.
-const SEARCHABLE_FIELDS: [&str; 2] = ["document_name", "content"];
+const SEARCHABLE_FIELDS: [&str; 2] = ["file_name", "content"];
 const FILTERABLE_FIELDS: [&str; 5] = [
     "collection_id",
-    "document_id",
+    "file_id",
     "visible",
     "named",
     "research_ready",
 ];
-const SORTABLE_FIELDS: [&str; 2] = ["document_name", "document_id"];
+const SORTABLE_FIELDS: [&str; 2] = ["file_name", "file_id"];
 
 /// Virtual address space for the shared index. LMDB grows the file as needed.
 const DEFAULT_MAP_SIZE: usize = 100 * 1024 * 1024 * 1024;
@@ -66,13 +66,13 @@ fn indexed_field_equals(field: &str, value: &str) -> IndexFilterCondition {
 }
 
 /// Only active members whose selected body has been indexed.
-fn research_filter(collection_id: &str, document_id: Option<&str>) -> IndexFilter {
+fn research_filter(collection_id: &str, file_id: Option<&str>) -> IndexFilter {
     let mut conditions = vec![
         indexed_field_equals("collection_id", collection_id),
         indexed_field_equals("research_ready", "true"),
     ];
-    if let Some(id) = document_id {
-        conditions.push(indexed_field_equals("document_id", id));
+    if let Some(id) = file_id {
+        conditions.push(indexed_field_equals("file_id", id));
     }
     IndexFilter::from(IndexFilterCondition::And(conditions))
 }
@@ -282,7 +282,7 @@ fn configure_catalog<'i>(
     // Keep milli's relevance order. A fixed sort after exactness settles only
     // ties, and milli excludes sort details from its numeric relevance score.
     let mut criteria = default_criteria();
-    criteria.push(Criterion::Asc("document_id".into()));
+    criteria.push(Criterion::Asc("file_id".into()));
     settings.set_criteria(criteria);
     settings.execute(
         &MustStopProcessing::default(),
@@ -297,18 +297,18 @@ fn configure_catalog<'i>(
 // Indexing
 // ============================================================================
 
-/// External ID for an indexed document, unique within the search index.
+/// External ID for an indexed file, unique within the search index.
 ///
-/// The same document ID can occur in multiple collections, so the collection
+/// The same file ID can occur in multiple collections, so the collection
 /// is part of the identity.
-fn document_external_id(collection_id: &str, document_id: &str) -> String {
-    format!("{}{document_id}", collection_prefix(collection_id))
+fn file_external_id(collection_id: &str, file_id: &str) -> String {
+    format!("{}{file_id}", collection_prefix(collection_id))
 }
 
 /// A collection member's catalog metadata, independent of indexed evidence.
-pub(crate) struct CatalogDocument {
+pub(crate) struct CatalogFile {
     pub collection_id: String,
-    pub summary: DocumentSummary,
+    pub summary: FileSummary,
     pub selected_revision: Option<String>,
     /// Hash of the applied membership record, absent if missing or unresolved.
     pub membership_hash: Option<Hash>,
@@ -316,12 +316,12 @@ pub(crate) struct CatalogDocument {
     pub selection_hash: Option<Hash>,
 }
 
-impl CatalogDocument {
+impl CatalogFile {
     fn fields(self, id: String, ready: bool) -> Result<Map<String, Value>> {
         Ok(Map::from_iter([
             ("id".into(), id.into()),
             ("collection_id".into(), self.collection_id.into()),
-            ("document_id".into(), self.summary.id.clone().into()),
+            ("file_id".into(), self.summary.id.clone().into()),
             (
                 "visible".into(),
                 (!matches!(
@@ -333,7 +333,7 @@ impl CatalogDocument {
             ("named".into(), self.summary.name.is_some().into()),
             ("research_ready".into(), ready.into()),
             ("summary".into(), serde_json::to_value(&self.summary)?),
-            ("document_name".into(), self.summary.name.into()),
+            ("file_name".into(), self.summary.name.into()),
             ("selected_revision".into(), self.selected_revision.into()),
             (
                 "membership_hash".into(),
@@ -348,8 +348,8 @@ impl CatalogDocument {
 }
 
 /// Evidence to attach to an existing catalog row for this exact selection.
-pub(crate) struct DocumentBody {
-    pub document_id: String,
+pub(crate) struct FileBody {
+    pub file_id: String,
     pub content: String,
     pub selected_revision: String,
     pub collection_id: String,
@@ -357,11 +357,11 @@ pub(crate) struct DocumentBody {
 
 /// An indexed evidence body and its identity.
 #[derive(Deserialize)]
-struct IndexedDocument {
-    /// The document's original hash.
-    document_id: String,
-    /// Document filename.
-    document_name: String,
+struct IndexedFile {
+    /// The file's original hash.
+    file_id: String,
+    /// Imported filename.
+    file_name: String,
     /// The complete plain evidence text.
     content: String,
     /// The indexed extraction revision.
@@ -412,22 +412,22 @@ pub(crate) struct CatalogCommit {
 fn write_catalog_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
-    documents: Vec<CatalogDocument>,
+    files: Vec<CatalogFile>,
 ) -> Result<CatalogCommit> {
-    let mut rows = Vec::with_capacity(documents.len());
+    let mut rows = Vec::with_capacity(files.len());
     let mut replacements = Vec::new();
     let mut updates = Vec::new();
     {
         let txn = index.read_txn()?;
         let fields = index.fields_ids_map(&txn)?;
         let external_ids = index.external_documents_ids();
-        for document in documents {
-            let id = document_external_id(&document.collection_id, &document.summary.id);
+        for file in files {
+            let id = file_external_id(&file.collection_id, &file.summary.id);
             let mut entry = IndexedEntry {
-                membership_hash: document.membership_hash,
-                selection_hash: document.selection_hash,
-                active: document.summary.is_active(),
-                selected_revision: document.selected_revision.clone(),
+                membership_hash: file.membership_hash,
+                selection_hash: file.selection_hash,
+                active: file.summary.is_active(),
+                selected_revision: file.selected_revision.clone(),
                 indexed: None,
             };
             if let Some(internal) = external_ids.get(&txn, &id)? {
@@ -437,18 +437,18 @@ fn write_catalog_batch(
                 if previous.selected_revision == entry.selected_revision {
                     entry.indexed = previous.indexed;
                     if previous != entry {
-                        updates.push(document.fields(id, entry.active && entry.indexed.is_some())?);
+                        updates.push(file.fields(id, entry.active && entry.indexed.is_some())?);
                     }
                     rows.push(entry);
                     continue;
                 }
             }
-            replacements.push(document.fields(id, false)?);
+            replacements.push(file.fields(id, false)?);
             rows.push(entry);
         }
     }
     let changed = !replacements.is_empty() || !updates.is_empty();
-    index_documents(index, indexer_config, replacements, updates)?;
+    index_rows(index, indexer_config, replacements, updates)?;
     Ok(CatalogCommit { rows, changed })
 }
 
@@ -456,7 +456,7 @@ fn write_catalog_batch(
 fn index_bodies_batch(
     index: &Index,
     indexer_config: &IndexerConfig,
-    bodies: Vec<DocumentBody>,
+    bodies: Vec<FileBody>,
 ) -> Result<Vec<String>> {
     let mut partial_ids = Vec::new();
     let mut updates = Vec::with_capacity(bodies.len());
@@ -465,7 +465,7 @@ fn index_bodies_batch(
         let fields = index.fields_ids_map(&txn)?;
         let external_ids = index.external_documents_ids();
         for body in bodies {
-            let id = document_external_id(&body.collection_id, &body.document_id);
+            let id = file_external_id(&body.collection_id, &body.file_id);
             let internal_id = external_ids
                 .get(&txn, &id)?
                 .with_context(|| format!("missing catalog row for {id}"))?;
@@ -479,7 +479,7 @@ fn index_bodies_batch(
             );
             let partial = exceeds_position_limit(&body.content);
             if partial {
-                partial_ids.push(body.document_id);
+                partial_ids.push(body.file_id);
             }
             updates.push(Map::from_iter([
                 ("id".into(), id.into()),
@@ -489,7 +489,7 @@ fn index_bodies_batch(
             ]));
         }
     }
-    index_documents(index, indexer_config, Vec::new(), updates)?;
+    index_rows(index, indexer_config, Vec::new(), updates)?;
     Ok(partial_ids)
 }
 
@@ -547,9 +547,9 @@ fn token_positions_overflow<'a>(tokens: impl Iterator<Item = milli::tokenizer::T
     false
 }
 
-/// A malformed document can reject a batch; storage failures affect the
-/// whole environment and must not be retried one document at a time.
-pub(crate) fn document_error(error: &anyhow::Error) -> bool {
+/// A malformed index row can reject a batch; storage failures affect the
+/// whole environment and must not be retried one row at a time.
+pub(crate) fn row_error(error: &anyhow::Error) -> bool {
     use milli::UserError;
     let user = match error.downcast_ref::<milli::Error>() {
         Some(milli::Error::UserError(cause)) => Some(cause),
@@ -563,16 +563,16 @@ pub(crate) fn document_error(error: &anyhow::Error) -> bool {
         .is_some_and(|e| !e.is_io())
 }
 
-fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {
-    if documents.is_empty() {
+fn stage_rows(rows: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {
+    if rows.is_empty() {
         return Ok(None);
     }
     // Stage as milli does, but return temp-space failures to the caller
     // instead of panicking on the writer thread.
     let file = tempfile::tempfile().context("create index staging file")?;
     let mut writer = BufWriter::new(file);
-    for document in documents {
-        serde_json::to_writer(&mut writer, &document).context("write index staging file")?;
+    for row in rows {
+        serde_json::to_writer(&mut writer, &row).context("write index staging file")?;
         writer
             .write_all(b"\n")
             .context("write index staging file")?;
@@ -587,7 +587,7 @@ fn stage_documents(documents: Vec<Map<String, Value>>) -> Result<Option<memmap2:
     Ok(Some(mmap))
 }
 
-fn index_documents(
+fn index_rows(
     index: &Index,
     indexer_config: &IndexerConfig,
     replacements: Vec<Map<String, Value>>,
@@ -596,8 +596,8 @@ fn index_documents(
     if replacements.is_empty() && updates.is_empty() {
         return Ok(());
     }
-    let replacements = stage_documents(replacements)?;
-    let updates = stage_documents(updates)?;
+    let replacements = stage_rows(replacements)?;
+    let updates = stage_rows(updates)?;
     let mut operation = IndexOperations::new();
     if let Some(mmap) = &replacements {
         operation.replace_documents(mmap, MissingDocumentPolicy::Create)?;
@@ -620,7 +620,7 @@ fn commit_index_operations(
     let indexer_alloc = Bump::new();
     let must_stop = MustStopProcessing::default();
     let progress = Progress::quiet();
-    let (document_changes, operation_stats, primary_key) = operation.into_changes(
+    let (row_changes, operation_stats, primary_key) = operation.into_changes(
         &indexer_alloc,
         index,
         &rtxn,
@@ -646,7 +646,7 @@ fn commit_index_operations(
         &db_fields_ids_map,
         new_fields_ids_map,
         primary_key,
-        &document_changes,
+        &row_changes,
         RuntimeEmbedders::default(), // no embedders: keyword-only index
         &must_stop,
         &progress,
@@ -716,7 +716,7 @@ fn catalog_candidates(
     let Some(keywords) = catalog_keywords(query) else {
         return Ok(CatalogCandidates::new());
     };
-    let attributes = ["document_name".to_string()];
+    let attributes = ["file_name".to_string()];
     let progress = Progress::quiet();
     let mut search = milli::Search::new(
         rtxn,
@@ -751,27 +751,27 @@ pub fn catalog_matching_ids(
         return Ok(Vec::new());
     }
     let id = fields
-        .id("document_id")
-        .context("catalog has no document ID field")?;
+        .id("file_id")
+        .context("catalog has no file ID field")?;
     let rows = index.iter_documents(&rtxn, candidates)?;
     rows.map(|row| {
         let (_, row) = row?;
         Ok(serde_json::from_slice(
-            row.get(id).context("catalog row has no document ID")?,
+            row.get(id).context("catalog row has no file ID")?,
         )?)
     })
     .collect()
 }
 
-/// One alphabetic window of the local document catalog.
+/// One alphabetic window of the local file catalog.
 #[derive(Debug, Serialize)]
 pub struct CatalogWindow {
     /// Rank at which this window starts, or zero when there are no matches.
     pub offset: usize,
-    /// Exact number of matching documents before windowing.
+    /// Exact number of matching files before windowing.
     pub total: usize,
     /// Catalog summaries in filename order, with unnamed members last.
-    pub documents: Vec<DocumentSummary>,
+    pub files: Vec<FileSummary>,
     /// LMDB transaction ID of the catalog snapshot, as a decimal string.
     pub version: String,
 }
@@ -793,7 +793,7 @@ pub fn catalog_window(
     query: &str,
     offset: usize,
     limit: usize,
-    anchor_document_id: Option<&str>,
+    anchor_file_id: Option<&str>,
 ) -> Result<CatalogWindow> {
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
@@ -801,10 +801,10 @@ pub fn catalog_window(
     let version = rtxn.id().to_string();
     let total = candidates.len() as usize;
     let mut offset = offset.min(total.saturating_sub(1));
-    let mut anchor = match anchor_document_id {
+    let mut anchor = match anchor_file_id {
         Some(id) => index
             .external_documents_ids()
-            .get(&rtxn, document_external_id(collection_id, id))?
+            .get(&rtxn, file_external_id(collection_id, id))?
             .filter(|&id| candidates.contains(id)),
         None => None,
     };
@@ -812,7 +812,7 @@ pub fn catalog_window(
         return Ok(CatalogWindow {
             offset,
             total,
-            documents: Vec::new(),
+            files: Vec::new(),
             version,
         });
     }
@@ -820,7 +820,7 @@ pub fn catalog_window(
     // Walk milli's filename facets in order, appending the unnamed group.
     // Skip groups before sorting ties: recursive_sort with both fields would
     // open a secondary facet iterator even for each skipped singleton name.
-    let (groups, unnamed) = if let Some(field_id) = fields.id("document_name") {
+    let (groups, unnamed) = if let Some(field_id) = fields.id("file_name") {
         let named = catalog_filter(collection_id, trashed, true).evaluate(&rtxn, index, &fields)?;
         let groups = ascending_facet_sort(
             &rtxn,
@@ -837,7 +837,7 @@ pub fn catalog_window(
         .flatten()
         .map(|group| group.map(|(ids, _)| ids))
         .chain(std::iter::once(Ok(unnamed)));
-    let sort = [AscDesc::Asc(Member::Field("document_id".into()))];
+    let sort = [AscDesc::Asc(Member::Field("file_id".into()))];
     let mut ids = Vec::with_capacity(limit.min(total));
     let mut group_end = 0;
     for group in groups {
@@ -877,7 +877,7 @@ pub fn catalog_window(
             break;
         }
     }
-    let mut documents = Vec::with_capacity(ids.len());
+    let mut files = Vec::with_capacity(ids.len());
     for row in index.iter_documents(&rtxn, ids)? {
         let (_, row) = row?;
         let field = |name| {
@@ -886,18 +886,18 @@ pub fn catalog_window(
                 .and_then(|id| row.get(id))
                 .with_context(|| format!("missing indexed value for {name}"))
         };
-        let mut summary: DocumentSummary = serde_json::from_slice(field("summary")?)?;
+        let mut summary: FileSummary = serde_json::from_slice(field("summary")?)?;
         summary.partially_indexed = if serde_json::from_slice(field("research_ready")?)? {
             Some(serde_json::from_slice(field("partially_indexed")?)?)
         } else {
             None
         };
-        documents.push(summary);
+        files.push(summary);
     }
     Ok(CatalogWindow {
         offset,
         total,
-        documents,
+        files,
         version,
     })
 }
@@ -924,7 +924,7 @@ pub fn catalog_counts<'a>(
 // Search
 // ============================================================================
 
-impl IndexedDocument {
+impl IndexedFile {
     fn passage(
         &self,
         collection_id: &str,
@@ -933,9 +933,9 @@ impl IndexedDocument {
     ) -> Result<Passage> {
         Ok(window(
             &self.content,
-            &self.document_name,
+            &self.file_name,
             collection_id,
-            &self.document_id,
+            &self.file_id,
             &self.selected_revision,
             range,
             quote,
@@ -957,14 +957,14 @@ pub struct SearchParams<'a> {
     pub limit: usize,
     /// Hits to skip.
     pub offset: usize,
-    /// The collection whose documents are searched.
+    /// The collection whose files are searched.
     pub collection_id: &'a str,
 }
 
-/// Target word count for milli's preview of a ranked document.
+/// Target word count for milli's preview of a ranked file.
 const PREVIEW_WORDS: usize = 160;
 
-/// Execute a ranked search, returning one citable preview per document.
+/// Execute a ranked search, returning one citable preview per file.
 pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchResults> {
     let rtxn = index.read_txn()?;
     let collection = params.collection_id;
@@ -974,8 +974,8 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     let (builder, preview_words) = matcher_builder(result.matching_words, params.query);
     let mut hits = Vec::with_capacity(result.documents_ids.len());
     for (id, scores) in result.documents_ids.into_iter().zip(result.document_scores) {
-        let document = indexed_document(index, &rtxn, &fields, id)?;
-        let mut matcher = builder.build(&document.content, None);
+        let file = indexed_file(index, &rtxn, &fields, id)?;
+        let mut matcher = builder.build(&file.content, None);
         let matches = matcher.matches(&[]);
         let crop = matcher.format(FormatOptions {
             highlight: false,
@@ -986,27 +986,27 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
         let (preview, quote) = if matches.is_empty() {
             (0..crop.len(), None)
         } else {
-            let range = document
+            let range = file
                 .content
                 .substr_range(&crop)
                 .context("milli preview is not a slice of the indexed text")?;
             let quote = matches
                 .iter()
                 .find_map(|bounds| {
-                    let end = match_end(&document.content, bounds.start, bounds.length)?;
+                    let end = match_end(&file.content, bounds.start, bounds.length)?;
                     (range.contains(&bounds.start) && end <= range.end).then_some(bounds.start..end)
                 })
                 .context("milli preview contains no mappable body match")?;
             (range.into(), Some(quote))
         };
 
-        let passage = document.passage(collection, preview, quote)?;
+        let passage = file.passage(collection, preview, quote)?;
         hits.push(SearchHit {
             score: milli::score_details::ScoreDetails::global_score(scores.iter()),
-            document_id: document.document_id,
-            document_name: document.document_name,
-            revision: document.selected_revision,
-            partially_indexed: document.partially_indexed,
+            file_id: file.file_id,
+            file_name: file.file_name,
+            revision: file.selected_revision,
+            partially_indexed: file.partially_indexed,
             match_count: matches.len(),
             passage,
         });
@@ -1014,22 +1014,21 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
     Ok(SearchResults { hits, total_hits })
 }
 
-/// A page of body matches and the document’s index coverage.
-pub(crate) struct DocumentMatches {
+/// A page of body matches and the file’s index coverage.
+pub(crate) struct FileMatches {
     pub partially_indexed: bool,
     pub passages: Vec<Passage>,
     pub next_offset: Option<usize>,
 }
 
-/// Search one indexed document. The document offset is always zero; the
-/// requested offset counts body matches within the document, not documents.
-pub(crate) fn find_in_document(
+/// Search one indexed file. The offset counts matches within the file, not files.
+pub(crate) fn find_in_file(
     index: &Index,
     collection_id: &str,
-    document_id: &str,
+    file_id: &str,
     query: &str,
     offset: usize,
-) -> Result<Option<DocumentMatches>> {
+) -> Result<Option<FileMatches>> {
     const CONTEXT: usize = 200;
     let rtxn = index.read_txn()?;
     let fields = index.fields_ids_map(&rtxn)?;
@@ -1039,23 +1038,23 @@ pub(crate) fn find_in_document(
         limit: 1,
         offset: 0,
     };
-    let result = execute_search(index, &rtxn, &fields, &params, Some(document_id))?;
+    let result = execute_search(index, &rtxn, &fields, &params, Some(file_id))?;
     let Some(&id) = result.documents_ids.first() else {
-        // Distinguish no keyword hits from a missing or unsearchable document.
+        // Distinguish no keyword hits from a missing or unsearchable file.
         let Some(partially_indexed) =
-            partial_index_flag(index, &rtxn, &fields, collection_id, document_id)?
+            partial_index_flag(index, &rtxn, &fields, collection_id, file_id)?
         else {
             return Ok(None);
         };
-        return Ok(Some(DocumentMatches {
+        return Ok(Some(FileMatches {
             partially_indexed,
             passages: Vec::new(),
             next_offset: None,
         }));
     };
-    let document = indexed_document(index, &rtxn, &fields, id)?;
+    let file = indexed_file(index, &rtxn, &fields, id)?;
     let (builder, _) = matcher_builder(result.matching_words, query);
-    let text = &document.content;
+    let text = &file.content;
     let matches = builder.build(text, None).matches(&[]);
     let end = offset.saturating_add(FIND_LIMIT).min(matches.len());
     let passages = matches
@@ -1068,26 +1067,26 @@ pub(crate) fn find_in_document(
                 .context("milli match is not a range of the indexed text")?;
             let context = text.ceil_char_boundary(start.saturating_sub(CONTEXT))
                 ..text.floor_char_boundary(end + CONTEXT);
-            document.passage(collection_id, context, Some(start..end))
+            file.passage(collection_id, context, Some(start..end))
         })
         .collect::<Result<_>>()?;
-    Ok(Some(DocumentMatches {
-        partially_indexed: document.partially_indexed,
+    Ok(Some(FileMatches {
+        partially_indexed: file.partially_indexed,
         passages,
         next_offset: (end < matches.len()).then_some(end),
     }))
 }
 
-fn indexed_document(
+fn indexed_file(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
     fields: &milli::FieldsIdsMap,
     id: u32,
-) -> Result<IndexedDocument> {
+) -> Result<IndexedFile> {
     let row = index.document(rtxn, id)?;
     let fields = milli::all_obkv_to_json(row, fields)?;
     serde_json::from_value(Value::Object(fields))
-        .context("indexed document does not match the search schema")
+        .context("indexed file does not match the search schema")
 }
 
 fn execute_search(
@@ -1095,7 +1094,7 @@ fn execute_search(
     rtxn: &milli::heed::RoTxn,
     fields: &milli::FieldsIdsMap,
     params: &SearchParams<'_>,
-    document_id: Option<&str>,
+    file_id: Option<&str>,
 ) -> Result<milli::SearchResult> {
     let progress = Progress::quiet();
     let mut search = milli::Search::new(
@@ -1112,7 +1111,7 @@ fn execute_search(
     search.scoring_strategy(ScoringStrategy::Detailed);
     search.exhaustive_number_hits(true);
     search.terms_matching_strategy(TermsMatchingStrategy::Last);
-    search.filter(Some(research_filter(params.collection_id, document_id)));
+    search.filter(Some(research_filter(params.collection_id, file_id)));
     Ok(search.execute()?)
 }
 
@@ -1154,15 +1153,15 @@ fn match_end(text: &str, start: usize, length: usize) -> Option<usize> {
         .then_some(end)
 }
 
-/// Read a searchable document’s partial-index flag without decoding the body.
+/// Read a searchable file’s partial-index flag without decoding the body.
 fn partial_index_flag(
     index: &Index,
     rtxn: &milli::heed::RoTxn,
     fields: &milli::FieldsIdsMap,
     collection_id: &str,
-    document_id: &str,
+    file_id: &str,
 ) -> Result<Option<bool>> {
-    let external_id = document_external_id(collection_id, document_id);
+    let external_id = file_external_id(collection_id, file_id);
     let Some(id) = index.external_documents_ids().get(rtxn, external_id)? else {
         return Ok(None);
     };
@@ -1181,7 +1180,7 @@ fn partial_index_flag(
 
 /// The ID prefix every index record of one collection shares.
 ///
-/// Collection and document IDs are content hashes in hexadecimal, so neither
+/// Collection and file IDs are content hashes in hexadecimal, so neither
 /// contains the separator and a record's collection is unambiguous.
 fn collection_prefix(collection_id: &str) -> String {
     format!("{collection_id}_")
@@ -1191,7 +1190,7 @@ fn collection_prefix(collection_id: &str) -> String {
 ///
 /// The index's external-ID key space *is* the list of its records, so a
 /// collection's records are found by their ID prefix: no placeholder query is
-/// ranked, no score vector is built, and no document body is read for the
+/// ranked, no score vector is built, and no file body is read for the
 /// collection.
 fn collection_external_ids(
     index: &Index,
@@ -1224,7 +1223,7 @@ pub(crate) fn catalog_inventory(
         .collect()
 }
 
-/// Distinct collection IDs, without another pass over all documents.
+/// Distinct collection IDs, without another pass over all files.
 pub(crate) fn indexed_collections(index: &Index) -> Result<HashSet<String>> {
     let txn = index.read_txn()?;
     let fields = index.fields_ids_map(&txn)?;
@@ -1237,8 +1236,8 @@ pub(crate) fn indexed_collections(index: &Index) -> Result<HashSet<String>> {
     Ok(ids.stream().into_strs()?.into_iter().collect())
 }
 
-/// Source document IDs that have catalog rows in exactly `collection_id`.
-pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
+/// Source file IDs that have catalog rows in exactly `collection_id`.
+pub fn indexed_file_ids(index: &Index, collection_id: &str) -> Result<HashSet<String>> {
     let rtxn = index.read_txn()?;
     let prefix = collection_prefix(collection_id);
     collection_external_ids(index, &rtxn, collection_id)?
@@ -1251,31 +1250,31 @@ pub fn indexed_document_ids(index: &Index, collection_id: &str) -> Result<HashSe
         .collect()
 }
 
-/// Delete several documents' index records from one collection.
+/// Delete several files' index records from one collection.
 ///
 /// Returns whether any records were deleted. Missing records are ignored.
-pub fn delete_documents(
+pub fn delete_rows(
     index: &Index,
     indexer_config: &IndexerConfig,
     collection_id: &str,
-    document_ids: &[String],
+    file_ids: &[String],
 ) -> Result<bool> {
-    let mut external_ids: Vec<String> = Vec::with_capacity(document_ids.len());
+    let mut external_ids: Vec<String> = Vec::with_capacity(file_ids.len());
     {
         let rtxn = index.read_txn()?;
         let external_documents_ids = index.external_documents_ids();
-        for document_id in document_ids {
-            let external_id = document_external_id(collection_id, document_id);
+        for file_id in file_ids {
+            let external_id = file_external_id(collection_id, file_id);
             if external_documents_ids.get(&rtxn, &external_id)?.is_some() {
                 external_ids.push(external_id);
             }
         }
     }
-    delete_documents_by_id(index, indexer_config, &external_ids)
+    delete_rows_by_external_id(index, indexer_config, &external_ids)
 }
 
-/// Delete every document index record in one collection.
-pub fn delete_documents_by_collection(
+/// Delete every file index record in one collection.
+pub fn delete_collection_rows(
     index: &Index,
     indexer_config: &IndexerConfig,
     collection_id: &str,
@@ -1289,7 +1288,7 @@ pub fn delete_documents_by_collection(
     }
 
     let count = external_ids.len();
-    delete_documents_by_id(index, indexer_config, &external_ids)?;
+    delete_rows_by_external_id(index, indexer_config, &external_ids)?;
 
     Ok(count)
 }
@@ -1298,7 +1297,7 @@ pub fn delete_documents_by_collection(
 #[derive(Debug, Clone)]
 pub struct TermFrequency {
     pub term: String,
-    pub doc_count: u64,
+    pub file_count: u64,
 }
 
 /// Get the most common terms in a collection (by document frequency).
@@ -1312,9 +1311,9 @@ pub fn get_collection_terms(
     let rtxn = index.read_txn()?;
 
     let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let target_docs =
+    let target_files =
         research_filter(collection_id, None).evaluate(&rtxn, index, &fields_ids_map)?;
-    if target_docs.is_empty() {
+    if target_files.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -1334,22 +1333,22 @@ pub fn get_collection_terms(
         }
 
         if let Some(word_bitmap) = index.word_docids.get(&rtxn, &term)? {
-            let doc_count = word_bitmap.intersection_len(&target_docs);
+            let file_count = word_bitmap.intersection_len(&target_files);
 
-            if doc_count > 0 {
-                term_counts.push(TermFrequency { term, doc_count });
+            if file_count > 0 {
+                term_counts.push(TermFrequency { term, file_count });
             }
         }
     }
 
-    term_counts.sort_by_key(|t| std::cmp::Reverse(t.doc_count));
+    term_counts.sort_by_key(|t| std::cmp::Reverse(t.file_count));
     term_counts.truncate(limit);
 
     Ok(term_counts)
 }
 
-/// Delete documents by their external IDs.
-fn delete_documents_by_id(
+/// Delete index rows by their external IDs.
+fn delete_rows_by_external_id(
     index: &Index,
     indexer_config: &IndexerConfig,
     external_ids: &[String],
@@ -1358,9 +1357,9 @@ fn delete_documents_by_id(
         return Ok(false);
     }
 
-    let document_ids_refs: Vec<&str> = external_ids.iter().map(|s| s.as_str()).collect();
+    let external_id_refs: Vec<&str> = external_ids.iter().map(|s| s.as_str()).collect();
     let mut operation = IndexOperations::new();
-    operation.delete_documents_by_external_ids(&document_ids_refs);
+    operation.delete_documents_by_external_ids(&external_id_refs);
     commit_index_operations(index, indexer_config, operation)?;
     Ok(true)
 }
@@ -1368,38 +1367,38 @@ fn delete_documents_by_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::research::DocumentStatus;
+    use crate::research::FileStatus;
 
     fn test_indexer_config() -> IndexerConfig {
         IndexerConfig::default()
     }
 
-    fn make_document(
-        document_id: &str,
-        document_name: &str,
+    fn make_file(
+        file_id: &str,
+        file_name: &str,
         content: &str,
         collection_id: &str,
-    ) -> (CatalogDocument, DocumentBody) {
+    ) -> (CatalogFile, FileBody) {
         (
-            CatalogDocument {
+            CatalogFile {
                 collection_id: collection_id.to_string(),
                 selected_revision: Some("test-revision".to_string()),
                 membership_hash: Some(Hash::new(b"membership")),
                 selection_hash: Some(Hash::new(b"selection")),
-                summary: DocumentSummary {
-                    id: document_id.to_string(),
-                    name: Some(document_name.to_string()),
+                summary: FileSummary {
+                    id: file_id.to_string(),
+                    name: Some(file_name.to_string()),
                     membership: Some(MembershipView::Active),
                     imported_by: None,
                     imported_at: None,
-                    status: DocumentStatus::Selected {
+                    status: FileStatus::Selected {
                         mime: "text/plain".to_string(),
                     },
                     partially_indexed: None,
                 },
             },
-            DocumentBody {
-                document_id: document_id.to_string(),
+            FileBody {
+                file_id: file_id.to_string(),
                 content: content.to_string(),
                 selected_revision: "test-revision".to_string(),
                 collection_id: collection_id.to_string(),
@@ -1407,12 +1406,12 @@ mod tests {
         )
     }
 
-    fn index_documents_batch(
+    fn index_files_batch(
         index: &Index,
         config: &IndexerConfig,
-        documents: Vec<(CatalogDocument, DocumentBody)>,
+        files: Vec<(CatalogFile, FileBody)>,
     ) -> Result<()> {
-        let (catalog, bodies) = documents.into_iter().unzip();
+        let (catalog, bodies) = files.into_iter().unzip();
         write_catalog_batch(index, config, catalog)?;
         index_bodies_batch(index, config, bodies).map(|_| ())
     }
@@ -1431,7 +1430,7 @@ mod tests {
     }
 
     fn page_ids(page: &CatalogWindow) -> Vec<&str> {
-        page.documents.iter().map(|doc| doc.id.as_str()).collect()
+        page.files.iter().map(|file| file.id.as_str()).collect()
     }
 
     #[test]
@@ -1439,27 +1438,27 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let index = open_index(temp.path()).unwrap();
         let config = test_indexer_config();
-        index_documents_batch(
+        index_files_batch(
             &index,
             &config,
             vec![
-                make_document("ready", "Climate Report.txt", "Evidence.", "docs"),
-                make_document("body-only", "Notes.txt", "climate report", "docs"),
-                make_document("missing-term", "Climate.txt", "report", "docs"),
-                make_document("trash", "Archive Climate Report.txt", "Evidence.", "docs"),
-                make_document("other", "Climate Report.txt", "Evidence.", "other"),
+                make_file("ready", "Climate Report.txt", "Evidence.", "docs"),
+                make_file("body-only", "Notes.txt", "climate report", "docs"),
+                make_file("missing-term", "Climate.txt", "report", "docs"),
+                make_file("trash", "Archive Climate Report.txt", "Evidence.", "docs"),
+                make_file("other", "Climate Report.txt", "Evidence.", "other"),
             ],
         )
         .unwrap();
-        let (mut trash, _) = make_document("trash", "Archive Climate Report.txt", "", "docs");
+        let (mut trash, _) = make_file("trash", "Archive Climate Report.txt", "", "docs");
         trash.summary.membership = Some(MembershipView::Trashed {
             by: "author".into(),
             at: "2024-01-01T00:00:00Z".into(),
         });
-        let (mut waiting, _) = make_document("waiting", "Alpha Climmate Report.txt", "", "docs");
+        let (mut waiting, _) = make_file("waiting", "Alpha Climmate Report.txt", "", "docs");
         waiting.selected_revision = None;
         waiting.selection_hash = None;
-        waiting.summary.status = DocumentStatus::WaitingForContent;
+        waiting.summary.status = FileStatus::WaitingForContent;
         write_catalog_batch(&index, &config, vec![waiting, trash]).unwrap();
 
         let active = catalog_window(&index, "docs", false, " climate rep. ", 0, 10, None).unwrap();
@@ -1469,29 +1468,26 @@ mod tests {
             ["waiting", "ready"],
             "even a typo match sorts by name"
         );
-        assert_eq!(
-            active.documents[0].status,
-            DocumentStatus::WaitingForContent
-        );
-        assert_eq!(active.documents[0].partially_indexed, None);
-        assert_eq!(active.documents[1].partially_indexed, Some(false));
+        assert_eq!(active.files[0].status, FileStatus::WaitingForContent);
+        assert_eq!(active.files[0].partially_indexed, None);
+        assert_eq!(active.files[1].partially_indexed, Some(false));
 
         let trash = catalog_window(&index, "docs", true, "\"climate\" -rep", 1, 1, None).unwrap();
         assert_eq!(trash.total, 1);
         assert_eq!(trash.offset, 0);
         assert_eq!(page_ids(&trash), ["trash"]);
         assert!(matches!(
-            trash.documents[0].membership,
+            trash.files[0].membership,
             Some(MembershipView::Trashed { .. })
         ));
         assert_eq!(
-            trash.documents[0].partially_indexed, None,
+            trash.files[0].partially_indexed, None,
             "retained bodies in trash are not searchable"
         );
 
         let symbols = catalog_window(&index, "docs", true, "--- ... \"", 0, 10, None).unwrap();
         assert_eq!(symbols.total, 0);
-        assert!(symbols.documents.is_empty());
+        assert!(symbols.files.is_empty());
         let blank = catalog_window(&index, "docs", false, " \t ", 0, 10, None).unwrap();
         assert_eq!(blank.total, 4, "whitespace browses the visible catalog");
         assert_eq!(
@@ -1506,22 +1502,22 @@ mod tests {
         let index = open_index(temp.path()).unwrap();
         let config = test_indexer_config();
         let unnamed = |id| {
-            let (mut doc, _) = make_document(id, "", "", "docs");
-            doc.selected_revision = None;
-            doc.membership_hash = None;
-            doc.selection_hash = None;
-            doc.summary.name = None;
-            doc.summary.membership = None;
-            doc.summary.status = DocumentStatus::WaitingForContent;
-            doc
+            let (mut file, _) = make_file(id, "", "", "docs");
+            file.selected_revision = None;
+            file.membership_hash = None;
+            file.selection_hash = None;
+            file.summary.name = None;
+            file.summary.membership = None;
+            file.summary.status = FileStatus::WaitingForContent;
+            file
         };
         write_catalog_batch(
             &index,
             &config,
             vec![
                 unnamed("b"),
-                make_document("z", "Notes.txt", "", "docs").0,
-                make_document("c", "notes.txt", "", "docs").0,
+                make_file("z", "Notes.txt", "", "docs").0,
+                make_file("c", "notes.txt", "", "docs").0,
                 unnamed("a"),
             ],
         )
@@ -1530,12 +1526,12 @@ mod tests {
         let page = catalog_window(&index, "docs", false, "", 1, 3, None).unwrap();
         assert_eq!(page.total, 4);
         assert_eq!(page_ids(&page), ["z", "a", "b"]);
-        assert_eq!(page.documents[1].name, None);
-        assert_eq!(page.documents[1].membership, None);
+        assert_eq!(page.files[1].name, None);
+        assert_eq!(page.files[1].membership, None);
         let trash = catalog_window(&index, "docs", true, "", 1, 3, Some("a")).unwrap();
         assert_eq!(trash.total, 0);
         assert_eq!(trash.offset, 0);
-        assert!(trash.documents.is_empty());
+        assert!(trash.files.is_empty());
 
         let order = ["c", "z", "a", "b"];
         let mut ids = catalog_matching_ids(&index, "docs", false, "").unwrap();
@@ -1554,9 +1550,9 @@ mod tests {
             assert_eq!(anchored.version, unanchored.version);
             assert_eq!(
                 anchored
-                    .documents
+                    .files
                     .iter()
-                    .map(|doc| doc.id.as_str())
+                    .map(|file| file.id.as_str())
                     .collect::<Vec<_>>(),
                 order[rank..order.len().min(rank + 2)]
             );
@@ -1564,7 +1560,7 @@ mod tests {
         let count = catalog_window(&index, "docs", false, "", 0, 0, Some("z")).unwrap();
         assert_eq!(count.offset, 1);
         assert_eq!(count.total, 4);
-        assert!(count.documents.is_empty());
+        assert!(count.files.is_empty());
 
         let filtered = catalog_window(&index, "docs", false, "not", 0, 10, None).unwrap();
         assert_eq!(filtered.total, 2);
@@ -1581,7 +1577,7 @@ mod tests {
         let rows = (0..total)
             .rev()
             .map(|i| {
-                let (mut row, _) = make_document(
+                let (mut row, _) = make_file(
                     &format!("id{i:05}"),
                     &format!("Note {i:05}.txt"),
                     "",
@@ -1589,7 +1585,7 @@ mod tests {
                 );
                 row.selected_revision = None;
                 row.selection_hash = None;
-                row.summary.status = DocumentStatus::WaitingForContent;
+                row.summary.status = FileStatus::WaitingForContent;
                 row
             })
             .collect();
@@ -1608,13 +1604,13 @@ mod tests {
         let count = catalog_window(&index, "docs", false, "note", 0, 0, None).unwrap();
         assert_eq!(count.total, total);
         assert_eq!(count.offset, 0);
-        assert!(count.documents.is_empty());
+        assert!(count.files.is_empty());
 
         let clamped = catalog_window(&index, "docs", false, "note", usize::MAX, 10, None).unwrap();
         assert_eq!(clamped.total, total);
         assert_eq!(clamped.offset, total - 1);
-        assert_eq!(clamped.documents.len(), 1);
-        assert_eq!(clamped.documents[0].id, "id09999");
+        assert_eq!(clamped.files.len(), 1);
+        assert_eq!(clamped.files[0].id, "id09999");
     }
 
     #[test]
@@ -1629,14 +1625,11 @@ mod tests {
             {
                 let index = open_or_recover_index(&path).unwrap();
                 assert_eq!(catalog_counts(&index, ["docs"]).unwrap(), [0]);
-                let document = make_document("doc1", "test.pdf", "Climate change.", "docs");
-                index_documents_batch(&index, &config, vec![document]).unwrap();
+                let file = make_file("doc1", "test.pdf", "Climate change.", "docs");
+                index_files_batch(&index, &config, vec![file]).unwrap();
             }
             let index = open_or_recover_index(&path).unwrap();
-            assert_eq!(
-                search(&index, "docs", "climate").hits[0].document_id,
-                "doc1"
-            );
+            assert_eq!(search(&index, "docs", "climate").hits[0].file_id, "doc1");
         }
     }
 
@@ -1647,8 +1640,8 @@ mod tests {
         let config = test_indexer_config();
         {
             let index = open_index(path).unwrap();
-            let document = make_document("old", "test.pdf", "Old climate evidence.", "docs");
-            index_documents_batch(&index, &config, vec![document]).unwrap();
+            let file = make_file("old", "test.pdf", "Old climate evidence.", "docs");
+            index_files_batch(&index, &config, vec![file]).unwrap();
         }
         fs::write(path.join(INDEX_DATA_FILE), b"truncated").unwrap();
         fs::write(path.join("keep.txt"), b"not an index file").unwrap();
@@ -1660,9 +1653,9 @@ mod tests {
             fs::read(path.join("keep.txt")).unwrap(),
             b"not an index file"
         );
-        let document = make_document("new", "test.pdf", "New climate evidence.", "docs");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
-        assert_eq!(search(&index, "docs", "climate").hits[0].document_id, "new");
+        let file = make_file("new", "test.pdf", "New climate evidence.", "docs");
+        index_files_batch(&index, &config, vec![file]).unwrap();
+        assert_eq!(search(&index, "docs", "climate").hits[0].file_id, "new");
     }
 
     #[test]
@@ -1670,14 +1663,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("search");
         let index = open_index(&path).unwrap();
-        let document = make_document("live", "test.pdf", "Climate evidence.", "docs");
-        index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
+        let file = make_file("live", "test.pdf", "Climate evidence.", "docs");
+        index_files_batch(&index, &test_indexer_config(), vec![file]).unwrap();
 
         assert!(open_or_recover_index(&path).is_err());
-        assert_eq!(
-            search(&index, "docs", "climate").hits[0].document_id,
-            "live"
-        );
+        assert_eq!(search(&index, "docs", "climate").hits[0].file_id, "live");
 
         let blocked = temp.path().join("blocked");
         fs::write(&blocked, b"not an index directory").unwrap();
@@ -1758,20 +1748,20 @@ mod tests {
     }
 
     #[test]
-    fn research_breaks_relevance_ties_by_document_id_across_insertion_orders() {
+    fn research_breaks_relevance_ties_by_file_id_across_insertion_orders() {
         let temp = tempfile::tempdir().unwrap();
         let config = test_indexer_config();
         for (dir, ids) in [("forward", ["b", "c", "z"]), ("reverse", ["z", "c", "b"])] {
             let index = open_index(&temp.path().join(dir)).unwrap();
             for id in ids {
                 let content = if id == "z" { "climate" } else { "climates" };
-                let document = make_document(id, "evidence.txt", content, "docs");
-                index_documents_batch(&index, &config, vec![document]).unwrap();
+                let file = make_file(id, "evidence.txt", content, "docs");
+                index_files_batch(&index, &config, vec![file]).unwrap();
             }
             let hits = search(&index, "docs", "climate").hits;
             assert_eq!(
                 hits.iter()
-                    .map(|hit| hit.document_id.as_str())
+                    .map(|hit| hit.file_id.as_str())
                     .collect::<Vec<_>>(),
                 ["z", "b", "c"]
             );
@@ -1781,23 +1771,23 @@ mod tests {
     }
 
     #[test]
-    fn test_index_and_search_document() {
+    fn test_index_and_search_file() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let document = make_document(
+        let file = make_file(
             "doc1",
             "test.pdf",
-            "This is a test document about climate change.",
+            "This is a test file about climate change.",
             "collection1",
         );
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        index_files_batch(&index, &config, vec![file]).unwrap();
 
         let results = search(&index, "collection1", "climate");
         assert_eq!(results.hits.len(), 1);
-        assert_eq!(results.hits[0].document_name, "test.pdf");
-        assert_eq!(results.hits[0].document_id, "doc1");
+        assert_eq!(results.hits[0].file_name, "test.pdf");
+        assert_eq!(results.hits[0].file_id, "doc1");
         assert_eq!(results.hits[0].revision, "test-revision");
         assert!(!results.hits[0].partially_indexed);
 
@@ -1815,20 +1805,20 @@ mod tests {
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document("doc1", "a.pdf", "Climate research paper", "climate"),
-            make_document("doc2", "b.pdf", "Climate news article", "news"),
-            make_document("doc3", "c.pdf", "Climate policy document", "policy"),
+        let files = vec![
+            make_file("doc1", "a.pdf", "Climate research paper", "climate"),
+            make_file("doc2", "b.pdf", "Climate news article", "news"),
+            make_file("doc3", "c.pdf", "Climate policy file", "policy"),
         ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        index_files_batch(&index, &config, files).unwrap();
 
         let climate_only = search(&index, "climate", "climate");
         assert_eq!(climate_only.hits.len(), 1);
-        assert_eq!(climate_only.hits[0].document_name, "a.pdf");
+        assert_eq!(climate_only.hits[0].file_name, "a.pdf");
 
         let news_only = search(&index, "news", "climate");
         assert_eq!(news_only.hits.len(), 1);
-        assert_eq!(news_only.hits[0].document_name, "b.pdf");
+        assert_eq!(news_only.hits[0].file_name, "b.pdf");
     }
 
     #[test]
@@ -1839,8 +1829,8 @@ mod tests {
             "alpha {}alpha beta end",
             "ordinarylongcontextword ".repeat(75)
         );
-        let document = make_document("doc1", "report.pdf", &content, "col1");
-        index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
+        let file = make_file("doc1", "report.pdf", &content, "col1");
+        index_files_batch(&index, &test_indexer_config(), vec![file]).unwrap();
 
         let results = search(&index, "col1", "alpha beta");
         let hit = &results.hits[0];
@@ -1855,8 +1845,8 @@ mod tests {
         let query = format!("\"{phrase}\"");
         for (collection, suffix) in [("at-end", ""), ("within", " afterwards")] {
             let content = format!("Introduction: {phrase}{suffix}");
-            let document = make_document("doc1", "report.txt", &content, collection);
-            index_documents_batch(&index, &test_indexer_config(), vec![document]).unwrap();
+            let file = make_file("doc1", "report.txt", &content, collection);
+            index_files_batch(&index, &test_indexer_config(), vec![file]).unwrap();
             let results = search(&index, collection, &query);
             let hit = &results.hits[0];
             assert_eq!(hit.passage.quote().unwrap().1, phrase);
@@ -1870,8 +1860,8 @@ mod tests {
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
         let content = format!("before start{}finish after", " ".repeat(2_000));
-        let document = make_document("doc1", "report.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        let file = make_file("doc1", "report.pdf", &content, "col1");
+        index_files_batch(&index, &config, vec![file]).unwrap();
         let results = search(&index, "col1", "\"start finish\"");
         let hit = &results.hits[0];
         let quote = hit.passage.quote().unwrap().1;
@@ -1888,8 +1878,8 @@ mod tests {
             "Résumé: café. {}The café figures agree.",
             "Notes. ".repeat(500)
         );
-        let document = make_document("doc1", "unicode.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        let file = make_file("doc1", "unicode.pdf", &content, "col1");
+        index_files_batch(&index, &config, vec![file]).unwrap();
         let results = search(&index, "col1", "café figures");
         let hit = &results.hits[0];
         assert_eq!(hit.match_count, 3);
@@ -1918,14 +1908,14 @@ mod tests {
                 "state-of-the-art",
             ),
         ];
-        index_documents_batch(
+        index_files_batch(
             &index,
             &config,
             cases
                 .iter()
                 .enumerate()
                 .map(|(i, (_, content, _))| {
-                    make_document(&i.to_string(), "report.pdf", content, "col1")
+                    make_file(&i.to_string(), "report.pdf", content, "col1")
                 })
                 .collect(),
         )
@@ -1934,11 +1924,7 @@ mod tests {
         for (i, (query, content, expected)) in cases.into_iter().enumerate() {
             let results = search(&index, "col1", query);
             let id = i.to_string();
-            let hit = results
-                .hits
-                .iter()
-                .find(|hit| hit.document_id == id)
-                .unwrap();
+            let hit = results.hits.iter().find(|hit| hit.file_id == id).unwrap();
             let start = content.find(expected).unwrap();
             assert_eq!(
                 hit.passage.quote().unwrap().0.start_byte,
@@ -1950,33 +1936,33 @@ mod tests {
     }
 
     #[test]
-    fn test_partially_indexed_document_keeps_full_content() {
+    fn test_partially_indexed_file_keeps_full_content() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
         let content = format!("needle {}needle tailmarker", "word ".repeat(66_000));
-        let document = make_document("doc1", "long.pdf", &content, "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        let file = make_file("doc1", "long.pdf", &content, "col1");
+        index_files_batch(&index, &config, vec![file]).unwrap();
 
         let results = search(&index, "col1", "needle");
         assert_eq!(results.hits.len(), 1, "early content stays searchable");
         let hit = &results.hits[0];
         assert!(hit.partially_indexed);
 
-        // The matcher receives the full indexed document, not only the indexed token positions.
+        // The matcher receives the full indexed file, not only the indexed token positions.
         assert_eq!(hit.match_count, 2);
         assert_eq!(hit.passage.quote().unwrap().0.start_byte, 0);
     }
 
     #[test]
-    fn test_short_document_is_fully_indexed() {
+    fn test_short_file_is_fully_indexed() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let document = make_document("doc1", "short.pdf", &"word ".repeat(1_000), "col1");
-        index_documents_batch(&index, &config, vec![document]).unwrap();
+        let file = make_file("doc1", "short.pdf", &"word ".repeat(1_000), "col1");
+        index_files_batch(&index, &config, vec![file]).unwrap();
 
         let results = search(&index, "col1", "word");
         assert_eq!(results.hits.len(), 1);
@@ -1984,62 +1970,59 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_document_record() {
+    fn test_delete_index_row() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document("doc1", "a.pdf", "First document", "col1"),
-            make_document("doc2", "b.pdf", "Second document", "col1"),
+        let files = vec![
+            make_file("doc1", "a.pdf", "First file", "col1"),
+            make_file("doc2", "b.pdf", "Second file", "col1"),
         ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        index_files_batch(&index, &config, files).unwrap();
 
-        assert!(delete_documents(&index, &config, "col1", &["doc1".into()]).unwrap());
+        assert!(delete_rows(&index, &config, "col1", &["doc1".into()]).unwrap());
 
-        let results = search(&index, "col1", "document");
+        let results = search(&index, "col1", "file");
         assert_eq!(results.hits.len(), 1);
-        assert_eq!(results.hits[0].document_name, "b.pdf");
+        assert_eq!(results.hits[0].file_name, "b.pdf");
     }
 
     #[test]
-    fn test_same_document_id_indexes_in_two_collections() {
+    fn test_same_file_id_indexes_in_two_collections() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document("doc1", "a.pdf", "Alpha findings", "col1"),
-            make_document("doc1", "a.pdf", "Beta findings", "col2"),
+        let files = vec![
+            make_file("doc1", "a.pdf", "Alpha findings", "col1"),
+            make_file("doc1", "a.pdf", "Beta findings", "col2"),
         ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        index_files_batch(&index, &config, files).unwrap();
 
-        delete_documents(&index, &config, "col1", &["doc1".into()]).unwrap();
+        delete_rows(&index, &config, "col1", &["doc1".into()]).unwrap();
         assert!(search(&index, "col1", "alpha").hits.is_empty());
         assert_eq!(search(&index, "col2", "beta").hits.len(), 1);
     }
 
     #[test]
-    fn test_delete_documents_by_collection() {
+    fn test_delete_collection_rows() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document("doc1", "a.pdf", "Document alpha", "col1"),
-            make_document("doc2", "b.pdf", "Document beta", "col1"),
-            make_document("doc3", "c.pdf", "Document gamma", "col2"),
+        let files = vec![
+            make_file("doc1", "a.pdf", "File alpha", "col1"),
+            make_file("doc2", "b.pdf", "File beta", "col1"),
+            make_file("doc3", "c.pdf", "File gamma", "col2"),
         ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        index_files_batch(&index, &config, files).unwrap();
 
-        assert_eq!(
-            delete_documents_by_collection(&index, &config, "col1").unwrap(),
-            2
-        );
+        assert_eq!(delete_collection_rows(&index, &config, "col1").unwrap(), 2);
 
-        let results = search(&index, "col2", "document");
+        let results = search(&index, "col2", "file");
         assert_eq!(results.hits.len(), 1);
-        assert_eq!(results.hits[0].document_name, "c.pdf");
+        assert_eq!(results.hits[0].file_name, "c.pdf");
     }
 
     #[test]
@@ -2048,21 +2031,21 @@ mod tests {
         let index = open_index(temp_dir.path()).unwrap();
         let config = test_indexer_config();
 
-        let documents = vec![
-            make_document(
+        let files = vec![
+            make_file(
                 "doc1",
                 "climate.pdf",
                 "Climate research and environmental studies.",
                 "research",
             ),
-            make_document(
+            make_file(
                 "doc2",
                 "finance.pdf",
                 "Financial analysis and market trends.",
                 "finance",
             ),
         ];
-        index_documents_batch(&index, &config, documents).unwrap();
+        index_files_batch(&index, &config, files).unwrap();
 
         let terms = get_collection_terms(&index, "research", 10).unwrap();
         assert!(terms.iter().any(|t| t.term == "climate"));

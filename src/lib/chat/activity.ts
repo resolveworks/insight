@@ -1,4 +1,4 @@
-import { documentCountLabel } from '#lib/api/collection.js';
+import { fileCountLabel } from '#lib/api/collection.js';
 import type {
 	Citation,
 	PassageRef,
@@ -19,7 +19,7 @@ interface ToolStep {
 	label: string;
 	hint?: string;
 	outcome: Outcome;
-	/** Documents or occurrences skipped by this page request. */
+	/** Files or occurrences skipped by this page request. */
 	offset: number;
 }
 
@@ -58,7 +58,7 @@ function pairResults(items: readonly TranscriptItem[]) {
 
 interface Arguments {
 	query?: string;
-	document?: string;
+	file?: string;
 	figure?: number;
 	offset?: number;
 }
@@ -72,11 +72,11 @@ function callArguments(text: string): Arguments {
 	}
 }
 
-function documentCount(returned: number, total: number) {
+function fileCount(returned: number, total: number) {
 	if (total === 0) return 'No results';
 	return returned === total
-		? documentCountLabel(total)
-		: `${returned} of ${documentCountLabel(total)}`;
+		? fileCountLabel(total)
+		: `${returned} of ${fileCountLabel(total)}`;
 }
 
 function figureLabel(occurrence: number, filename?: string) {
@@ -96,19 +96,19 @@ function toolStep(
 		offset: args.offset ?? 0,
 	};
 	const query = typeof args.query === 'string' ? ` “${args.query}”` : '';
-	const documentName = (id: string) => names.get(id) ?? historyNames?.get(id);
-	const name = args.document ? documentName(args.document) : undefined;
-	const target = name ?? 'document';
+	const fileName = (id: string) => names.get(id) ?? historyNames?.get(id);
+	const name = args.file ? fileName(args.file) : undefined;
+	const target = name ?? 'file';
 	if (!result || result.is_error) {
 		let label: string;
 		switch (call.name) {
 			case 'search_collection':
 				label = `${result ? 'Search' : 'Searching'}${query}`;
 				break;
-			case 'find_in_document':
+			case 'find_in_file':
 				label = `${result ? 'Find' : 'Finding'}${query} in ${target}`;
 				break;
-			case 'read_document': {
+			case 'read_file': {
 				const source =
 					typeof args.figure === 'number'
 						? figureLabel(args.figure, name)
@@ -116,8 +116,8 @@ function toolStep(
 				label = `${result ? 'Read' : 'Reading'} ${source}`;
 				break;
 			}
-			case 'list_documents':
-				label = result ? 'List documents' : 'Listing documents';
+			case 'list_files':
+				label = result ? 'List files' : 'Listing files';
 				break;
 			default:
 				label = call.name.replaceAll('_', ' ') || 'Running tool';
@@ -135,21 +135,21 @@ function toolStep(
 	switch (outcome.kind) {
 		case 'search':
 			for (const { citation } of outcome.hits)
-				names.set(citation.document_id, citation.document_name);
+				names.set(citation.file_id, citation.file_name);
 			return {
 				...base,
 				outcome,
 				label: `Searched${query}`,
-				hint: documentCount(outcome.hits.length, outcome.total_hits),
+				hint: fileCount(outcome.hits.length, outcome.total_hits),
 			};
 		case 'find': {
 			const citation = outcome.passages[0]?.citation;
-			if (citation) names.set(citation.document_id, citation.document_name);
+			if (citation) names.set(citation.file_id, citation.file_name);
 			const count = outcome.passages.length;
 			return {
 				...base,
 				outcome,
-				label: `${count ? 'Found' : 'Looked for'}${query} in ${citation?.document_name ?? target}`,
+				label: `${count ? 'Found' : 'Looked for'}${query} in ${citation?.file_name ?? target}`,
 				hint: count
 					? `${count} ${count === 1 ? 'match' : 'matches'}`
 					: 'No matches',
@@ -157,15 +157,15 @@ function toolStep(
 		}
 		case 'read': {
 			const { citation } = outcome.passage;
-			names.set(citation.document_id, citation.document_name);
+			names.set(citation.file_id, citation.file_name);
 			return {
 				...base,
-				label: `Read ${citation.document_name}`,
+				label: `Read ${citation.file_name}`,
 				outcome: { kind: 'read', passages: [outcome.passage] },
 			};
 		}
 		case 'figure': {
-			const filename = documentName(outcome.figure.document_id);
+			const filename = fileName(outcome.figure.file_id);
 			return {
 				...base,
 				outcome,
@@ -174,13 +174,13 @@ function toolStep(
 			};
 		}
 		case 'list':
-			for (const doc of outcome.documents)
-				if (doc.name) names.set(doc.id, doc.name);
+			for (const file of outcome.files)
+				if (file.name) names.set(file.id, file.name);
 			return {
 				...base,
 				outcome,
-				label: 'Listed documents',
-				hint: documentCount(outcome.documents.length, outcome.total),
+				label: 'Listed files',
+				hint: fileCount(outcome.files.length, outcome.total),
 			};
 	}
 }
@@ -188,7 +188,7 @@ function toolStep(
 function sameExtraction(a: Citation, b: Citation) {
 	return (
 		a.collection_id === b.collection_id &&
-		a.document_id === b.document_id &&
+		a.file_id === b.file_id &&
 		a.revision === b.revision
 	);
 }

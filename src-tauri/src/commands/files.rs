@@ -1,6 +1,6 @@
-//! Document listing, canonical extraction, figure, original and import commands.
+//! File listing, canonical extraction, figure, original and import commands.
 //!
-//! The desktop reader opens an active document's selected extraction or the
+//! The desktop reader opens an active file's selected extraction or the
 //! exact retained root a citation names. Rust checks the collection, source,
 //! root and UTF-8 byte ranges before returning canonical Markdown.
 
@@ -21,20 +21,19 @@ use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
 use crate::core::storage::ExtractionVersion;
 use crate::core::{
-    AppState, DocumentExtraction, DocumentMetadata, ExtractionRange, PipelineProgress,
-    SettingsError,
+    AppState, ExtractionRange, FileExtraction, FileMetadata, PipelineProgress, SettingsError,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
 
-/// Largest page a single `get_documents` call returns.
-pub const MAX_DOCUMENT_PAGE: usize = 200;
+/// Largest page a single `get_files` call returns.
+pub const MAX_FILE_PAGE: usize = 200;
 
 /// How long a staged copy of an original is kept for the OS viewer.
 const STAGED_ORIGINAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Event payload for a collection whose document listing may have changed.
+/// Event payload for a collection whose file listing may have changed.
 ///
-/// Carries only the identity: listeners refresh the document catalog.
+/// Carries only the identity: listeners refresh the file catalog.
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectionInvalidated {
     pub collection_id: String,
@@ -44,20 +43,20 @@ pub struct CollectionInvalidated {
 // Listing and summaries
 // =============================================================================
 
-/// One alphabetic window of the local document catalog, filtered by filename.
+/// One alphabetic window of the local file catalog, filtered by filename.
 ///
-/// `trashed` selects Trash instead of Documents. A matching anchor starts
-/// the window at that document's current rank in the selected view. Listing
-/// reads no document data from storage; only the collection's local existence
+/// `trashed` selects Trash instead of Files. A matching anchor starts
+/// the window at that file's current rank in the selected view. Listing
+/// reads no file data from storage; only the collection's local existence
 /// is checked there.
 #[tauri::command]
-pub async fn get_documents(
+pub async fn get_files(
     collection_id: CollectionId,
     trashed: bool,
     query: String,
     offset: usize,
     limit: usize,
-    anchor_document_id: Option<String>,
+    anchor_file_id: Option<String>,
     state: State<'_, AppState>,
 ) -> CommandResult<CatalogWindow> {
     let namespace = require_collection(&state, collection_id).await?;
@@ -67,15 +66,15 @@ pub async fn get_documents(
         trashed,
         &query,
         offset,
-        limit.min(MAX_DOCUMENT_PAGE),
-        anchor_document_id.as_deref(),
+        limit.min(MAX_FILE_PAGE),
+        anchor_file_id.as_deref(),
     )
     .internal_err()
 }
 
-/// All source IDs matching the filename query in Documents or Trash, without paging.
+/// All source IDs matching the filename query in Files or Trash, without paging.
 #[tauri::command]
-pub async fn get_matching_document_ids(
+pub async fn get_matching_file_ids(
     collection_id: CollectionId,
     trashed: bool,
     query: String,
@@ -84,7 +83,7 @@ pub async fn get_matching_document_ids(
     let namespace = require_collection(&state, collection_id).await?;
     let coverage = state.pipeline.search_coverage(&namespace.to_string()).await;
     if coverage.catalog != crate::core::pipeline::SearchState::Ready || coverage.unnamed > 0 {
-        return Err(CommandError::internal("The document list is incomplete"));
+        return Err(CommandError::internal("The file list is incomplete"));
     }
     search::catalog_matching_ids(
         state.search_index.reader(),
@@ -111,17 +110,17 @@ async fn require_collection(
     Ok(namespace)
 }
 
-/// Membership and import metadata for an active or trashed document.
+/// Membership and import metadata for an active or trashed file.
 /// A member whose record has not synced returns `waiting_for_content`.
 #[tauri::command]
-pub async fn get_document(
+pub async fn get_file(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     state: State<'_, AppState>,
-) -> CommandResult<DocumentMetadata> {
+) -> CommandResult<FileMetadata> {
     Ok(state
         .research()
-        .document(collection_id.namespace(), &document_id)
+        .file(collection_id.namespace(), &file_id)
         .await?)
 }
 
@@ -130,34 +129,34 @@ pub async fn get_document(
 /// ranges. A named revision can be noncurrent or trashed; all supplied ranges
 /// must refer to nonempty UTF-8 slices of that exact extraction.
 #[tauri::command]
-pub async fn get_document_extraction(
+pub async fn get_file_extraction(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     revision: Option<String>,
     ranges: Vec<ExtractionRange>,
     state: State<'_, AppState>,
-) -> CommandResult<DocumentExtraction> {
+) -> CommandResult<FileExtraction> {
     Ok(state
         .research()
         .extraction(
             collection_id.namespace(),
-            &document_id,
+            &file_id,
             revision.as_deref(),
             &ranges,
         )
         .await?)
 }
 
-/// List the saved runs for one document without reading their content.
+/// List the saved runs for one file without reading their content.
 #[tauri::command]
 pub async fn get_extraction_history(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<Vec<ExtractionVersion>> {
     Ok(state
         .storage
-        .extraction_history(collection_id.namespace(), &document_id)
+        .extraction_history(collection_id.namespace(), &file_id)
         .await?)
 }
 
@@ -171,21 +170,16 @@ pub async fn get_extraction_history(
 /// the extraction, so the frontend builds the `Blob` without a base64 round
 /// trip through JSON.
 #[tauri::command]
-pub async fn get_document_figure(
+pub async fn get_file_figure(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     revision: String,
     occurrence: usize,
     state: State<'_, AppState>,
 ) -> CommandResult<Response> {
     let figure = state
         .research()
-        .extraction_figure(
-            collection_id.namespace(),
-            &document_id,
-            &revision,
-            occurrence,
-        )
+        .extraction_figure(collection_id.namespace(), &file_id, &revision, occurrence)
         .await?;
     Ok(Response::new(figure.bytes))
 }
@@ -194,27 +188,27 @@ pub async fn get_document_figure(
 // Original
 // =============================================================================
 
-/// Open a document's stored original in the OS default handler.
+/// Open a file's stored original in the OS default handler.
 ///
 /// A null revision requires active membership. Naming an exact retained root
 /// also allows opening an original in trash, without waiting for the entire
 /// extraction to download. The bytes are streamed into a safely named staging
 /// copy, not buffered in memory.
 #[tauri::command]
-pub async fn open_document_original<R: tauri::Runtime>(
+pub async fn open_file_original<R: tauri::Runtime>(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     revision: Option<String>,
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let original = state
         .research()
-        .original(collection_id.namespace(), &document_id, revision.as_deref())
+        .original(collection_id.namespace(), &file_id, revision.as_deref())
         .await?;
     let (name, len, mut original) = (original.name, original.len, original.reader);
 
-    let path = stage_original(&app, &document_id, &name).await?;
+    let path = stage_original(&app, &file_id, &name).await?;
     if let Err(error) = stream_original(&mut original, &path, len).await {
         // Never hand the OS opener a truncated file.
         remove_staged(&path);
@@ -262,13 +256,13 @@ fn remove_staged(path: &Path) {
 /// Stage a copy of an original under the cache directory and return its path.
 ///
 /// The copy is named after the imported basename (sanitized, extension or not)
-/// inside a fresh per-call directory, so two documents with the same name and
-/// two opens of the same document never collide. Staged copies are kept for the
+/// inside a fresh per-call directory, so two files with the same name and
+/// two opens of the same file never collide. Staged copies are kept for the
 /// external viewer and pruned when they are older than
 /// [`STAGED_ORIGINAL_TTL`].
 async fn stage_original<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    document_id: &str,
+    file_id: &str,
     name: &str,
 ) -> CommandResult<PathBuf> {
     let root = app
@@ -281,19 +275,19 @@ async fn stage_original<R: tauri::Runtime>(
 
     let directory = root.join(format!(
         "{}-{}",
-        safe_component(document_id),
+        safe_component(file_id),
         uuid::Uuid::new_v4()
     ));
     tokio::fs::create_dir(&directory).await?;
-    Ok(directory.join(staged_file_name(name, document_id)))
+    Ok(directory.join(staged_file_name(name, file_id)))
 }
 
 /// The file name a staged original is opened under.
 ///
 /// Treat peer-supplied names as untrusted. Keep a portable, byte-bounded
-/// basename, preserving a recognized document extension without allowing a
+/// basename, preserving a recognized file extension without allowing a
 /// peer to request an executable launcher or a Windows device name.
-fn staged_file_name(name: &str, document_id: &str) -> String {
+fn staged_file_name(name: &str, file_id: &str) -> String {
     let basename = name
         .rsplit(['/', '\\'])
         .next()
@@ -324,7 +318,7 @@ fn staged_file_name(name: &str, document_id: &str) -> String {
     };
     let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let mut name = if stem.is_empty() {
-        safe_component(document_id)
+        safe_component(file_id)
     } else {
         let device = stem
             .split('.')
@@ -357,9 +351,9 @@ fn staged_file_name(name: &str, document_id: &str) -> String {
     name
 }
 
-/// A document id as a path component.
-fn safe_component(document_id: &str) -> String {
-    document_id
+/// A file id as a path component.
+fn safe_component(file_id: &str) -> String {
+    file_id
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .take(64)
@@ -369,7 +363,7 @@ fn safe_component(document_id: &str) -> String {
 /// Remove staged originals older than [`STAGED_ORIGINAL_TTL`].
 ///
 /// Best effort: a copy another process still needs is only removed once its
-/// directory is old, and a failure to prune never blocks opening a document.
+/// directory is old, and a failure to prune never blocks opening a file.
 fn prune_staged(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -488,45 +482,39 @@ pub async fn get_pipeline_progress(
 
 /// Trash distinct selected members that are still active in the collection.
 #[tauri::command]
-pub async fn trash_documents(
+pub async fn trash_files(
     collection_id: CollectionId,
-    document_ids: Vec<String>,
+    file_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> CommandResult<BatchReport> {
     let namespace = require_collection(&state, collection_id).await?;
-    Ok(state
-        .pipeline
-        .trash_documents(namespace, document_ids)
-        .await?)
+    Ok(state.pipeline.trash_files(namespace, file_ids).await?)
 }
 
 /// Restore distinct selected members that are still trashed in the collection.
 #[tauri::command]
-pub async fn restore_documents(
+pub async fn restore_files(
     collection_id: CollectionId,
-    document_ids: Vec<String>,
+    file_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> CommandResult<BatchReport> {
     let namespace = require_collection(&state, collection_id).await?;
-    Ok(state
-        .pipeline
-        .restore_documents(namespace, document_ids)
-        .await?)
+    Ok(state.pipeline.restore_files(namespace, file_ids).await?)
 }
 
 /// Re-extract active members with one preferences snapshot and make each success main.
-/// Return the new revision for a single successful document.
+/// Return the new revision for a single successful file.
 #[tauri::command]
-pub async fn reextract_documents(
+pub async fn reextract_files(
     collection_id: CollectionId,
-    document_ids: Vec<String>,
+    file_ids: Vec<String>,
     preferences: OcrPreferences,
     state: State<'_, AppState>,
 ) -> CommandResult<Option<String>> {
     let namespace = require_collection(&state, collection_id).await?;
     state
         .pipeline
-        .reextract_documents(namespace, document_ids, preferences)
+        .reextract_files(namespace, file_ids, preferences)
         .await
         .map_err(extraction_command_error)
 }
@@ -542,44 +530,38 @@ fn extraction_command_error(error: anyhow::Error) -> CommandError {
 #[tauri::command]
 pub async fn select_extraction(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     revision: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     Ok(state
         .pipeline
-        .select_extraction(collection_id.namespace(), &document_id, &revision)
+        .select_extraction(collection_id.namespace(), &file_id, &revision)
         .await?)
 }
 
-/// Trash a document: hide it and its figures from listings, search and
+/// Trash a file: hide it and its figures from listings, search and
 /// research tools. Reversible, not secure erasure.
 #[tauri::command]
-pub async fn trash_document(
+pub async fn trash_file(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    state
-        .pipeline
-        .trash_document(namespace_id, &document_id)
-        .await?;
+    state.pipeline.trash_file(namespace_id, &file_id).await?;
     Ok(())
 }
 
-/// Restore a trashed document: its evidence is exposed again without
+/// Restore a trashed file: its evidence is exposed again without
 /// extracting anything.
 #[tauri::command]
-pub async fn restore_document(
+pub async fn restore_file(
     collection_id: CollectionId,
-    document_id: String,
+    file_id: String,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
     let namespace_id = collection_id.namespace();
-    state
-        .pipeline
-        .restore_document(namespace_id, &document_id)
-        .await?;
+    state.pipeline.restore_file(namespace_id, &file_id).await?;
     Ok(())
 }

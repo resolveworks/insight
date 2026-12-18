@@ -6,8 +6,8 @@ import type { Citation, PassageRef } from '#lib/types/chat.js';
 function citation(fields: Partial<Citation> = {}): Citation {
 	return {
 		collection_id: 'col1',
-		document_id: 'doc-1',
-		document_name: 'report.pdf',
+		file_id: 'doc-1',
+		file_name: 'report.pdf',
 		revision: 'rev-1',
 		start_byte: 100,
 		end_byte: 120,
@@ -38,7 +38,7 @@ describe('EvidenceReferences', () => {
 				evidence: [
 					reference(
 						{
-							document_id: 'doc-1',
+							file_id: 'doc-1',
 							revision: 'rev-a',
 							start_byte: 12,
 							end_byte: 34,
@@ -47,7 +47,7 @@ describe('EvidenceReferences', () => {
 					),
 					reference(
 						{
-							document_id: 'doc-2',
+							file_id: 'doc-2',
 							revision: 'rev-b',
 							start_byte: 90,
 							end_byte: 91,
@@ -81,7 +81,7 @@ describe('EvidenceReferences', () => {
 	it('shows a Unicode match without repeating the filename', () => {
 		const quote = 'na\u00efve caf\u00e9 \u2014 \u6771\u4eac\u306e\u6c17\u5019';
 		render(EvidenceReferences, {
-			props: { evidence: [reference({ document_name: 'rapport.pdf' }, quote)] },
+			props: { evidence: [reference({ file_name: 'rapport.pdf' }, quote)] },
 		});
 
 		const link = screen.getByRole('link');
@@ -107,14 +107,14 @@ describe('EvidenceReferences', () => {
 		);
 	});
 
-	it('encodes the collection path and document query', () => {
+	it('encodes the collection path and file query', () => {
 		render(EvidenceReferences, {
 			props: {
 				evidence: [
 					reference(
 						{
 							collection_id: 'col one',
-							document_id: 'doc/one',
+							file_id: 'doc/one',
 						},
 						'quote',
 					),

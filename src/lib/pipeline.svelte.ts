@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity';
-import type { PipelineProgress, SearchCoverage } from '#lib/types/documents.js';
+import type { PipelineProgress, SearchCoverage } from '#lib/types/files.js';
 
 const COMPLETE_DISPLAY_MS = 4_000;
 

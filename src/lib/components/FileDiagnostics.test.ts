@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, cleanup, screen } from '@testing-library/svelte';
-import DocumentDiagnostics from './DocumentDiagnostics.svelte';
-import type { Diagnostics } from '#lib/types/documents.js';
+import FileDiagnostics from './FileDiagnostics.svelte';
+import type { Diagnostics } from '#lib/types/files.js';
 
 function diagnostics(overrides: Diagnostics = {}): Diagnostics {
 	return {
@@ -19,9 +19,9 @@ afterEach(() => {
 	cleanup();
 });
 
-describe('DocumentDiagnostics', () => {
+describe('FileDiagnostics', () => {
 	it('says how the text was produced', () => {
-		render(DocumentDiagnostics, {
+		render(FileDiagnostics, {
 			props: { diagnostics: diagnostics({ method: 'ocr' }) },
 		});
 
@@ -29,7 +29,7 @@ describe('DocumentDiagnostics', () => {
 	});
 
 	it('names each warning with the stage that raised it', () => {
-		render(DocumentDiagnostics, {
+		render(FileDiagnostics, {
 			props: { diagnostics: diagnostics() },
 		});
 
@@ -38,7 +38,7 @@ describe('DocumentDiagnostics', () => {
 	});
 
 	it('names the pages OCR could not read, and whether content was recovered', () => {
-		render(DocumentDiagnostics, {
+		render(FileDiagnostics, {
 			props: { diagnostics: diagnostics() },
 		});
 
@@ -49,7 +49,7 @@ describe('DocumentDiagnostics', () => {
 	});
 
 	it('shows nothing when the extractor reported nothing', () => {
-		const { container } = render(DocumentDiagnostics, {
+		const { container } = render(FileDiagnostics, {
 			props: { diagnostics: {} },
 		});
 
@@ -57,7 +57,7 @@ describe('DocumentDiagnostics', () => {
 	});
 
 	it('shows the warnings even when the method is unknown', () => {
-		render(DocumentDiagnostics, {
+		render(FileDiagnostics, {
 			props: {
 				diagnostics: diagnostics({
 					method: undefined,

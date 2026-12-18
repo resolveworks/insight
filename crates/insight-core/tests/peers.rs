@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use insight_core::extraction::{ExtractedResource, ResourceMetadata};
 use insight_core::search::{catalog_window, CatalogWindow};
-use insight_core::storage::{doc_key, selection_key, DocumentRecord, Membership, SelectionRecord};
+use insight_core::storage::{
+    membership_key, selection_key, FileRecord, Membership, SelectionRecord,
+};
 use insight_core::{AppState, Config, Extraction};
 use iroh_blobs::{hashseq::HashSeq, Hash};
 use iroh_docs::{DocTicket, NamespaceId};
@@ -68,7 +70,7 @@ impl Peer {
         std::fs::write(&path, b"not an extractable source format").unwrap();
         let storage = &self.state.storage;
         let prepared = storage.prepare_import(ns, &path).await.unwrap();
-        let id = prepared.document_id.clone();
+        let id = prepared.file_id.clone();
         storage
             .publish_import(ns, prepared, extraction)
             .await
@@ -80,7 +82,7 @@ impl Peer {
     async fn selected(&self, ns: NamespaceId, id: &str) -> Option<String> {
         self.state
             .storage
-            .document_head(ns, id)
+            .file_head(ns, id)
             .await
             .unwrap()
             .and_then(|head| head.selection.revision().map(str::to_string))
@@ -209,17 +211,12 @@ async fn peers_forward_all_revisions_and_only_search_the_shared_default() {
             && target.hits(ns, "alpha") == 0
     })
     .await;
-    source.state.pipeline.trash_document(ns, &id).await.unwrap();
+    source.state.pipeline.trash_file(ns, &id).await.unwrap();
     eventually("peer trash evicts search", || async {
         target.hits(ns, "bravo") == 0
     })
     .await;
-    target
-        .state
-        .pipeline
-        .restore_document(ns, &id)
-        .await
-        .unwrap();
+    target.state.pipeline.restore_file(ns, &id).await.unwrap();
     eventually("peer restore preserves selection", || async {
         source.selected(ns, &id).await.as_deref() == Some(second.as_str())
             && target.hits(ns, "bravo") == 1
@@ -439,7 +436,7 @@ async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rej
     assert!(target
         .state
         .search_index
-        .delete_documents(ns.to_string(), vec![id.clone()])
+        .delete_rows(ns.to_string(), vec![id.clone()])
         .await
         .unwrap());
     assert_eq!(target.hits(ns, "cached"), 0);
@@ -453,7 +450,7 @@ async fn cached_peer_content_indexes_on_discovery_and_repairs_on_restart_and_rej
     assert!(target
         .state
         .search_index
-        .delete_documents(ns.to_string(), vec![id.clone()])
+        .delete_rows(ns.to_string(), vec![id.clone()])
         .await
         .unwrap());
     assert_eq!(target.hits(ns, "cached"), 0);
@@ -569,7 +566,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     let bytes = {
         let storage = &source.state.storage;
         let author = storage.docs().author_default().await.unwrap();
-        let record = DocumentRecord {
+        let record = FileRecord {
             name: "April invoices.pdf".into(),
             imported_by: author,
             imported_at: "2026-01-01T00:00:00Z".into(),
@@ -579,7 +576,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
         let doc = storage.docs().open(ns).await.unwrap().unwrap();
         doc.set_hash(
             author,
-            doc_key(&id).into_bytes(),
+            membership_key(&id).into_bytes(),
             Hash::new(&bytes),
             bytes.len() as u64,
         )
@@ -593,7 +590,7 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     eventually("entry without its body is browsable", || async {
         target
             .page(ns, "")
-            .documents
+            .files
             .iter()
             .any(|row| row.id == id && row.name.is_none() && row.membership.is_none())
     })
@@ -605,10 +602,10 @@ async fn discovered_membership_appears_before_its_filename_and_without_evidence(
     eventually(
         "downloaded filename matches without a selected extraction",
         || async {
-            target.page(ns, "invoices").documents.iter().any(|row| {
+            target.page(ns, "invoices").files.iter().any(|row| {
                 row.id == id
                     && row.is_active()
-                    && row.status == insight_core::DocumentStatus::WaitingForContent
+                    && row.status == insight_core::FileStatus::WaitingForContent
             })
         },
     )
@@ -656,7 +653,7 @@ async fn during_insert_burst(action: Teardown) {
     let writes = futures::future::try_join_all((0..512).map(|i| {
         writer.set_hash(
             author,
-            doc_key(&format!("{i:064x}")),
+            membership_key(&format!("{i:064x}")),
             hash,
             body.len() as u64,
         )

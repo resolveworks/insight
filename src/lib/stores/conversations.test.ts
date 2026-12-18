@@ -144,14 +144,14 @@ describe('conversation ownership', () => {
 
 		const aTurn = item('1-0', '', {
 			kind: 'tool_result',
-			name: 'read_document',
+			name: 'read_file',
 			activity: {
 				kind: 'read',
 				passage: {
 					citation: {
 						collection_id: 'col1',
-						document_id: 'doc',
-						document_name: 'report.pdf',
+						file_id: 'doc',
+						file_name: 'report.pdf',
 						revision: 'rev',
 						start_byte: 0,
 						end_byte: 8,

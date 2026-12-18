@@ -1,4 +1,4 @@
-/** App-owned document contracts, mirroring the Tauri boundary. */
+/** App-owned file contracts, mirroring the Tauri boundary. */
 import type { OcrPreferences } from '#lib/types/ocr.js';
 
 /** A collection as returned by the command layer. */
@@ -7,7 +7,7 @@ export interface Collection {
 	/** `null` until the collection's metadata has synced from a peer. */
 	name: string | null;
 	/** Visible members, including known entries whose membership has not arrived. */
-	document_count: number;
+	file_count: number;
 	created_at?: string;
 }
 
@@ -17,7 +17,7 @@ export interface Warning {
 	message: string;
 }
 
-/** One page whose OCR failed while the rest of the document was extracted. */
+/** One page whose OCR failed while the rest of the file was extracted. */
 export interface OcrFailure {
 	/** The extractor's 1-based page number, for diagnostic context only. */
 	page: number;
@@ -36,23 +36,23 @@ export interface Diagnostics {
 	ocr_failures?: OcrFailure[];
 }
 
-/** Whether a document is an active member, as the collection records it. */
+/** Whether a file is an active member, as the collection records it. */
 export type MembershipView =
 	{ state: 'active' } | { state: 'trashed'; by: string; at: string };
 
 /**
  * The selection known to the catalog, not a guarantee of readability.
  *
- * A document is never shown with a false blank name or a fabricated state:
+ * A file is never shown with a false blank name or a fabricated state:
  * `waiting_for_content` means a record has not arrived, not that the file is
  * empty or broken.
  */
-export type DocumentStatus =
+export type FileStatus =
 	{ status: 'waiting_for_content' } | { status: 'selected'; mime: string };
 
-/** One document as a listing reports it. */
-export interface DocumentSummary {
-	/** The document's original hash. */
+/** One file as a listing reports it. */
+export interface FileSummary {
+	/** The file's original hash. */
 	id: string;
 	/** `null` while the membership record's content is still arriving. */
 	name: string | null;
@@ -60,13 +60,13 @@ export interface DocumentSummary {
 	membership: MembershipView | null;
 	imported_by: string | null;
 	imported_at: string | null;
-	status: DocumentStatus;
+	status: FileStatus;
 	/** `null` while the selected revision is not searchable. */
 	partially_indexed: boolean | null;
 }
 
 /** The collection's metadata for a known member. */
-export interface DocumentMetadata {
+export interface FileMetadata {
 	name: string;
 	imported_by: string;
 	imported_at: string;
@@ -74,18 +74,18 @@ export interface DocumentMetadata {
 }
 
 /** One bounded, contiguous window in a collection's filename listing. */
-export interface DocumentWindow {
+export interface FileWindow {
 	/** The zero-based rank of the first row in this window. */
 	offset: number;
-	/** All documents matching the listing's filter. */
+	/** All files matching the listing's filter. */
 	total: number;
-	documents: DocumentSummary[];
+	files: FileSummary[];
 	/** The opaque version of the catalog snapshot this window came from. */
 	version: string;
 }
 
 /** Final outcome for the selected IDs. */
-export interface DocumentBatchReport {
+export interface FileBatchReport {
 	completed: number;
 	skipped: number;
 	failed: number;
@@ -106,10 +106,10 @@ export interface FigureHandle {
 	mime: string;
 }
 
-/** A retained extraction and the collection's metadata for its document. */
-export interface DocumentExtraction {
-	document_id: string;
-	document: DocumentMetadata;
+/** A retained extraction and the collection's metadata for its file. */
+export interface FileExtraction {
+	file_id: string;
+	file: FileMetadata;
 	revision: string;
 	current_revision: string | null;
 	/** When this exact extraction was created. */
@@ -147,11 +147,11 @@ export type SearchState = 'ready' | 'checking' | 'updating' | 'incomplete';
 export interface SearchCoverage {
 	catalog: SearchState;
 	evidence: SearchState;
-	/** Known documents without a filename yet. */
+	/** Known files without a filename yet. */
 	unnamed: number;
-	/** Active documents with filenames but without their selected evidence. */
+	/** Active files with filenames but without their selected evidence. */
 	waiting: number;
-	/** Active documents whose text is only partly searchable. */
+	/** Active files whose text is only partly searchable. */
 	partial: number;
 }
 

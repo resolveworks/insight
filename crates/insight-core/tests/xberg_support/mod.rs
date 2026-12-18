@@ -1,5 +1,5 @@
 //! A whole app over one temporary data directory, shared by the local Xberg
-//! document and research tests.
+//! file and research tests.
 //!
 //! Everything here goes through public operations: the app, storage, research
 //! and the search catalog. The record helpers write entries through public iroh
@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use insight_core::extraction::Extraction;
-use insight_core::research::{DocumentExtraction, Research, SearchResponse};
+use insight_core::research::{FileExtraction, Research, SearchResponse};
 use insight_core::search::{catalog_window, CatalogWindow};
-use insight_core::storage::{doc_key, DocumentHead, DocumentRecord, ImportOutcome, Membership};
+use insight_core::storage::{membership_key, FileHead, FileRecord, ImportOutcome, Membership};
 use insight_core::{AppState, Config};
 use iroh_blobs::Hash;
 use iroh_docs::NamespaceId;
@@ -113,34 +113,30 @@ impl App {
         self.state.research()
     }
 
-    /// One document's head; panics when the collection does not record it.
-    pub async fn head(&self, namespace: NamespaceId, document_id: &str) -> DocumentHead {
+    /// One file's head; panics when the collection does not record it.
+    pub async fn head(&self, namespace: NamespaceId, file_id: &str) -> FileHead {
         self.state
             .storage
-            .document_head(namespace, document_id)
+            .file_head(namespace, file_id)
             .await
             .unwrap()
-            .unwrap_or_else(|| panic!("collection {namespace} does not record {document_id}"))
+            .unwrap_or_else(|| panic!("collection {namespace} does not record {file_id}"))
     }
 
-    /// A document's head, when the collection records it.
-    pub async fn maybe_head(
-        &self,
-        namespace: NamespaceId,
-        document_id: &str,
-    ) -> Option<DocumentHead> {
+    /// A file's head, when the collection records it.
+    pub async fn maybe_head(&self, namespace: NamespaceId, file_id: &str) -> Option<FileHead> {
         self.state
             .storage
-            .document_head(namespace, document_id)
+            .file_head(namespace, file_id)
             .await
             .unwrap()
     }
 
-    /// The document's original bytes, when it is an active member and they are
+    /// The file's original bytes, when it is an active member and they are
     /// local.
-    pub async fn original(&self, namespace: NamespaceId, document_id: &str) -> Option<Vec<u8>> {
+    pub async fn original(&self, namespace: NamespaceId, file_id: &str) -> Option<Vec<u8>> {
         use tokio::io::AsyncReadExt;
-        let mut original = match self.research().original(namespace, document_id, None).await {
+        let mut original = match self.research().original(namespace, file_id, None).await {
             Ok(original) => original,
             Err(insight_core::ResearchError::NotFound { .. }) => return None,
             Err(error) => panic!("cannot read original: {error}"),
@@ -150,20 +146,16 @@ impl App {
         Some(bytes)
     }
 
-    /// A document's reader projection.
-    pub async fn extraction(
-        &self,
-        namespace: NamespaceId,
-        document_id: &str,
-    ) -> DocumentExtraction {
+    /// A file's reader projection.
+    pub async fn extraction(&self, namespace: NamespaceId, file_id: &str) -> FileExtraction {
         self.research()
-            .extraction(namespace, document_id, None, &[])
+            .extraction(namespace, file_id, None, &[])
             .await
             .unwrap()
     }
 
-    /// One blank-query window of the desktop document catalog.
-    pub fn documents(
+    /// One blank-query window of the desktop file catalog.
+    pub fn files(
         &self,
         namespace: NamespaceId,
         trashed: bool,
@@ -204,7 +196,7 @@ impl App {
         .unwrap_or_else(|_| panic!("pipeline did not go idle for {collection}"));
     }
 
-    /// Import one fixture through the pipeline and return its content-derived document id.
+    /// Import one fixture through the pipeline and return its content-derived file id.
     pub async fn import_file(&self, namespace: NamespaceId, name: &str, bytes: &[u8]) -> String {
         let path = self.path(name, bytes);
         self.state
@@ -219,9 +211,9 @@ impl App {
     ///
     /// Nothing is extracted: the caller's fixture states the exact text,
     /// ranges and figures it expects, and the import publishes them as the
-    /// document's extraction artifact. `Storage::publish_import` is a public
+    /// file's extraction artifact. `Storage::publish_import` is a public
     /// operation, not a test-only API.
-    pub async fn known_document(
+    pub async fn known_file(
         &self,
         namespace: NamespaceId,
         name: &str,
@@ -231,7 +223,7 @@ impl App {
         let path = self.path(name, original);
         let storage = &self.state.storage;
         let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-        let id = prepared.document_id.clone();
+        let id = prepared.file_id.clone();
         let outcome = storage
             .publish_import(namespace, prepared, extraction)
             .await
@@ -251,23 +243,18 @@ impl App {
         id
     }
 
-    /// Publish known text as a document's extraction and select it, returning
+    /// Publish known text as a file's extraction and select it, returning
     /// the artifact root a citation must name.
-    pub async fn commit_text(
-        &self,
-        namespace: NamespaceId,
-        document_id: &str,
-        text: &str,
-    ) -> String {
+    pub async fn commit_text(&self, namespace: NamespaceId, file_id: &str, text: &str) -> String {
         let root = self
             .state
             .storage
-            .publish_extraction(namespace, document_id, text_extraction(text))
+            .publish_extraction(namespace, file_id, text_extraction(text))
             .await
             .unwrap();
         self.state
             .pipeline
-            .select_extraction(namespace, document_id, &root)
+            .select_extraction(namespace, file_id, &root)
             .await
             .unwrap();
         root
@@ -306,24 +293,24 @@ impl App {
                 response
                     .hits
                     .iter()
-                    .map(|hit| hit.document_name.as_str())
+                    .map(|hit| hit.file_name.as_str())
                     .collect::<Vec<_>>()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
-    /// The complete evidence text of a ready document, read through the
+    /// The complete evidence text of a ready file, read through the
     /// research operation.
-    pub async fn full_text(&self, namespace: NamespaceId, document_id: &str) -> String {
+    pub async fn full_text(&self, namespace: NamespaceId, file_id: &str) -> String {
         let passage = self
             .research()
-            .read(namespace, document_id, 0, usize::MAX)
+            .read(namespace, file_id, 0, usize::MAX)
             .await
             .unwrap();
         assert!(
             !passage.has_more_after || passage.total_bytes > passage.citation.end_byte,
-            "a complete read of {document_id} was cut short"
+            "a complete read of {file_id} was cut short"
         );
         passage.text()
     }
@@ -343,35 +330,35 @@ impl App {
             .expect("collection exists")
     }
 
-    /// A document whose membership entry arrived but whose record content has
+    /// A file whose membership entry arrived but whose record content has
     /// not.
     ///
-    /// The `doc/` key is known, so the document is a member, but nothing can be
+    /// The `doc/` key is known, so the file is a member, but nothing can be
     /// said about its name or membership until the content arrives.
     pub async fn membership_without_content(&self, namespace: NamespaceId, name: &str) -> String {
         let original = format!("original bytes for {name}");
         let author = self.state.storage.docs().author_default().await.unwrap();
-        let record = DocumentRecord {
+        let record = FileRecord {
             name: name.to_string(),
             imported_by: author,
             imported_at: chrono::Utc::now().to_rfc3339(),
             membership: Membership::Active,
         };
         let record_bytes = serde_json::to_vec(&record).unwrap();
-        let document_id = Hash::new(original.as_bytes()).to_hex();
+        let file_id = Hash::new(original.as_bytes()).to_hex();
         let missing_hash = Hash::new(&record_bytes);
-        let document = self.open_replica(namespace).await;
-        document
+        let replica = self.open_replica(namespace).await;
+        replica
             .set_hash(
                 author,
-                doc_key(&document_id).into_bytes(),
+                membership_key(&file_id).into_bytes(),
                 missing_hash,
                 record_bytes.len() as u64,
             )
             .await
             .unwrap();
-        document.close().await.unwrap();
-        document_id
+        replica.close().await.unwrap();
+        file_id
     }
 }
 

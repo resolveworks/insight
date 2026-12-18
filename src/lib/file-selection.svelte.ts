@@ -1,27 +1,24 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
-	getMatchingDocumentIds,
-	trashDocument,
-	restoreDocument,
-	trashDocuments,
-	restoreDocuments,
-} from '#lib/api/document.js';
+	getMatchingFileIds,
+	trashFile,
+	restoreFile,
+	trashFiles,
+	restoreFiles,
+} from '#lib/api/file.js';
 import { describeError } from '#lib/api/provider.js';
-import type {
-	DocumentBatchReport,
-	DocumentWindow,
-} from '#lib/types/documents.js';
+import type { FileBatchReport, FileWindow } from '#lib/types/files.js';
 
 // A large move can outlive the listing that started it.
 type Move = { action: 'trash' | 'restore' } & (
 	| { status: 'running' }
-	| { status: 'finished'; report: DocumentBatchReport }
+	| { status: 'finished'; report: FileBatchReport }
 	| { status: 'failed'; error: string }
 );
 const moves = new SvelteMap<string, Move>();
 
 /** Selection for one listing scope, independent of which rows are rendered. */
-export function createDocumentSelection(
+export function createFileSelection(
 	collectionId: string,
 	trashed: boolean,
 	query: string,
@@ -47,7 +44,7 @@ export function createDocumentSelection(
 		matchingRequest = request;
 		error = null;
 		try {
-			const matches = await getMatchingDocumentIds(
+			const matches = await getMatchingFileIds(
 				collectionId,
 				scope.query,
 				trashed,
@@ -111,17 +108,17 @@ export function createDocumentSelection(
 				dismissResult();
 			}
 			try {
-				let report: DocumentBatchReport;
+				let report: FileBatchReport;
 				if (id === undefined) {
-					const moveBatch = trashed ? restoreDocuments : trashDocuments;
+					const moveBatch = trashed ? restoreFiles : trashFiles;
 					report = await moveBatch(collectionId, submitted);
 				} else {
-					const moveRow = trashed ? restoreDocument : trashDocument;
+					const moveRow = trashed ? restoreFile : trashFile;
 					await moveRow(collectionId, id);
 					report = { completed: 1, skipped: 0, failed: 0 };
 				}
 				// Don't discard selections made while the command was running.
-				for (const documentId of submitted) ids.delete(documentId);
+				for (const fileId of submitted) ids.delete(fileId);
 				moves.set(collectionId, { action, status: 'finished', report });
 			} catch (e) {
 				moves.set(collectionId, {
@@ -143,17 +140,17 @@ export function createDocumentSelection(
 			error = null;
 		},
 		snapshot() {
-			return { ...scope, documentIds: [...ids] };
+			return { ...scope, fileIds: [...ids] };
 		},
 		async selectAll() {
 			dismissResult();
 			await match('select');
 		},
-		reconcile(listing: DocumentWindow) {
+		reconcile(listing: FileWindow) {
 			if (!ids.size || matchingRequest || move?.status === 'running') return;
-			if (listing.documents.length === listing.total) {
+			if (listing.files.length === listing.total) {
 				// A peer may have replaced a selected member without changing the total.
-				retain(listing.documents.map(({ id }) => id));
+				retain(listing.files.map(({ id }) => id));
 			} else if (ids.size >= listing.total) {
 				// Never infer that every result is selected from one window.
 				void match('retain');
@@ -162,5 +159,5 @@ export function createDocumentSelection(
 	};
 }
 
-/** The reusable selection state for a Documents view. */
-export type DocumentSelection = ReturnType<typeof createDocumentSelection>;
+/** The reusable selection state for a Files view. */
+export type FileSelection = ReturnType<typeof createFileSelection>;

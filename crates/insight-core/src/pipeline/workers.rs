@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::index_queue::{IndexQueue, Work};
 use crate::research::summary_of;
-use crate::search::{self, CatalogDocument, DocumentBody, SearchIndex};
-use crate::storage::{DocumentHead, Storage};
+use crate::search::{self, CatalogFile, FileBody, SearchIndex};
+use crate::storage::{FileHead, Storage};
 
 // A single oversized extraction still goes through intact.
 const INDEX_BATCH: usize = 20;
@@ -63,7 +63,7 @@ pub(super) async fn reconcile(
     let mut failed = Vec::new();
     let mut changed = false;
     while let Some(batch) = work.pop() {
-        let Ok(heads) = storage.document_heads_for(ns, batch).await else {
+        let Ok(heads) = storage.file_heads_for(ns, batch).await else {
             failed.extend_from_slice(batch);
             continue;
         };
@@ -73,7 +73,7 @@ pub(super) async fn reconcile(
         for (&id, head) in batch.iter().zip(heads) {
             match head {
                 Ok(Some(head)) => {
-                    catalog.push(catalog_document(&collection, &head));
+                    catalog.push(catalog_file(&collection, &head));
                     members.push(id);
                 }
                 Ok(None) => absent.push(id),
@@ -82,7 +82,7 @@ pub(super) async fn reconcile(
         }
         if !absent.is_empty() {
             let remove = absent.iter().map(|&id| id.to_owned()).collect();
-            match index.delete_documents(collection.clone(), remove).await {
+            match index.delete_rows(collection.clone(), remove).await {
                 Ok(deleted) => {
                     changed |= deleted;
                 }
@@ -97,9 +97,9 @@ pub(super) async fn reconcile(
                 changed |= commit.changed;
                 applied.extend(members.into_iter().zip(commit.rows));
             }
-            // A malformed document can abort a whole transaction. Don't
-            // multiply disk or writer failures into per-document retries.
-            Err(error) if batch.len() > 1 && search::document_error(&error) => {
+            // A malformed index row can abort a whole transaction. Don't
+            // multiply disk or writer failures into per-row retries.
+            Err(error) if batch.len() > 1 && search::row_error(&error) => {
                 let (left, right) = batch.split_at(batch.len() / 2);
                 work.extend([right, left]);
             }
@@ -128,8 +128,8 @@ pub(super) async fn reconcile(
         .await;
 }
 
-fn catalog_document(collection: &str, head: &DocumentHead) -> CatalogDocument {
-    CatalogDocument {
+fn catalog_file(collection: &str, head: &FileHead) -> CatalogFile {
+    CatalogFile {
         collection_id: collection.to_owned(),
         summary: summary_of(head),
         selected_revision: head.selection.revision().map(str::to_owned),
@@ -157,9 +157,9 @@ async fn index_text(
             Ok(Some(evidence)) => {
                 size += evidence.text.len();
                 ids.push(id.clone());
-                bodies.push(DocumentBody {
+                bodies.push(FileBody {
                     selected_revision: revision,
-                    document_id: id,
+                    file_id: id,
                     content: evidence.text,
                     collection_id: collection.clone(),
                 });
@@ -212,8 +212,8 @@ mod tests {
     use tokio::time::timeout;
 
     use crate::pipeline::progress::{ExtractionKind, ExtractionOutcome, ProgressTracker};
-    use crate::research::DocumentStatus;
-    use crate::storage::{doc_key, selection_key, SelectionRecord};
+    use crate::research::FileStatus;
+    use crate::storage::{membership_key, selection_key, SelectionRecord};
     use crate::{search, AppEvent, Diagnostics, Extraction, PipelineProgress};
 
     use super::*;
@@ -273,16 +273,12 @@ mod tests {
             std::fs::write(&path, filename).unwrap();
             let storage = &self.storage;
             let prepared = storage.prepare_import(namespace, &path).await.unwrap();
-            let id = prepared.document_id.clone();
+            let id = prepared.file_id.clone();
             storage
                 .publish_import(namespace, prepared, extraction(body))
                 .await
                 .unwrap();
-            let head = storage
-                .document_head(namespace, &id)
-                .await
-                .unwrap()
-                .unwrap();
+            let head = storage.file_head(namespace, &id).await.unwrap().unwrap();
             (id, head.selection.revision().unwrap().to_owned())
         }
 
@@ -341,7 +337,7 @@ mod tests {
             let id = iroh_blobs::Hash::new(b"unknown-source").to_hex();
             doc.set_hash(
                 storage.docs().author_default().await.unwrap(),
-                doc_key(&id),
+                membership_key(&id),
                 iroh_blobs::Hash::new(b"not here yet"),
                 12,
             )
@@ -398,8 +394,8 @@ mod tests {
         let page =
             search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
         assert_eq!(page.total, 1);
-        assert_eq!(page.documents[0].id, id);
-        assert_eq!(page.documents[0].status, DocumentStatus::WaitingForContent);
+        assert_eq!(page.files[0].id, id);
+        assert_eq!(page.files[0].status, FileStatus::WaitingForContent);
 
         test.queue.enqueue(namespace, id.clone()).await;
         import.settle(ExtractionOutcome::Completed).await;
@@ -410,9 +406,12 @@ mod tests {
         {
             let storage = &test.storage;
             let doc = storage.docs().open(namespace).await.unwrap().unwrap();
-            doc.del(storage.docs().author_default().await.unwrap(), doc_key(&id))
-                .await
-                .unwrap();
+            doc.del(
+                storage.docs().author_default().await.unwrap(),
+                membership_key(&id),
+            )
+            .await
+            .unwrap();
             doc.close().await.unwrap();
         }
         let import = test
@@ -443,10 +442,10 @@ mod tests {
         let ns = test.namespace;
         let collection = ns.to_string();
         let (id, _) = test.publish(ns).await;
-        let head = test.storage.document_head(ns, &id).await.unwrap().unwrap();
+        let head = test.storage.file_head(ns, &id).await.unwrap().unwrap();
         // Stop at the transaction boundary between catalog and text.
         test.search_index
-            .write_catalog(vec![catalog_document(&collection, &head)])
+            .write_catalog(vec![catalog_file(&collection, &head)])
             .await
             .unwrap();
         let settings = crate::config::SettingsFile::new(test.dir.path().join("settings.json"));
@@ -477,7 +476,7 @@ mod tests {
         assert!(committed.is_active());
         let page =
             search::catalog_window(&test.index, &collection, false, "", 0, 10, None).unwrap();
-        assert_eq!(page.documents[0].partially_indexed, Some(false));
+        assert_eq!(page.files[0].partially_indexed, Some(false));
         import.settle(ExtractionOutcome::Completed).await;
         test.wait_idle(ns).await;
         pipeline.shutdown_and_join().await.unwrap();
@@ -487,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evidence_errors_leave_catalog_and_other_documents_searchable() {
+    async fn evidence_errors_leave_catalog_and_other_files_searchable() {
         let mut test = Fixture::new().await;
         let (active, _) = test.publish(test.namespace).await;
         let (other, wrong_source_root) = test
@@ -506,7 +505,7 @@ mod tests {
         let collection = test.namespace.to_string();
         let page =
             search::catalog_window(&test.index, &collection, false, "source", 0, 10, None).unwrap();
-        assert!(matches!(page.documents.as_slice(), [item] if item.id == active));
+        assert!(matches!(page.files.as_slice(), [item] if item.id == active));
         let result = search::search_index(
             &test.index,
             search::SearchParams {
@@ -518,7 +517,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(result.hits.as_slice(), [hit] if hit.document_id == other
+            matches!(result.hits.as_slice(), [hit] if hit.file_id == other
             && hit.revision == wrong_source_root)
         );
         test.stop(worker).await;
@@ -544,12 +543,12 @@ mod tests {
         test.wait_idle(test.namespace).await;
         test.queue.enqueue(test.namespace, id.clone()).await;
         assert!(!test.is_active(test.namespace).await);
-        assert!(search::indexed_document_ids(&test.index, &collection)
+        assert!(search::indexed_file_ids(&test.index, &collection)
             .unwrap()
             .is_empty());
         test.wait_idle(unrelated).await;
         assert_eq!(
-            search::indexed_document_ids(&test.index, &unrelated.to_string()).unwrap(),
+            search::indexed_file_ids(&test.index, &unrelated.to_string()).unwrap(),
             [other].into_iter().collect()
         );
 
@@ -557,7 +556,7 @@ mod tests {
         test.queue.enqueue(test.namespace, id.clone()).await;
         test.wait_idle(test.namespace).await;
         assert_eq!(
-            search::indexed_document_ids(&test.index, &collection).unwrap(),
+            search::indexed_file_ids(&test.index, &collection).unwrap(),
             [id].into_iter().collect()
         );
         test.stop(worker).await;
@@ -575,7 +574,7 @@ mod tests {
         test.queue.enqueue(test.namespace, id).await;
         assert!(!test.is_active(test.namespace).await);
         assert!(
-            search::indexed_document_ids(&test.index, &test.namespace.to_string())
+            search::indexed_file_ids(&test.index, &test.namespace.to_string())
                 .unwrap()
                 .is_empty()
         );

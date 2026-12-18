@@ -96,15 +96,15 @@ async fn assert_index_converges(
     app.wait_for_pipeline_idle(collection).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let page = app.documents(collection, false, 0, 10);
+        let page = app.files(collection, false, 0, 10);
         let results = app.search(collection, term, 10).await;
         if page.total == 1
-            && matches!(page.documents.as_slice(), [row] if row.id == id
+            && matches!(page.files.as_slice(), [row] if row.id == id
                 && row.name.as_deref() == Some(NOTE_NAME)
                 && row.is_active()
                 && row.partially_indexed == Some(false))
             && results.total_hits == 1
-            && matches!(results.hits.as_slice(), [hit] if hit.document_id == id
+            && matches!(results.hits.as_slice(), [hit] if hit.file_id == id
                 && hit.revision == revision
                 && hit.passage.quote().is_some_and(|(quote, _)| quote.revision == revision))
         {
@@ -112,7 +112,7 @@ async fn assert_index_converges(
         }
         assert!(
             Instant::now() < deadline,
-            "startup did not recover {id} at {revision}: Documents={page:?}, Research({term:?})={results:?}"
+            "startup did not recover {id} at {revision}: Files={page:?}, Research({term:?})={results:?}"
         );
         sleep(Duration::from_millis(25)).await;
     }
@@ -162,7 +162,7 @@ async fn acknowledged_trash_survives_abrupt_exit() {
     if let Some((app, collection)) = child_profile().await {
         let storage = &app.state.storage;
         let id = iroh_blobs::Hash::new(NOTE_TXT).to_hex();
-        storage.trash_document(collection, &id).await.unwrap();
+        storage.trash_file(collection, &id).await.unwrap();
         process::exit(ACKNOWLEDGED);
     }
 
@@ -254,7 +254,7 @@ async fn startup_recovers_a_missing_search_directory_from_retained_evidence() {
     let collection = app.collection("Missing search directory").await;
     // Parsing the original note cannot produce the published evidence.
     let id = app
-        .known_document(
+        .known_file(
             collection,
             NOTE_NAME,
             NOTE_TXT,

@@ -1,85 +1,85 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshCollection } from '#lib/invalidation.js';
 import type {
-	DocumentBatchReport,
-	DocumentExtraction,
-	DocumentMetadata,
-	DocumentWindow,
+	FileBatchReport,
+	FileExtraction,
+	FileMetadata,
+	FileWindow,
 	ExtractionHistoryEntry,
 	ImportCapabilities,
 	ImportFailure,
 	PipelineProgress,
 	SourceRange,
-} from '#lib/types/documents.js';
+} from '#lib/types/files.js';
 import type { OcrPreferences } from '#lib/types/ocr.js';
 
 /** Read a bounded list window starting at the anchor’s current rank or the numeric offset. */
-export async function listDocuments(
+export async function listFiles(
 	collectionId: string,
 	query: string,
 	trashed = false,
 	offset = 0,
 	limit = 50,
-	anchorDocumentId?: string | null,
-): Promise<DocumentWindow> {
-	return invoke<DocumentWindow>('get_documents', {
+	anchorFileId?: string | null,
+): Promise<FileWindow> {
+	return invoke<FileWindow>('get_files', {
 		collectionId,
 		query,
 		trashed,
 		offset,
 		limit,
-		...(anchorDocumentId !== undefined && { anchorDocumentId }),
+		...(anchorFileId !== undefined && { anchorFileId }),
 	});
 }
 
-/** Read all matching document IDs, without fetching their rows. */
-export function getMatchingDocumentIds(
+/** Read all matching file IDs, without fetching their rows. */
+export function getMatchingFileIds(
 	collectionId: string,
 	query: string,
 	trashed: boolean,
 ): Promise<string[]> {
-	return invoke('get_matching_document_ids', {
+	return invoke('get_matching_file_ids', {
 		collectionId,
 		query,
 		trashed,
 	});
 }
 
-/** Trash selected documents, then re-read the collection and its listing. */
-export async function trashDocuments(
+/** Trash selected files, then re-read the collection and its listing. */
+export async function trashFiles(
 	collectionId: string,
-	documentIds: string[],
-): Promise<DocumentBatchReport> {
-	const report = await invoke<DocumentBatchReport>('trash_documents', {
+	fileIds: string[],
+): Promise<FileBatchReport> {
+	const report = await invoke<FileBatchReport>('trash_files', {
 		collectionId,
-		documentIds,
+		fileIds,
 	});
 	await refreshCollection(collectionId);
 	return report;
 }
 
-/** Restore selected documents, then re-read the collection and its listing. */
-export async function restoreDocuments(
+/** Restore selected files, then re-read the collection and its listing. */
+export async function restoreFiles(
 	collectionId: string,
-	documentIds: string[],
-): Promise<DocumentBatchReport> {
-	const report = await invoke<DocumentBatchReport>('restore_documents', {
+	fileIds: string[],
+): Promise<FileBatchReport> {
+	const report = await invoke<FileBatchReport>('restore_files', {
 		collectionId,
-		documentIds,
+		fileIds,
 	});
 	await refreshCollection(collectionId);
 	return report;
 }
 
-/** Re-extract, returning the new revision for a single successful document. */
-export async function reextractDocuments(
+/** Re-extract, returning the new revision for a single successful file. */
+export async function reextractFiles(
 	collectionId: string,
-	documentIds: string[],
+	fileIds: string[],
 	preferences: OcrPreferences,
 ): Promise<string | null> {
-	const revision = await invoke<string | null>('reextract_documents', {
+	const revision = await invoke<string | null>('reextract_files', {
 		collectionId,
-		documentIds,
+		fileIds,
 		preferences,
 	});
 	await refreshCollection(collectionId);
@@ -87,66 +87,66 @@ export async function reextractDocuments(
 }
 
 /** Read one member's metadata without reading an extraction. */
-export async function getDocument(
+export async function getFile(
 	collectionId: string,
-	documentId: string,
-): Promise<DocumentMetadata> {
-	return invoke<DocumentMetadata>('get_document', {
+	fileId: string,
+): Promise<FileMetadata> {
+	return invoke<FileMetadata>('get_file', {
 		collectionId,
-		documentId,
+		fileId,
 	});
 }
 
 /** Read the complete canonical Markdown from the current or named extraction. */
-export async function getDocumentExtraction(
+export async function getFileExtraction(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 	revision: string | null,
 	ranges: SourceRange[],
-): Promise<DocumentExtraction> {
-	return invoke<DocumentExtraction>('get_document_extraction', {
+): Promise<FileExtraction> {
+	return invoke<FileExtraction>('get_file_extraction', {
 		collectionId,
-		documentId,
+		fileId,
 		revision,
 		ranges,
 	});
 }
 
-/** Read a document's extraction history in backend order, newest first. */
+/** Read a file's extraction history in backend order, newest first. */
 export async function getExtractionHistory(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 ): Promise<ExtractionHistoryEntry[]> {
 	return invoke<ExtractionHistoryEntry[]>('get_extraction_history', {
 		collectionId,
-		documentId,
+		fileId,
 	});
 }
 
 /** Load a retained figure's raw bytes from the named extraction. */
-export async function getDocumentFigure(
+export async function getFileFigure(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 	revision: string,
 	occurrence: number,
 ): Promise<ArrayBuffer> {
-	return invoke<ArrayBuffer>('get_document_figure', {
+	return invoke<ArrayBuffer>('get_file_figure', {
 		collectionId,
-		documentId,
+		fileId,
 		revision,
 		occurrence,
 	});
 }
 
-/** Open a document's stored original in the OS default handler. */
-export async function openDocumentOriginal(
+/** Open a file's stored original in the OS default handler. */
+export async function openFileOriginal(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 	revision: string | null,
 ): Promise<void> {
-	await invoke('open_document_original', {
+	await invoke('open_file_original', {
 		collectionId,
-		documentId,
+		fileId,
 		revision,
 	});
 }
@@ -154,28 +154,28 @@ export async function openDocumentOriginal(
 /** Select an extraction for search and research, queue reindexing, then re-read. */
 export async function selectExtraction(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 	revision: string,
 ): Promise<void> {
-	await invoke('select_extraction', { collectionId, documentId, revision });
+	await invoke('select_extraction', { collectionId, fileId, revision });
 	await refreshCollection(collectionId);
 }
 
-/** Trash a document, then re-read the collection and its listing. */
-export async function trashDocument(
+/** Trash a file, then re-read the collection and its listing. */
+export async function trashFile(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 ): Promise<void> {
-	await invoke('trash_document', { collectionId, documentId });
+	await invoke('trash_file', { collectionId, fileId });
 	await refreshCollection(collectionId);
 }
 
-/** Restore a trashed document, then re-read the collection and its listing. */
-export async function restoreDocument(
+/** Restore a trashed file, then re-read the collection and its listing. */
+export async function restoreFile(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 ): Promise<void> {
-	await invoke('restore_document', { collectionId, documentId });
+	await invoke('restore_file', { collectionId, fileId });
 	await refreshCollection(collectionId);
 }
 

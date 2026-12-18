@@ -6,7 +6,7 @@
 		HTMLLiAttributes,
 		'style' | 'aria-posinset' | 'aria-setsize' | 'inert'
 	> {
-		'data-document-id'?: string;
+		'data-file-id'?: string;
 		variant?: 'card' | 'nav';
 		active?: boolean;
 		selected?: boolean;

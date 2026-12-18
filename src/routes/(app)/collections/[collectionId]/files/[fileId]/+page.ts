@@ -1,17 +1,17 @@
 import {
-	getDocument,
-	getDocumentExtraction,
+	getFile,
+	getFileExtraction,
 	getExtractionHistory,
-} from '#lib/api/document.js';
+} from '#lib/api/file.js';
 import { describeError } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { PageLoad } from './$types';
 
 const readProblems = {
-	document_not_found: 'This document is not available',
+	file_not_found: 'This file is not available',
 	artifact_not_found: 'This extraction is not retained',
 	waiting_for_content: 'Waiting for content',
-	not_extracted: 'This document has no readable extraction',
+	not_extracted: 'This file has no readable extraction',
 };
 
 /** Do not turn operational failures into claims about the extraction's availability. */
@@ -33,21 +33,21 @@ function readProblem(error: unknown) {
 	throw error;
 }
 
-async function loadDocumentMetadata(collectionId: string, documentId: string) {
+async function loadFileMetadata(collectionId: string, fileId: string) {
 	try {
 		return {
-			document: await getDocument(collectionId, documentId),
+			file: await getFile(collectionId, fileId),
 			problem: null,
 		};
 	} catch (error) {
-		return { document: null, problem: readProblem(error) };
+		return { file: null, problem: readProblem(error) };
 	}
 }
 
-async function loadExtractionHistory(collectionId: string, documentId: string) {
+async function loadExtractionHistory(collectionId: string, fileId: string) {
 	try {
 		return {
-			entries: await getExtractionHistory(collectionId, documentId),
+			entries: await getExtractionHistory(collectionId, fileId),
 			error: null,
 		};
 	} catch (error) {
@@ -55,9 +55,9 @@ async function loadExtractionHistory(collectionId: string, documentId: string) {
 	}
 }
 
-async function readDocument(
+async function readFile(
 	collectionId: string,
-	documentId: string,
+	fileId: string,
 	revisions: string[],
 ) {
 	const revision = revisions[0] ?? null;
@@ -65,25 +65,22 @@ async function readDocument(
 		revisions.length > 1 ||
 		(revision !== null && (!revision || revision.trim() !== revision))
 	) {
-		const { document, problem } = await loadDocumentMetadata(
-			collectionId,
-			documentId,
-		);
-		return document === null
-			? { kind: 'problem' as const, document, revision: null, problem }
-			: { kind: 'invalid' as const, document, revision: null };
+		const { file, problem } = await loadFileMetadata(collectionId, fileId);
+		return file === null
+			? { kind: 'problem' as const, file, revision: null, problem }
+			: { kind: 'invalid' as const, file, revision: null };
 	}
 
 	try {
-		const extraction = await getDocumentExtraction(
+		const extraction = await getFileExtraction(
 			collectionId,
-			documentId,
+			fileId,
 			revision,
 			[],
 		);
 		return {
 			kind: 'read' as const,
-			document: extraction.document,
+			file: extraction.file,
 			revision,
 			extraction,
 		};
@@ -91,23 +88,23 @@ async function readDocument(
 		const problem = readProblem(error);
 		// Metadata can restore the header and actions, but cannot override the
 		// exact read's error (a named extraction may sync before membership).
-		const { document } = await loadDocumentMetadata(collectionId, documentId);
-		return { kind: 'problem' as const, document, revision, problem };
+		const { file } = await loadFileMetadata(collectionId, fileId);
+		return { kind: 'problem' as const, file, revision, problem };
 	}
 }
 
 export const load: PageLoad = async ({ params, depends, url }) => {
-	const { collectionId, documentId } = params;
+	const { collectionId, fileId } = params;
 	depends(dataKeys.collection(collectionId));
-	const view = await readDocument(
+	const view = await readFile(
 		collectionId,
-		documentId,
+		fileId,
 		url.searchParams.getAll('rev'),
 	);
 	// The reader needn't wait for the other versions' metadata.
 	const history =
-		view.document?.membership.state === 'active'
-			? loadExtractionHistory(collectionId, documentId)
+		view.file?.membership.state === 'active'
+			? loadExtractionHistory(collectionId, fileId)
 			: null;
 	return { view, history };
 };

@@ -2,7 +2,7 @@
 //!
 //! Every error serializes as `{"code": "...", ...}` so the frontend matches on
 //! a stable, app-owned code instead of parsing text. The research failures keep
-//! the distinctions the reader and the chat citations depend on: a document
+//! the distinctions the reader and the chat citations depend on: a file
 //! that is not there, one whose content has not downloaded, one whose
 //! extraction failed, and a root that is not retained in the collection are
 //! distinct states, never one generic "not found" and never empty content.
@@ -18,18 +18,18 @@ use serde::Serialize;
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum CommandError {
     /// The collection does not record an active member with this id.
-    DocumentNotFound {
-        /// The document that was asked for.
-        document_id: String,
+    FileNotFound {
+        /// The file that was asked for.
+        file_id: String,
         /// Human-readable explanation.
         message: String,
     },
 
-    /// The document has no readable extraction: none was published yet, or the
+    /// The file has no readable extraction: none was published yet, or the
     /// extractor could not read the file.
     NotExtracted {
-        /// The document that was asked for.
-        document_id: String,
+        /// The file that was asked for.
+        file_id: String,
         /// What the collection records instead.
         message: String,
     },
@@ -37,16 +37,16 @@ pub enum CommandError {
     /// A record is known, but its content (membership, evidence or original
     /// bytes) has not downloaded yet.
     WaitingForContent {
-        /// The document that was asked for.
-        document_id: String,
+        /// The file that was asked for.
+        file_id: String,
         /// What is still missing.
         message: String,
     },
 
-    /// The collection does not retain the named extraction for this document.
+    /// The collection does not retain the named extraction for this file.
     ArtifactNotFound {
-        /// The document that was cited.
-        document_id: String,
+        /// The file that was cited.
+        file_id: String,
         /// The revision the caller passed.
         revision: String,
         /// Human-readable explanation.
@@ -98,45 +98,45 @@ pub enum CommandError {
 }
 
 impl CommandError {
-    /// The document does not exist in this collection, or is not an active
+    /// The file does not exist in this collection, or is not an active
     /// member.
-    pub fn document_not_found(document_id: impl Into<String>) -> Self {
-        let document_id = document_id.into();
-        Self::DocumentNotFound {
-            message: format!("document {document_id} is not an active member of this collection"),
-            document_id,
+    pub fn file_not_found(file_id: impl Into<String>) -> Self {
+        let file_id = file_id.into();
+        Self::FileNotFound {
+            message: format!("file {file_id} is not an active member of this collection"),
+            file_id,
         }
     }
 
-    /// The document has no readable extraction.
-    pub fn not_extracted(document_id: impl Into<String>, message: impl Into<String>) -> Self {
+    /// The file has no readable extraction.
+    pub fn not_extracted(file_id: impl Into<String>, message: impl Into<String>) -> Self {
         Self::NotExtracted {
-            document_id: document_id.into(),
+            file_id: file_id.into(),
             message: message.into(),
         }
     }
 
-    /// The document's content has not downloaded yet.
-    pub fn waiting_for_content(document_id: impl Into<String>, message: impl Into<String>) -> Self {
+    /// The file's content has not downloaded yet.
+    pub fn waiting_for_content(file_id: impl Into<String>, message: impl Into<String>) -> Self {
         Self::WaitingForContent {
-            document_id: document_id.into(),
+            file_id: file_id.into(),
             message: message.into(),
         }
     }
 
-    /// The exact extraction is not retained for this document.
-    pub fn artifact_not_found(document_id: impl Into<String>, revision: impl Into<String>) -> Self {
-        let (document_id, revision) = (document_id.into(), revision.into());
+    /// The exact extraction is not retained for this file.
+    pub fn artifact_not_found(file_id: impl Into<String>, revision: impl Into<String>) -> Self {
+        let (file_id, revision) = (file_id.into(), revision.into());
         Self::ArtifactNotFound {
             message: format!(
-                "revision {revision} of document {document_id} is not retained in this collection"
+                "revision {revision} of file {file_id} is not retained in this collection"
             ),
-            document_id,
+            file_id,
             revision,
         }
     }
 
-    /// The requested range is not a range of the document's text.
+    /// The requested range is not a range of the file's text.
     pub fn invalid_range(message: impl Into<String>) -> Self {
         Self::InvalidRange {
             message: message.into(),
@@ -189,7 +189,7 @@ impl CommandError {
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DocumentNotFound { message, .. }
+            Self::FileNotFound { message, .. }
             | Self::NotExtracted { message, .. }
             | Self::WaitingForContent { message, .. }
             | Self::ArtifactNotFound { message, .. }
@@ -209,22 +209,20 @@ impl std::error::Error for CommandError {}
 impl From<ResearchError> for CommandError {
     fn from(error: ResearchError) -> Self {
         match error {
-            ResearchError::NotFound { document_id } => Self::document_not_found(document_id),
-            ResearchError::NotExtracted {
-                document_id,
-                message,
-            } => Self::not_extracted(document_id, message),
-            ResearchError::WaitingForContent { document_id } => Self::waiting_for_content(
-                document_id.clone(),
-                format!("document {document_id}'s content has not downloaded yet"),
+            ResearchError::NotFound { file_id } => Self::file_not_found(file_id),
+            ResearchError::NotExtracted { file_id, message } => {
+                Self::not_extracted(file_id, message)
+            }
+            ResearchError::WaitingForContent { file_id } => Self::waiting_for_content(
+                file_id.clone(),
+                format!("file {file_id}'s content has not downloaded yet"),
             ),
             ResearchError::EmptyFindQuery | ResearchError::SearchChecking => {
                 Self::internal(error.to_string())
             }
-            ResearchError::ArtifactNotFound {
-                document_id,
-                revision,
-            } => Self::artifact_not_found(document_id, revision),
+            ResearchError::ArtifactNotFound { file_id, revision } => {
+                Self::artifact_not_found(file_id, revision)
+            }
             ResearchError::InvalidRange { message } => Self::invalid_range(message),
             ResearchError::Storage(error) => Self::storage(error.to_string()),
         }

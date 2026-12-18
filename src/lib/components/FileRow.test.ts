@@ -1,12 +1,12 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { expect, it, vi } from 'vitest';
-import DocumentRow from './DocumentRow.svelte';
+import FileRow from './FileRow.svelte';
 
-it('lets an unnamed document be deselected, but not selected individually', async () => {
+it('lets an unnamed file be deselected, but not selected individually', async () => {
 	const onSelect = vi.fn();
-	const row = render(DocumentRow, {
+	const row = render(FileRow, {
 		props: {
-			document: {
+			file: {
 				id: 'unnamed',
 				name: null,
 				membership: null,
@@ -27,7 +27,7 @@ it('lets an unnamed document be deselected, but not selected individually', asyn
 		},
 	});
 	const checkbox = screen.getByRole('checkbox', {
-		name: 'Select Document unnamed',
+		name: 'Select File unnamed',
 	});
 	expect(checkbox).toBeDisabled();
 

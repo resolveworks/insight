@@ -11,12 +11,12 @@ import { goto } from '$app/navigation';
 import Page from './+page.svelte';
 import { load } from './+page';
 import type { CollectionSharingStatus } from '#lib/types/sharing.js';
-import type { Collection } from '#lib/types/documents.js';
+import type { Collection } from '#lib/types/files.js';
 
 const collection: Collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 const providerStatus = { family: null, model: null, error: null };
@@ -157,7 +157,7 @@ describe('Collection settings actions', () => {
 			await within(dialog).findByText('invitation-123'),
 		).toBeInTheDocument();
 		expect(dialog).toHaveTextContent(
-			'Anyone with this invitation can view and change all documents, including those in Trash. Access cannot be revoked.',
+			'Anyone with this invitation can view and change all files, including those in Trash. Access cannot be revoked.',
 		);
 		expect(dialog).toHaveTextContent(
 			'Both of you must be online for the first sync.',
@@ -313,7 +313,7 @@ describe('Collection settings actions', () => {
 
 		renderPage();
 		expect(
-			screen.getByText(/Stored document data remains on disk/),
+			screen.getByText(/Stored file data remains on disk/),
 		).toBeInTheDocument();
 		await fireEvent.click(
 			screen.getByRole('button', { name: 'Remove collection' }),

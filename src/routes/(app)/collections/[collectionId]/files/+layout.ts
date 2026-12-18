@@ -1,4 +1,4 @@
-import { getImportFailures } from '#lib/api/document.js';
+import { getImportFailures } from '#lib/api/file.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { LayoutLoad } from './$types';
 

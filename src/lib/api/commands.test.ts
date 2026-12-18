@@ -2,10 +2,7 @@ import { searchCoverage } from '../../tests/fixtures/pipeline';
 import { describe, it, expect, vi } from 'vitest';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
-import type {
-	DocumentExtraction,
-	DocumentMetadata,
-} from '#lib/types/documents.js';
+import type { FileExtraction, FileMetadata } from '#lib/types/files.js';
 import type { OcrPreferences } from '#lib/types/ocr.js';
 import {
 	collectionDisplayName,
@@ -17,19 +14,19 @@ import {
 	shareCollection,
 } from './collection';
 import {
-	reextractDocuments,
-	getDocument,
-	getDocumentFigure,
-	getDocumentExtraction,
+	reextractFiles,
+	getFile,
+	getFileFigure,
+	getFileExtraction,
 	getImportCapabilities,
 	getImportFailures,
 	getPipelineProgress,
-	listDocuments,
-	openDocumentOriginal,
-	restoreDocument,
+	listFiles,
+	openFileOriginal,
+	restoreFile,
 	startImport,
-	trashDocument,
-} from './document';
+	trashFile,
+} from './file';
 import {
 	deleteConversation,
 	listConversations,
@@ -40,7 +37,7 @@ import {
 const collection = {
 	id: 'col1',
 	name: 'Climate Research',
-	document_count: 2,
+	file_count: 2,
 };
 
 const sharingStatus = {
@@ -57,16 +54,16 @@ const sharingStatus = {
 	},
 };
 
-const documentMetadata: DocumentMetadata = {
+const fileMetadata: FileMetadata = {
 	name: 'report.pdf',
 	membership: { state: 'active' },
 	imported_by: 'a1b2c3d4e5f6',
 	imported_at: '2024-01-15T10:30:00Z',
 };
 
-const documentSummary = {
+const fileSummary = {
 	id: 'doc1',
-	...documentMetadata,
+	...fileMetadata,
 	status: {
 		status: 'selected',
 		mime: 'application/pdf',
@@ -74,16 +71,16 @@ const documentSummary = {
 	partially_indexed: false,
 };
 
-const documentWindow = {
+const fileWindow = {
 	offset: 0,
 	total: 1,
-	documents: [documentSummary],
+	files: [fileSummary],
 	version: 'catalog-1',
 };
 
-const extraction: DocumentExtraction = {
-	document_id: 'doc1',
-	document: documentMetadata,
+const extraction: FileExtraction = {
+	file_id: 'doc1',
+	file: fileMetadata,
 	revision: 'rev1',
 	current_revision: 'rev2',
 	created_at: '2024-01-16T10:30:00Z',
@@ -199,18 +196,18 @@ describe('Collection display names', () => {
 	});
 });
 
-describe('Document commands', () => {
+describe('File commands', () => {
 	it('browses the active first window with an empty filename query', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentWindow;
+			if (cmd === 'get_files') return fileWindow;
 		});
 
-		expect(await listDocuments('col1', '')).toEqual(documentWindow);
+		expect(await listFiles('col1', '')).toEqual(fileWindow);
 		expect(invoked).toEqual([
 			{
-				cmd: 'get_documents',
+				cmd: 'get_files',
 				args: {
 					collectionId: 'col1',
 					query: '',
@@ -227,20 +224,20 @@ describe('Document commands', () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'get_documents') return documentWindow;
+			if (cmd === 'get_files') return fileWindow;
 		});
 
-		await listDocuments('col1', 'annual report', true, 25, 10, 'doc1');
+		await listFiles('col1', 'annual report', true, 25, 10, 'doc1');
 		expect(invoked).toEqual([
 			{
-				cmd: 'get_documents',
+				cmd: 'get_files',
 				args: {
 					collectionId: 'col1',
 					query: 'annual report',
 					trashed: true,
 					offset: 25,
 					limit: 10,
-					anchorDocumentId: 'doc1',
+					anchorFileId: 'doc1',
 				},
 			},
 		]);
@@ -253,18 +250,18 @@ describe('Document commands', () => {
 		];
 		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'get_document') return documentMetadata;
-			if (cmd === 'get_document_extraction') {
+			if (cmd === 'get_file') return fileMetadata;
+			if (cmd === 'get_file_extraction') {
 				invoked.push(args);
 				return extraction;
 			}
 		});
-		expect(await getDocument('col1', 'doc1')).toEqual(documentMetadata);
-		expect(await getDocumentExtraction('col1', 'doc1', 'rev1', ranges)).toEqual(
+		expect(await getFile('col1', 'doc1')).toEqual(fileMetadata);
+		expect(await getFileExtraction('col1', 'doc1', 'rev1', ranges)).toEqual(
 			extraction,
 		);
 		expect(invoked).toEqual([
-			{ collectionId: 'col1', documentId: 'doc1', revision: 'rev1', ranges },
+			{ collectionId: 'col1', fileId: 'doc1', revision: 'rev1', ranges },
 		]);
 		expect(invalidate).not.toHaveBeenCalled();
 	});
@@ -275,13 +272,13 @@ describe('Document commands', () => {
 			invoked.push({ cmd, args: commandArgs(args) });
 		});
 
-		await getDocumentFigure('col1', 'doc1', 'rev1', 2);
+		await getFileFigure('col1', 'doc1', 'rev1', 2);
 		expect(invoked).toEqual([
 			{
-				cmd: 'get_document_figure',
+				cmd: 'get_file_figure',
 				args: {
 					collectionId: 'col1',
-					documentId: 'doc1',
+					fileId: 'doc1',
 					revision: 'rev1',
 					occurrence: 2,
 				},
@@ -289,18 +286,18 @@ describe('Document commands', () => {
 		]);
 	});
 
-	it('opens a document’s original without re-reading anything', async () => {
+	it('opens a file’s original without re-reading anything', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
-			if (cmd === 'open_document_original') return null;
+			if (cmd === 'open_file_original') return null;
 		});
 
-		expect(await openDocumentOriginal('col1', 'doc1', 'rev1')).toBeUndefined();
+		expect(await openFileOriginal('col1', 'doc1', 'rev1')).toBeUndefined();
 		expect(invoked).toEqual([
 			{
-				cmd: 'open_document_original',
-				args: { collectionId: 'col1', documentId: 'doc1', revision: 'rev1' },
+				cmd: 'open_file_original',
+				args: { collectionId: 'col1', fileId: 'doc1', revision: 'rev1' },
 			},
 		]);
 		expect(invalidate).not.toHaveBeenCalled();
@@ -315,17 +312,17 @@ describe('Document commands', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
-	it('re-reads the collection and its documents after a trash', async () => {
+	it('re-reads the collection and its files after a trash', async () => {
 		mockIPC((cmd, args) => {
 			if (
-				cmd === 'trash_document' &&
+				cmd === 'trash_file' &&
 				commandArgs(args).collectionId === 'col1' &&
-				commandArgs(args).documentId === 'doc1'
+				commandArgs(args).fileId === 'doc1'
 			)
 				return null;
 		});
 
-		await trashDocument('col1', 'doc1');
+		await trashFile('col1', 'doc1');
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
@@ -334,7 +331,7 @@ describe('Document commands', () => {
 		let finish!: () => void;
 		const invoked = vi.fn();
 		mockIPC((cmd) => {
-			if (cmd === 'trash_document') {
+			if (cmd === 'trash_file') {
 				invoked();
 				return new Promise<void>((resolve) => {
 					finish = resolve;
@@ -342,7 +339,7 @@ describe('Document commands', () => {
 			}
 		});
 
-		const pending = trashDocument('col1', 'doc1');
+		const pending = trashFile('col1', 'doc1');
 		await vi.waitFor(() => expect(invoked).toHaveBeenCalled());
 		expect(invalidate).not.toHaveBeenCalled();
 
@@ -351,12 +348,12 @@ describe('Document commands', () => {
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
-	it('re-reads the collection and its documents after a restore', async () => {
+	it('re-reads the collection and its files after a restore', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'restore_document') return null;
+			if (cmd === 'restore_file') return null;
 		});
 
-		await restoreDocument('col1', 'doc1');
+		await restoreFile('col1', 'doc1');
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
@@ -365,7 +362,7 @@ describe('Document commands', () => {
 		let finish!: () => void;
 		const invoked = vi.fn();
 		mockIPC((cmd) => {
-			if (cmd === 'restore_document') {
+			if (cmd === 'restore_file') {
 				invoked();
 				return new Promise<void>((resolve) => {
 					finish = resolve;
@@ -373,7 +370,7 @@ describe('Document commands', () => {
 			}
 		});
 
-		const pending = restoreDocument('col1', 'doc1');
+		const pending = restoreFile('col1', 'doc1');
 		await vi.waitFor(() => expect(invoked).toHaveBeenCalled());
 		expect(invalidate).not.toHaveBeenCalled();
 
@@ -385,7 +382,7 @@ describe('Document commands', () => {
 	it('re-reads the collection after creating another extraction', async () => {
 		const invoked: unknown[] = [];
 		mockIPC((cmd, args) => {
-			if (cmd === 'reextract_documents') {
+			if (cmd === 'reextract_files') {
 				invoked.push(args);
 				return 'new-revision';
 			}
@@ -398,17 +395,17 @@ describe('Document commands', () => {
 			paddle_model: null,
 			detect_page_orientation: false,
 		};
-		expect(await reextractDocuments('col1', ['doc1'], preferences)).toBe(
+		expect(await reextractFiles('col1', ['doc1'], preferences)).toBe(
 			'new-revision',
 		);
 		expect(invoked).toEqual([
-			{ collectionId: 'col1', documentIds: ['doc1'], preferences },
+			{ collectionId: 'col1', fileIds: ['doc1'], preferences },
 		]);
 		expect(invalidate).toHaveBeenCalledWith('app:collections', true);
 		expect(invalidate).toHaveBeenCalledWith('app:collection:col1', true);
 	});
 
-	it('re-reads the collection and its documents after an import', async () => {
+	it('re-reads the collection and its files after an import', async () => {
 		const invoked: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 		mockIPC((cmd, args) => {
 			invoked.push({ cmd, args: commandArgs(args) });
@@ -427,10 +424,10 @@ describe('Document commands', () => {
 
 	it('propagates a failed mutation without re-reading', async () => {
 		mockIPC((cmd) => {
-			if (cmd === 'trash_document') throw new Error('not writable');
+			if (cmd === 'trash_file') throw new Error('not writable');
 		});
 
-		await expect(trashDocument('col1', 'doc1')).rejects.toThrow('not writable');
+		await expect(trashFile('col1', 'doc1')).rejects.toThrow('not writable');
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 

@@ -1,15 +1,12 @@
 <script lang="ts">
-	import { getDocumentFigure } from '#lib/api/document.js';
+	import { getFileFigure } from '#lib/api/file.js';
 	import { describeError } from '#lib/api/provider.js';
-	import type {
-		DocumentExtraction,
-		SourceRange,
-	} from '#lib/types/documents.js';
+	import type { FileExtraction, SourceRange } from '#lib/types/files.js';
 	import { renderCanonicalMarkdown } from './canonical-markdown.js';
 
 	interface Props {
 		collectionId: string;
-		extraction: DocumentExtraction;
+		extraction: FileExtraction;
 		ranges?: SourceRange[];
 		figure?: number;
 		/** Scope landing and lazy figures to an independent reader viewport. */
@@ -98,7 +95,7 @@
 	}
 
 	$effect(() => {
-		const { document_id, revision, figures } = extraction;
+		const { file_id, revision, figures } = extraction;
 		const collection = collectionId;
 		const root = scrollContainer;
 		const selected = figure;
@@ -114,9 +111,9 @@
 
 		async function load(occurrence: number) {
 			try {
-				const bytes = await getDocumentFigure(
+				const bytes = await getFileFigure(
 					collection,
-					document_id,
+					file_id,
 					revision,
 					occurrence,
 				);
@@ -176,7 +173,7 @@
 </script>
 
 <article
-	aria-label="Document extraction"
+	aria-label="File extraction"
 	class="reader-markdown text-neutral-800"
 	bind:this={article}
 >

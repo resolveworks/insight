@@ -18,7 +18,7 @@ use crate::storage::ImportOutcome;
 use super::progress::{ExtractionKind, ExtractionOutcome, ExtractionRequest};
 use super::Pipeline;
 
-// Xberg parallelizes inside a document, and milli also needs CPU. Limit both
+// Xberg parallelizes inside a file, and milli also needs CPU. Limit both
 // the number of parsers and the original bytes they can load. A larger original
 // takes the entire byte budget, rather than being rejected.
 const STORE_LANES: usize = 2;
@@ -59,8 +59,8 @@ impl Default for ImportAdmission {
 }
 
 impl ImportAdmission {
-    fn candidate(&self, namespace_id: NamespaceId, document_id: &str) -> Candidate<'_> {
-        let key = (namespace_id, document_id.to_owned());
+    fn candidate(&self, namespace_id: NamespaceId, file_id: &str) -> Candidate<'_> {
+        let key = (namespace_id, file_id.to_owned());
         let mut active = self
             .candidates
             .lock()
@@ -129,8 +129,8 @@ fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
 }
 
 enum Source {
-    File(PathBuf),
-    Document(String),
+    Path(PathBuf),
+    FileId(String),
 }
 
 impl ExtractionRequest {
@@ -164,7 +164,7 @@ impl Pipeline {
         self.run_extractions(
             namespace_id,
             ExtractionKind::Import,
-            paths.into_iter().map(Source::File),
+            paths.into_iter().map(Source::Path),
             self.ocr_preferences()?,
         )
         .await
@@ -172,23 +172,23 @@ impl Pipeline {
     }
 
     /// Make each successful re-extraction main, retaining earlier extractions.
-    /// Returns the published revision for a single distinct document, if successful.
-    /// Per-document failures and skips are retained in collection progress.
-    pub async fn reextract_documents(
+    /// Returns the published revision for a single distinct file, if successful.
+    /// Per-file failures and skips are retained in collection progress.
+    pub async fn reextract_files(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
         preferences: OcrPreferences,
     ) -> anyhow::Result<Option<String>> {
         preferences.validate()?;
-        let ids: HashSet<_> = document_ids.into_iter().collect();
+        let ids: HashSet<_> = file_ids.into_iter().collect();
         if ids.is_empty() {
             return Ok(None);
         }
         self.run_extractions(
             namespace_id,
             ExtractionKind::Reextraction,
-            ids.into_iter().map(Source::Document),
+            ids.into_iter().map(Source::FileId),
             preferences,
         )
         .await
@@ -245,7 +245,7 @@ impl Pipeline {
         cancel: &CancellationToken,
     ) -> Option<String> {
         let (outcome, revision) = match source {
-            Source::File(path) => match self
+            Source::Path(path) => match self
                 .import_file(namespace_id, &path, request, ocr, cancel)
                 .await
             {
@@ -258,8 +258,8 @@ impl Pipeline {
                     None,
                 ),
             },
-            Source::Document(id) => match self
-                .reextract_document(namespace_id, &id, request, ocr, cancel)
+            Source::FileId(id) => match self
+                .reextract_file(namespace_id, &id, request, ocr, cancel)
                 .await
             {
                 Ok(Some(revision)) => (ExtractionOutcome::Completed, Some(revision)),
@@ -290,27 +290,23 @@ impl Pipeline {
         if prepared.duplicate {
             return Ok(());
         }
-        let document_id = prepared.document_id.clone();
+        let file_id = prepared.file_id.clone();
 
-        let candidate = self.imports.candidate(namespace_id, &document_id);
+        let candidate = self.imports.candidate(namespace_id, &file_id);
         let key = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("local operation cancelled"),
             key = candidate.lane.as_ref().expect("live import candidate").lock() => key,
         };
         check_cancelled(cancel)?;
-        if self
-            .storage
-            .has_document_member(namespace_id, &document_id)
-            .await?
-        {
+        if self.storage.has_file_member(namespace_id, &file_id).await? {
             return Ok(());
         }
         // Extraction and bulk publication share the same lane; no parsed
         // artifacts wait in a queue.
         let outcome = {
             let _extraction = self.imports.extraction(prepared.size, cancel).await?;
-            let bytes = self.original_bytes(&document_id, cancel).await?;
+            let bytes = self.original_bytes(&file_id, cancel).await?;
             let extraction = request.read(bytes, &prepared.name, ocr, cancel).await?;
             // Once publication starts, drain it through catalog, selection and
             // membership writes even if the operation is subsequently cancelled.
@@ -321,21 +317,21 @@ impl Pipeline {
         drop(key);
         drop(candidate);
         if outcome == ImportOutcome::Published {
-            self.index_queue.enqueue(namespace_id, document_id).await;
+            self.index_queue.enqueue(namespace_id, file_id).await;
         }
         Ok(())
     }
 
     async fn original_bytes(
         &self,
-        document_id: &str,
+        file_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<Vec<u8>> {
         check_cancelled(cancel)?;
         self.storage
-            .blob(document_id)
+            .blob(file_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("original {document_id} is unavailable"))
+            .ok_or_else(|| anyhow::anyhow!("original {file_id} is unavailable"))
     }
 
     fn ocr_preferences(&self) -> anyhow::Result<OcrPreferences> {
@@ -348,11 +344,11 @@ impl Pipeline {
         Ok(ocr)
     }
 
-    /// Return the new revision, or None if the document is no longer eligible.
-    async fn reextract_document(
+    /// Return the new revision, or None if the file is no longer eligible.
+    async fn reextract_file(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         request: &ExtractionRequest,
         ocr: &OcrPreferences,
         cancel: &CancellationToken,
@@ -360,35 +356,31 @@ impl Pipeline {
         check_cancelled(cancel)?;
         if self
             .storage
-            .active_document(namespace_id, document_id)
+            .active_file(namespace_id, file_id)
             .await?
             .is_none()
         {
             return Ok(None);
         }
-        let Some(size) = self.storage.original_size(document_id).await? else {
+        let Some(size) = self.storage.original_size(file_id).await? else {
             return Ok(None);
         };
         let _extraction = self.imports.extraction(size, cancel).await?;
         // Admission may wait behind other work. Check again at the point
         // of use, without requiring the selected extraction to be local.
         check_cancelled(cancel)?;
-        let Some(record) = self
-            .storage
-            .active_document(namespace_id, document_id)
-            .await?
-        else {
+        let Some(record) = self.storage.active_file(namespace_id, file_id).await? else {
             return Ok(None);
         };
-        let Some(bytes) = self.storage.blob(document_id).await? else {
+        let Some(bytes) = self.storage.blob(file_id).await? else {
             return Ok(None);
         };
         let extraction = request.read(bytes, &record.name, ocr, cancel).await?;
         let revision = self
             .storage
-            .publish_extraction(namespace_id, document_id, extraction)
+            .publish_extraction(namespace_id, file_id, extraction)
             .await?;
-        self.select_and_enqueue(namespace_id, document_id, &revision)
+        self.select_and_enqueue(namespace_id, file_id, &revision)
             .await?;
         Ok(Some(revision))
     }

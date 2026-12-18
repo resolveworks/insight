@@ -26,7 +26,7 @@
 {#each kinds as kind (kind)}
 	{@const activity = progress?.[kind]}
 	{@const importing = kind === 'import'}
-	{@const label = importing ? 'Importing files' : 'Re-extracting documents'}
+	{@const label = importing ? 'Importing files' : 'Re-extracting files'}
 	{@const title = importing ? 'Import' : 'Re-extraction'}
 	{@const complete = now < (activityCompleteUntil(collectionId, kind) ?? 0)}
 	{@const issues = activity && (activity.failed > 0 || activity.skipped > 0)}
@@ -41,7 +41,7 @@
 					{label} · {activity.done.toLocaleString()} of {activity.total.toLocaleString()}
 				</p>
 				<progress
-					aria-label={importing ? 'Files finished' : 'Documents finished'}
+					aria-label={label}
 					value={activity.done}
 					max={activity.total}
 					class="h-1.5 max-w-48 min-w-12 flex-1 accent-neutral-800"
@@ -71,7 +71,7 @@
 					{:else if activity.failed}
 						{title} finished with errors.
 					{:else if activity.skipped}
-						{title} finished with skipped documents.
+						{title} finished with skipped files.
 					{:else if complete}
 						{title} complete.
 					{/if}

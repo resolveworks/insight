@@ -43,7 +43,7 @@ describe('Collection workspace load for an unknown collection', () => {
 	});
 
 	it('shows a failed load and retries the collection', async () => {
-		page.url = new URL('http://localhost/collections/missing/documents');
+		page.url = new URL('http://localhost/collections/missing/files');
 		page.params = { collectionId: 'missing' };
 		page.status = 500;
 		page.error = { message: 'storage unavailable', status: 500 };
@@ -51,7 +51,7 @@ describe('Collection workspace load for an unknown collection', () => {
 		render(ErrorPage);
 
 		expect(
-			screen.getByText('Failed to load documents: storage unavailable'),
+			screen.getByText('Failed to load files: storage unavailable'),
 		).toBeInTheDocument();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));

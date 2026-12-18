@@ -8,8 +8,8 @@ use milli::Index;
 use tokio::sync::Mutex;
 
 use super::{
-    delete_documents, delete_documents_by_collection, index_bodies_batch, write_catalog_batch,
-    CatalogCommit, CatalogDocument, DocumentBody,
+    delete_collection_rows, delete_rows, index_bodies_batch, write_catalog_batch, CatalogCommit,
+    CatalogFile, FileBody,
 };
 
 /// The device-local search index.
@@ -61,44 +61,37 @@ impl SearchIndex {
     /// Commit catalog metadata independently of evidence.
     pub(crate) async fn write_catalog(
         &self,
-        documents: Vec<CatalogDocument>,
+        files: Vec<CatalogFile>,
     ) -> anyhow::Result<CatalogCommit> {
-        self.write(move |index, config| write_catalog_batch(index, config, documents))
+        self.write(move |index, config| write_catalog_batch(index, config, files))
             .await
     }
 
     /// Index whole bodies in one transaction and return the IDs with partial coverage.
-    pub(crate) async fn index_bodies(
-        &self,
-        documents: Vec<DocumentBody>,
-    ) -> anyhow::Result<Vec<String>> {
-        self.write(move |index, config| index_bodies_batch(index, config, documents))
+    pub(crate) async fn index_bodies(&self, files: Vec<FileBody>) -> anyhow::Result<Vec<String>> {
+        self.write(move |index, config| index_bodies_batch(index, config, files))
             .await
     }
 
-    /// Delete several documents' index records from one collection.
+    /// Delete several files' index records from one collection.
     ///
     /// Returns whether any records were deleted. Missing records are ignored.
-    pub async fn delete_documents(
+    pub async fn delete_rows(
         &self,
         collection_id: String,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
     ) -> anyhow::Result<bool> {
-        self.write(move |index, config| {
-            delete_documents(index, config, &collection_id, &document_ids)
-        })
-        .await
+        self.write(move |index, config| delete_rows(index, config, &collection_id, &file_ids))
+            .await
     }
 
-    /// Delete every document index record in a collection, returning the count.
-    pub(crate) async fn delete_collection_documents(
+    /// Delete every file index record in a collection, returning the count.
+    pub(crate) async fn delete_collection_rows(
         &self,
         collection_id: String,
     ) -> anyhow::Result<usize> {
-        self.write(move |index, config| {
-            delete_documents_by_collection(index, config, &collection_id)
-        })
-        .await
+        self.write(move |index, config| delete_collection_rows(index, config, &collection_id))
+            .await
     }
 }
 
@@ -108,7 +101,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::research::{DocumentStatus, DocumentSummary, MembershipView};
+    use crate::research::{FileStatus, FileSummary, MembershipView};
     use crate::search;
     use iroh_blobs::Hash;
     use tempfile::tempdir;
@@ -119,19 +112,19 @@ mod tests {
         (dir, SearchIndex::new(index))
     }
 
-    fn document(collection_id: &str, document_id: &str) -> CatalogDocument {
-        CatalogDocument {
+    fn file(collection_id: &str, file_id: &str) -> CatalogFile {
+        CatalogFile {
             collection_id: collection_id.to_string(),
             selected_revision: Some("test-revision".to_string()),
             membership_hash: Some(Hash::new(b"membership")),
             selection_hash: Some(Hash::new(b"selection")),
-            summary: DocumentSummary {
-                id: document_id.to_string(),
+            summary: FileSummary {
+                id: file_id.to_string(),
                 name: Some("test.pdf".to_string()),
                 membership: Some(MembershipView::Active),
                 imported_by: None,
                 imported_at: None,
-                status: DocumentStatus::Selected {
+                status: FileStatus::Selected {
                     mime: "text/plain".to_string(),
                 },
                 partially_indexed: None,
@@ -139,9 +132,9 @@ mod tests {
         }
     }
 
-    fn body(document_id: &str, revision: &str) -> DocumentBody {
-        DocumentBody {
-            document_id: document_id.to_string(),
+    fn body(file_id: &str, revision: &str) -> FileBody {
+        FileBody {
+            file_id: file_id.to_string(),
             content: "indexed evidence".to_string(),
             selected_revision: revision.to_string(),
             collection_id: "col".to_string(),
@@ -154,28 +147,22 @@ mod tests {
         let visible = || {
             search::catalog_window(index.reader(), "col", false, "", 0, 10, None)
                 .unwrap()
-                .documents
+                .files
         };
-        index
-            .write_catalog(vec![document("col", "doc")])
-            .await
-            .unwrap();
+        index.write_catalog(vec![file("col", "doc")]).await.unwrap();
         index
             .index_bodies(vec![body("doc", "test-revision")])
             .await
             .unwrap();
-        let mut unresolved = document("col", "doc");
+        let mut unresolved = file("col", "doc");
         unresolved.summary.name = None;
         unresolved.summary.membership = None;
-        unresolved.summary.status = DocumentStatus::WaitingForContent;
+        unresolved.summary.status = FileStatus::WaitingForContent;
         unresolved.membership_hash = None;
         index.write_catalog(vec![unresolved]).await.unwrap();
         assert_eq!(visible()[0].name, None);
         assert_eq!(visible()[0].partially_indexed, None);
-        index
-            .write_catalog(vec![document("col", "doc")])
-            .await
-            .unwrap();
+        index.write_catalog(vec![file("col", "doc")]).await.unwrap();
         assert_eq!(visible()[0].partially_indexed, Some(false));
     }
 
@@ -183,13 +170,11 @@ mod tests {
     async fn failed_catalog_write_never_leaves_an_earlier_chunk_committed() {
         let (_dir, search_index) = test_index();
         let index = search_index.reader();
-        let mut documents: Vec<_> = (0..20).map(|id| document("col", &id.to_string())).collect();
-        documents.push(document("col", "invalid id!"));
+        let mut files: Vec<_> = (0..20).map(|id| file("col", &id.to_string())).collect();
+        files.push(file("col", "invalid id!"));
 
-        assert!(search_index.write_catalog(documents).await.is_err());
-        assert!(search::indexed_document_ids(index, "col")
-            .unwrap()
-            .is_empty());
+        assert!(search_index.write_catalog(files).await.is_err());
+        assert!(search::indexed_file_ids(index, "col").unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -197,7 +182,7 @@ mod tests {
         let (_dir, search_index) = test_index();
         let index = search_index.reader();
         search_index
-            .write_catalog(vec![document("col", "doc1"), document("col", "doc2")])
+            .write_catalog(vec![file("col", "doc1"), file("col", "doc2")])
             .await
             .unwrap();
         assert!(search_index
@@ -208,7 +193,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(
-            search::indexed_document_ids(index, "col").unwrap(),
+            search::indexed_file_ids(index, "col").unwrap(),
             HashSet::from(["doc1".into(), "doc2".into()])
         );
         let result = search::search_index(
@@ -231,24 +216,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn document_deletion_is_scoped_to_collection() {
+    async fn row_deletion_is_scoped_to_collection() {
         let (_dir, search_index) = test_index();
         let index = search_index.reader();
         search_index
-            .write_catalog(vec![document("col1", "doc1"), document("col2", "doc1")])
+            .write_catalog(vec![file("col1", "doc1"), file("col2", "doc1")])
             .await
             .unwrap();
 
         let deleted = search_index
-            .delete_documents("col1".to_string(), vec!["doc1".to_string()])
+            .delete_rows("col1".to_string(), vec!["doc1".to_string()])
             .await
             .unwrap();
         assert!(deleted);
-        assert!(search::indexed_document_ids(index, "col1")
-            .unwrap()
-            .is_empty());
+        assert!(search::indexed_file_ids(index, "col1").unwrap().is_empty());
         assert_eq!(
-            search::indexed_document_ids(index, "col2").unwrap(),
+            search::indexed_file_ids(index, "col2").unwrap(),
             HashSet::from(["doc1".into()])
         );
     }
@@ -258,7 +241,7 @@ mod tests {
         let (dir, search_index) = test_index();
         let blocker = search_index.reader().write_txn().unwrap();
         {
-            let write = search_index.write_catalog(vec![document("col", "doc1")]);
+            let write = search_index.write_catalog(vec![file("col", "doc1")]);
             tokio::pin!(write);
             // Submit the write while LMDB cannot commit it yet, then stop
             // awaiting its result.
@@ -277,7 +260,7 @@ mod tests {
 
         let reopened = search::open_index(dir.path()).unwrap();
         assert_eq!(
-            search::indexed_document_ids(&reopened, "col").unwrap(),
+            search::indexed_file_ids(&reopened, "col").unwrap(),
             HashSet::from(["doc1".into()])
         );
     }

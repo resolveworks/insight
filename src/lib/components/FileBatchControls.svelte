@@ -1,15 +1,15 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { documentCountLabel } from '#lib/api/collection.js';
-	import type { DocumentSelection } from '#lib/document-selection.svelte.js';
+	import { fileCountLabel } from '#lib/api/collection.js';
+	import type { FileSelection } from '#lib/file-selection.svelte.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
 	import ReextractDialog from './ReextractDialog.svelte';
 
 	interface Props {
-		selection: DocumentSelection;
+		selection: FileSelection;
 		focusSearch: () => void;
 		collectionName: string;
 		total: number;
@@ -27,7 +27,7 @@
 		disabled,
 		selectAllDisabled,
 	}: Props = $props();
-	type Batch = ReturnType<DocumentSelection['snapshot']> & {
+	type Batch = ReturnType<FileSelection['snapshot']> & {
 		collectionName: string;
 	};
 	let confirmation = $state.raw<Batch | null>(null);
@@ -48,7 +48,7 @@
 		if (!selection.result) return '';
 		const { completed, skipped, failed } = selection.result.report;
 		return [
-			`${documentCountLabel(completed)} ${selection.result.action === 'restore' ? 'restored' : 'moved to Trash'}.`,
+			`${fileCountLabel(completed)} ${selection.result.action === 'restore' ? 'restored' : 'moved to Trash'}.`,
 			skipped && `${skipped} skipped.`,
 			failed && `${failed} failed.`,
 		]
@@ -80,7 +80,7 @@
 
 {#if total > 0 || selection.count || selection.matching || summary || selection.result || selection.moving}
 	<section
-		aria-label="Document selection"
+		aria-label="File selection"
 		class="flex min-h-8.5 flex-wrap items-center gap-2 border-l border-transparent pl-4 max-sm:gap-1 max-sm:[&>button]:px-2"
 	>
 		{#if total > 0}
@@ -88,8 +88,8 @@
 				type="checkbox"
 				bind:this={master}
 				aria-label={selection.scope.query
-					? 'Select all matching documents'
-					: 'Select all documents'}
+					? 'Select all matching files'
+					: 'Select all files'}
 				class="mr-2 size-4 shrink-0 accent-neutral-800 focus-visible:focus-ring"
 				disabled={disabled ||
 					selectAllDisabled ||
@@ -111,7 +111,7 @@
 			class="text-sm text-neutral-600 tabular-nums"
 		>
 			{selection.matching
-				? 'Selecting documents…'
+				? 'Selecting files…'
 				: selection.count
 					? `${selection.count} selected`
 					: summary}
@@ -155,7 +155,7 @@
 				{#if !selection.scope.trashed && selection.result.action === 'trash' && selection.result.report.completed}
 					<a
 						class="ml-1 font-medium underline underline-offset-2 focus-visible:focus-ring"
-						href={resolve(`collections/${collectionId}/documents?view=trash`)}
+						href={resolve(`collections/${collectionId}/files?view=trash`)}
 					>
 						View Trash
 					</a>
@@ -166,19 +166,19 @@
 {/if}
 
 {#if selection.error}<Alert>
-		Couldn’t select documents: {selection.error}
+		Couldn’t select files: {selection.error}
 	</Alert>{/if}
 {#if selection.moveError}<Alert>{selection.moveError}</Alert>{/if}
 {#if submissionError}<Alert>{submissionError}</Alert>{/if}
 
 {#if confirmation}
 	{@const batch = confirmation}
-	{@const count = batch.documentIds.length}
-	{@const target = `${count} selected ${count === 1 ? 'document' : 'documents'} in “${batch.collectionName}”`}
+	{@const count = batch.fileIds.length}
+	{@const target = `${count} selected ${count === 1 ? 'file' : 'files'} in “${batch.collectionName}”`}
 	<ReextractDialog
-		title="Re-extract selected documents"
+		title="Re-extract selected files"
 		collectionId={batch.collectionId}
-		documentIds={batch.documentIds}
+		fileIds={batch.fileIds}
 		onError={(error) => (submissionError = error)}
 		onClose={() => (confirmation = null)}
 	>

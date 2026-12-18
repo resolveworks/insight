@@ -6,26 +6,26 @@
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import TabNav from '#lib/components/TabNav.svelte';
-	import DocumentBatchControls from '#lib/components/DocumentBatchControls.svelte';
-	import DocumentRow from '#lib/components/DocumentRow.svelte';
+	import FileBatchControls from '#lib/components/FileBatchControls.svelte';
+	import FileRow from '#lib/components/FileRow.svelte';
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ImportFailures from './ImportFailures.svelte';
-	import { getImportCapabilities, startImport } from '#lib/api/document.js';
-	import { documentCountLabel } from '#lib/api/collection.js';
+	import { getImportCapabilities, startImport } from '#lib/api/file.js';
+	import { fileCountLabel } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
-	import { createDocumentSelection } from '#lib/document-selection.svelte.js';
+	import { createFileSelection } from '#lib/file-selection.svelte.js';
 	import {
 		isCatalogComplete,
 		pipelineProgressFor,
 	} from '#lib/pipeline.svelte.js';
 	import type { PageProps } from './$types';
-	import type { DocumentsView } from './+page';
+	import type { FilesView } from './+page';
 	import {
-		createDocumentViewport,
-		DOCUMENT_ROW_PITCH,
-	} from './document-viewport.svelte.js';
+		createFileViewport,
+		FILE_ROW_PITCH,
+	} from './file-viewport.svelte.js';
 
 	let { data }: PageProps = $props();
 
@@ -45,11 +45,9 @@
 	const trashed = $derived(view === 'trash');
 	const query = $derived(data.query);
 	let draftQuery = $derived(data.query);
-	const selection = $derived(
-		createDocumentSelection(collectionId, trashed, query),
-	);
+	const selection = $derived(createFileSelection(collectionId, trashed, query));
 	const changingQuery = $derived(draftQuery !== query);
-	const searchLabel = $derived(trashed ? 'Search Trash' : 'Search documents');
+	const searchLabel = $derived(trashed ? 'Search Trash' : 'Search files');
 	const searching = $derived(query.trim() !== '');
 	const progress = $derived(pipelineProgressFor(collectionId));
 	const importing = $derived(progress?.import?.active ?? false);
@@ -59,9 +57,9 @@
 	const unnamed = $derived(search?.unnamed ?? 0);
 	const catalogNotice = $derived(
 		hideRows
-			? 'Checking the document list…'
+			? 'Checking the file list…'
 			: search?.catalog === 'incomplete'
-				? 'The document list may be incomplete or out of date.'
+				? 'The file list may be incomplete or out of date.'
 				: null,
 	);
 
@@ -70,7 +68,7 @@
 	});
 
 	const scope = $derived(JSON.stringify([collectionId, view, query]));
-	const viewport = createDocumentViewport(
+	const viewport = createFileViewport(
 		() => ({
 			scope,
 			collectionId,
@@ -95,7 +93,7 @@
 		untrack(() => selection.reconcile(viewport.listing));
 	});
 	const canImport = $derived(
-		collection.name !== null || collection.document_count > 0 || total > 0,
+		collection.name !== null || collection.file_count > 0 || total > 0,
 	);
 	const processing = $derived(progress?.active ?? false);
 
@@ -103,22 +101,22 @@
 		if (importing && (search?.catalog === 'updating' || catalogComplete)) {
 			return total > 0 ? `${total} shown` : '';
 		}
-		if (search?.catalog === 'updating') return 'Updating the document list…';
+		if (search?.catalog === 'updating') return 'Updating the file list…';
 		if (!catalogComplete || total === 0) return '';
 		return searching
-			? `${total} matching ${total === 1 ? 'document' : 'documents'}`
-			: documentCountLabel(total);
+			? `${total} matching ${total === 1 ? 'file' : 'files'}`
+			: fileCountLabel(total);
 	});
 
 	let navigation: symbol | undefined;
 
-	function listingHref(target: DocumentsView, filename: string) {
+	function listingHref(target: FilesView, filename: string) {
 		const params = new URLSearchParams({
 			...(target === 'trash' && { view: target }),
 			...(filename && { q: filename }),
 		});
 		return resolve(
-			`collections/${collectionId}/documents${params.size ? `?${params}` : ''}`,
+			`collections/${collectionId}/files${params.size ? `?${params}` : ''}`,
 		);
 	}
 
@@ -149,7 +147,7 @@
 				multiple: true,
 				filters: [
 					{
-						name: 'Supported documents',
+						name: 'Supported files',
 						extensions,
 					},
 				],
@@ -159,7 +157,7 @@
 		}
 	}
 
-	async function importDocuments() {
+	async function importFiles() {
 		const target = collectionId;
 		importError = null;
 		try {
@@ -212,14 +210,14 @@
 					/>
 				</div>
 				<TabNav
-					label="Document views"
+					label="File views"
 					variant="switch"
 					activeId={view}
 					items={[
 						{
-							id: 'documents',
-							label: 'Documents',
-							href: listingHref('documents', draftQuery),
+							id: 'files',
+							label: 'Files',
+							href: listingHref('files', draftQuery),
 						},
 						{
 							id: 'trash',
@@ -233,14 +231,14 @@
 						<Button
 							variant="solid"
 							disabled={pickingFiles}
-							onclick={importDocuments}
+							onclick={importFiles}
 						>
 							<Icon name="plus" /> Add files
 						</Button>
 					</div>
 				{/if}
 			</div>
-			<DocumentBatchControls
+			<FileBatchControls
 				focusSearch={() => searchField?.focus()}
 				{selection}
 				{summary}
@@ -267,7 +265,7 @@
 				{#if catalogNotice}<p>{catalogNotice}</p>{/if}
 				{#if unnamed > 0}
 					<p>
-						Waiting for filenames to sync for {documentCountLabel(unnamed)}.
+						Waiting for filenames to sync for {fileCountLabel(unnamed)}.
 					</p>
 				{/if}
 			</Alert>
@@ -278,7 +276,7 @@
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<section
 		bind:this={region}
-		aria-label="Document results"
+		aria-label="File results"
 		onkeydown={viewport.onkeydown}
 		class="relative [overflow-anchor:none]"
 	>
@@ -287,17 +285,17 @@
 		<div
 			bind:this={entry}
 			role="group"
-			aria-label="Scroll document results"
-			aria-describedby={total > 0 ? 'document-scroll-help' : undefined}
+			aria-label="Scroll file results"
+			aria-describedby={total > 0 ? 'file-scroll-help' : undefined}
 			tabindex={total > 0 ? 0 : -1}
 			class="pointer-events-none absolute inset-x-0 z-10 rounded-lg focus-visible:focus-ring"
-			style:top={`${viewport.visible.start * DOCUMENT_ROW_PITCH}px`}
-			style:height={`${total ? (viewport.visible.end - viewport.visible.start) * DOCUMENT_ROW_PITCH : 1}px`}
+			style:top={`${viewport.visible.start * FILE_ROW_PITCH}px`}
+			style:height={`${total ? (viewport.visible.end - viewport.visible.start) * FILE_ROW_PITCH : 1}px`}
 		></div>
 		{#if total === 0 && catalogComplete && (!importing || trashed)}
 			{#if searching}
 				<EmptyState
-					title="No matching documents"
+					title="No matching files"
 					description="Try a different search or clear the search box."
 				/>
 			{:else if collection.name === null && !processing}
@@ -305,41 +303,39 @@
 			{:else if trashed}
 				<EmptyState title="Trash is empty" />
 			{:else if processing}
-				<p role="status" class="text-sm text-neutral-600">
-					Processing documents…
-				</p>
+				<p role="status" class="text-sm text-neutral-600">Processing files…</p>
 			{:else if data.trashOnly}
-				<EmptyState title="All documents are in Trash" />
+				<EmptyState title="All files are in Trash" />
 			{:else}
-				<EmptyState title="No documents yet" />
+				<EmptyState title="No files yet" />
 			{/if}
 		{:else if total > 0}
-			<p id="document-scroll-help" class="sr-only">
+			<p id="file-scroll-help" class="sr-only">
 				Use arrow keys or Page Up and Page Down to scroll. Tab to reach visible
-				document controls.
+				file controls.
 			</p>
 			<ul
-				aria-label={trashed ? 'Trash' : 'Documents'}
+				aria-label={trashed ? 'Trash' : 'Files'}
 				aria-busy={viewport.loading}
 				role="list"
-				class="document-list relative list-none"
-				style:height={`${total * DOCUMENT_ROW_PITCH}px`}
+				class="file-list relative list-none"
+				style:height={`${total * FILE_ROW_PITCH}px`}
 			>
-				{#each viewport.rows as document, index (document.id)}
+				{#each viewport.rows as file, index (file.id)}
 					{@const rank = viewport.start + index}
-					<DocumentRow
-						{document}
+					<FileRow
+						{file}
 						{collectionId}
 						{rank}
 						total={catalogComplete ? total : undefined}
-						style={`top: ${rank * DOCUMENT_ROW_PITCH}px; height: ${DOCUMENT_ROW_PITCH - 8}px`}
+						style={`top: ${rank * FILE_ROW_PITCH}px; height: ${FILE_ROW_PITCH - 8}px`}
 						inert={rank < viewport.visible.start ||
 							rank >= viewport.visible.end}
-						busy={changingQuery || selection.busy(document.id)}
-						onMove={() => selection.move(document.id)}
-						selected={selection.has(document.id)}
+						busy={changingQuery || selection.busy(file.id)}
+						onMove={() => selection.move(file.id)}
+						selected={selection.has(file.id)}
 						selectionDisabled={changingQuery || selection.matching}
-						onSelect={(selected) => selection.set(document.id, selected)}
+						onSelect={(selected) => selection.set(file.id, selected)}
 					/>
 				{/each}
 			</ul>
@@ -350,7 +346,7 @@
 				>
 					{#if viewport.error}
 						<Alert>
-							Couldn’t load documents: {viewport.error}
+							Couldn’t load files: {viewport.error}
 							{#snippet action()}
 								<Button
 									variant="outline"
@@ -369,7 +365,7 @@
 							role="status"
 							class="rounded-lg bg-neutral-100 p-4 text-sm text-neutral-700"
 						>
-							Loading documents…
+							Loading files…
 						</p>
 					{/if}
 				</div>
@@ -379,7 +375,7 @@
 </Page>
 
 <style>
-	.document-list > :global(li) {
+	.file-list > :global(li) {
 		position: absolute;
 		inset-inline: 0;
 		padding-block: 0.25rem;

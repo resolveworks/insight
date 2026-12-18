@@ -230,12 +230,12 @@ impl Pipeline {
     pub async fn select_extraction(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         extraction: &str,
     ) -> anyhow::Result<()> {
         let _operation = self.operations.enter(namespace_id)?;
         let result = self
-            .select_and_enqueue(namespace_id, document_id, extraction)
+            .select_and_enqueue(namespace_id, file_id, extraction)
             .await;
         self.index_queue.content_changed().await;
         result
@@ -246,15 +246,15 @@ impl Pipeline {
     async fn select_and_enqueue(
         &self,
         namespace_id: NamespaceId,
-        document_id: &str,
+        file_id: &str,
         extraction: &str,
     ) -> anyhow::Result<()> {
         let result = self
             .storage
-            .select_extraction(namespace_id, document_id, extraction)
+            .select_extraction(namespace_id, file_id, extraction)
             .await;
         self.index_queue
-            .enqueue(namespace_id, document_id.to_string())
+            .enqueue(namespace_id, file_id.to_string())
             .await;
         result
     }
@@ -267,7 +267,7 @@ impl Pipeline {
     }
 
     /// Hide a retained source and update its catalog row before returning.
-    pub async fn trash_document(
+    pub async fn trash_file(
         self: &Arc<Self>,
         namespace: NamespaceId,
         id: &str,
@@ -276,7 +276,7 @@ impl Pipeline {
     }
 
     /// Restore a source and update its catalog row without invoking a parser.
-    pub async fn restore_document(
+    pub async fn restore_file(
         self: &Arc<Self>,
         namespace: NamespaceId,
         id: &str,
@@ -299,9 +299,9 @@ impl Pipeline {
             let _operation = operation;
             let storage = &pipeline.storage;
             let result = if trash {
-                storage.trash_document(namespace, &id).await
+                storage.trash_file(namespace, &id).await
             } else {
-                storage.restore_document(namespace, &id).await
+                storage.restore_file(namespace, &id).await
             };
             if result.is_ok() {
                 pipeline.update_membership_catalog(namespace, &[&id]).await;
@@ -315,8 +315,8 @@ impl Pipeline {
         .await?
     }
 
-    async fn update_membership_catalog(&self, namespace_id: NamespaceId, document_ids: &[&str]) {
-        if document_ids.is_empty() {
+    async fn update_membership_catalog(&self, namespace_id: NamespaceId, file_ids: &[&str]) {
+        if file_ids.is_empty() {
             return;
         }
         let _writer = self.index_queue.writer.lock().await;
@@ -328,7 +328,7 @@ impl Pipeline {
             &self.search_index,
             &self.index_queue,
             namespace_id,
-            document_ids,
+            file_ids,
         )
         .await;
     }

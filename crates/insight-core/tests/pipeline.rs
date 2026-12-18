@@ -137,9 +137,9 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     assert_eq!(
         hits.len(),
         1,
-        "the published document is indexed in the background"
+        "the published file is indexed in the background"
     );
-    assert_eq!(hits[0].document_id, Hash::new(good_bytes).to_hex());
+    assert_eq!(hits[0].file_id, Hash::new(good_bytes).to_hex());
 
     assert!(progress.listing_revision > 0);
     let import = progress.import.unwrap();
@@ -148,11 +148,7 @@ async fn failed_files_are_not_published_and_do_not_discard_the_batch() {
     assert_eq!(import.failed, 2);
     let broken_id = Hash::new(broken_bytes).to_hex();
     assert!(
-        !state
-            .storage
-            .has_document_member(ns, &broken_id)
-            .await
-            .unwrap(),
+        !state.storage.has_file_member(ns, &broken_id).await.unwrap(),
         "parser failure never published membership"
     );
     state.shutdown().await.unwrap();
@@ -169,7 +165,7 @@ async fn interrupted_staging_does_not_publish_on_restart() {
         .prepare_import(ns, &interrupted)
         .await
         .unwrap();
-    let unpublished_id = prepared.document_id.clone();
+    let unpublished_id = prepared.file_id.clone();
     drop(prepared);
     let config = state.config.clone();
     state.shutdown().await.unwrap();
@@ -179,7 +175,7 @@ async fn interrupted_staging_does_not_publish_on_restart() {
     wait_for_pipeline_idle(&state, &ns.to_string()).await;
     assert!(!state
         .storage
-        .has_document_member(ns, &unpublished_id)
+        .has_file_member(ns, &unpublished_id)
         .await
         .unwrap());
     assert!(
@@ -233,7 +229,7 @@ async fn overlapping_same_hash_imports_keep_one_label_and_one_extraction() {
     assert_eq!((import.total, import.done, import.failed), (2, 2, 0));
 
     let id = Hash::new(bytes).to_hex();
-    let head = state.storage.document_head(ns, &id).await.unwrap().unwrap();
+    let head = state.storage.file_head(ns, &id).await.unwrap().unwrap();
     // The publication winner is not required to be the first submission.
     assert!(matches!(
         head.record.unwrap().name.as_str(),
@@ -293,7 +289,7 @@ async fn import_finishes_with_a_readable_publication_while_the_index_writer_is_b
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].document_id, id);
+    assert_eq!(hits[0].file_id, id);
     assert_eq!(hits[0].revision, stored.revision);
     state.shutdown().await.unwrap();
 }
@@ -364,8 +360,8 @@ async fn graceful_shutdown_indexes_every_acknowledged_import_before_reopen() {
         (COUNT, COUNT),
         "reopened catalog rows and body search hits must cover every acknowledged import"
     );
-    let catalog_ids: BTreeSet<_> = catalog.documents.into_iter().map(|row| row.id).collect();
-    let hit_ids: BTreeSet<_> = result.hits.into_iter().map(|hit| hit.document_id).collect();
+    let catalog_ids: BTreeSet<_> = catalog.files.into_iter().map(|row| row.id).collect();
+    let hit_ids: BTreeSet<_> = result.hits.into_iter().map(|hit| hit.file_id).collect();
     assert_eq!(catalog_ids, ids);
     assert_eq!(hit_ids, ids);
 }
@@ -387,12 +383,12 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
         .await
         .unwrap();
 
-    // Simulate a lost row while the document is in trash. Verification can
+    // Simulate a lost row while the file is in trash. Verification can
     // recover the catalog entry without indexing the trashed evidence.
-    state.storage.trash_document(ns, id).await.unwrap();
+    state.storage.trash_file(ns, id).await.unwrap();
     assert!(state
         .search_index
-        .delete_documents(collection.clone(), vec![id.clone()])
+        .delete_rows(collection.clone(), vec![id.clone()])
         .await
         .unwrap());
     state.watch_namespace(ns).await.unwrap();
@@ -408,10 +404,10 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     )
     .unwrap();
     assert_eq!(trashed.total, 1);
-    assert_eq!(&trashed.documents[0].id, id);
-    assert!(!trashed.documents[0].is_active());
+    assert_eq!(&trashed.files[0].id, id);
+    assert!(!trashed.files[0].is_active());
 
-    state.pipeline.restore_document(ns, id).await.unwrap();
+    state.pipeline.restore_file(ns, id).await.unwrap();
     let page = search::catalog_window(
         state.search_index.reader(),
         &collection,
@@ -423,7 +419,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
     )
     .unwrap();
     assert_eq!(page.total, 1);
-    assert_eq!(&page.documents[0].id, id);
+    assert_eq!(&page.files[0].id, id);
 
     wait_for_pipeline_idle(&state, &collection).await;
     let result = state
@@ -432,7 +428,7 @@ async fn restoring_a_catalog_only_row_queues_its_retained_evidence() {
         .await
         .unwrap();
     assert_eq!(result.total_hits, 1);
-    assert_eq!(&result.hits[0].document_id, id);
+    assert_eq!(&result.hits[0].file_id, id);
     assert_eq!(result.hits[0].revision, stored.revision);
     state.shutdown().await.unwrap();
 }
@@ -455,7 +451,7 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     })
     .await;
     wait_for_idle(&mut events, &collection).await;
-    let indexed = search::indexed_document_ids(state.search_index.reader(), &collection).unwrap();
+    let indexed = search::indexed_file_ids(state.search_index.reader(), &collection).unwrap();
     assert_eq!(indexed.len(), 1);
     assert!(indexed.contains(&Hash::new(existing_bytes).to_hex()));
 
@@ -500,7 +496,7 @@ async fn removing_a_collection_cancels_the_pending_import_and_deletes_search_rec
     assert!(state.pipeline.get_progress(&collection).await.is_none());
     assert!(!state.storage.collection_exists(ns).await.unwrap());
     assert!(
-        search::indexed_document_ids(state.search_index.reader(), &collection)
+        search::indexed_file_ids(state.search_index.reader(), &collection)
             .unwrap()
             .is_empty()
     );

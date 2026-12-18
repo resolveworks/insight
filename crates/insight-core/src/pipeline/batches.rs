@@ -1,4 +1,4 @@
-//! Request-scoped document actions check current iroh records and report one
+//! Request-scoped file actions check current iroh records and report one
 //! outcome per distinct ID.
 
 use std::collections::HashSet;
@@ -49,37 +49,37 @@ impl BatchReport {
 impl Pipeline {
     /// Trash currently active members and refresh their catalog rows before
     /// returning. Lost catalog writes do not undo a membership change.
-    pub async fn trash_documents(
+    pub async fn trash_files(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
     ) -> anyhow::Result<BatchReport> {
-        self.change_membership_batch(namespace_id, document_ids, MembershipChange::Trash)
+        self.change_membership_batch(namespace_id, file_ids, MembershipChange::Trash)
             .await
     }
 
     /// Restore currently trashed members and refresh their catalog rows without
     /// extracting anything or changing the selected extraction.
-    pub async fn restore_documents(
+    pub async fn restore_files(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
     ) -> anyhow::Result<BatchReport> {
-        self.change_membership_batch(namespace_id, document_ids, MembershipChange::Restore)
+        self.change_membership_batch(namespace_id, file_ids, MembershipChange::Restore)
             .await
     }
 
     async fn change_membership_batch(
         self: &Arc<Self>,
         namespace_id: NamespaceId,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
         change: MembershipChange,
     ) -> anyhow::Result<BatchReport> {
         let operation = self.operations.enter(namespace_id)?;
         let pipeline = self.clone();
         Ok(tokio::spawn(async move {
             pipeline
-                .run_membership_batch(namespace_id, document_ids, change, operation.cancel())
+                .run_membership_batch(namespace_id, file_ids, change, operation.cancel())
                 .await
         })
         .await?)
@@ -88,11 +88,11 @@ impl Pipeline {
     async fn run_membership_batch(
         &self,
         namespace_id: NamespaceId,
-        document_ids: Vec<String>,
+        file_ids: Vec<String>,
         change: MembershipChange,
         cancel: &CancellationToken,
     ) -> BatchReport {
-        let unique: HashSet<_> = document_ids.into_iter().collect();
+        let unique: HashSet<_> = file_ids.into_iter().collect();
         let ids: Vec<_> = unique.iter().map(String::as_str).collect();
         let mut report = BatchReport::default();
         for chunk in ids.chunks(MEMBERSHIP_CHUNK) {

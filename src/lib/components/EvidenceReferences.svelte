@@ -19,8 +19,8 @@
 					class="flex items-center rounded-sm py-1 text-sm text-neutral-700 hover:bg-neutral-100 hover:text-neutral-950 focus-visible:focus-ring"
 				>
 					{#if 'match_count' in reference}
-						<span class="truncate" title={reference.citation.document_name}>
-							{reference.citation.document_name}
+						<span class="truncate" title={reference.citation.file_name}>
+							{reference.citation.file_name}
 						</span>
 						<span
 							class="ms-auto shrink-0 ps-2 text-xs text-neutral-600 tabular-nums"

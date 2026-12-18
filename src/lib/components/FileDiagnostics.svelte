@@ -1,7 +1,7 @@
 <script lang="ts">
 	import Card from './Card.svelte';
 	import SectionHeading from './SectionHeading.svelte';
-	import type { Diagnostics } from '#lib/types/documents.js';
+	import type { Diagnostics } from '#lib/types/files.js';
 
 	interface Props {
 		/** What the extractor reported about the evidence it produced. */
@@ -11,7 +11,7 @@
 	let { diagnostics }: Props = $props();
 
 	const METHOD: Record<string, string> = {
-		native: 'Original document text',
+		native: 'Original file text',
 		ocr: 'Recognized from images using OCR',
 		mixed: 'Original text and OCR',
 	};

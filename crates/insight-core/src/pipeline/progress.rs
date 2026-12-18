@@ -33,15 +33,15 @@ pub enum SearchState {
 /// Index health and known coverage limits, independent of import progress.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchCoverage {
-    /// Documents listing and filename search.
+    /// Files listing and filename search.
     pub catalog: SearchState,
     /// Research search, including selected evidence.
     pub evidence: SearchState,
     /// Known members awaiting a membership record.
     pub unnamed: usize,
-    /// Active documents awaiting their selected content.
+    /// Active files awaiting their selected content.
     pub waiting: usize,
-    /// Active documents exceeding the search engine's position limit.
+    /// Active files exceeding the search engine's position limit.
     pub partial: usize,
 }
 
@@ -97,7 +97,7 @@ pub struct ExtractionProgress {
     pub active: bool,
     /// Number of items that failed.
     pub failed: usize,
-    /// Documents no longer eligible for re-extraction.
+    /// Files no longer eligible for re-extraction.
     pub skipped: usize,
     /// First re-extraction error. Import failures are available separately by path.
     pub first_error: Option<String>,

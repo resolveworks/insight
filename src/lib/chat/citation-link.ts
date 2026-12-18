@@ -1,11 +1,8 @@
 import { resolve } from '$app/paths';
 import type { Citation, FigureRef } from '#lib/types/chat.js';
-import type { SourceRange } from '#lib/types/documents.js';
+import type { SourceRange } from '#lib/types/files.js';
 
-type SourceAddress = Pick<
-	Citation,
-	'collection_id' | 'document_id' | 'revision'
->;
+type SourceAddress = Pick<Citation, 'collection_id' | 'file_id' | 'revision'>;
 
 /** This collection's workspace, without a preview selected. */
 export function researchHref(collectionId: string): string {
@@ -14,12 +11,12 @@ export function researchHref(collectionId: string): string {
 
 function sourceQuery(source: SourceAddress): URLSearchParams {
 	return new URLSearchParams({
-		source: source.document_id,
+		source: source.file_id,
 		rev: source.revision,
 	});
 }
 
-/** Address the evidence itself, never a document's mutable selection. */
+/** Address the evidence itself, never a file's mutable selection. */
 export function citationHref(
 	citation: Citation,
 	ranges: SourceRange[] = citation.start_byte < citation.end_byte

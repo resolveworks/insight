@@ -34,9 +34,9 @@
 				{#if source.kind === 'extraction'}
 					<h2
 						class="truncate text-sm font-medium text-neutral-800"
-						title={source.extraction.document.name}
+						title={source.extraction.file.name}
 					>
-						{source.extraction.document.name}
+						{source.extraction.file.name}
 					</h2>
 				{/if}
 			{/await}

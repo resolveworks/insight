@@ -7,7 +7,7 @@
 	import ConversationSidebar from '#lib/components/ConversationSidebar.svelte';
 	import LoadingSpinner from '#lib/components/LoadingSpinner.svelte';
 	import SplitPane from '#lib/components/SplitPane.svelte';
-	import { documentCountLabel } from '#lib/api/collection.js';
+	import { fileCountLabel } from '#lib/api/collection.js';
 	import { isProviderReady } from '#lib/api/provider.js';
 	import { researchHref } from '#lib/chat/citation-link.js';
 	import { isNormalClick } from '#lib/navigation/links.js';
@@ -26,7 +26,7 @@
 	const progress = $derived(pipelineProgressFor(collectionId));
 	const search = $derived(progress?.search);
 	const evidenceNotices = {
-		checking: 'Checking document search… Results aren’t ready yet.',
+		checking: 'Checking file search… Results aren’t ready yet.',
 		incomplete: 'Search results may be incomplete or out of date.',
 	} as const;
 	const evidenceNotice = $derived.by(() => {
@@ -35,7 +35,7 @@
 		if (search.evidence === 'updating')
 			return progress?.import?.active
 				? null
-				: 'Updating document search… Results may be incomplete.';
+				: 'Updating file search… Results may be incomplete.';
 		return evidenceNotices[search.evidence];
 	});
 	const unnamed = $derived(search?.unnamed ?? 0);
@@ -186,18 +186,18 @@
 						{#if evidenceNotice}<p>{evidenceNotice}</p>{/if}
 						{#if unnamed > 0}
 							<p>
-								Waiting for filenames to sync for {documentCountLabel(unnamed)}.
+								Waiting for filenames to sync for {fileCountLabel(unnamed)}.
 							</p>
 						{/if}
 						{#if waiting > 0}
 							<p>
-								Text for {documentCountLabel(waiting)} isn’t available on this device
+								Text for {fileCountLabel(waiting)} isn’t available on this device
 								yet.
 							</p>
 						{/if}
 						{#if partial > 0}
 							<p>
-								Only part of the text is searchable for {documentCountLabel(
+								Only part of the text is searchable for {fileCountLabel(
 									partial,
 								)}.
 							</p>

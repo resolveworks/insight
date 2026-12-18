@@ -30,15 +30,15 @@ use crate::AppState;
 
 /// System prompt snapshotted when a conversation is created. The collection's
 /// context arrives separately as run documents on every turn.
-pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate document collections.
+pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate collections of files.
 
-All tools are scoped to the conversation's collection — the "active collection" described in the context documents. Documents outside that collection do not exist for you.
+All tools are scoped to the conversation's collection — the "active collection" described in the run context. Files outside that collection do not exist for you.
 
 The collection terms are a snapshot from the start of this conversation. Use them for orientation only, not as evidence or a limit on what to search. Your tools access the current collection.
 
-Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the documents. When several documents are needed to establish a finding, or they disagree, cite the key evidence from each side.
+Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the files. When several files are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
-Use `search_collection` for ranked documents with one preview each, `find_in_document` to page through keyword matches in one indexed document, and `read_document` for surrounding text or figures. Use the latest coverage from `search_collection`, `find_in_document` and `list_documents` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
+Use `search_collection` for ranked files with one preview each, `find_in_file` to page through keyword matches in one indexed file, and `read_file` for surrounding text or figures. Use the latest coverage from `search_collection`, `find_in_file` and `list_files` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
 Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search preview, find result or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
 
@@ -69,8 +69,8 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
     } = coverage;
     format!(
         "You are working in collection \"{collection_name}\". All tools only cover this collection.\n\n\
-         On this device, the document catalog is {catalog} and evidence search is {evidence}. Known counts: {unnamed} members awaiting a membership record, {waiting} active documents awaiting selected content, and {partial} active documents only partially indexed because of the search engine's token limit. Counts may be unknown or incomplete while coverage isn't ready; zero known does not rule out more. Collection search and in-document find cannot reliably discover text beyond the index limit or content that has not synced.\n\n\
-         Use the latest tool coverage to qualify findings. Collection search and listing totals describe the local index snapshot, not the whole collection. If a search tool fails or reports incomplete coverage, say so rather than concluding that evidence doesn't exist. Only `read_document` can read through the entire locally available extraction regardless of index coverage."
+         On this device, the file catalog is {catalog} and evidence search is {evidence}. Known counts: {unnamed} members awaiting a membership record, {waiting} active files awaiting selected content, and {partial} active files only partially indexed because of the search engine's token limit. Counts may be unknown or incomplete while coverage isn't ready; zero known does not rule out more. `search_collection` and `find_in_file` cannot reliably discover text beyond the index limit or content that has not synced.\n\n\
+         Use the latest tool coverage to qualify findings. Collection search and listing totals describe the local index snapshot, not the whole collection. If a search tool fails or reports incomplete coverage, say so rather than concluding that evidence doesn't exist. Only `read_file` can read through the entire locally available extraction regardless of index coverage."
     )
 }
 
@@ -115,7 +115,7 @@ fn format_collection_terms(terms: &[TermFrequency]) -> String {
     }
     let mut groups = BTreeMap::<u64, Vec<&str>>::new();
     for term in terms {
-        groups.entry(term.doc_count).or_default().push(&term.term);
+        groups.entry(term.file_count).or_default().push(&term.term);
     }
     let lines = groups
         .iter()
@@ -186,9 +186,9 @@ fn build_agent(
     Ok(AgentBuilder::new(model)
         .preamble(system_prompt)
         .tool(tools::SearchCollection::new(tool_state.clone()))
-        .tool(tools::FindInDocument::new(tool_state.clone()))
-        .tool(tools::ReadDocument::new(tool_state.clone()))
-        .tool(tools::ListDocuments::new(tool_state))
+        .tool(tools::FindInFile::new(tool_state.clone()))
+        .tool(tools::ReadFile::new(tool_state.clone()))
+        .tool(tools::ListFiles::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
         .default_max_turns(MAX_TURNS)
@@ -700,14 +700,14 @@ mod tests {
             .import_files(namespace, vec![path])
             .await
             .unwrap();
-        let document_id = iroh_blobs::Hash::new(contents).to_hex();
+        let file_id = iroh_blobs::Hash::new(contents).to_hex();
 
         let research = state.research();
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 let result = research.search(namespace, query, 0, 10).await.unwrap();
                 if result.coverage.evidence == SearchState::Ready
-                    && result.hits.iter().any(|hit| hit.document_id == document_id)
+                    && result.hits.iter().any(|hit| hit.file_id == file_id)
                 {
                     return;
                 }
@@ -715,8 +715,8 @@ mod tests {
             }
         })
         .await
-        .expect("the imported document never became searchable");
-        document_id
+        .expect("the imported file never became searchable");
+        file_id
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -728,7 +728,7 @@ mod tests {
             "First tender approved. {}Last tender cancelled.",
             "Notes. ".repeat(300)
         );
-        let document = import_searchable(
+        let file = import_searchable(
             &state,
             collection.parse().unwrap(),
             temp.path().join("minutes.txt"),
@@ -740,8 +740,8 @@ mod tests {
             vec![
                 MockStreamEvent::tool_call(
                     "call-1",
-                    "find_in_document",
-                    serde_json::json!({"document": document, "query": "tender"}),
+                    "find_in_file",
+                    serde_json::json!({"file": file, "query": "tender"}),
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
@@ -800,10 +800,10 @@ mod tests {
 
         let (temp, state) = test_state().await;
         let id = "conv-evidence";
-        let collection_id = setup_conversation(&state, id, "Documents", BASE_SYSTEM_PROMPT).await;
+        let collection_id = setup_conversation(&state, id, "Files", BASE_SYSTEM_PROMPT).await;
         let namespace: NamespaceId = collection_id.parse().unwrap();
 
-        let document_id = import_searchable(
+        let file_id = import_searchable(
             &state,
             namespace,
             temp.path().join("text.pdf"),
@@ -818,7 +818,7 @@ mod tests {
         let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("digital"),
             vec![
-                MockStreamEvent::text("The document describes counting in digital form. ["),
+                MockStreamEvent::text("The file describes counting in digital form. ["),
                 MockStreamEvent::text(r#"[cite:{"passage":"p0-1","quote":"count as"#),
                 MockStreamEvent::text(r#" digital"}]"#),
                 MockStreamEvent::text(
@@ -833,7 +833,7 @@ mod tests {
             &state,
             &collection_id,
             id,
-            "What does the document say?".into(),
+            "What does the file say?".into(),
             model,
             move |event| sink.lock().unwrap().push(event),
             CancellationToken::new(),
@@ -863,7 +863,7 @@ mod tests {
         };
         assert_eq!(hits.len(), 1);
         let citation = &hits[0].passage.citation;
-        assert_eq!(citation.document_id, document_id);
+        assert_eq!(citation.file_id, file_id);
         assert_eq!(citation.collection_id, collection_id);
         assert!(hits[0]
             .passage
@@ -871,10 +871,7 @@ mod tests {
             .iter()
             .any(|segment| segment.highlight && segment.text == "digital"));
 
-        let source = research
-            .read(namespace, &document_id, 0, 4_000)
-            .await
-            .unwrap();
+        let source = research.read(namespace, &file_id, 0, 4_000).await.unwrap();
         let source_text = source.text();
         let digital = citation.start_byte;
         assert_eq!(&source_text[digital..citation.end_byte], "digital");
@@ -882,14 +879,14 @@ mod tests {
         let answer = stored.last().unwrap();
         assert_eq!(
             answer.text,
-            "The document describes counting in digital form. [[insight-citation:0]] It uses this wording [[insight-citation:1]]. "
+            "The file describes counting in digital form. [[insight-citation:0]] It uses this wording [[insight-citation:1]]. "
         );
         assert_eq!(answer.answer_citations.len(), 2);
         let verified = &answer.answer_citations[0];
         assert_eq!(verified.quote, "count as digital");
         assert!(verified.verified);
         assert_eq!(verified.citation.revision, source.citation.revision);
-        assert_eq!(verified.citation.document_id, document_id);
+        assert_eq!(verified.citation.file_id, file_id);
         assert_eq!(verified.citation.collection_id, collection_id);
         assert_eq!(
             verified.ranges,
@@ -916,8 +913,10 @@ mod tests {
             }
             _ => None,
         });
-        assert!(streamed.clone().any(|item| item.streaming
-            && item.text == "The document describes counting in digital form. "));
+        assert!(streamed
+            .clone()
+            .any(|item| item.streaming
+                && item.text == "The file describes counting in digital form. "));
         assert!(streamed
             .clone()
             .all(|item| !item.text.contains("[[cite:") && !item.text.contains("{\"passage\"")));
@@ -929,7 +928,7 @@ mod tests {
         // remains tied to the extraction that provided it.
         let new_revision = state
             .pipeline
-            .reextract_documents(namespace, vec![document_id.clone()], Default::default())
+            .reextract_files(namespace, vec![file_id.clone()], Default::default())
             .await
             .unwrap()
             .unwrap();
@@ -948,9 +947,9 @@ mod tests {
             vec![
                 MockStreamEvent::tool_call(
                     "call-2",
-                    "read_document",
+                    "read_file",
                     serde_json::json!({
-                        "document": document_id,
+                        "file": file_id,
                         "offset": digital,
                         "max_bytes": 7,
                     }),
@@ -1356,7 +1355,7 @@ mod tests {
             "scope text names the conversation's collection: {scope}"
         );
         assert!(scope.contains("evidence search is ready"));
-        assert!(scope.contains("0 active documents only partially indexed"));
+        assert!(scope.contains("0 active files only partially indexed"));
         assert!(scope.contains("Counts may be unknown or incomplete"));
     }
 
@@ -1447,7 +1446,7 @@ mod tests {
 
     /// A recorded turn whose tool result carries an image.
     fn tool_result_image_history() -> Vec<Message> {
-        let name = ToolName::new("read_document").unwrap();
+        let name = ToolName::new("read_file").unwrap();
         let call = "call-1";
         vec![
             Message::user("What does the image show?"),
@@ -1455,7 +1454,7 @@ mod tests {
                 AssistantContent::tool_call(
                     call,
                     name.clone(),
-                    serde_json::json!({"document": "source", "figure": 2}),
+                    serde_json::json!({"file": "source", "figure": 2}),
                 ),
             ])),
             Message::User {
@@ -1465,7 +1464,7 @@ mod tests {
                     content: vec![
                         ToolResultContent::Json {
                             value: serde_json::json!({
-                                "figure": { "collection_id": "col", "document_id": "source", "revision": "artifact", "occurrence": 2 },
+                                "figure": { "collection_id": "col", "file_id": "source", "revision": "artifact", "occurrence": 2 },
                                 "description": "The image accompanies this result."
                             }),
                         },

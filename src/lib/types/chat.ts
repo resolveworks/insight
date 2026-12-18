@@ -1,8 +1,4 @@
-import type {
-	DocumentSummary,
-	SearchCoverage,
-	SourceRange,
-} from './documents.js';
+import type { FileSummary, SearchCoverage, SourceRange } from './files.js';
 
 /** App-owned chat contract: what `insight` renders and what a run streams. */
 
@@ -10,14 +6,14 @@ export type TranscriptKind =
 	'user_text' | 'assistant_text' | 'reasoning' | 'tool_call' | 'tool_result';
 
 /**
- * Where a cited passage lives: the collection, document and evidence revision
+ * Where a cited passage lives: the collection, file and evidence revision
  * its byte range was taken from. Offsets are half-open UTF-8 bytes into that
  * revision's evidence text, never string indices.
  */
 export interface Citation {
 	collection_id: string;
-	document_id: string;
-	document_name: string;
+	file_id: string;
+	file_name: string;
 	revision: string;
 	start_byte: number;
 	end_byte: number;
@@ -33,7 +29,7 @@ export interface PassageRef {
 /** An image occurrence returned by a figure read. */
 export interface FigureRef {
 	collection_id: string;
-	document_id: string;
+	file_id: string;
 	revision: string;
 	occurrence: number;
 }
@@ -64,7 +60,7 @@ export type ToolActivity =
 	| {
 			kind: 'list';
 			total: number;
-			documents: DocumentSummary[];
+			files: FileSummary[];
 			coverage: SearchCoverage;
 	  };
 

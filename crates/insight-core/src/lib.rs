@@ -1,7 +1,7 @@
-//! Insight Core - business logic for local-first document research.
+//! Insight Core - business logic for local-first research.
 //!
-//! - [`storage`]: collections, documents, results and blobs over iroh; the
-//!   original file is the document and Xberg's plain text is the citable text
+//! - [`storage`]: collections, files, results and blobs over iroh; the
+//!   original bytes identify the file and Xberg's plain text is the citable text
 //! - [`extraction`]: the one extraction profile, from stored bytes and basename
 //!   to app-owned evidence
 //! - [`pipeline`]: import, serial extraction and index reconciliation
@@ -45,12 +45,12 @@ pub struct CollectionInfo {
     pub id: String,
     /// `None` until the collection's metadata has synced from a peer.
     pub name: Option<String>,
-    /// Visible members: active documents, plus known entries whose membership
+    /// Visible members: active files, plus known entries whose membership
     /// record has not arrived yet.
     ///
     /// [`search::catalog_counts`] reads these without touching evidence.
     #[serde(default)]
-    pub document_count: usize,
+    pub file_count: usize,
     /// When the collection was created (ISO 8601).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -63,9 +63,9 @@ pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, Pipeline, PipelineProgress};
 pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
-    Citation, DocumentExtraction, DocumentMetadata, DocumentPage, DocumentStatus, DocumentSummary,
-    ExtractionRange, FigureHandle, MembershipView, Passage, Research, ResearchError, SearchHit,
-    SearchResponse, TextSegment,
+    Citation, ExtractionRange, FigureHandle, FileExtraction, FileMetadata, FilePage, FileStatus,
+    FileSummary, MembershipView, Passage, Research, ResearchError, SearchHit, SearchResponse,
+    TextSegment,
 };
 pub use runtime::{send_message, BASE_SYSTEM_PROMPT};
 pub use search::SearchIndex;
@@ -246,7 +246,7 @@ struct ShutdownState {
     completed: bool,
 }
 
-/// Serializes collection lifetimes, not document operations.
+/// Serializes collection lifetimes, not file operations.
 #[derive(Default)]
 struct CollectionAdmin {
     serial: tokio::sync::Mutex<()>,
@@ -503,7 +503,7 @@ impl AppState {
             for collection in indexed {
                 if self
                     .search_index
-                    .delete_collection_documents(collection)
+                    .delete_collection_rows(collection)
                     .await
                     .is_err()
                 {
@@ -530,7 +530,7 @@ impl AppState {
     /// Join a collection from an invitation.
     ///
     /// Registers the collection locally and starts syncing it. The namespace
-    /// exists from this point on; its metadata and documents arrive as peers
+    /// exists from this point on; its metadata and files arrive as peers
     /// become reachable, so rejoining with the same invitation is idempotent.
     ///
     /// The watcher is attached before sync starts so the initial neighbor and
@@ -586,7 +586,7 @@ impl AppState {
         // if deleting the disposable index records fails.
         let (index, memory) = tokio::join!(
             self.search_index
-                .delete_collection_documents(collection_id.clone()),
+                .delete_collection_rows(collection_id.clone()),
             self.memory.delete_collection_conversations(&collection_id),
         );
         match index {
@@ -806,7 +806,7 @@ mod tests {
             loop {
                 if target
                     .storage
-                    .document_head(collection, &id)
+                    .file_head(collection, &id)
                     .await
                     .unwrap()
                     .and_then(|head| head.record)
@@ -818,7 +818,7 @@ mod tests {
             }
         })
         .await
-        .expect("the rejoined collection should receive the new document");
+        .expect("the rejoined collection should receive the new file");
 
         source.shutdown().await.unwrap();
         target.shutdown().await.unwrap();

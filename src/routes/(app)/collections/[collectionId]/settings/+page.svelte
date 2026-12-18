@@ -43,7 +43,7 @@
 <Page measure="prose">
 	<CardSection
 		title="Share"
-		description="Share this collection and its documents with others. Collaborators can’t see your conversations."
+		description="Share this collection and its files with others. Collaborators can’t see your conversations."
 	>
 		<SharingStatus {sharing} />
 		{#snippet footer()}
@@ -55,7 +55,7 @@
 
 	<CardSection
 		title="Remove collection"
-		description="Remove this collection from Insight on this device. Stored document data remains on disk."
+		description="Remove this collection from Insight on this device. Stored file data remains on disk."
 	>
 		{#if removeError}
 			<Alert>{removeError}</Alert>

@@ -20,7 +20,7 @@
 	{/snippet}
 	<CardSection
 		title="Language Model"
-		description="Documents are stored locally. Research sends your conversation and relevant document content to your selected provider."
+		description="Files are stored locally. Research sends your conversation and relevant file content to your selected provider."
 	>
 		<ProviderSelector
 			provider={data.provider}

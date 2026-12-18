@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { reextractDocuments } from '#lib/api/document.js';
+	import { reextractFiles } from '#lib/api/file.js';
 	import { getOcrSettings } from '#lib/api/ocr.js';
 	import { describeError } from '#lib/api/provider.js';
 	import type { OcrPreferences } from '#lib/types/ocr.js';
@@ -13,7 +13,7 @@
 	interface Props {
 		title: string;
 		collectionId: string;
-		documentIds: string[];
+		fileIds: string[];
 		onClose: () => void;
 		onError: (message: string) => void;
 		onCreated?: (revision: string) => void;
@@ -23,7 +23,7 @@
 	let {
 		title,
 		collectionId,
-		documentIds,
+		fileIds,
 		onClose,
 		onError,
 		onCreated,
@@ -33,9 +33,9 @@
 	let draft = $state.raw<OcrPreferences>();
 
 	async function submit(preferences: OcrPreferences, close: () => void) {
-		const request = reextractDocuments(
+		const request = reextractFiles(
 			collectionId,
-			documentIds,
+			fileIds,
 			$state.snapshot(preferences),
 		);
 		close();

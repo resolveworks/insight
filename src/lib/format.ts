@@ -12,9 +12,9 @@ export function shortenId(id: string, length = 8): string {
 }
 
 /**
- * A document's display name: the imported basename, or a stable placeholder
+ * A file's display name: the imported basename, or a stable placeholder
  * while its membership record is still arriving.
  */
-export function documentName(id: string, name: string | null): string {
-	return name ?? `Document ${shortenId(id)}`;
+export function fileName(id: string, name: string | null): string {
+	return name ?? `File ${shortenId(id)}`;
 }

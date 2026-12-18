@@ -1,5 +1,5 @@
 import type { Token, Tokens, MarkedToken } from 'marked';
-import type { SourceRange } from '#lib/types/documents.js';
+import type { SourceRange } from '#lib/types/files.js';
 
 /** A lexer input slice, with positions in the normalized canonical source. */
 export class Source {
