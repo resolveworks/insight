@@ -77,7 +77,7 @@
 	<Select
 		label="OCR engine"
 		hint={automatic
-			? 'Xberg uses Tesseract with PaddleOCR as a fallback.'
+			? 'Uses Tesseract first, then PaddleOCR if needed.'
 			: undefined}
 		value={preferences.engine}
 		options={options(ocrEngineLabels)}
@@ -155,15 +155,9 @@
 		</div>
 	{/if}
 	<p class="text-sm text-neutral-500">
-		If you don’t select a language, Xberg defaults to English. Languages are not
-		detected automatically.
-		{#if !paddleOnly}
-			The first language is normally the primary one.
-		{/if}
-		{#if automatic}
-			Xberg uses the ordered list to choose the PaddleOCR fallback language.
-			Insight doesn’t override that choice.
-		{/if}
+		English is used by default.
+		{#if !paddleOnly}Add the primary language first.{/if}
+		Languages aren’t detected automatically.
 	</p>
 
 	{#if !paddleOnly}
@@ -181,7 +175,7 @@
 	{#if preferences.engine !== 'tesseract'}
 		<Select
 			label={automatic ? 'PaddleOCR fallback model' : 'PaddleOCR model'}
-			hint="PP-OCRv6 Tiny supports fewer languages. Default lets Xberg choose the model."
+			hint="PP-OCRv6 Tiny supports fewer languages."
 			value={preferences.paddle_model ?? 'default'}
 			options={options(ocrPaddleModelLabels)}
 			onchange={(value) =>
@@ -207,8 +201,7 @@
 			Detect page orientation
 		</label>
 		<p id={orientationHintId} class="pl-6 text-xs text-neutral-600">
-			Correct sideways or upside-down pages before OCR without changing the
-			original.
+			Rotate pages before reading them, without changing the original.
 		</p>
 	</div>
 </fieldset>

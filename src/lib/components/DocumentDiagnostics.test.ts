@@ -25,9 +25,7 @@ describe('DocumentDiagnostics', () => {
 			props: { diagnostics: diagnostics({ method: 'ocr' }) },
 		});
 
-		expect(
-			screen.getByText('The text was read from images with OCR.'),
-		).toBeVisible();
+		expect(screen.getByText('Recognized from images using OCR')).toBeVisible();
 	});
 
 	it('names each warning with the stage that raised it', () => {
@@ -69,8 +67,6 @@ describe('DocumentDiagnostics', () => {
 		});
 
 		expect(screen.getByText(/Two columns were read as one/)).toBeVisible();
-		expect(
-			screen.queryByText('How this text was produced'),
-		).toBeInTheDocument();
+		expect(screen.getByText('Text source')).toBeInTheDocument();
 	});
 });

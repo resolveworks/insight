@@ -53,7 +53,13 @@
 		<p class="text-sm text-neutral-600" role="status">Loading OCR settings…</p>
 	{:then loaded}
 		<p class="text-sm text-neutral-600">
-			Changes apply only to this run. Main extractions won’t change.
+			{#if documentIds.length === 1}
+				Creates a new extraction without changing the main extraction or your
+				saved settings.
+			{:else}
+				Creates new extractions without changing the main extractions or your
+				saved settings.
+			{/if}
 		</p>
 		<OcrPreferenceFields
 			settings={loaded}

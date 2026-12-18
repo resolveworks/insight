@@ -29,7 +29,7 @@
 	</CardSection>
 	<CardSection
 		title="Optical Character Recognition (OCR)"
-		description="Choose how Insight reads text from scans in future extractions. OCR runs on your device. Xberg downloads any needed files on first use."
+		description="Choose how Insight reads scanned documents. OCR runs on your device and downloads any required files on first use."
 	>
 		{#if data.ocr}
 			<OcrSettingsForm settings={data.ocr} />

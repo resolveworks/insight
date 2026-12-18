@@ -86,7 +86,7 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 	expect(primary).toHaveTextContent('Chinese (Simplified) [chi_sim]');
 	expect(secondary).toHaveTextContent('English');
 	expect(
-		screen.getByText(/Xberg uses the ordered list to choose/),
+		screen.getByText(/Add the primary language first/),
 	).toBeInTheDocument();
 });
 
@@ -206,7 +206,7 @@ it('saves an ordered list and the requested models, then reads settings back', a
 	expect(languages.getByRole('listitem')).toHaveTextContent('English');
 });
 
-it('submits empty languages and null models as Xberg defaults, and keeps edits if saving fails', async () => {
+it('submits empty languages and null models for the defaults, and keeps edits if saving fails', async () => {
 	const user = userEvent.setup();
 	const write = vi.fn();
 	mockIPC((cmd, args) => {

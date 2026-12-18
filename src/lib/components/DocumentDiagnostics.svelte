@@ -11,9 +11,9 @@
 	let { diagnostics }: Props = $props();
 
 	const METHOD: Record<string, string> = {
-		native: 'The text comes from the file itself.',
-		ocr: 'The text was read from images with OCR.',
-		mixed: 'Some text comes from the file and some was read with OCR.',
+		native: 'Original document text',
+		ocr: 'Recognized from images using OCR',
+		mixed: 'Original text and OCR',
 	};
 
 	const warnings = $derived(diagnostics.warnings ?? []);
@@ -25,7 +25,7 @@
 
 {#if method || warnings.length > 0 || ocrFailures.length > 0}
 	<Card>
-		<SectionHeading title="How this text was produced" />
+		<SectionHeading title="Text source" />
 		{#if method}
 			<p class="text-sm text-neutral-600">{method}</p>
 		{/if}
