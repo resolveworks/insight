@@ -86,6 +86,8 @@ pub struct OcrPreferences {
     pub tessdata: Option<TessdataChoice>,
     /// Optional PaddleOCR model.
     pub paddle_model: Option<PaddleModel>,
+    /// Check each page for sideways or upside-down text before OCR.
+    pub detect_page_orientation: bool,
 }
 
 /// Invalid OCR preferences or unavailable upstream language capabilities.
@@ -189,7 +191,11 @@ impl OcrPreferences {
     }
 
     pub(crate) fn config(&self) -> OcrConfig {
-        let mut config = OcrConfig::default();
+        let mut config = OcrConfig {
+            // Explicit false would also disable Xberg's default orientation retry.
+            auto_rotate: self.detect_page_orientation.then_some(true),
+            ..OcrConfig::default()
+        };
         if !self.languages.is_empty() {
             config.language.clone_from(&self.languages);
         }

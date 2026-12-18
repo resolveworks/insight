@@ -31,6 +31,7 @@ const ocrSettings: OcrSettings = {
 		languages: ['eng'],
 		tessdata: 'fast',
 		paddle_model: null,
+		detect_page_orientation: false,
 	},
 	tesseract_languages: ['eng', 'deu'],
 	paddle_languages: ['eng', 'deu'],
@@ -128,6 +129,7 @@ const currentEntry = {
 		languages: [],
 		tessdata: null,
 		paddle_model: null,
+		detect_page_orientation: false,
 	},
 } satisfies ExtractionHistoryEntry;
 const newEntry = {
@@ -140,6 +142,7 @@ const newEntry = {
 		languages: ['eng', 'deu'],
 		tessdata: 'best',
 		paddle_model: null,
+		detect_page_orientation: true,
 	},
 } satisfies ExtractionHistoryEntry;
 const reextractLabel = 'Re-extract…';
@@ -472,7 +475,9 @@ describe('Extractions', () => {
 			latest.getByText(formatTimestamp(newEntry.created_at)),
 		).toBeVisible();
 		expect(
-			latest.getByText('Tesseract only · English, German · Best'),
+			latest.getByText(
+				'Tesseract only · English, German · Best · Detect page orientation',
+			),
 		).toBeVisible();
 		expect(
 			main.getByText(formatTimestamp(currentEntry.created_at)),
@@ -658,6 +663,7 @@ describe('Extractions', () => {
 			dialog.getByLabelText('Tesseract language packs'),
 			'Best',
 		);
+		await userEvent.click(dialog.getByLabelText('Detect page orientation'));
 		await userEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
 		expect(calls).toHaveBeenCalledWith('create_extraction', {
 			...params,

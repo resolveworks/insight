@@ -13,6 +13,7 @@ const settings: OcrSettings = {
 		languages: [],
 		tessdata: null,
 		paddle_model: null,
+		detect_page_orientation: false,
 	},
 	tesseract_languages: ['eng', 'fra', 'chi_sim', 'enm'],
 	paddle_languages: ['eng', 'fra', 'chi_sim'],
@@ -46,6 +47,7 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 					languages: ['chi_sim', 'eng'],
 					tessdata: 'best',
 					paddle_model: 'v5_server',
+					detect_page_orientation: true,
 				},
 			} satisfies OcrSettings;
 		}
@@ -55,6 +57,7 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 
 	expect(depends).toHaveBeenCalledWith('app:ocr');
 	expect(reads).toHaveBeenCalledWith({});
+	expect(screen.getByLabelText('Detect page orientation')).toBeChecked();
 	expect(screen.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
 	expect(screen.getByLabelText('Tesseract language packs')).toHaveDisplayValue(
 		'Best',
@@ -173,6 +176,9 @@ it('saves an ordered list and the requested models, then reads settings back', a
 		screen.getByLabelText('PaddleOCR fallback model'),
 		'PP-OCRv6 Medium',
 	);
+	const orientation = screen.getByLabelText('Detect page orientation');
+	expect(orientation).not.toBeChecked();
+	await user.click(orientation);
 	await user.click(
 		screen.getByRole('button', { name: 'Save OCR preferences' }),
 	);
@@ -182,6 +188,7 @@ it('saves an ordered list and the requested models, then reads settings back', a
 		languages: ['eng', 'fra'],
 		tessdata: 'fast',
 		paddle_model: 'v6_medium',
+		detect_page_orientation: true,
 	} as const;
 	expect(saved).toHaveBeenCalledWith({ preferences });
 	expect(invalidate).not.toHaveBeenCalled();

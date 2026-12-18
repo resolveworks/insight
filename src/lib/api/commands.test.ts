@@ -396,6 +396,7 @@ describe('Document commands', () => {
 			languages: ['eng', 'deu'],
 			tessdata: 'best',
 			paddle_model: null,
+			detect_page_orientation: false,
 		};
 		await createExtraction('col1', 'doc1', preferences);
 		expect(invoked).toEqual([

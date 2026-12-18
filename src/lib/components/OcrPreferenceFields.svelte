@@ -19,6 +19,7 @@
 
 	let { settings, preferences, disabled = false, onEdit }: Props = $props();
 
+	const orientationHintId = $props.id();
 	const automatic = $derived(preferences.engine === 'automatic');
 	const paddleOnly = $derived(preferences.engine === 'paddleocr');
 	const languageOptions = $derived(
@@ -192,4 +193,22 @@
 				})}
 		/>
 	{/if}
+
+	<div class="flex flex-col gap-1">
+		<label class="flex items-center gap-2 text-sm font-medium text-neutral-800">
+			<input
+				type="checkbox"
+				class="size-4 shrink-0 accent-neutral-800 focus-visible:focus-ring"
+				aria-describedby={orientationHintId}
+				checked={preferences.detect_page_orientation}
+				onchange={(event) =>
+					edit({ detect_page_orientation: event.currentTarget.checked })}
+			/>
+			Detect page orientation
+		</label>
+		<p id={orientationHintId} class="pl-6 text-xs text-neutral-600">
+			Correct sideways or upside-down pages before OCR without changing the
+			original.
+		</p>
+	</div>
 </fieldset>

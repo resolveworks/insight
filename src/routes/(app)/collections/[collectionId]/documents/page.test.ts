@@ -1616,6 +1616,7 @@ describe('Bulk document actions', () => {
 				languages: ['eng'],
 				tessdata: 'fast',
 				paddle_model: null,
+				detect_page_orientation: true,
 			},
 			tesseract_languages: ['eng', 'deu'],
 			paddle_languages: ['eng'],
@@ -1651,6 +1652,9 @@ describe('Bulk document actions', () => {
 			dialog.getByLabelText('Add an OCR language'),
 			'German',
 		);
+		const orientation = dialog.getByLabelText('Detect page orientation');
+		expect(orientation).toBeChecked();
+		await fireEvent.click(orientation);
 		await fireEvent.click(dialog.getByRole('button', { name: 'Re-extract' }));
 
 		expect(ipc).toHaveBeenCalledTimes(2);
@@ -1662,6 +1666,7 @@ describe('Bulk document actions', () => {
 				languages: ['eng', 'deu'],
 				tessdata: 'fast',
 				paddle_model: null,
+				detect_page_orientation: false,
 			},
 		});
 		expect(engine).toBeDisabled();

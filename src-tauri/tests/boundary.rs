@@ -346,7 +346,8 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
     assert_eq!(
         defaults["preferences"],
         json!({
-            "engine": "automatic", "languages": [], "tessdata": null, "paddle_model": null
+            "engine": "automatic", "languages": [], "tessdata": null, "paddle_model": null,
+            "detect_page_orientation": false,
         })
     );
     assert!(defaults["tesseract_languages"]
@@ -360,6 +361,7 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
 
     let import_preferences = json!({
         "engine": "tesseract", "languages": ["deu", "eng"], "tessdata": "best", "paddle_model": null,
+        "detect_page_orientation": true,
     });
     boundary
         .call(
@@ -377,6 +379,7 @@ fn explicit_ocr_preferences_create_a_noncurrent_revision_and_leave_import_defaul
 
     let rerun_preferences = json!({
         "engine": "paddleocr", "languages": ["jpn"], "tessdata": null, "paddle_model": "v5_mobile",
+        "detect_page_orientation": false,
     });
     boundary
         .call(
@@ -467,6 +470,7 @@ fn reextraction_requires_valid_explicit_ocr_preferences() {
             "preferences": {
                 "engine": "paddleocr", "languages": ["jpn", "eng"],
                 "tessdata": null, "paddle_model": "v5_mobile",
+                "detect_page_orientation": false,
             },
         }),
     );
@@ -488,6 +492,7 @@ fn unsupported_ocr_preferences_do_not_replace_saved_settings() {
     let invalid = json!({"preferences": {
         "engine": "paddleocr", "languages": ["not-a-language"],
         "tessdata": null, "paddle_model": "v6_medium",
+        "detect_page_orientation": false,
     }});
     assert_eq!(
         boundary.call_err("set_ocr_preferences", invalid)["code"],
@@ -724,7 +729,7 @@ fn import_ipc_rejects_invalid_saved_ocr_preferences_without_file_failures() {
     // Arrange invalid persisted settings without going through the validated save command.
     boundary.write_file(
         "settings.json",
-        br#"{"ocr":{"engine":"paddleocr","languages":["jpn","eng"]}}"#,
+        br#"{"ocr":{"engine":"paddleocr","languages":["jpn","eng"],"detect_page_orientation":false}}"#,
     );
     boundary.import(&collection, &[]);
 
@@ -1156,6 +1161,7 @@ fn document_batch_reextraction_uses_local_originals_and_reports_partial_success(
     let defaults = boundary.call("get_ocr_settings", json!({})).unwrap();
     let preferences = json!({
         "engine": "tesseract", "languages": ["deu"], "tessdata": "best", "paddle_model": null,
+        "detect_page_orientation": true,
     });
     assert_eq!(
         boundary

@@ -63,6 +63,7 @@
 		if (ocr.engine !== 'tesseract' && ocr.paddle_model !== null) {
 			parts.push(ocrPaddleModelLabels[ocr.paddle_model]);
 		}
+		if (ocr.detect_page_orientation) parts.push('Detect page orientation');
 		return parts.join(' · ');
 	}
 

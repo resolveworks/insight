@@ -18,6 +18,7 @@ const ocr: OcrSettings = {
 		languages: ['eng'],
 		tessdata: 'fast',
 		paddle_model: null,
+		detect_page_orientation: false,
 	},
 	tesseract_languages: ['eng'],
 	paddle_languages: ['eng'],
