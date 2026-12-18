@@ -1,6 +1,8 @@
 <script lang="ts">
 	type IconName =
 		| 'arrow-left'
+		| 'arrow-up'
+		| 'stop'
 		| 'chevron-down'
 		| 'external-link'
 		| 'chevron-left'
@@ -12,7 +14,7 @@
 		| 'warning'
 		| 'check';
 
-	type Size = 'xs' | 'sm';
+	type Size = 'xs' | 'sm' | 'md';
 
 	type Shape =
 		| { tag: 'path'; d: string }
@@ -36,6 +38,15 @@
 		'arrow-left': {
 			viewBox: '0 0 24 24',
 			shapes: [{ tag: 'path', d: 'M19 12H5M12 19l-7-7 7-7' }],
+		},
+		'arrow-up': {
+			viewBox: '0 0 24 24',
+			shapes: [{ tag: 'path', d: 'M12 20V4m-7 7 7-7 7 7' }],
+		},
+		stop: {
+			viewBox: '0 0 24 24',
+			filled: true,
+			shapes: [{ tag: 'path', d: 'M5 5h14v14H5z' }],
 		},
 		'chevron-down': {
 			viewBox: '0 0 24 24',
@@ -107,6 +118,7 @@
 	const sizeClasses: Record<Size, string> = {
 		xs: 'h-3.5 w-3.5',
 		sm: 'h-4 w-4',
+		md: 'h-5 w-5',
 	};
 
 	const icon = $derived(icons[name]);

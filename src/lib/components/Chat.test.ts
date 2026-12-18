@@ -150,9 +150,6 @@ describe('Chat', () => {
 			'href',
 			'/settings',
 		);
-		expect(
-			screen.queryByText('What would you like to know?'),
-		).not.toBeInTheDocument();
 		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 

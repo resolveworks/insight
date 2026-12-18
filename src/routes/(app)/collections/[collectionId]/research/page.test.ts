@@ -254,8 +254,10 @@ it('sends multiline questions with Enter and retains the text when sending fails
 		source: null,
 		progress: undefined,
 	});
-	expect(await screen.findByText('What would you like to know?')).toBeVisible();
-	const field = screen.getByRole('textbox');
+	const field = await screen.findByRole('textbox', {
+		name: 'Ask about your documents',
+	});
+	expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
 	await user.type(
 		field,
 		'Which projects?{Shift>}{Enter}{/Shift}Quote the minutes.',

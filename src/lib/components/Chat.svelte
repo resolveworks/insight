@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import Button from './Button.svelte';
 	import ButtonLink from './ButtonLink.svelte';
+	import Icon from './Icon.svelte';
 	import Textarea from './Textarea.svelte';
 	import Alert from './Alert.svelte';
 	import EmptyState from './EmptyState.svelte';
@@ -167,55 +168,55 @@
 				{/snippet}
 			</EmptyState>
 		{:else if providerReady || isGenerating}
-			{#if starting}
-				<p class="mb-4 text-center text-neutral-800">
-					What would you like to know?
-				</p>
-			{/if}
-			<form class="flex items-end gap-2" onsubmit={handleSubmit}>
-				<div class="min-w-0 flex-1">
-					<Textarea
-						label="Ask about your documents"
-						hideLabel
-						bind:element={composer}
-						bind:value={conversation.draft}
-						rows={1}
-						autoGrow
-						placeholder="Ask about your documents…"
-						readonly={isGenerating}
-						onkeydown={(event) => {
-							if (
-								event.key !== 'Enter' ||
-								event.shiftKey ||
-								event.isComposing ||
-								event.keyCode === 229
-							)
-								return;
-							event.preventDefault();
-							event.currentTarget.form!.requestSubmit();
-						}}
-					/>
-				</div>
-				{#if isGenerating}
-					<Button
-						variant="outline"
-						disabled={!conversation.canCancel}
-						onclick={() => {
-							composer?.focus();
-							void conversation.cancelGeneration();
-						}}
-					>
-						Stop
-					</Button>
-				{:else}
-					<Button
-						type="submit"
-						variant="solid"
-						disabled={!conversation.draft.trim()}
-					>
-						Send
-					</Button>
-				{/if}
+			<form onsubmit={handleSubmit}>
+				<Textarea
+					label="Ask about your documents"
+					hideLabel
+					bind:element={composer}
+					bind:value={conversation.draft}
+					rows={1}
+					autoGrow
+					placeholder="Ask about your documents…"
+					readonly={isGenerating}
+					onkeydown={(event) => {
+						if (
+							event.key !== 'Enter' ||
+							event.shiftKey ||
+							event.isComposing ||
+							event.keyCode === 229
+						)
+							return;
+						event.preventDefault();
+						event.currentTarget.form!.requestSubmit();
+					}}
+				>
+					{#snippet action()}
+						{#if isGenerating}
+							<Button
+								variant="ghost"
+								size="icon"
+								label="Stop"
+								disabled={!conversation.canCancel}
+								onclick={() => {
+									composer?.focus();
+									void conversation.cancelGeneration();
+								}}
+							>
+								<Icon name="stop" size="md" />
+							</Button>
+						{:else}
+							<Button
+								type="submit"
+								variant="ghost"
+								size="icon"
+								label="Send"
+								disabled={!conversation.draft.trim()}
+							>
+								<Icon name="arrow-up" size="md" />
+							</Button>
+						{/if}
+					{/snippet}
+				</Textarea>
 			</form>
 		{:else if starting}
 			<EmptyState

@@ -36,7 +36,7 @@
 	const rowClasses = $derived(
 		variant === 'card'
 			? `justify-between gap-4 rounded-lg border px-4 py-3 has-[>a:hover]:border-neutral-400 has-[>a:hover]:shadow-sm ${selected ? 'border-neutral-400 bg-neutral-100' : 'border-neutral-200 bg-white'}`
-			: `gap-2 rounded-md px-2 py-1.5 ${active ? 'bg-neutral-300 text-neutral-900' : 'text-neutral-700 hover:bg-neutral-200'}`,
+			: `gap-2 rounded-md px-2 py-1.5 ${active ? 'bg-white font-medium text-neutral-900' : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-800'}`,
 	);
 </script>
 
