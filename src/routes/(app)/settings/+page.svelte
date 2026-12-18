@@ -6,7 +6,6 @@
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import ProviderSelector from '#lib/components/ProviderSelector.svelte';
 	import OcrSettingsForm from './OcrSettingsForm.svelte';
-	import UpdateSettings from './UpdateSettings.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -39,12 +38,5 @@
 				<Alert>Couldn’t load OCR preferences: {data.ocrError}</Alert>
 			{/if}
 		</CardSection>
-	</section>
-	<section id="updates" class="scroll-mt-6">
-		{#if data.updates}
-			<UpdateSettings status={data.updates} />
-		{:else if data.updateError}
-			<Alert>Couldn’t load update preferences: {data.updateError}</Alert>
-		{/if}
 	</section>
 </Page>

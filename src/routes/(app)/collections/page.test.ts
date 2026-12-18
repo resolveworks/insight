@@ -42,6 +42,7 @@ function renderPage(
 				progress,
 				provider: { current: null, status: providerStatus },
 				providerError: null,
+				update: Promise.resolve(null),
 			},
 		},
 	});

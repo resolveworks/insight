@@ -46,6 +46,7 @@ describe('Collection workspace shell', () => {
 				data: {
 					provider: null,
 					providerError: null,
+					update: Promise.resolve(null),
 					progress: undefined,
 					collections: [collection],
 					collection,
@@ -80,6 +81,7 @@ describe('Pending collection workspace shell', () => {
 				data: {
 					provider: null,
 					providerError: null,
+					update: Promise.resolve(null),
 					progress: undefined,
 					collections: [pending],
 					collection: pending,
@@ -146,6 +148,7 @@ function workspaceData(data: WorkspaceData): LayoutProps['data'] {
 	return {
 		provider: null,
 		providerError: null,
+		update: Promise.resolve(null),
 		collections: [data.collection],
 		...data,
 	};

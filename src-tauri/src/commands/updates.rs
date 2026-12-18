@@ -5,34 +5,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde::Serialize;
-use tauri::{ipc::Channel, utils::platform::bundle_type, AppHandle, Runtime, State};
+use tauri::{utils::platform::bundle_type, AppHandle, Runtime, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-use crate::core::AppState;
 use crate::error::{CommandError, CommandResult, ResultExt};
 use crate::{stop_background_work, SHUTTING_DOWN};
 
 /// The release returned by the last successful check in this process.
 #[derive(Default)]
 pub struct PendingUpdate(Mutex<Option<Update>>);
-
-/// Release information for review before downloading.
-#[derive(Serialize)]
-struct Release {
-    version: String,
-    notes: Option<String>,
-}
-
-/// Installed version, local preference and last check result. Reading is offline.
-#[derive(Serialize)]
-pub struct UpdateStatus {
-    version: String,
-    supported: bool,
-    automatic: bool,
-    available: Option<Release>,
-}
 
 fn supported() -> bool {
     use tauri::utils::config::BundleType::{App, AppImage, Deb, Msi, Nsis, Rpm};
@@ -44,48 +26,14 @@ fn supported() -> bool {
         && matches!(bundle_type(), Some(App | AppImage | Deb | Rpm | Msi | Nsis))
 }
 
-/// Read the update settings and any release awaiting approval.
-#[tauri::command]
-pub async fn get_update_status<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppState>,
-    pending: State<'_, PendingUpdate>,
-) -> CommandResult<UpdateStatus> {
-    let settings = state.settings.load().storage_err()?;
-    let pending = pending.0.lock().unwrap();
-    Ok(UpdateStatus {
-        version: app.package_info().version.to_string(),
-        supported: supported(),
-        automatic: !settings.manual_update_checks_only,
-        available: pending.as_ref().map(|update| Release {
-            version: update.version.clone(),
-            notes: update.body.clone(),
-        }),
-    })
-}
-
-/// Choose whether to contact GitHub at startup on this device.
-#[tauri::command]
-pub async fn set_automatic_update_checks(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> CommandResult<()> {
-    state
-        .settings
-        .update(|settings| settings.manual_update_checks_only = !enabled)
-        .storage_err()
-}
-
 /// Check the configured release feed without downloading an installer.
 #[tauri::command]
 pub async fn check_for_update<R: Runtime>(
     app: AppHandle<R>,
     pending: State<'_, PendingUpdate>,
-) -> CommandResult<()> {
+) -> CommandResult<Option<String>> {
     if !supported() {
-        return Err(CommandError::external(
-            "Updates require a packaged release build",
-        ));
+        return Ok(None);
     }
     let updater = app
         .updater_builder()
@@ -94,21 +42,9 @@ pub async fn check_for_update<R: Runtime>(
         .build()
         .external_err()?;
     let update = updater.check().await.external_err()?;
+    let version = update.as_ref().map(|u| u.version.clone());
     *pending.0.lock().unwrap() = update;
-    Ok(())
-}
-
-/// Download progress, followed by installation once verification succeeds.
-#[derive(Serialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum UpdateProgress {
-    /// Downloading a package of known size.
-    Downloading {
-        /// Whole percentage of the package received.
-        percent: u8,
-    },
-    /// The app is stopping and will restart after the installer runs.
-    Installing,
+    Ok(version)
 }
 
 /// Download the approved release. A failed transfer or signature check leaves
@@ -118,7 +54,6 @@ pub async fn install_update<R: Runtime>(
     app: AppHandle<R>,
     pending: State<'_, PendingUpdate>,
     version: String,
-    on_progress: Channel<UpdateProgress>,
 ) -> CommandResult<()> {
     let update = pending
         .0
@@ -127,34 +62,14 @@ pub async fn install_update<R: Runtime>(
         .as_ref()
         .filter(|update| update.version == version)
         .cloned()
-        .ok_or_else(|| {
-            CommandError::external("This update is no longer available. Check again.")
-        })?;
-    let mut downloaded = 0u64;
-    let mut last = 0;
-    let bytes = update
-        .download(
-            |size, total| {
-                downloaded += size as u64;
-                if let Some(total) = total.filter(|&n| n > 0) {
-                    let percent = (downloaded * 100 / total) as u8;
-                    if percent != last {
-                        last = percent;
-                        let _ = on_progress.send(UpdateProgress::Downloading { percent });
-                    }
-                }
-            },
-            || {},
-        )
-        .await
-        .external_err()?;
+        .ok_or_else(|| CommandError::external("This update is no longer available."))?;
+    let bytes = update.download(|_, _| {}, || {}).await.external_err()?;
 
     // Windows exits inside install(), and Tauri restarts cannot be deferred by
     // ExitRequested. In either case flush storage *before* handing off control.
     if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
         return Err(CommandError::external("Insight is already closing"));
     }
-    let _ = on_progress.send(UpdateProgress::Installing);
     let result = async {
         stop_background_work(&app).await?;
         tauri::async_runtime::spawn_blocking(move || update.install(bytes))
@@ -170,9 +85,7 @@ pub async fn install_update<R: Runtime>(
         Err(error) => {
             let handle = app.clone();
             app.dialog()
-                .message(format!(
-                    "{error}\n\nInsight will restart. Try updating again from Settings."
-                ))
+                .message(format!("{error}\n\nInsight will restart."))
                 .title("Couldn’t install the update")
                 .kind(MessageDialogKind::Error)
                 .show(move |_| handle.request_restart());

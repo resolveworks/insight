@@ -247,8 +247,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::providers::get_current_provider,
             commands::ocr::get_ocr_settings,
             commands::ocr::set_ocr_preferences,
-            commands::updates::get_update_status,
-            commands::updates::set_automatic_update_checks,
             commands::updates::check_for_update,
             commands::updates::install_update,
         ])

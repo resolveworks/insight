@@ -129,6 +129,7 @@ describe('Pending collection research workspace', () => {
 			conversations: [],
 			provider: readyProvider,
 			providerError: null,
+			update: Promise.resolve(null),
 			source: null,
 			progress: undefined,
 		});
@@ -147,6 +148,7 @@ describe('Research workspace without a chat provider', () => {
 			conversations,
 			provider,
 			providerError: null,
+			update: Promise.resolve(null),
 			source: null,
 			progress: undefined,
 		});
@@ -209,6 +211,7 @@ it('keeps unsent questions separate when switching between history and a new con
 		conversations,
 		provider: readyProvider,
 		providerError: null,
+		update: Promise.resolve(null),
 		source: null,
 		progress: undefined,
 	});
@@ -251,6 +254,7 @@ it('sends multiline questions with Enter and retains the text when sending fails
 		conversations: [],
 		provider: readyProvider,
 		providerError: null,
+		update: Promise.resolve(null),
 		source: null,
 		progress: undefined,
 	});
@@ -306,6 +310,7 @@ it('streams two conversations independently and cancels only the selected run', 
 		conversations,
 		provider: readyProvider,
 		providerError: null,
+		update: Promise.resolve(null),
 		source: null,
 		progress: undefined,
 	};
@@ -395,6 +400,7 @@ it('leaves routine search updates to the import bar but still warns about incomp
 		conversations: [],
 		provider: readyProvider,
 		providerError: null,
+		update: Promise.resolve(null),
 		source: null,
 		progress: undefined,
 	});
@@ -434,6 +440,7 @@ it('distinguishes sync, incomplete search, and partial text without blocking con
 		conversations: [],
 		provider: readyProvider,
 		providerError: null,
+		update: Promise.resolve(null),
 		source: null,
 		progress: undefined,
 	});
@@ -553,6 +560,7 @@ async function openResearch(collectionId: string, query = '') {
 			collections: [currentCollection],
 			provider: readyProvider,
 			providerError: null,
+			update: Promise.resolve(null),
 			progress: undefined,
 		};
 	}

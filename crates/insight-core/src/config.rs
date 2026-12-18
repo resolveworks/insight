@@ -55,9 +55,6 @@ pub struct Settings {
     /// Device-local preferences for new extraction jobs.
     #[serde(default)]
     pub ocr: OcrPreferences,
-    /// Whether this device should only contact GitHub for user-initiated checks.
-    #[serde(default)]
-    pub manual_update_checks_only: bool,
 }
 
 /// Errors from loading persisted settings.

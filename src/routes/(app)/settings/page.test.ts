@@ -26,6 +26,7 @@ async function loadPage(depends = vi.fn()) {
 			status: { family: null, model: null, error: null },
 		},
 		providerError: null,
+		update: Promise.resolve(null),
 		...(await load({ depends } as unknown as Parameters<typeof load>[0])),
 	};
 }

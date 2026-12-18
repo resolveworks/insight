@@ -129,6 +129,7 @@ function pageData({
 		collection,
 		provider: { current: null, status: providerStatus },
 		providerError: null,
+		update: Promise.resolve(null),
 		progress: undefined,
 		view: 'files',
 		trashOnly: false,

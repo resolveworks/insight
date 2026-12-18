@@ -9,28 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    outputs:
-      notes: ${{ steps.notes.outputs.body }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check release version
-        run: |
-          version=$(jq -r .version src-tauri/tauri.conf.json)
-          test "$GITHUB_REF_NAME" = "v$version"
-      # tauri-action passes releaseBody, not generateReleaseNotes, to latest.json.
-      - name: Generate shared release notes
-        id: notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          body=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-            -f tag_name="$GITHUB_REF_NAME" --jq '.body | @json')
-          echo "body=$body" >> "$GITHUB_OUTPUT"
-
   release:
-    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +79,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Insight ${{ github.ref_name }}'
-          releaseBody: ${{ fromJSON(needs.prepare.outputs.notes) }}
+          generateReleaseNotes: true
           releaseDraft: true
           args: --target ${{ matrix.rust_target }} --config src-tauri/tauri.release.conf.json
 

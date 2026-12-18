@@ -44,6 +44,7 @@ function renderPage(sharing = sharingStatus, activeCollection = collection) {
 				collection: activeCollection,
 				provider: { current: null, status: providerStatus },
 				providerError: null,
+				update: Promise.resolve(null),
 				progress: undefined,
 				sharing,
 			},

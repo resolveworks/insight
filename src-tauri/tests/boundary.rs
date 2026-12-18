@@ -74,8 +74,6 @@ impl Boundary {
                 commands::files::select_extraction,
                 commands::ocr::get_ocr_settings,
                 commands::ocr::set_ocr_preferences,
-                commands::updates::get_update_status,
-                commands::updates::set_automatic_update_checks,
                 commands::updates::check_for_update,
                 commands::updates::install_update,
                 commands::files::open_file_original,
@@ -349,24 +347,13 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn update_checks_are_optional_and_development_builds_cannot_self_update() {
+fn development_builds_offer_no_update_and_cannot_install_one() {
     let boundary = Boundary::new();
-    let status = || boundary.call("get_update_status", json!({})).unwrap();
-    assert_eq!(status()["automatic"], true);
-    assert_eq!(status()["supported"], false);
-    assert!(status()["available"].is_null());
-    boundary
-        .call("set_automatic_update_checks", json!({"enabled": false}))
-        .unwrap();
-    assert_eq!(status()["automatic"], false);
-    assert_eq!(
-        boundary.call_err("check_for_update", json!({}))["code"],
-        "external_error"
-    );
-    let error = boundary.call_err(
-        "install_update",
-        json!({"version": "1.0.0", "onProgress": "__CHANNEL__:1"}),
-    );
+    assert!(boundary
+        .call("check_for_update", json!({}))
+        .unwrap()
+        .is_null());
+    let error = boundary.call_err("install_update", json!({"version": "1.0.0"}));
     assert_eq!(error["code"], "external_error");
 }
 

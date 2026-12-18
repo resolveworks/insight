@@ -12,6 +12,7 @@
 	import CardGrid from '#lib/components/CardGrid.svelte';
 	import CollectionCard from '#lib/components/CollectionCard.svelte';
 	import { observePipelineProgress } from '#lib/invalidation.js';
+	import UpdateButton from './UpdateButton.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -41,15 +42,9 @@
 		<PageHeader title="Collections">
 			{#snippet actions()}
 				<div class="flex items-center gap-2">
-					{#if data.updates?.available}
-						<ButtonLink
-							href="{resolve('settings')}#updates"
-							variant="ghost"
-							size="sm"
-						>
-							Update available
-						</ButtonLink>
-					{/if}
+					{#await data.update then version}
+						{#if version}<UpdateButton {version} />{/if}
+					{/await}
 					<ButtonLink href={resolve('settings')} variant="outline" size="sm">
 						Settings
 					</ButtonLink>
