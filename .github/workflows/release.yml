@@ -25,8 +25,6 @@ jobs:
           # macOS
           - platform: macos-latest
             rust_target: aarch64-apple-darwin
-          - platform: macos-latest
-            rust_target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
 
@@ -69,18 +67,6 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      - name: Setup Python for runtime staging
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Stage ONNX Runtime
-        run: python scripts/stage-onnxruntime.py ${{ matrix.rust_target }}
-
-      - name: Sign staged macOS runtime
-        if: runner.os == 'macOS'
-        run: codesign --force --sign - src-tauri/onnxruntime/libonnxruntime.dylib
-
       - name: Build and release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -95,6 +81,4 @@ jobs:
           releaseName: 'Insight ${{ github.ref_name }}'
           releaseBody: 'See the assets below to download for your platform.'
           releaseDraft: true
-          args: >-
-            --target ${{ matrix.rust_target }}
-            --config src-tauri/onnxruntime/bundle.json
+          args: --target ${{ matrix.rust_target }}

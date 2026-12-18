@@ -7,7 +7,10 @@
 		"beforeDevCommand": "pnpm dev",
 		"devUrl": "http://localhost:1420",
 		"beforeBuildCommand": "pnpm build",
-		"frontendDist": "../build"
+		"frontendDist": "../build",
+		"windows": {
+			"staticVCRuntime": false
+		}
 	},
 	"app": {
 		"windows": [
@@ -25,6 +28,9 @@
 	"bundle": {
 		"active": true,
 		"targets": "all",
+		"windows": {
+			"bundleVCRuntime": true
+		},
 		"macOS": {
 			"minimumSystemVersion": "15.0"
 		},
