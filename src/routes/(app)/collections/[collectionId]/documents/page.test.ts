@@ -444,11 +444,6 @@ describe('Collection documents page', () => {
 
 		expect(screen.getByText('Waiting for collection data')).toBeInTheDocument();
 		expect(
-			screen.getByText(
-				'If the first sync fails, join again with the same invitation while you’re both online.',
-			),
-		).toBeInTheDocument();
-		expect(
 			screen.queryByRole('button', { name: 'Add files' }),
 		).not.toBeInTheDocument();
 		expect(screen.queryByText('No documents yet')).not.toBeInTheDocument();

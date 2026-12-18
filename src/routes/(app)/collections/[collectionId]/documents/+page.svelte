@@ -301,10 +301,7 @@
 					description="Try a different search or clear the search box."
 				/>
 			{:else if collection.name === null && !processing}
-				<EmptyState
-					title="Waiting for collection data"
-					description="If the first sync fails, join again with the same invitation while you’re both online."
-				/>
+				<EmptyState title="Waiting for collection data" />
 			{:else if trashed}
 				<EmptyState title="Trash is empty" />
 			{:else if processing}

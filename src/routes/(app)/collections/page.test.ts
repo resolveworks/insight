@@ -94,7 +94,7 @@ describe('Joining a collection', () => {
 		expect(
 			within(dialog).getByRole('textbox', { name: 'Invitation' }),
 		).toHaveAccessibleDescription(
-			'Both of you must be online for the first sync. If it fails, use the same invitation again.',
+			'Both of you must be online for the first sync.',
 		);
 		await clickJoin(dialog);
 

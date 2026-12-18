@@ -73,7 +73,7 @@
 				autofocus
 				readonly={pending}
 				rows={3}
-				hint="Both of you must be online for the first sync. If it fails, use the same invitation again."
+				hint="Both of you must be online for the first sync."
 			/>
 		{/if}
 		{#if error}<Alert>{error}</Alert>{/if}
