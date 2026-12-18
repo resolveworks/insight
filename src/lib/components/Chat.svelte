@@ -13,7 +13,7 @@
 		isCatalogComplete,
 		pipelineProgressFor,
 	} from '#lib/pipeline.svelte.js';
-	import { transcriptBlocks, transcriptTurns } from '#lib/chat/activity.js';
+	import { projectTranscript } from '#lib/chat/activity.js';
 	import type { Collection } from '#lib/types/documents.js';
 
 	type Props = {
@@ -34,11 +34,12 @@
 
 	const column = 'mx-auto w-full max-w-2xl px-3 sm:px-6';
 
-	const transcript = $derived(conversation.items);
-	const blocks = $derived(transcriptBlocks(transcript));
-	const turns = $derived(transcriptTurns(blocks));
+	const history = $derived(projectTranscript(conversation.history));
+	const live = $derived(projectTranscript(conversation.live, history.names));
+	// Keep one keyed list so open disclosures survive the handoff to history.
+	const turns = $derived([...history.turns, ...live.turns]);
 	const isGenerating = $derived(conversation.isGenerating);
-	const starting = $derived(transcript.length === 0 && !isGenerating);
+	const starting = $derived(conversation.history.length === 0 && !isGenerating);
 
 	const progress = $derived(pipelineProgressFor(collection.id));
 	const emptyCollection = $derived(
@@ -59,10 +60,9 @@
 
 	// Follow new content only while the reader is at the end of the transcript.
 	// `$effect.pre` runs before the DOM update, so the measurements below still
-	// describe the view the reader is looking at. Each stream update replaces
-	// the transcript, including results with structured activity but no text.
+	// describe the view the reader is looking at.
 	$effect.pre(() => {
-		if (!transcript.length) return;
+		if (!turns.length) return;
 		if (!initialScroll && scrollElement && !atBottom(scrollElement)) return;
 		initialScroll = false;
 
@@ -121,22 +121,25 @@
 											</div>
 										{/each}
 									</div>
-								{:else if block.item.kind === 'user_text'}
-									<Message from="user" text={block.item.text} />
-								{:else if block.item.kind === 'assistant_text'}
-									<Message
-										from="assistant"
-										text={block.item.text}
-										streaming={block.item.streaming}
-										citations={block.item.answer_citations}
-									/>
+								{:else}
+									{@const item = block.item}
+									{#if item.kind === 'user_text'}
+										<Message from="user" text={item.text} />
+									{:else if item.kind === 'assistant_text'}
+										<Message
+											from="assistant"
+											text={item.text}
+											streaming={item.streaming}
+											citations={item.answer_citations}
+										/>
+									{/if}
 								{/if}
 							{/each}
 						</div>
 					{/each}
 
 					<!-- Placeholder for the gap between send and the first delta. -->
-					{#if isGenerating && !transcript.some((item) => item.provisional)}
+					{#if isGenerating && conversation.live.length === 0}
 						<div role="status" class="text-sm text-neutral-600">Thinking…</div>
 					{/if}
 				</div>

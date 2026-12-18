@@ -113,7 +113,8 @@ describe('conversation ownership', () => {
 		const store = await importStore();
 		await store.initialize('col1', [summary('a')]);
 		const a = store.getSelected()!;
-		expect(a.items).toEqual(history);
+		const committed = a.history;
+		expect(committed).toEqual(history);
 		await a.sendMessage('Question A');
 		const aChannel = backend.channelFor('a');
 		aChannel.onmessage(upsert(item('1-0', 'Searching', { provisional: true })));
@@ -129,11 +130,12 @@ describe('conversation ownership', () => {
 		bChannel.onmessage(upsert(bPartial));
 		const aPartial = item('1-0', 'Searching papers…', { provisional: true });
 		aChannel.onmessage(upsert(aPartial));
-		expect(store.getSelected()?.items).toEqual([bPartial]);
+		expect(store.getSelected()?.live).toEqual([bPartial]);
 
 		await store.initialize('col1', [summary('a')]);
 		expect(store.getSelected()).toBe(a);
-		expect(a.items).toEqual([...history, aPartial]);
+		expect(a.history).toBe(committed);
+		expect(a.live).toEqual([aPartial]);
 		expect(a.isGenerating).toBe(true);
 		await store.initialize('col2', [summary('b')]);
 		expect(store.getSelected()).toBe(b);
@@ -160,9 +162,10 @@ describe('conversation ownership', () => {
 		});
 		savedA = [...history, aTurn];
 		aChannel.onmessage(finish([aTurn]));
-		expect(a.items).toEqual(savedA);
+		expect(a.history).toEqual(savedA);
+		expect(a.live).toEqual([]);
 		expect(store.getSelected()).toBe(b);
-		expect(b.items).toEqual([bPartial]);
+		expect(b.live).toEqual([bPartial]);
 		expect(b.isGenerating).toBe(true);
 		expect(store.invalidate).toHaveBeenCalledWith(
 			'app:conversations:col1',
@@ -171,7 +174,7 @@ describe('conversation ownership', () => {
 
 		const bTurn = item('0-0', 'Reply B.');
 		bChannel.onmessage(finish([bTurn]));
-		expect(b.items).toEqual([bTurn]);
+		expect(b.history).toEqual([bTurn]);
 		expect(b.isGenerating).toBe(false);
 		expect(b.canCancel).toBe(false);
 		expect(store.invalidate).toHaveBeenCalledWith(
@@ -182,7 +185,7 @@ describe('conversation ownership', () => {
 
 		await store.initialize('col1', [summary('a')]);
 		expect(store.getSelected()).not.toBe(a);
-		expect(store.getSelected()?.items).toEqual(savedA);
+		expect(store.getSelected()?.history).toEqual(savedA);
 		expect(backend.load).toHaveBeenCalledTimes(3);
 	});
 
@@ -213,7 +216,8 @@ describe('conversation ownership', () => {
 		expect(a).toMatchObject({
 			isGenerating: true,
 			canCancel: false,
-			items: [...history, partial],
+			history,
+			live: [partial],
 		});
 		await a.sendMessage('Too soon');
 		expect(backend.send).toHaveBeenCalledTimes(1);
@@ -225,7 +229,8 @@ describe('conversation ownership', () => {
 		expect(a).toMatchObject({
 			isGenerating: false,
 			canCancel: false,
-			items: history,
+			history,
+			live: [],
 		});
 		expect(backend.load).toHaveBeenCalledTimes(1);
 	});
@@ -255,7 +260,8 @@ describe('conversation ownership', () => {
 		channel.onmessage(fail('Could not update the title'));
 		expect(a).toMatchObject({
 			error: 'Could not update the title',
-			items: [],
+			history: [],
+			live: [],
 			canCancel: false,
 		});
 		await a.sendMessage('Too soon');
@@ -264,7 +270,7 @@ describe('conversation ownership', () => {
 		const saved = [item('0-0', 'Saved answer')];
 		readback.resolve(view('col1', 'a', saved));
 		await vi.waitFor(() => expect(a.isGenerating).toBe(false));
-		expect(a.items).toEqual(saved);
+		expect(a.history).toEqual(saved);
 		expect(a.draft).toBe('');
 		expect(a.error).toBe('Could not update the title');
 		expect(backend.load).toHaveBeenCalledTimes(2);
@@ -293,7 +299,7 @@ describe('conversation ownership', () => {
 		backend.load.mockReturnValueOnce(view('col1', 'a', saved));
 		await store.selectConversation('a');
 		expect(store.getSelected()).not.toBe(a);
-		expect(store.getSelected()).toMatchObject({ error: null, items: saved });
+		expect(store.getSelected()).toMatchObject({ error: null, history: saved });
 	});
 
 	it('starts a draft in its own collection without taking over a newer selection or waiting for the sidebar', async () => {
@@ -420,7 +426,7 @@ describe('conversation ownership', () => {
 		missing.reject({ message: 'Conversation not found' });
 		await failing;
 		expect(store.getSelected()).toBe(draft);
-		expect(draft).toMatchObject({ id: null, items: [], error: null });
+		expect(draft).toMatchObject({ id: null, history: [], error: null });
 		expect(localStorage.getItem(remembered('col1'))).toBeNull();
 		expect(backend.start).not.toHaveBeenCalled();
 	});
@@ -491,7 +497,7 @@ describe('conversation ownership', () => {
 		});
 		expect(store.getSelected()).toMatchObject({
 			id: null,
-			items: [],
+			history: [],
 			error: null,
 		});
 		expect(store.invalidate).toHaveBeenCalledWith(

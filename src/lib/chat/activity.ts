@@ -38,7 +38,7 @@ export interface TranscriptTurn {
 
 // A turn can contain several calls before their results. Pair same-name calls
 // FIFO, then render in call order, not result order.
-function pairResults(items: TranscriptItem[]) {
+function pairResults(items: readonly TranscriptItem[]) {
 	const pending = new Map<string, string[]>();
 	const results = new Map<string, TranscriptItem>();
 	for (const item of items) {
@@ -87,6 +87,7 @@ function toolStep(
 	call: TranscriptItem,
 	result: TranscriptItem | undefined,
 	names: Map<string, string>,
+	historyNames?: ReadonlyMap<string, string>,
 ): ToolStep {
 	const args = callArguments(call.text);
 	const base = {
@@ -95,7 +96,8 @@ function toolStep(
 		offset: args.offset ?? 0,
 	};
 	const query = typeof args.query === 'string' ? ` “${args.query}”` : '';
-	const name = args.document ? names.get(args.document) : undefined;
+	const documentName = (id: string) => names.get(id) ?? historyNames?.get(id);
+	const name = args.document ? documentName(args.document) : undefined;
 	const target = name ?? 'document';
 	if (!result || result.is_error) {
 		let label: string;
@@ -163,7 +165,7 @@ function toolStep(
 			};
 		}
 		case 'figure': {
-			const filename = names.get(outcome.figure.document_id);
+			const filename = documentName(outcome.figure.document_id);
 			return {
 				...base,
 				outcome,
@@ -193,8 +195,12 @@ function sameExtraction(a: Citation, b: Citation) {
 
 /** Preserve each operation at its original position. Only adjacent successful
  * passage reads can share a row, keyed by the first call even as it grows. */
-export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
+export function projectTranscript(
+	items: readonly TranscriptItem[],
+	historyNames?: ReadonlyMap<string, string>,
+) {
 	const results = pairResults(items);
+	// A live run can use earlier filenames without copying or mutating history's map.
 	const names = new Map<string, string>();
 	const blocks: TranscriptBlock[] = [];
 	for (const item of items) {
@@ -216,7 +222,7 @@ export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 			});
 			continue;
 		}
-		const step = toolStep(item, results.get(item.key), names);
+		const step = toolStep(item, results.get(item.key), names, historyNames);
 		const prior = steps.at(-1);
 		if (
 			step.outcome.kind === 'read' &&
@@ -233,7 +239,7 @@ export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 			steps.push(step);
 		}
 	}
-	return blocks;
+	return { turns: transcriptTurns(blocks), names };
 }
 
 /**
@@ -241,7 +247,7 @@ export function transcriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
  * reply it prompted. Everything after a question, activity included, belongs
  * to that reply until the next question.
  */
-export function transcriptTurns(blocks: TranscriptBlock[]): TranscriptTurn[] {
+function transcriptTurns(blocks: TranscriptBlock[]): TranscriptTurn[] {
 	const turns: TranscriptTurn[] = [];
 	let current: TranscriptTurn | null = null;
 	let awaitingReply = false;

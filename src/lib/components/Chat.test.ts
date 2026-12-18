@@ -635,7 +635,15 @@ describe('Chat', () => {
 		await renderChat(
 			'live-activity',
 			{},
-			{ conversations: [{ id: 'c1', title: 'Existing chat' }] },
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					...read('previous', 'Earlier passage', {
+						document_name: 'earlier.pdf',
+					}),
+					item('answer', 'assistant_text', { text: 'Earlier answer' }),
+				],
+			},
 		);
 		let channel: Channel<ChatEvent>;
 		mockIPC((cmd, args) => {
@@ -653,6 +661,8 @@ describe('Chat', () => {
 					item: { ...value, provisional: true },
 				}),
 			);
+		const question = userItem('Question');
+		await upsert(question);
 		await upsert(item('1', 'reasoning', { text: 'Looking', streaming: true }));
 		expect(screen.getByRole('status', { name: 'Reasoning' })).toBeVisible();
 		await fireEvent.click(screen.getByText('Reasoning…'));
@@ -666,7 +676,9 @@ describe('Chat', () => {
 		expect(screen.getByText('Reasoned')).toBeVisible();
 		const first = read('2', 'First passage');
 		const second = read('3', 'Second passage');
-		for (const entry of first) await upsert(entry);
+		await upsert(first[0]);
+		expect(screen.getByText('Reading earlier.pdf…')).toBeVisible();
+		await upsert(first[1]);
 		expect(screen.getByRole('link', { name: 'Read report.pdf' })).toBeVisible();
 		await upsert(second[0]);
 		expect(screen.getByText('Reading report.pdf…')).toBeVisible();
@@ -676,7 +688,7 @@ describe('Chat', () => {
 		await act(() =>
 			channel.onmessage({
 				type: 'run_finished',
-				items: [reasoning, ...first, ...second],
+				items: [question, reasoning, ...first, ...second],
 			}),
 		);
 		expect(screen.getByText(reasoning.text)).toBeVisible();

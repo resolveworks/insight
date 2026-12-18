@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { transcriptBlocks, transcriptTurns } from './activity.js';
+import { projectTranscript } from './activity.js';
 import type { TranscriptItem, TranscriptKind } from '#lib/types/chat.js';
 import { searchCoverage } from '../../tests/fixtures/pipeline';
 
@@ -40,16 +40,14 @@ const searchResult = (key: string) =>
 		},
 	});
 
-describe('transcriptTurns', () => {
+describe('projectTranscript', () => {
 	it('splits a question from the activity and answer that follow it', () => {
-		const blocks = transcriptBlocks([
+		const { turns } = projectTranscript([
 			item('0-0', 'user_text', { text: 'Question' }),
 			searchCall('1-0'),
 			searchResult('2-0'),
 			item('3-0', 'assistant_text', { text: 'Answer' }),
 		]);
-
-		const turns = transcriptTurns(blocks);
 
 		expect(turns.map((turn) => turn.key)).toEqual(['0-0', '1-0']);
 		expect(turns[0].blocks.map((block) => block.kind)).toEqual(['item']);
@@ -60,30 +58,30 @@ describe('transcriptTurns', () => {
 	});
 
 	it('keeps text, tool and text in one reply turn', () => {
-		const blocks = transcriptBlocks([
+		const { turns } = projectTranscript([
 			item('0-0', 'assistant_text', { text: 'First' }),
 			searchCall('1-0'),
 			searchResult('2-0'),
 			item('3-0', 'assistant_text', { text: 'Second' }),
 		]);
 
-		const turns = transcriptTurns(blocks);
-
 		expect(turns).toHaveLength(1);
 		expect(turns[0].key).toBe('0-0');
-		expect(turns[0].blocks).toEqual(blocks);
+		expect(turns[0].blocks.map((block) => block.key)).toEqual([
+			'0-0',
+			'1-0',
+			'3-0',
+		]);
 	});
 
 	it('gives each of two consecutive questions its own turn', () => {
-		const blocks = transcriptBlocks([
+		const { turns } = projectTranscript([
 			item('0-0', 'user_text', { text: 'First question' }),
 			item('1-0', 'user_text', { text: 'Second question' }),
 			searchCall('2-0'),
 			searchResult('3-0'),
 			item('4-0', 'assistant_text', { text: 'Answer' }),
 		]);
-
-		const turns = transcriptTurns(blocks);
 
 		expect(turns.map((turn) => turn.key)).toEqual(['0-0', '1-0', '2-0']);
 		expect(turns[0].blocks.map((block) => block.key)).toEqual(['0-0']);
@@ -92,13 +90,11 @@ describe('transcriptTurns', () => {
 	});
 
 	it('puts a leading tool call in its own turn before the question', () => {
-		const blocks = transcriptBlocks([
+		const { turns } = projectTranscript([
 			searchCall('0-0'),
 			searchResult('1-0'),
 			item('2-0', 'user_text', { text: 'Question' }),
 		]);
-
-		const turns = transcriptTurns(blocks);
 
 		expect(turns.map((turn) => turn.key)).toEqual(['0-0', '2-0']);
 		expect(turns[0].blocks.map((block) => block.kind)).toEqual(['activity']);
@@ -106,11 +102,11 @@ describe('transcriptTurns', () => {
 	});
 
 	it('yields no turns for an empty transcript', () => {
-		expect(transcriptTurns([])).toEqual([]);
+		expect(projectTranscript([]).turns).toEqual([]);
 	});
 
 	it('preserves every block in order across turns', () => {
-		const blocks = transcriptBlocks([
+		const { turns } = projectTranscript([
 			item('0-0', 'user_text', { text: 'Question' }),
 			item('1-0', 'reasoning', { text: 'Thinking' }),
 			searchCall('1-1'),
@@ -120,8 +116,8 @@ describe('transcriptTurns', () => {
 			item('5-0', 'assistant_text', { text: 'Reply' }),
 		]);
 
-		const turns = transcriptTurns(blocks);
-
-		expect(turns.flatMap((turn) => turn.blocks)).toEqual(blocks);
+		expect(
+			turns.flatMap((turn) => turn.blocks.map((block) => block.key)),
+		).toEqual(['0-0', '1-0', '3-0', '4-0', '5-0']);
 	});
 });

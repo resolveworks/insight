@@ -25,18 +25,32 @@ const drafts = new SvelteMap<string, string>();
 const conversationKey = (collectionId: string, id: string | null) =>
 	`${collectionId}:${id ?? ''}`;
 
+/** Provisional items belong to the run, never to committed history. */
+class Run {
+	canCancel = $state(false);
+	items = $state.raw<TranscriptItem[]>([]);
+
+	upsert(item: TranscriptItem) {
+		const index = this.items.findLastIndex(
+			(current) => current.key === item.key,
+		);
+		this.items =
+			index === -1 ? [...this.items, item] : this.items.with(index, item);
+	}
+}
+
 /** A draft and the same conversation once its first message creates it. */
 class Conversation {
 	readonly collectionId: string;
 	id: string | null;
-	items: TranscriptItem[];
+	history: readonly TranscriptItem[];
 	error = $state<string | null>(null);
-	#run = $state<{ canCancel: boolean } | null>(null);
+	#run = $state.raw<Run | null>(null);
 
 	constructor(collectionId: string, view?: ConversationView) {
 		this.collectionId = collectionId;
 		this.id = $state(view?.id ?? null);
-		this.items = $state.raw(view?.transcript ?? []);
+		this.history = $state.raw(view?.transcript ?? []);
 	}
 
 	get draft() {
@@ -47,6 +61,10 @@ class Conversation {
 		const key = conversationKey(this.collectionId, this.id);
 		if (value) drafts.set(key, value);
 		else drafts.delete(key);
+	}
+
+	get live(): readonly TranscriptItem[] {
+		return this.#run?.items ?? [];
 	}
 
 	get isGenerating() {
@@ -62,8 +80,8 @@ class Conversation {
 		if (!message || this.#run) return;
 		this.error = null;
 		this.draft = '';
-		this.#run = { canCancel: false };
-		const run = this.#run;
+		const run = new Run();
+		this.#run = run;
 		const { collectionId } = this;
 		const creating = this.id === null;
 		if (this.id === null) {
@@ -86,29 +104,21 @@ class Conversation {
 		const conversationId = this.id;
 		const key = conversationKey(collectionId, conversationId);
 		running.set(key, this);
-		// Rust finishes with the committed turn, not the provisional stream.
-		const history = this.items;
 		const onEvent = new Channel<ChatEvent>((event) => {
 			if (event.type === 'item_upserted') {
-				const index = this.items.findLastIndex(
-					(item) => item.key === event.item.key,
-				);
-				this.items =
-					index === -1
-						? [...this.items, event.item]
-						: this.items.with(index, event.item);
+				run.upsert(event.item);
 				return;
 			}
 
 			running.delete(key);
 			this.#run = null;
 			if (event.type === 'run_finished') {
-				// Cancellation commits nothing.
-				this.items = [...history, ...event.items];
-				if (event.items.length) void refreshConversations(collectionId);
-				else this.draft = text;
+				// Rust finishes with the committed turn. Cancellation commits nothing.
+				if (event.items.length) {
+					this.history = [...this.history, ...event.items];
+					void refreshConversations(collectionId);
+				} else this.draft = text;
 			} else {
-				this.items = history;
 				this.error = event.message;
 				if (selected === this) void this.#recover(conversationId, text);
 			}
@@ -133,12 +143,12 @@ class Conversation {
 
 	// Rig may have saved messages before Insight failed to record the turn.
 	async #recover(id: string, question: string) {
-		this.#run = { canCancel: false };
+		this.#run = new Run();
 		try {
 			const { transcript } = await loadConversation(this.collectionId, id);
-			if (transcript.length === this.items.length && selected === this)
+			if (transcript.length === this.history.length && selected === this)
 				this.draft = question;
-			this.items = transcript;
+			this.history = transcript;
 		} catch {
 			// Keep the committed prefix and the original run error.
 		} finally {
