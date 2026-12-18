@@ -17,6 +17,7 @@ export const dataKeys = {
 	sharing: 'app:sharing',
 	provider: 'app:provider',
 	ocr: 'app:ocr',
+	updates: 'app:updates',
 	collection: (collectionId: string): `app:collection:${string}` =>
 		`app:collection:${collectionId}`,
 	listing: (collectionId: string): `app:listing:${string}` =>
@@ -80,6 +81,11 @@ export async function refreshProvider(): Promise<void> {
 /** Re-read the app-global OCR configuration. */
 export async function refreshOcr(): Promise<void> {
 	await invalidateData(dataKeys.ocr);
+}
+
+/** Re-read the automatic check preference and available release. */
+export async function refreshUpdates(): Promise<void> {
+	await invalidateData(dataKeys.updates);
 }
 
 const pendingRefreshes = new Set<string>();

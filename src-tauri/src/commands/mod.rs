@@ -9,6 +9,7 @@ pub mod files;
 pub mod models;
 pub mod ocr;
 pub mod providers;
+pub mod updates;
 
 /// Tauri command parameter wrapping a [`NamespaceId`].
 ///

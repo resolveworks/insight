@@ -105,22 +105,21 @@ fn forward<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: AppEvent) {
 /// The core's shutdown cancels its workers and watchers, awaits them and
 /// flushes storage; the forwarder this boundary owns is stopped here too. The
 /// wait completes before requesting exit; it never cuts a store flush short.
-async fn stop_background_work<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
-    let state = app_handle.state::<AppState>();
-    let forwarder = app_handle.state::<EventForwarder>();
+async fn stop_background_work<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> error::CommandResult<()> {
+    use error::ResultExt;
 
-    let stopping = async {
-        // The forwarder is stopped even when the core's shutdown reports a
-        // failure: it is this boundary's task, and nothing should emit once
-        // teardown has started.
-        let shutdown = state.shutdown().await;
-        forwarder.stop().await;
+    // Await a separate task so a panic cannot leave exit prevented forever.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let shutdown = app.state::<AppState>().shutdown().await;
+        app.state::<EventForwarder>().stop().await;
         shutdown
-    };
-    match stopping.await {
-        Ok(()) => log::info!("Stopped background work; exiting"),
-        Err(_) => log::error!("Failed to stop background work; exiting"),
-    }
+    })
+    .await
+    .internal_err()?
+    .storage_err()
 }
 
 // Dependency events can contain input paths, file text and provider
@@ -165,6 +164,8 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         .plugin(desktop_log().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(commands::updates::PendingUpdate::default())
         .setup(|app| {
             // The log plugin installs its logger while plugins are set up, so
             // this is the earliest line that reaches a target.
@@ -246,6 +247,10 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::providers::get_current_provider,
             commands::ocr::get_ocr_settings,
             commands::ocr::set_ocr_preferences,
+            commands::updates::get_update_status,
+            commands::updates::set_automatic_update_checks,
+            commands::updates::check_for_update,
+            commands::updates::install_update,
         ])
         .build(context)
         .expect("error while building tauri application")
@@ -270,15 +275,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
                 let app_handle = app_handle.clone();
                 let code = code.unwrap_or(0);
                 tauri::async_runtime::spawn(async move {
-                    // A panic while stopping must not leave the exit prevented
-                    // forever: awaiting the task turns it into a log line and
-                    // the process still exits.
-                    let stopping = app_handle.clone();
-                    let stopped = tauri::async_runtime::spawn(async move {
-                        stop_background_work(&stopping).await;
-                    });
-                    if stopped.await.is_err() {
-                        log::error!("Stopping background work panicked; exiting anyway");
+                    match stop_background_work(&app_handle).await {
+                        Ok(()) => log::info!("Stopped background work; exiting"),
+                        Err(_) => log::error!("Failed to stop background work; exiting"),
                     }
                     SHUTDOWN_DONE.store(true, Ordering::SeqCst);
                     app_handle.exit(code);

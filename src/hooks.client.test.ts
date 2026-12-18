@@ -36,6 +36,8 @@ it('offers a retry instead of opening a workspace without live updates', async (
 	await init();
 	render(Layout, {
 		props: {
+			params: {},
+			data: { provider: null, providerError: null, updateError: 'Unavailable' },
 			children: createRawSnippet(() => ({ render: () => '<p>Workspace</p>' })),
 		},
 	});

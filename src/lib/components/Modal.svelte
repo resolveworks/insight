@@ -5,7 +5,7 @@
 
 	interface Props {
 		title?: string;
-		onClose: () => void;
+		onClose?: () => void;
 		children: Snippet;
 		footer?: Snippet<[close: () => void]>;
 	}
@@ -17,6 +17,7 @@
 	let dialog: HTMLDialogElement | undefined = $state();
 
 	function close() {
+		if (!onClose) return;
 		// Close while connected so the browser returns focus to the opener.
 		dialog?.close();
 		onClose();
@@ -63,9 +64,16 @@
 			<h2 id={titleId} class="text-base font-semibold text-neutral-800">
 				{title}
 			</h2>
-			<Button size="icon" variant="ghost" label="Close dialog" onclick={close}>
-				<Icon name="close" size="sm" />
-			</Button>
+			{#if onClose}
+				<Button
+					size="icon"
+					variant="ghost"
+					label="Close dialog"
+					onclick={close}
+				>
+					<Icon name="close" size="sm" />
+				</Button>
+			{/if}
 		</div>
 	{/if}
 	<div class="flex flex-col gap-3">

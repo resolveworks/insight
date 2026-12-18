@@ -40,9 +40,20 @@
 	{#snippet header()}
 		<PageHeader title="Collections">
 			{#snippet actions()}
-				<ButtonLink href={resolve('settings')} variant="outline" size="sm">
-					Settings
-				</ButtonLink>
+				<div class="flex items-center gap-2">
+					{#if data.updates?.available}
+						<ButtonLink
+							href="{resolve('settings')}#updates"
+							variant="ghost"
+							size="sm"
+						>
+							Update available
+						</ButtonLink>
+					{/if}
+					<ButtonLink href={resolve('settings')} variant="outline" size="sm">
+						Settings
+					</ButtonLink>
+				</div>
 			{/snippet}
 		</PageHeader>
 	{/snippet}

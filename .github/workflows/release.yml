@@ -9,7 +9,28 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      notes: ${{ steps.notes.outputs.body }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release version
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          test "$GITHUB_REF_NAME" = "v$version"
+      # tauri-action passes releaseBody, not generateReleaseNotes, to latest.json.
+      - name: Generate shared release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq '.body | @json')
+          echo "body=$body" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +100,23 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Insight ${{ github.ref_name }}'
-          releaseBody: 'See the assets below to download for your platform.'
+          releaseBody: ${{ fromJSON(needs.prepare.outputs.notes) }}
           releaseDraft: true
-          args: --target ${{ matrix.rust_target }}
+          args: --target ${{ matrix.rust_target }} --config src-tauri/tauri.release.conf.json
+
+  verify:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the draft update manifest for every installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern latest.json
+          jq -e --arg version "${GITHUB_REF_NAME#v}" '
+            .version == $version and
+            (.platforms as $platforms |
+              all("darwin-aarch64-app", "windows-x86_64-msi", "windows-x86_64-nsis",
+                  "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm";
+                  $platforms[.] | (.signature | length > 0) and (.url | startswith("https://"))))
+          ' latest.json
