@@ -4879,7 +4879,7 @@ dependencies = [
 
 [[package]]
 name = "insight"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "insight-core",
@@ -4901,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "insight-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bumpalo",

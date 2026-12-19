@@ -1,6 +1,6 @@
 [package]
 name = "insight"
-version = "0.5.1"
+version = "0.6.0"
 description = "Local-first P2P file search for journalists"
 authors = ["you"]
 edition = "2021"
