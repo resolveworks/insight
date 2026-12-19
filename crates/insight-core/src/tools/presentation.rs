@@ -10,7 +10,6 @@ use rig_core::effect::EffectKind;
 use serde::Deserialize;
 
 use super::{BrowseOutput, FindOutput, Passage, ReadFigure, ReadOutput, SearchOutput};
-use crate::pipeline::SearchState;
 
 pub(crate) enum ResultData {
     Search(SearchOutput),
@@ -56,13 +55,6 @@ impl ResultData {
                     list.sources.len()
                 )
                 .unwrap();
-                let coverage = list.page.coverage;
-                if coverage.catalog != SearchState::Ready {
-                    text.push_str("The listing may be incomplete or out of date.\n");
-                }
-                if coverage.unnamed > 0 {
-                    writeln!(text, "Documents awaiting filenames: {}.", coverage.unnamed).unwrap();
-                }
                 for (id, _, name) in list.documents() {
                     writeln!(text, "[{id}] {name}").unwrap();
                 }
@@ -76,34 +68,13 @@ impl ResultData {
                     page.hits.len()
                 )
                 .unwrap();
-                let coverage = page.coverage;
-                write_index_warning(&mut text, coverage.evidence);
-                if coverage.unnamed > 0 || coverage.waiting > 0 {
-                    writeln!(
-                        text,
-                        "Not searchable yet: {} awaiting filenames, {} awaiting content.",
-                        coverage.unnamed, coverage.waiting
-                    )
-                    .unwrap();
-                }
-                if coverage.partial > 0 {
-                    writeln!(text, "Partially indexed documents in the collection: {}. Search can miss text beyond the indexed portion.", coverage.partial).unwrap();
-                }
                 for hit in page.hits {
-                    if hit.partially_indexed {
-                        writeln!(text, "Document [{}] is only partially indexed.", hit.source)
-                            .unwrap();
-                    }
                     write_source(&mut text, hit.source, hit.passage);
                 }
                 (page.next_offset, "End of search results.")
             }
             Self::Find(page) => {
                 writeln!(text, "Matches on this page: {}", page.passages.len()).unwrap();
-                write_index_warning(&mut text, page.coverage.evidence);
-                if page.partially_indexed {
-                    text.push_str("Only part of this document is indexed. Use read_document to check the full text.\n");
-                }
                 for passage in page.passages {
                     write_source(&mut text, page.source, passage);
                 }
@@ -121,12 +92,6 @@ impl ResultData {
             None => text.push_str(end),
         }
         text
-    }
-}
-
-fn write_index_warning(text: &mut String, state: SearchState) {
-    if state != SearchState::Ready {
-        text.push_str("The search index may be incomplete or out of date.\n");
     }
 }
 

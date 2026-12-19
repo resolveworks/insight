@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn empty_results_tell_the_model_when_text_is_only_partially_indexed() {
+    async fn search_coverage_stays_in_chat_activity_not_model_results() {
         let (temp, state) = test_state().await;
         let id = "partial";
         let collection = setup_conversation(&state, id, "Notes", BASE_SYSTEM_PROMPT).await;
@@ -736,7 +736,7 @@ mod tests {
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn("No matches in the indexed text."),
+            text_stream_turn("No matches."),
         ]);
         send_message_with_model(
             &state,
@@ -760,14 +760,17 @@ mod tests {
             browse.text,
             "Documents: 1 (1 shown)\n[1] note.txt\nEnd of listing."
         );
-        assert!(search.text.starts_with("Matching documents: 0"));
-        assert!(search
-            .text
-            .contains("Partially indexed documents in the collection: 1"));
-        assert!(search.text.ends_with("End of search results."));
-        assert!(find.text.starts_with("Matches on this page: 0"));
-        assert!(find.text.contains("Only part of this document is indexed"));
-        assert!(find.text.ends_with("End of matches."));
+        assert_eq!(
+            search.text,
+            "Matching documents: 0 (0 shown)\nEnd of search results."
+        );
+        assert_eq!(find.text, "Matches on this page: 0\nEnd of matches.");
+
+        let items = from_messages(&load_history(&state, &collection, id).await.unwrap(), 0);
+        assert!(items.iter().any(|item| matches!(
+            item.activity.as_deref(),
+            Some(ToolActivity::Search { coverage, .. }) if coverage.partial == 1
+        )));
     }
 
     #[tokio::test(flavor = "multi_thread")]
