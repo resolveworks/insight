@@ -15,7 +15,7 @@
 //!
 //! Collection ids are canonical [`iroh_docs::NamespaceId`] strings, so the
 //! directory names cannot escape the root. [`ConversationMeta`] keeps the
-//! title, last update time, system prompt and collection terms beside the rig log.
+//! title, last update time and system prompt beside the rig log.
 //! The title comes from the first committed user message. Before any completed
 //! turn, summaries show [`DEFAULT_TITLE`] in place of the empty stored title.
 
@@ -78,10 +78,6 @@ pub struct ConversationMeta {
     pub updated: u64,
     /// The exact system prompt saved at creation and used on every run.
     pub system_prompt: String,
-    /// Formatted collection terms at creation, sent as data, not instructions.
-    /// Stored as null if search could not supply verified terms at creation.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub collection_terms: Option<String>,
 }
 
 /// Summary of a conversation for list views.
@@ -153,14 +149,13 @@ impl FileConversationMemory {
         Ok(())
     }
 
-    /// Create an untitled conversation with its system prompt and collection terms.
+    /// Create an untitled conversation with its system prompt.
     /// Fails if one already exists in the collection.
     pub(crate) async fn create(
         &self,
         collection_id: &str,
         conversation_id: &str,
         system_prompt: &str,
-        collection_terms: Option<String>,
     ) -> Result<ConversationMeta, MemoryStoreError> {
         let (_, store) = self.open(collection_id, conversation_id)?;
         if self.read_meta(&store)?.is_some() {
@@ -172,7 +167,6 @@ impl FileConversationMemory {
             title: String::new(),
             updated: now_ms(),
             system_prompt: system_prompt.to_owned(),
-            collection_terms,
         };
         self.write_meta(&store, &meta)?;
         Ok(meta)
@@ -315,7 +309,6 @@ mod tests {
     use super::*;
 
     const PROMPT: &str = "  Investigate the collection.\nCite ‘exact’ quotes.\n";
-    const TERMS: &str = "2: climate\n1: budget";
 
     fn temp_store() -> (tempfile::TempDir, FileConversationMemory) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -351,10 +344,7 @@ mod tests {
         let (dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let created = store
-            .create(&collection, "conv", PROMPT, Some(TERMS.into()))
-            .await
-            .unwrap();
+        let created = store.create(&collection, "conv", PROMPT).await.unwrap();
         assert!(created.title.is_empty());
         assert!(created.updated > 0);
 
@@ -365,7 +355,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.system_prompt, PROMPT);
-        assert_eq!(loaded.collection_terms.as_deref(), Some(TERMS));
         assert_eq!(loaded, created);
     }
 
@@ -375,8 +364,8 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv", PROMPT, None).await.unwrap();
-        store.create(&second, "conv", PROMPT, None).await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
+        store.create(&second, "conv", PROMPT).await.unwrap();
         store
             .record_completed_turn(&first, "conv", Some("First"))
             .await
@@ -400,7 +389,7 @@ mod tests {
             .is_empty());
         assert!(
             matches!(
-                store.create(&first, "conv", PROMPT, None).await,
+                store.create(&first, "conv", PROMPT).await,
                 Err(MemoryStoreError::AlreadyExists(_))
             ),
             "creating the same conversation twice fails"
@@ -413,7 +402,7 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv", PROMPT, None).await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
         save_messages(&store, &first, "conv", vec![Message::user("hi")]).await;
 
         assert!(store.load_meta(&second, "conv").await.unwrap().is_none());
@@ -421,14 +410,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_turns_advance_updated_and_preserve_the_saved_context() {
+    async fn completed_turns_advance_updated_and_preserve_the_system_prompt() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
 
-        let mut meta = store
-            .create(&collection, "conv", PROMPT, Some(TERMS.into()))
-            .await
-            .unwrap();
+        let mut meta = store.create(&collection, "conv", PROMPT).await.unwrap();
         for first_message in [Some("First question"), None] {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             store
@@ -440,7 +426,6 @@ mod tests {
             assert!(updated.updated > meta.updated);
             assert_eq!(updated.title, "First question");
             assert_eq!(updated.system_prompt, PROMPT);
-            assert_eq!(updated.collection_terms.as_deref(), Some(TERMS));
             meta = updated;
         }
 
@@ -458,14 +443,14 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "older", PROMPT, None).await.unwrap();
+        store.create(&first, "older", PROMPT).await.unwrap();
         store
             .record_completed_turn(&first, "older", Some("Older title"))
             .await
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        store.create(&first, "newer", PROMPT, None).await.unwrap();
-        store.create(&second, "other", PROMPT, None).await.unwrap();
+        store.create(&first, "newer", PROMPT).await.unwrap();
+        store.create(&second, "other", PROMPT).await.unwrap();
 
         let summaries = store.list_summaries(&first).await.unwrap();
         let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
@@ -491,10 +476,7 @@ mod tests {
     async fn corrupt_meta_fails_listing() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
-        store
-            .create(&collection, "conv", PROMPT, None)
-            .await
-            .unwrap();
+        store.create(&collection, "conv", PROMPT).await.unwrap();
 
         let meta_path = store
             .conversation_dir(&collection, "conv")
@@ -513,10 +495,7 @@ mod tests {
     async fn corrupt_meta_is_invalid_and_absent_meta_is_none() {
         let (_dir, store) = temp_store();
         let collection = collection_id(1);
-        store
-            .create(&collection, "conv", PROMPT, None)
-            .await
-            .unwrap();
+        store.create(&collection, "conv", PROMPT).await.unwrap();
 
         store
             .store(&collection, "conv")
@@ -542,10 +521,7 @@ mod tests {
         store
             .store(&collection, "conv")
             .unwrap()
-            .write_file(
-                META,
-                br#"{"title":"A Title","updated":1,"collection_terms":"sample"}"#,
-            )
+            .write_file(META, br#"{"title":"A Title","updated":1}"#)
             .unwrap();
 
         assert!(matches!(
@@ -572,15 +548,9 @@ mod tests {
         let collection = collection_id(1);
         let other = collection_id(2);
 
-        store
-            .create(&collection, "keep", PROMPT, None)
-            .await
-            .unwrap();
-        store
-            .create(&collection, "gone", PROMPT, None)
-            .await
-            .unwrap();
-        store.create(&other, "gone", PROMPT, None).await.unwrap();
+        store.create(&collection, "keep", PROMPT).await.unwrap();
+        store.create(&collection, "gone", PROMPT).await.unwrap();
+        store.create(&other, "gone", PROMPT).await.unwrap();
         save_messages(&store, &collection, "gone", vec![Message::user("hi")]).await;
 
         store.delete(&collection, "gone").await.unwrap();
@@ -610,8 +580,8 @@ mod tests {
         let first = collection_id(1);
         let second = collection_id(2);
 
-        store.create(&first, "conv", PROMPT, None).await.unwrap();
-        store.create(&second, "conv", PROMPT, None).await.unwrap();
+        store.create(&first, "conv", PROMPT).await.unwrap();
+        store.create(&second, "conv", PROMPT).await.unwrap();
 
         store.delete_collection_conversations(&first).await.unwrap();
         assert!(store.list_summaries(&first).await.unwrap().is_empty());
@@ -627,19 +597,19 @@ mod tests {
         let collection = collection_id(1);
 
         assert!(matches!(
-            store.create("not-a-namespace", "conv", PROMPT, None).await,
+            store.create("not-a-namespace", "conv", PROMPT).await,
             Err(MemoryStoreError::InvalidCollection(_))
         ));
         assert!(matches!(
-            store.create(&collection, "", PROMPT, None).await,
+            store.create(&collection, "", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
         assert!(matches!(
-            store.create(&collection, "..", PROMPT, None).await,
+            store.create(&collection, "..", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
         assert!(matches!(
-            store.create(&collection, "nested/conv", PROMPT, None).await,
+            store.create(&collection, "nested/conv", PROMPT).await,
             Err(MemoryStoreError::InvalidConversationId(_))
         ));
     }

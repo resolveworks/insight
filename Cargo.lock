@@ -4907,7 +4907,6 @@ dependencies = [
  "bumpalo",
  "chrono",
  "dirs 7.0.0",
- "fst",
  "futures",
  "http-client",
  "iroh",

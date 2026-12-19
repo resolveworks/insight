@@ -8,7 +8,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::Result;
 use iroh_blobs::{api::blobs::BlobReader, Hash};
 use iroh_docs::NamespaceId;
 use serde::{Deserialize, Serialize};
@@ -392,28 +391,6 @@ impl Research {
 
     pub(crate) async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
         self.search_snapshot(collection_id).await.0
-    }
-
-    /// Sample terms only from a verified, stable index snapshot.
-    pub(crate) async fn collection_terms(
-        &self,
-        collection_id: &str,
-        limit: usize,
-    ) -> Result<Option<Vec<search::TermFrequency>>> {
-        let snapshot = self.search_snapshot(collection_id).await;
-        let coverage = snapshot.0;
-        if coverage.catalog != SearchState::Ready || coverage.evidence != SearchState::Ready {
-            return Ok(None);
-        }
-
-        // Computing frequencies scans the index vocabulary even for a short sample.
-        let index = self.index.clone();
-        let collection = collection_id.to_owned();
-        let terms = tokio::task::spawn_blocking(move || {
-            search::get_collection_terms(&index, &collection, limit)
-        })
-        .await??;
-        Ok((snapshot == self.search_snapshot(collection_id).await).then_some(terms))
     }
 
     // Opening a milli snapshot and sampling pipeline progress are separate

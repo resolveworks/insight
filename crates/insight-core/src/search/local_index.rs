@@ -210,9 +210,6 @@ mod tests {
             result.total_hits, 0,
             "even a filename match must not qualify for Research"
         );
-        assert!(search::get_collection_terms(index, "col", 10)
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]

@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Context, Result};
 use bumpalo::Bump;
-use fst::Streamer;
 use iroh_blobs::Hash;
 
 use http_client::policy::IpPolicy;
@@ -1293,60 +1292,6 @@ pub fn delete_collection_rows(
     Ok(count)
 }
 
-/// A term with its document frequency.
-#[derive(Debug, Clone)]
-pub struct TermFrequency {
-    pub term: String,
-    pub file_count: u64,
-}
-
-/// Get the most common terms in a collection (by document frequency).
-///
-/// Terms are sorted by frequency (descending) and limited to `limit` results.
-pub fn get_collection_terms(
-    index: &Index,
-    collection_id: &str,
-    limit: usize,
-) -> Result<Vec<TermFrequency>> {
-    let rtxn = index.read_txn()?;
-
-    let fields_ids_map = index.fields_ids_map(&rtxn)?;
-    let target_files =
-        research_filter(collection_id, None).evaluate(&rtxn, index, &fields_ids_map)?;
-    if target_files.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let fst = index.words_fst(&rtxn)?;
-
-    let mut term_counts: Vec<TermFrequency> = Vec::new();
-
-    let mut stream = fst.stream();
-    while let Some(word_bytes) = stream.next() {
-        let term = match std::str::from_utf8(word_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => continue,
-        };
-
-        if term.len() < 3 {
-            continue;
-        }
-
-        if let Some(word_bitmap) = index.word_docids.get(&rtxn, &term)? {
-            let file_count = word_bitmap.intersection_len(&target_files);
-
-            if file_count > 0 {
-                term_counts.push(TermFrequency { term, file_count });
-            }
-        }
-    }
-
-    term_counts.sort_by_key(|t| std::cmp::Reverse(t.file_count));
-    term_counts.truncate(limit);
-
-    Ok(term_counts)
-}
-
 /// Delete index rows by their external IDs.
 fn delete_rows_by_external_id(
     index: &Index,
@@ -2023,32 +1968,5 @@ mod tests {
         let results = search(&index, "col2", "file");
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].file_name, "c.pdf");
-    }
-
-    #[test]
-    fn test_get_collection_terms_only_covers_the_collection() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let index = open_index(temp_dir.path()).unwrap();
-        let config = test_indexer_config();
-
-        let files = vec![
-            make_file(
-                "doc1",
-                "climate.pdf",
-                "Climate research and environmental studies.",
-                "research",
-            ),
-            make_file(
-                "doc2",
-                "finance.pdf",
-                "Financial analysis and market trends.",
-                "finance",
-            ),
-        ];
-        index_files_batch(&index, &config, files).unwrap();
-
-        let terms = get_collection_terms(&index, "research", 10).unwrap();
-        assert!(terms.iter().any(|t| t.term == "climate"));
-        assert!(!terms.iter().any(|t| t.term == "financial"));
     }
 }

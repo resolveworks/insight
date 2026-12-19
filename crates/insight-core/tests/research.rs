@@ -16,9 +16,8 @@ use insight_core::pipeline::SearchState;
 use insight_core::research::{
     Citation, ExtractionRange, FileExtraction, FileStatus, ResearchError, MAX_PASSAGE_BYTES,
 };
-use insight_core::runtime::create_conversation;
 use insight_core::search::indexed_file_ids;
-use insight_core::{MembershipView, BASE_SYSTEM_PROMPT};
+use insight_core::MembershipView;
 use iroh_docs::NamespaceId;
 use tokio::io::AsyncReadExt;
 use xberg_support::{
@@ -953,16 +952,6 @@ async fn two_collections_scope_citations_and_figure_access() {
     assert!(app.research().figure(right, &shared, 0).await.is_ok());
     assert!(app.search(left, "figure", 10).await.hits.is_empty());
     app.wait_for_hits(right, "figure", 1).await;
-
-    // New conversations sample terms from active evidence only.
-    app.wait_for_pipeline_idle(left).await;
-    let conversation = create_conversation(&app.state, left, "after-trash", BASE_SYSTEM_PROMPT)
-        .await
-        .unwrap()
-        .unwrap();
-    let terms = conversation.collection_terms.unwrap();
-    assert!(terms.contains("second"));
-    assert!(!terms.contains("figure"));
 
     app.stop().await;
 }

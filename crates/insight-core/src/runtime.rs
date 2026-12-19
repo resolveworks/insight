@@ -3,10 +3,8 @@
 //! [`send_message`] drives a rig agent over the source tools
 //! ([`crate::tools`]) with [`crate::memory::FileConversationMemory`] persistence,
 //! streaming app-owned [`ChatEvent`]s built by [`RunTranscript`]. A conversation
-//! belongs to one collection. Each run receives its live scope and coverage
-//! alongside any verified terms sampled when the conversation was created.
+//! belongs to one collection. Each run receives its live scope and search coverage.
 
-use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use anyhow::{anyhow, Context, Result};
@@ -23,18 +21,13 @@ use crate::config::Settings;
 use crate::memory::ConversationMeta;
 use crate::pipeline::{SearchCoverage, SearchState};
 use crate::providers;
-use crate::research::Research;
-use crate::search::TermFrequency;
 use crate::tools::{self, ToolState};
 use crate::AppState;
 
-/// System prompt snapshotted when a conversation is created. The collection's
-/// context arrives separately as run documents on every turn.
+/// System prompt saved at creation. Each turn receives a separate scope document.
 pub const BASE_SYSTEM_PROMPT: &str = r#"You are a research assistant helping journalists investigate collections of files.
 
 All tools are scoped to the conversation's collection — the "active collection" described in the run context. Files outside that collection do not exist for you.
-
-The collection terms are a snapshot from the start of this conversation. Use them for orientation only, not as evidence or a limit on what to search. Your tools access the current collection.
 
 Tell a clear, concise story at the level of detail the question warrants. It should make sense without opening the files. When several files are needed to establish a finding, or they disagree, cite the key evidence from each side.
 
@@ -44,9 +37,6 @@ Place a short, clickable quote immediately beside each important sourced claim, 
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
-
-/// How many of the collection's most common terms the context document shows.
-const COLLECTION_TERMS_LIMIT: usize = 50;
 
 /// The text of the scope document attached to every agent run.
 fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> String {
@@ -74,7 +64,7 @@ fn format_scope_document(collection_name: &str, coverage: SearchCoverage) -> Str
     )
 }
 
-/// Start an empty conversation with the current collection terms as saved context.
+/// Start an empty conversation with the given system prompt.
 /// Returns `None` if the collection is not stored locally.
 pub async fn create_conversation(
     state: &AppState,
@@ -83,49 +73,17 @@ pub async fn create_conversation(
     system_prompt: &str,
 ) -> Result<Option<ConversationMeta>> {
     // Removal must not delete the collection's conversations between checking
-    // membership and writing the private snapshot.
+    // membership and writing the conversation metadata.
     let _admin = state.collection_admin.enter().await?;
     if !state.storage.collection_exists(namespace).await? {
         return Ok(None);
     }
 
-    let collection_id = namespace.to_string();
-    let terms = match state
-        .research()
-        .collection_terms(&collection_id, COLLECTION_TERMS_LIMIT)
-        .await
-    {
-        Ok(terms) => terms.map(|terms| format_collection_terms(&terms)),
-        Err(_) => {
-            log::warn!("Collection term context is unavailable");
-            None
-        }
-    };
     let meta = state
         .memory
-        .create(&collection_id, conversation_id, system_prompt, terms)
+        .create(&namespace.to_string(), conversation_id, system_prompt)
         .await?;
     Ok(Some(meta))
-}
-
-/// Term counts grouped like `count: term term`, most frequent group first.
-fn format_collection_terms(terms: &[TermFrequency]) -> String {
-    if terms.is_empty() {
-        return "The collection has no indexed terms yet.".to_string();
-    }
-    let mut groups = BTreeMap::<u64, Vec<&str>>::new();
-    for term in terms {
-        groups.entry(term.file_count).or_default().push(&term.term);
-    }
-    let lines = groups
-        .iter()
-        .rev()
-        .map(|(count, terms)| format!("{count}: {}", terms.join(" ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "The most common indexed terms by source frequency, each count followed by the terms found in that many sources. Use them as search hints, not as evidence of what is or isn't in the collection.\n\n{lines}"
-    )
 }
 
 /// Send a user message to a conversation and stream the agent's response.
@@ -240,22 +198,13 @@ async fn send_message_with_model(
         native_images,
         base,
     )?;
-    let coverage = Research::for_app(state)
-        .search_coverage(collection_id)
-        .await;
-    let mut documents = vec![Document {
+    let coverage = state.research().search_coverage(collection_id).await;
+    let scope = Document {
         id: "active_collection".to_string(),
         text: format_scope_document(&collection_name, coverage),
         additional_props: Default::default(),
-    }];
-    if let Some(text) = meta.collection_terms {
-        documents.push(Document {
-            id: "collection_terms".to_string(),
-            text,
-            additional_props: Default::default(),
-        });
-    }
-    let mut stream = agent.prompt(message.as_str()).documents(documents).stream();
+    };
+    let mut stream = agent.prompt(message.as_str()).document(scope).stream();
     let mut transcript = RunTranscript::new(&initial_history);
     let mut final_messages = None;
 
@@ -421,42 +370,6 @@ mod tests {
                 native_images: false,
             })
         }
-    }
-
-    /// The text of one run document sent with the probe's first completion
-    /// request.
-    fn first_document_text(probe: &MockCompletionModel, id: &str) -> String {
-        let requests = probe.requests();
-        let request = requests.first().expect("one completion request");
-        rig::test_utils::sent_documents(request)
-            .into_iter()
-            .find(|(document_id, _)| document_id == id)
-            .map(|(_, text)| text)
-            .expect("document injected as run context")
-    }
-
-    /// The text of the `active_collection` run document sent with the probe's
-    /// first completion request.
-    fn first_scope_text(probe: &MockCompletionModel) -> String {
-        first_document_text(probe, "active_collection")
-    }
-
-    /// Send one message and return the collection-term context the model saw.
-    async fn terms_sent(state: &AppState, collection_id: &str, conversation_id: &str) -> String {
-        let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
-        let requests = probe.clone();
-        send_message_with_model(
-            state,
-            collection_id,
-            conversation_id,
-            "summarize".into(),
-            mock_model(probe),
-            |_| {},
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        first_document_text(&requests, "collection_terms")
     }
 
     /// Collections that existed before startup are watched and their live
@@ -1274,62 +1187,8 @@ mod tests {
         )));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn conversations_keep_the_terms_present_at_creation_even_after_reopening() {
-        let (temp, mut state) = test_state().await;
-        let collection = setup_conversation(&state, "empty", "Reports", BASE_SYSTEM_PROMPT).await;
-        let namespace = collection.parse().unwrap();
-        import_searchable(
-            &state,
-            namespace,
-            temp.path().join("first.txt"),
-            b"climate",
-            "climate",
-        )
-        .await;
-
-        // The snapshot predates even the first question.
-        assert_eq!(
-            terms_sent(&state, &collection, "empty").await,
-            "The collection has no indexed terms yet."
-        );
-        create_conversation(&state, namespace, "first", BASE_SYSTEM_PROMPT)
-            .await
-            .unwrap()
-            .unwrap();
-        let initial = terms_sent(&state, &collection, "first").await;
-        assert!(initial
-            .lines()
-            .any(|line| line.starts_with("1: ") && line.contains("climate")));
-        assert!(!initial.contains("budget"));
-
-        import_searchable(
-            &state,
-            namespace,
-            temp.path().join("second.txt"),
-            b"climate budget",
-            "budget",
-        )
-        .await;
-        state.memory =
-            Arc::new(FileConversationMemory::new(state.config.conversations_dir.clone()).unwrap());
-        assert_eq!(terms_sent(&state, &collection, "first").await, initial);
-
-        create_conversation(&state, namespace, "both", BASE_SYSTEM_PROMPT)
-            .await
-            .unwrap()
-            .unwrap();
-        let fresh = terms_sent(&state, &collection, "both").await;
-        assert!(fresh
-            .lines()
-            .any(|line| line.starts_with("2: ") && line.contains("climate")));
-        assert!(fresh
-            .lines()
-            .any(|line| line.starts_with("1: ") && line.contains("budget")));
-    }
-
     #[tokio::test]
-    async fn run_injects_scope_document_naming_the_collection() {
+    async fn run_injects_only_the_live_collection_scope() {
         let (_tmp, state) = test_state().await;
         let id = "conv-scope";
         let name = "Budget Filings";
@@ -1349,7 +1208,10 @@ mod tests {
         .await
         .unwrap();
 
-        let scope = first_scope_text(&first_probe);
+        let documents = rig::test_utils::sent_documents(&first_probe.requests()[0]);
+        assert_eq!(documents.len(), 1);
+        let (id, scope) = &documents[0];
+        assert_eq!(id, "active_collection");
         assert!(
             scope.contains(name),
             "scope text names the conversation's collection: {scope}"
@@ -1428,7 +1290,7 @@ mod tests {
         let id = "conv-orphan";
         state
             .memory
-            .create(&collection_id, id, BASE_SYSTEM_PROMPT, None)
+            .create(&collection_id, id, BASE_SYSTEM_PROMPT)
             .await
             .unwrap();
         let err = send_message(
