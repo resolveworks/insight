@@ -399,7 +399,7 @@ describe('Collection files page', () => {
 		expect(list.getByText('scan-5.pdf: invalid PDF')).toBeVisible();
 	});
 
-	it('offers one way to add files and a route to Trash in an empty collection', async () => {
+	it('offers file and folder imports and a route to Trash in an empty collection', async () => {
 		mockIPC(() => fileWindow([]));
 		renderPage({
 			...(await loadPage()),
@@ -407,6 +407,7 @@ describe('Collection files page', () => {
 		});
 		expect(screen.getByText('No files yet')).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Add files' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Add folders' })).toBeEnabled();
 		expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Trash' })).toHaveAttribute(
 			'href',
@@ -421,7 +422,7 @@ describe('Collection files page', () => {
 		renderPage({ view: 'trash', files: [] });
 		expect(screen.getByText('Trash is empty')).toBeVisible();
 		expect(
-			screen.queryByRole('button', { name: 'Add files' }),
+			screen.queryByRole('button', { name: /Add files|Add folders/ }),
 		).not.toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Files' })).toHaveAttribute(
 			'href',
@@ -445,7 +446,7 @@ describe('Collection files page', () => {
 
 		expect(screen.getByText('Waiting for collection data')).toBeInTheDocument();
 		expect(
-			screen.queryByRole('button', { name: 'Add files' }),
+			screen.queryByRole('button', { name: /Add files|Add folders/ }),
 		).not.toBeInTheDocument();
 		expect(screen.queryByText('No files yet')).not.toBeInTheDocument();
 	});
@@ -677,7 +678,7 @@ describe('Collection files page', () => {
 			'/collections/col1/files?q=notes+%26+invoices',
 		);
 		expect(
-			screen.queryByRole('button', { name: 'Add files' }),
+			screen.queryByRole('button', { name: /Add files|Add folders/ }),
 		).not.toBeInTheDocument();
 	});
 
@@ -769,7 +770,25 @@ describe('Collection files page', () => {
 		});
 	});
 
-	it('opens only one picker on double-click and re-enables Add files on cancel', async () => {
+	it('imports multiple selected folders together without file filters', async () => {
+		const paths = ['/tmp/Records', '/tmp/Reports'];
+		vi.mocked(open).mockResolvedValue(paths);
+		const ipc = vi.fn();
+		mockIPC(ipc);
+		renderPage();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Add folders' }));
+
+		expect(open).toHaveBeenCalledWith({ directory: true, multiple: true });
+		await waitFor(() =>
+			expect(ipc).toHaveBeenCalledWith('start_import', {
+				collectionId: 'col1',
+				paths,
+			}),
+		);
+	});
+
+	it('opens only one picker on double-click and re-enables both actions on cancel', async () => {
 		const picker = Promise.withResolvers<null>();
 		vi.mocked(open).mockReturnValue(picker.promise);
 		mockIPC((cmd) => {
@@ -778,12 +797,15 @@ describe('Collection files page', () => {
 		renderPage();
 		const addFiles = screen.getByRole('button', { name: 'Add files' });
 
+		const addFolders = screen.getByRole('button', { name: 'Add folders' });
 		await userEvent.setup().dblClick(addFiles);
 		expect(open).toHaveBeenCalledTimes(1);
 		expect(addFiles).toBeDisabled();
+		expect(addFolders).toBeDisabled();
 
 		await act(() => picker.resolve(null));
 		expect(addFiles).toBeEnabled();
+		expect(addFolders).toBeEnabled();
 	});
 
 	it('can add more files while the first import command is pending', async () => {
@@ -1498,7 +1520,7 @@ describe('Bulk file actions', () => {
 		});
 		expect(
 			screen.queryByRole('button', {
-				name: /Re-extract|Move to Trash|Add files/,
+				name: /Re-extract|Move to Trash|Add files|Add folders/,
 			}),
 		).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));

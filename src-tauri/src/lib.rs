@@ -320,8 +320,8 @@ mod tests {
         let id = serde_json::from_value(serde_json::json!(collection.id)).unwrap();
         let file = root.join("private-source.txt");
         std::fs::write(&file, "private-text").unwrap();
-        let paths = [file, root.join("private-missing.txt")].map(|p| p.display().to_string());
-        commands::files::start_import(paths.into(), id, state.clone())
+        let paths = vec![file, root.join("private-missing.txt")];
+        commands::files::start_import(paths, id, state.clone())
             .await
             .unwrap();
 

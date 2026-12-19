@@ -546,6 +546,54 @@ fn import_capabilities_report_normalized_extensions() {
 }
 
 #[test]
+fn folder_import_flattens_supported_files_from_multiple_trees() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Folder import");
+    let source = tempfile::tempdir().unwrap();
+    let first = source.path().join("First");
+    let nested = first.join("Notes/April");
+    let second = source.path().join("Second");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(first.join("report.txt"), b"First report").unwrap();
+    std::fs::write(nested.join("report.txt"), b"Different report").unwrap();
+    std::fs::write(second.join("notes.TXT"), b"Field notes").unwrap();
+    std::fs::write(nested.join("ignored.unsupported"), b"Not selected").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&first, nested.join("loop")).unwrap();
+
+    boundary.import(&collection, &[first, second]);
+    assert_eq!(boundary.import_failures(&collection), json!([]));
+    let page = eventually(
+        || boundary.files(&collection, false, "", 0, 10),
+        |page| page["total"] == 3,
+    );
+    let names: Vec<_> = page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["notes.TXT", "report.txt", "report.txt"]);
+}
+
+#[test]
+fn folder_import_reports_when_no_files_are_supported() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("No supported files");
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("ignored.unsupported"), b"Not selected").unwrap();
+    let error = boundary.call_err(
+        "start_import",
+        json!({ "collectionId": collection, "paths": [folder.path()] }),
+    );
+    assert_eq!(
+        error["message"],
+        "No supported files found in the selected folders."
+    );
+}
+
+#[test]
 fn removing_a_joined_collection_only_affects_this_device() {
     let sharer = Boundary::new();
     let joining = Boundary::new();

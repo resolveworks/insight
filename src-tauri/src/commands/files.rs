@@ -412,16 +412,59 @@ impl From<FailedFile> for FailedImport {
     }
 }
 
-/// Import files into a collection, rejecting the request if it cannot start.
+// Only filter files discovered inside folders. Explicit file selections go
+// straight to extraction, which can recognise formats from their bytes.
+fn import_paths(paths: Vec<PathBuf>) -> CommandResult<Vec<PathBuf>> {
+    let (mut folders, mut files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+    if folders.is_empty() {
+        return Ok(files);
+    }
+
+    let extensions = supported_extensions();
+    while let Some(folder) = folders.pop() {
+        let read_error = |error| {
+            CommandError::external(format!(
+                "Could not read folder {}: {error}",
+                folder.display()
+            ))
+        };
+        for entry in std::fs::read_dir(&folder).map_err(read_error)? {
+            let entry = entry.map_err(read_error)?;
+            // Do not follow links out of the selected tree or into a cycle.
+            let kind = entry.file_type().map_err(read_error)?;
+            let path = entry.path();
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| extensions.binary_search(&ext.to_ascii_lowercase()).is_ok())
+            {
+                files.push(path);
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(CommandError::external(
+            "No supported files found in the selected folders.",
+        ));
+    }
+    Ok(files)
+}
+
+/// Import selected files and the supported files inside selected folders.
 ///
 /// Per-file failures are available through `get_import_failures`. Indexing runs separately.
 #[tauri::command]
 pub async fn start_import(
-    paths: Vec<String>,
+    paths: Vec<PathBuf>,
     collection_id: CollectionId,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    let paths = paths.into_iter().map(PathBuf::from).collect();
+    let paths = tokio::task::spawn_blocking(move || import_paths(paths))
+        .await
+        .internal_err()??;
     state
         .pipeline
         .import_files(collection_id.namespace(), paths)

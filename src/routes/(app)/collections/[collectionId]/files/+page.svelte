@@ -139,9 +139,14 @@
 		}
 	}
 
-	async function pickFiles() {
+	type ImportSelection = 'files' | 'folders';
+
+	async function pickFiles(kind: ImportSelection) {
 		pickingFiles = true;
 		try {
+			if (kind === 'folders') {
+				return await open({ directory: true, multiple: true });
+			}
 			const { extensions } = await getImportCapabilities();
 			return await open({
 				multiple: true,
@@ -157,11 +162,11 @@
 		}
 	}
 
-	async function importFiles() {
+	async function importFiles(kind: ImportSelection) {
 		const target = collectionId;
 		importError = null;
 		try {
-			const paths = await pickFiles();
+			const paths = await pickFiles(kind);
 			if (paths) await startImport(target, paths);
 		} catch (e) {
 			if (target === collectionId) importError = describeError(e);
@@ -227,11 +232,18 @@
 					]}
 				/>
 				{#if !trashed && canImport}
-					<div class="ml-auto">
+					<div class="ml-auto flex gap-2">
+						<Button
+							variant="outline"
+							disabled={pickingFiles}
+							onclick={() => importFiles('folders')}
+						>
+							<Icon name="plus" /> Add folders
+						</Button>
 						<Button
 							variant="solid"
 							disabled={pickingFiles}
-							onclick={importFiles}
+							onclick={() => importFiles('files')}
 						>
 							<Icon name="plus" /> Add files
 						</Button>
