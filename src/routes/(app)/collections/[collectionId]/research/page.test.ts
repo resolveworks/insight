@@ -791,9 +791,14 @@ describe('Research source preview', () => {
 			name: 'Source preview',
 		});
 		const article = await within(preview).findByRole('article');
+		const heading = within(preview).getByRole('heading', { name: 'Report' });
+		expect(heading).toBeVisible();
 		expect(
-			within(preview).getByRole('heading', { name: 'Report' }),
-		).toBeVisible();
+			within(heading).getByRole('link', { name: 'Report' }),
+		).toHaveAttribute(
+			'href',
+			`/collections/${collectionId}/files/doc-1?rev=retained-root`,
+		);
 		expect(
 			within(preview).queryByText('Source preview'),
 		).not.toBeInTheDocument();

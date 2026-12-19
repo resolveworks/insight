@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -32,11 +33,18 @@
 		<div class="min-w-0">
 			{#await content then source}
 				{#if source.kind === 'extraction'}
-					<h2
-						class="truncate text-sm font-medium text-neutral-800"
-						title={source.extraction.file.name}
-					>
-						{source.extraction.file.name}
+					{@const { file_id, file, revision } = source.extraction}
+					{@const query = new URLSearchParams({ rev: revision })}
+					<h2 class="text-sm font-medium text-neutral-800">
+						<a
+							href={resolve(
+								`collections/${collectionId}/files/${file_id}?${query}`,
+							)}
+							class="block truncate underline decoration-neutral-400 underline-offset-2 hover:decoration-current focus-visible:focus-ring"
+							title={file.name}
+						>
+							{file.name}
+						</a>
 					</h2>
 				{/if}
 			{/await}
