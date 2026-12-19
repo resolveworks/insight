@@ -144,7 +144,7 @@ describe('conversation ownership', () => {
 
 		const aTurn = item('1-0', '', {
 			kind: 'tool_result',
-			name: 'read_file',
+			name: 'read_document',
 			activity: {
 				kind: 'read',
 				passage: {

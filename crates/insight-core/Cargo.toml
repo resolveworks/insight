@@ -33,9 +33,8 @@ tempfile = "3"
 # smartstring/serde; declare it explicitly so it doesn't depend on unification
 smartstring = { version = "1", features = ["serde"] }
 
-# Exact source offsets for Markdown evidence and Unicode sentence boundaries.
+# Exact source offsets for Markdown evidence and images.
 pulldown-cmark = { version = "0.13", default-features = false }
-unicode-segmentation = "1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

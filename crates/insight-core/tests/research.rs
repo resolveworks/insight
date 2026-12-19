@@ -170,7 +170,7 @@ async fn search_tool_pages_files_not_passages() {
     let app = App::new().await;
     let namespace = app.collection("Pages").await;
     let mut expected = BTreeMap::new();
-    for i in 0..26 {
+    for i in 0..11 {
         let name = format!("report-{i}.txt");
         let count = if i == 0 { 1_000 } else { 2 };
         let id = app
@@ -187,7 +187,6 @@ async fn search_tool_pages_files_not_passages() {
     let search = SearchCollection::new(ToolState::new(
         &app.state,
         namespace.to_string(),
-        false,
         Default::default(),
     ));
     let page = async |offset| {
@@ -203,9 +202,9 @@ async fn search_tool_pages_files_not_passages() {
             .unwrap()
     };
     let first = page(None).await;
-    assert_eq!(first.total_hits, 26);
-    assert_eq!(first.hits.len(), 25);
-    assert_eq!(first.next_offset, Some(25));
+    assert_eq!(first.total_hits, 11);
+    assert_eq!(first.hits.len(), 10);
+    assert_eq!(first.next_offset, Some(10));
     let last = page(first.next_offset).await;
     assert_eq!(last.hits.len(), 1);
     assert_eq!(last.next_offset, None);
@@ -224,17 +223,16 @@ async fn search_tool_pages_files_not_passages() {
     }
     assert!(expected.is_empty());
 
-    let past_end = page(Some(26)).await;
+    let past_end = page(Some(11)).await;
     assert!(past_end.hits.is_empty());
     assert_eq!(past_end.next_offset, None);
     app.stop().await;
 }
 
-/// Addressable evidence is exact Markdown, split at structural and sentence
-/// boundaries. An inline image gets its own handle in reading order.
+/// Paragraphs stay intact and an inline image gets its own marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_tools_segment_markdown_and_reserve_consecutive_handles() {
-    use insight_core::tools::{ReadArgs, ReadFile, ToolState};
+async fn rereading_markdown_issues_fresh_paragraph_and_image_markers() {
+    use insight_core::tools::{BrowseArgs, BrowseCollection, ReadArgs, ReadDocument, ToolState};
     use rig::tool::{Tool, ToolContext};
 
     let app = App::new().await;
@@ -251,38 +249,36 @@ async fn read_tools_segment_markdown_and_reserve_consecutive_handles() {
     let file = app
         .known_file(namespace, "note.txt", b"markdown", text_extraction(text))
         .await;
-    let tool = ReadFile::new(ToolState::new(
-        &app.state,
-        namespace.to_string(),
-        false,
-        Default::default(),
-    ));
+    app.wait_for_pipeline_idle(namespace).await;
+    let state = ToolState::new(&app.state, namespace.to_string(), Default::default());
+    let list = BrowseCollection::new(state.clone())
+        .call(&mut ToolContext::new(), BrowseArgs::default())
+        .await
+        .unwrap();
+    assert_eq!(list.page.files[0].id, file);
+    let tool = ReadDocument::new(state);
     let read = async || {
         let output = tool
             .call(
                 &mut ToolContext::new(),
                 ReadArgs {
-                    file: Some(file.clone()),
+                    document: list.sources[0],
                     offset: None,
                     max_bytes: None,
-                    figure: None,
                 },
             )
             .await
             .unwrap();
-        serde_json::from_value::<insight_core::Passage>(output.as_json().unwrap().clone()).unwrap()
+        output.passage
     };
     let (a, b) = tokio::join!(read(), read());
     let expected = [
         "# Café. Résumé.",
-        "First “quoted” sentence.",
-        "第二句。",
-        "Last sentence!",
+        "First “quoted” sentence. 第二句。 Last sentence!",
         "- An item. Two sentences.",
         "- Nested item.",
         "- Another item.",
-        "A quote.",
-        "Another sentence.",
+        "A quote. Another sentence.",
         "| Year | Revenue |",
         "| 2025 | €1.2m |",
         "| 2026 | €1.4m |",
@@ -291,28 +287,17 @@ async fn read_tools_segment_markdown_and_reserve_consecutive_handles() {
         "![photo **alt**](image_0.png \"caption\")",
         "after.",
     ];
-    let mut handles = [a, b].map(|result| {
+    let mut markers = std::collections::HashSet::new();
+    for result in [a, b] {
         assert_eq!(result.text(), text);
-        let citable: Vec<_> = result
-            .segments
-            .iter()
-            .filter(|s| s.handle.is_some())
-            .collect();
-        assert_eq!(
-            citable.iter().map(|s| s.text.trim()).collect::<Vec<_>>(),
-            expected
-        );
-        citable
-            .into_iter()
-            .map(|s| s.handle.clone().unwrap())
-            .collect::<Vec<_>>()
-    });
-    handles.sort();
-    let mut next = 1..;
-    for batch in handles {
-        for (handle, number) in batch.iter().zip(&mut next) {
-            assert_eq!(handle, &format!("e{number}"));
+        let mut paragraphs = Vec::new();
+        for segment in result.segments {
+            if let Some(marker) = segment.handle {
+                assert!(markers.insert(marker));
+                paragraphs.push(segment.text.trim().to_owned());
+            }
         }
+        assert_eq!(paragraphs, expected);
     }
     app.stop().await;
 }
@@ -331,7 +316,6 @@ async fn frequent_keyword_returns_one_bounded_preview() {
     let search = SearchCollection::new(ToolState::new(
         &app.state,
         namespace.to_string(),
-        false,
         Default::default(),
     ));
     let result = search
@@ -357,11 +341,11 @@ async fn frequent_keyword_returns_one_bounded_preview() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
-    use insight_core::tools::{FindArgs, FindInFile, ToolState};
+    use insight_core::tools::{BrowseArgs, BrowseCollection, FindArgs, FindInDocument, ToolState};
     use rig::tool::{Tool, ToolContext};
     let app = App::new().await;
     let namespace = app.collection("Find").await;
-    let text = format!("{}Café", "東京 café. Tea. ".repeat(25));
+    let text = format!("{}Café", "東京 café. Tea. ".repeat(10));
     let file = app
         .known_file(namespace, "find.txt", b"find", text_extraction(&text))
         .await;
@@ -370,17 +354,18 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
     let search = app.wait_for_hits(namespace, "cafe", 2).await;
     let hit = search.hits.iter().find(|hit| hit.file_id == file).unwrap();
     let revision = hit.revision.clone();
-    let find = FindInFile::new(ToolState::new(
-        &app.state,
-        namespace.to_string(),
-        false,
-        Default::default(),
-    ));
+    let state = ToolState::new(&app.state, namespace.to_string(), Default::default());
+    let list = BrowseCollection::new(state.clone())
+        .call(&mut ToolContext::new(), BrowseArgs::default())
+        .await
+        .unwrap();
+    let source = list.sources[list.page.files.iter().position(|f| f.id == file).unwrap()];
+    let find = FindInDocument::new(state);
     let page = async |offset| {
         find.call(
             &mut ToolContext::new(),
             FindArgs {
-                file: file.clone(),
+                document: source,
                 query: "cafe".into(),
                 offset,
             },
@@ -389,8 +374,8 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
         .unwrap()
     };
     let first = page(None).await;
-    assert_eq!(first.passages.len(), 25);
-    assert_eq!(first.next_offset, Some(25));
+    assert_eq!(first.passages.len(), 10);
+    assert_eq!(first.next_offset, Some(10));
     let last = page(first.next_offset).await;
     assert_eq!(last.passages.len(), 1);
     assert_eq!(last.next_offset, None);
@@ -412,7 +397,7 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
         assert_eq!(quote.file_id, file);
     }
     assert!(expected.next().is_none());
-    assert!(page(Some(26)).await.passages.is_empty());
+    assert!(page(Some(11)).await.passages.is_empty());
     assert!(matches!(
         app.research().find(namespace, &file, "", 0).await,
         Err(ResearchError::EmptyFindQuery)
@@ -515,7 +500,7 @@ async fn filename_only_passage_preserves_the_unicode_opening() {
     assert!(passage.quote().is_none());
     assert!(passage.highlight.is_none());
     assert_eq!(passage.citation.start_byte, 0);
-    assert_eq!(passage.text().split_whitespace().count(), 160);
+    assert_eq!(passage.text().split_whitespace().count(), 80);
     assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
     assert!(passage.has_more_after);
     let opened = open_quote(&app, namespace, &passage.citation).await;
@@ -942,7 +927,7 @@ async fn trash_hides_a_file_from_discovery_and_direct_reads() {
         Err(ResearchError::NotFound { .. })
     ));
     assert_eq!(app.files(namespace, false, 0, 10).total, 0);
-    let research = app.research().files(namespace, 10).await.unwrap();
+    let research = app.research().browse(namespace, "", 0, 10).await.unwrap();
     assert_eq!(research.total, 0);
     assert!(research.files.is_empty());
 

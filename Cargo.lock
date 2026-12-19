@@ -4929,7 +4929,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
- "unicode-segmentation",
  "xberg",
 ]
 

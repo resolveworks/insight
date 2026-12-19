@@ -58,17 +58,22 @@ export type ToolActivity =
 	| { kind: 'read'; passage: PassageRef }
 	| { kind: 'figure'; figure: FigureRef; image_supplied: boolean }
 	| {
-			kind: 'list';
+			kind: 'browse';
+			next_offset: number | null;
 			total: number;
 			files: FileSummary[];
 			coverage: SearchCoverage;
 	  };
 
-/** Exact evidence from a retained extraction, cited in an answer. */
-export interface AnswerCitation {
-	citation: Citation;
-	text: string;
-}
+/** A reference to exact evidence or to a whole document, cited in an answer. */
+export type AnswerCitation = [
+	marker: string,
+	target:
+		| { citation: Citation; text: string }
+		| {
+				document: { collection_id: string; file_id: string; file_name: string };
+		  },
+];
 
 /** One renderable block of a conversation. */
 export interface TranscriptItem {
@@ -87,7 +92,7 @@ export interface TranscriptItem {
 	streaming: boolean;
 	/** Structured result for a successful tool call. */
 	activity: ToolActivity | null;
-	/** Indexed by app-owned citation markers in assistant text. */
+	/** Original markers and their resolved targets, in order of appearance. */
 	answer_citations: AnswerCitation[];
 }
 

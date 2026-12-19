@@ -205,14 +205,16 @@ impl FileSummary {
     }
 }
 
-/// A preview of the visible files in the local catalog.
+/// A page of matching documents in the local catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePage {
-    /// Count in the catalog snapshot, before the preview limit.
+    /// Matching documents in the catalog snapshot, before pagination.
     pub total: usize,
+    /// Number of documents to skip for the next page, if any.
+    pub next_offset: Option<usize>,
     /// Visible files from the catalog snapshot.
     pub files: Vec<FileSummary>,
-    /// Completeness of the local search projection used by this preview.
+    /// Completeness of the local search projection used by this page.
     pub coverage: SearchCoverage,
 }
 
@@ -369,7 +371,7 @@ pub struct Research {
 pub const MAX_PASSAGE_BYTES: usize = 32 * 1024;
 
 /// Maximum occurrences in one find response.
-pub const FIND_LIMIT: usize = 25;
+pub const FIND_LIMIT: usize = 10;
 
 /// Largest number of ranked hits one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
@@ -382,10 +384,6 @@ impl Research {
             pipeline: state.pipeline.clone(),
             storage: state.storage.clone(),
         }
-    }
-
-    pub(crate) async fn search_coverage(&self, collection_id: &str) -> SearchCoverage {
-        self.search_snapshot(collection_id).await.0
     }
 
     // Opening a milli snapshot and sampling pipeline progress are separate
@@ -410,19 +408,30 @@ impl Research {
     // Indexed discovery
     // =====================================================================
 
-    /// Preview the same catalog snapshot as Files.
-    pub async fn files(
+    /// Browse active documents in filename order, including those awaiting content.
+    pub async fn browse(
         &self,
         collection: NamespaceId,
+        filename: &str,
+        offset: usize,
         limit: usize,
     ) -> Result<FilePage, ResearchError> {
         let collection_id = collection.to_string();
         let snapshot = self.search_snapshot(&collection_id).await;
         let index = self.index_for(snapshot.0.catalog)?;
-        let catalog = search::catalog_window(index, &collection_id, false, "", 0, limit, None)?;
+        let catalog =
+            search::catalog_window(index, &collection_id, false, filename, offset, limit, None)?;
+        // The desktop viewport clamps to the last row. A page beyond the end is empty.
+        let files = if offset < catalog.total {
+            catalog.files
+        } else {
+            Vec::new()
+        };
+        let end = offset + files.len();
         Ok(FilePage {
             total: catalog.total,
-            files: catalog.files,
+            next_offset: (!files.is_empty() && end < catalog.total).then_some(end),
+            files,
             coverage: self.coverage_after(&collection_id, snapshot).await,
         })
     }

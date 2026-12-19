@@ -123,7 +123,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
         let results = app.search(namespace, "canary", 10).await;
         assert_eq!(results.coverage.evidence, state);
         assert!(matches!(results.hits.as_slice(), [hit] if &hit.file_id == id));
-        let page = app.research().files(namespace, 10).await.unwrap();
+        let page = app.research().browse(namespace, "", 0, 10).await.unwrap();
         assert_eq!(page.coverage.catalog, state);
         assert_eq!(page.total, total);
         assert!(page.files.iter().any(|row| &row.id == id));
@@ -137,7 +137,7 @@ async fn malformed_membership_is_isolated_and_live_correction_restores_coverage(
     };
     write_membership(&app, left, &broken, serde_json::to_vec(&record).unwrap()).await;
     wait_for_coverage(&app, left, SearchState::Ready).await;
-    let page = app.research().files(left, 10).await.unwrap();
+    let page = app.research().browse(left, "", 0, 10).await.unwrap();
     assert_eq!(page.total, 2);
     assert_eq!(
         app.search(left, "obsolete", 10).await.hits[0].file_id,
@@ -202,7 +202,7 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     let before = app.search(left, "note", 10).await;
     assert_eq!(before.total_hits, 0, "even a filename match needs evidence");
     assert_eq!(before.coverage.waiting, 1);
-    let page = app.research().files(left, 10).await.unwrap();
+    let page = app.research().browse(left, "", 0, 10).await.unwrap();
     assert!(matches!(page.files.as_slice(), [item] if item.name.as_deref() == Some("note.txt")));
     // Only the other collection publishes an entry. Its selection supplies
     // exactly the bytes missing from this device's shared blob store.

@@ -704,16 +704,13 @@ describe('Research source preview', () => {
 				item({
 					key: '1-0',
 					kind: 'assistant_text',
-					text: '[[insight-citation:0]] and [[insight-citation:1]]. [External link](https://example.test/)',
+					text: '[1#2] and [1#3]. [External link](https://example.test/)',
 					answer_citations: [
-						{
-							citation: { ...source, ...firstRange },
-							text: 'Outside',
-						},
-						{
-							citation: { ...source, ...selected },
-							text: evidence,
-						},
+						[
+							'[1#2]',
+							{ citation: { ...source, ...firstRange }, text: 'Outside' },
+						],
+						['[1#3]', { citation: { ...source, ...selected }, text: evidence }],
 					],
 				}),
 			],
@@ -840,13 +837,13 @@ describe('Research source preview', () => {
 						item({
 							key: '0-0',
 							kind: 'tool_call',
-							name: 'read_file',
-							text: JSON.stringify({ file: 'doc-1' }),
+							name: 'read_document',
+							text: JSON.stringify({ document: 'doc-1' }),
 						}),
 						item({
 							key: '0-1',
 							kind: 'tool_result',
-							name: 'read_file',
+							name: 'read_document',
 							text: '',
 							activity: {
 								kind: 'read',
@@ -1020,38 +1017,41 @@ describe('Research source preview', () => {
 				item({
 					key: '0-0',
 					kind: 'tool_call',
-					name: 'read_file',
-					text: JSON.stringify({ figure: 'e2' }),
+					name: 'view_image',
+					text: JSON.stringify({ image: '1#2' }),
 				}),
 				item({
 					key: '0-1',
 					kind: 'tool_result',
-					name: 'read_file',
+					name: 'view_image',
 					text: '',
 					activity: { kind: 'figure', figure, image_supplied: true },
 				}),
 				item({
 					key: '1-0',
 					kind: 'assistant_text',
-					text: 'The second diagram. [[insight-citation:0]]',
+					text: 'The second diagram. [1#2]',
 					answer_citations: [
-						{
-							citation: {
-								collection_id: collectionId,
-								file_id: figure.file_id,
-								revision: figure.revision,
-								file_name: 'Report',
-								...selected,
+						[
+							'[1#2]',
+							{
+								citation: {
+									collection_id: collectionId,
+									file_id: figure.file_id,
+									revision: figure.revision,
+									file_name: 'Report',
+									...selected,
+								},
+								text,
 							},
-							text,
-						},
+						],
 					],
 				}),
 			],
 		);
 		await openResearch(collectionId);
 		const marker = await screen.findByRole('link', { name: '[1]' });
-		const step = screen.getByRole('link', { name: 'Read Figure 2' });
+		const step = screen.getByRole('link', { name: 'Viewed image 2' });
 		expect(step).toHaveAttribute('href', expect.stringContaining('&figure=1'));
 		await fireEvent.click(marker);
 		const pane = screen.getByRole('complementary', { name: 'Source preview' });

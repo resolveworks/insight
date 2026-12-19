@@ -86,7 +86,7 @@
 		</Disclosure>
 	{:else}
 		{@const results =
-			outcome.kind === 'list'
+			outcome.kind === 'browse'
 				? outcome.files
 				: outcome.kind === 'search'
 					? outcome.hits
@@ -100,7 +100,9 @@
 				<p>
 					{outcome.kind === 'search'
 						? 'Ranked files skipped'
-						: 'Matches skipped'}: {step.offset}
+						: outcome.kind === 'browse'
+							? 'Documents skipped'
+							: 'Matches skipped'}: {step.offset}
 				</p>
 			{/if}
 		{/snippet}
@@ -113,7 +115,7 @@
 			<Disclosure summary={label}>
 				<div class="text-sm text-neutral-600">
 					{@render notes()}
-					{#if outcome.kind === 'list'}
+					{#if outcome.kind === 'browse'}
 						<ul>
 							{#each outcome.files as file (file.id)}
 								<li class="truncate py-1" title={file.name ?? undefined}>
@@ -121,6 +123,9 @@
 								</li>
 							{/each}
 						</ul>
+						{#if outcome.next_offset !== null}
+							<p>More documents were available.</p>
+						{/if}
 					{:else}
 						<EvidenceReferences
 							evidence={outcome.kind === 'search'

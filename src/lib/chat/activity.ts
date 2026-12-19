@@ -58,8 +58,8 @@ function pairResults(items: readonly TranscriptItem[]) {
 
 interface Arguments {
 	query?: string;
-	file?: string;
-	figure?: string;
+	filename?: string;
+	document?: string;
 	offset?: number;
 }
 
@@ -80,7 +80,7 @@ function fileCount(returned: number, total: number) {
 }
 
 function figureLabel(occurrence: number, filename?: string) {
-	return `Figure ${occurrence + 1}${filename ? ` in ${filename}` : ''}`;
+	return `image ${occurrence + 1}${filename ? ` in ${filename}` : ''}`;
 }
 
 function toolStep(
@@ -97,24 +97,28 @@ function toolStep(
 	};
 	const query = typeof args.query === 'string' ? ` “${args.query}”` : '';
 	const fileName = (id: string) => names.get(id) ?? historyNames?.get(id);
-	const name = args.file ? fileName(args.file) : undefined;
-	const target = name ?? 'file';
+	const name = args.document ? fileName(args.document) : undefined;
+	const target = name ?? 'document';
+	const catalog = args.filename
+		? `filenames matching “${args.filename}”`
+		: 'collection';
 	if (!result || result.is_error) {
 		let label: string;
 		switch (call.name) {
 			case 'search_collection':
 				label = `${result ? 'Search' : 'Searching'}${query}`;
 				break;
-			case 'find_in_file':
+			case 'find_in_document':
 				label = `${result ? 'Find' : 'Finding'}${query} in ${target}`;
 				break;
-			case 'read_file': {
-				const source = args.figure ? 'image' : target;
-				label = `${result ? 'Read' : 'Reading'} ${source}`;
+			case 'read_document':
+				label = `${result ? 'Read' : 'Reading'} ${target}`;
 				break;
-			}
-			case 'list_files':
-				label = result ? 'List files' : 'Listing files';
+			case 'view_image':
+				label = result ? 'View image' : 'Viewing image';
+				break;
+			case 'browse_collection':
+				label = `${result ? 'Browse' : 'Browsing'} ${catalog}`;
 				break;
 			default:
 				label = call.name.replaceAll('_', ' ') || 'Running tool';
@@ -166,17 +170,17 @@ function toolStep(
 			return {
 				...base,
 				outcome,
-				label: `Read ${figureLabel(outcome.figure.occurrence, filename)}`,
+				label: `${outcome.image_supplied ? 'Viewed' : 'Requested'} ${figureLabel(outcome.figure.occurrence, filename)}`,
 				hint: outcome.image_supplied ? undefined : 'Image not supplied',
 			};
 		}
-		case 'list':
+		case 'browse':
 			for (const file of outcome.files)
 				if (file.name) names.set(file.id, file.name);
 			return {
 				...base,
 				outcome,
-				label: 'Listed files',
+				label: `Browsed ${catalog}`,
 				hint: fileCount(outcome.files.length, outcome.total),
 			};
 	}

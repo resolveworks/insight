@@ -92,10 +92,10 @@ function read(key: string, text: string, citation: Partial<Citation> = {}) {
 	const passage = evidenceRef(citation);
 	passage.segments = [{ text, highlight: false }];
 	return [
-		toolCall(`${key}-0`, 'read_file', {
-			file: passage.citation.file_id,
+		toolCall(`${key}-0`, 'read_document', {
+			document: passage.citation.file_id,
 		}),
-		toolResult(`${key}-1`, 'read_file', { kind: 'read', passage }),
+		toolResult(`${key}-1`, 'read_document', { kind: 'read', passage }),
 	];
 }
 
@@ -210,9 +210,9 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [[insight-citation:0]] |',
+						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [103#108] |',
 						answer_citations: [
-							{ citation, text: 'an additional $4.2 million' },
+							['[103#108]', { citation, text: 'an additional $4.2 million' }],
 						],
 					}),
 				],
@@ -243,8 +243,8 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: 'The file says [[insight-citation:0]]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
-						answer_citations: [{ citation, text }],
+						text: 'The file says [103#108]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
+						answer_citations: [['[103#108]', { citation, text }]],
 					}),
 				],
 			},
@@ -257,11 +257,53 @@ describe('Chat', () => {
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 
+	it('links a document beside a paragraph citation', async () => {
+		const { citation } = evidenceRef();
+		const fileName = 'Report & <Notes> "2024".pdf';
+		const document = {
+			collection_id: 'col1',
+			file_id: 'doc-2',
+			file_name: fileName,
+		};
+		await renderChat(
+			'document-reference',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					item('1-0', 'assistant_text', {
+						text: 'See [7][4#5]. Again [7]. [7](https://example.org)',
+						answer_citations: [
+							['[7]', { document }],
+							['[4#5]', { citation, text: 'Drainage' }],
+							['[7]', { document }],
+						],
+					}),
+				],
+			},
+		);
+		const link = screen.getByRole('link', { name: '[1]' });
+		expect(link).toHaveAttribute('href', '/collections/col1/files/doc-2');
+		expect(link).toHaveAttribute('title', fileName);
+		expect(screen.getByRole('link', { name: '[3]' })).toHaveAttribute(
+			'href',
+			'/collections/col1/files/doc-2',
+		);
+		expect(screen.getByRole('link', { name: '7' })).toHaveAttribute(
+			'href',
+			'https://example.org',
+		);
+		expect(screen.getByRole('link', { name: '[2]' })).toHaveAttribute(
+			'href',
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=120',
+		);
+	});
+
 	it('numbers text and figure citations across answer blocks and resets for the next answer', async () => {
 		const { citation } = evidenceRef({ end_byte: 108 });
 		const answer = item('1-0', 'assistant_text', {
-			text: 'The report describes drainage. [[insight-citation:0]]',
-			answer_citations: [{ citation, text: 'Drainage' }],
+			text: 'The report describes drainage. [4#5]',
+			answer_citations: [['[4#5]', { citation, text: 'Drainage' }]],
 		});
 		await renderChat(
 			'numbered-citations',
@@ -273,12 +315,15 @@ describe('Chat', () => {
 					answer,
 					item('1-1', 'reasoning', { text: 'Looking at the diagram' }),
 					item('2-0', 'assistant_text', {
-						text: 'It includes a diagram. [[insight-citation:0]]',
+						text: 'It includes a diagram (`[103#108]`).',
 						answer_citations: [
-							{
-								citation: { ...citation, start_byte: 200, end_byte: 219 },
-								text: '![Diagram](map.png)',
-							},
+							[
+								'[103#108]',
+								{
+									citation: { ...citation, start_byte: 200, end_byte: 219 },
+									text: '![Diagram](map.png)',
+								},
+							],
 						],
 					}),
 					item('3-0', 'user_text', { text: 'What did it describe again?' }),
@@ -421,12 +466,12 @@ describe('Chat', () => {
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1-0', 'find_in_file', {
+					toolCall('1-0', 'find_in_document', {
 						query,
-						file: 'doc-1',
+						document: 'doc-1',
 						offset: 25,
 					}),
-					toolResult('2-0', 'find_in_file', {
+					toolResult('2-0', 'find_in_document', {
 						kind: 'find',
 						partially_indexed: true,
 						coverage: searchCoverage({ partial: 1 }),
@@ -590,8 +635,8 @@ describe('Chat', () => {
 					...read('1', 'One'),
 					item('2', 'reasoning', { text: 'Compare estimates.' }),
 					...read('3', 'Two'),
-					toolCall('4', 'read_file', { figure: 'e2' }),
-					toolResult('5', 'read_file', {
+					toolCall('4', 'view_image', { image: '1#2' }),
+					toolResult('5', 'view_image', {
 						kind: 'figure',
 						figure: {
 							collection_id: 'col1',
@@ -602,9 +647,9 @@ describe('Chat', () => {
 						image_supplied: false,
 					}),
 					...read('6', 'Three'),
-					toolCall('7', 'read_file', { file: 'doc-1' }),
+					toolCall('7', 'read_document', { document: 'doc-1' }),
 					item('8', 'tool_result', {
-						name: 'read_file',
+						name: 'read_document',
 						is_error: true,
 						text: 'Could not read the passage',
 					}),
@@ -629,7 +674,7 @@ describe('Chat', () => {
 		expect(screen.getByText('Checking again.')).toBeVisible();
 		expect(screen.getByText('Image not supplied')).toBeVisible();
 		expect(
-			screen.getByRole('link', { name: /Read Figure 2 in report.pdf/ }),
+			screen.getByRole('link', { name: /Requested image 2 in report.pdf/ }),
 		).toHaveAttribute(
 			'href',
 			'/collections/col1/research?source=doc-1&rev=rev-1&figure=1',
@@ -643,10 +688,14 @@ describe('Chat', () => {
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
-					toolCall('1', 'list_files', {}),
-					toolResult('2', 'list_files', {
-						kind: 'list',
-						total: 37,
+					toolCall('1', 'browse_collection', {
+						filename: 'report',
+						offset: 25,
+					}),
+					toolResult('2', 'browse_collection', {
+						kind: 'browse',
+						total: 26,
+						next_offset: null,
 						coverage: searchCoverage({ waiting: 1 }),
 						files: [
 							{
@@ -663,8 +712,11 @@ describe('Chat', () => {
 				],
 			},
 		);
-		expect(await screen.findByText('1 of 37 files')).toBeVisible();
-		await fireEvent.click(screen.getByText('Listed files'));
+		expect(await screen.findByText('1 of 26 files')).toBeVisible();
+		await fireEvent.click(
+			screen.getByText('Browsed filenames matching “report”'),
+		);
+		expect(screen.getByText('Documents skipped: 25')).toBeVisible();
 		expect(screen.getByText('Report.docx')).toBeVisible();
 		expect(screen.queryByText('Waiting for content')).not.toBeInTheDocument();
 		expect(screen.getByText(/Awaiting content: 1/)).toBeVisible();

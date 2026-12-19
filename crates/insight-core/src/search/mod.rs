@@ -961,7 +961,7 @@ pub struct SearchParams<'a> {
 }
 
 /// Target word count for milli's preview of a ranked file.
-const PREVIEW_WORDS: usize = 160;
+const PREVIEW_WORDS: usize = 80;
 
 /// Execute a ranked search, returning one citable preview per file.
 pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchResults> {

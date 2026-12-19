@@ -1,27 +1,28 @@
-//! The agent previews the same indexed catalog as Files.
+//! The agent browses the same indexed catalog as Documents.
 
 mod xberg_support;
 
 use insight_core::storage::{
     membership_key, selection_key, FileRecord, Membership, SelectionRecord,
 };
-use insight_core::tools::{ListFiles, ListFilesArgs, ToolState};
+use insight_core::tools::{BrowseArgs, BrowseCollection, ToolState};
 use insight_core::{FilePage, FileStatus};
 use iroh_blobs::Hash;
 use iroh_docs::NamespaceId;
 use rig::tool::{Tool, ToolContext};
 use xberg_support::{text_extraction, App};
 
-async fn list_files(app: &App, namespace: NamespaceId) -> FilePage {
-    let state = ToolState::new(&app.state, namespace.to_string(), false, Default::default());
-    ListFiles::new(state)
-        .call(&mut ToolContext::new(), ListFilesArgs {})
+async fn browse_collection(app: &App, namespace: NamespaceId) -> FilePage {
+    let state = ToolState::new(&app.state, namespace.to_string(), Default::default());
+    BrowseCollection::new(state)
+        .call(&mut ToolContext::new(), BrowseArgs::default())
         .await
         .unwrap()
+        .page
 }
 
 #[tokio::test]
-async fn list_files_uses_the_first_25_visible_catalog_rows_and_catalog_total() {
+async fn browse_collection_pages_and_filters_the_visible_catalog() {
     let app = App::new().await;
     let ns = app.collection("Catalog").await;
     {
@@ -55,16 +56,45 @@ async fn list_files_uses_the_first_25_visible_catalog_rows_and_catalog_total() {
     app.state.pipeline.unwatch(&ns).await.unwrap();
     // This member is already known to iroh, but not yet to Files.
     app.membership_without_content(ns, "new.txt").await;
-    let preview = list_files(&app, ns).await;
-    assert_eq!(preview.total, 26);
-    assert_eq!(preview.files.len(), 25);
-    assert_eq!(preview.files, app.files(ns, false, 0, 25).files);
-    assert_eq!(preview.files[0].name.as_deref(), Some("file-01.txt"));
+    let browse = BrowseCollection::new(ToolState::new(
+        &app.state,
+        ns.to_string(),
+        Default::default(),
+    ));
+    let page = async |filename: Option<&str>, offset| {
+        browse
+            .call(
+                &mut ToolContext::new(),
+                BrowseArgs {
+                    filename: filename.map(str::to_owned),
+                    offset,
+                },
+            )
+            .await
+            .unwrap()
+    };
+    let first = page(None, None).await;
+    assert_eq!(first.page.total, 26);
+    assert_eq!(first.page.next_offset, Some(25));
+    assert_eq!(first.page.files, app.files(ns, false, 0, 25).files);
+    assert_eq!(first.page.files[0].name.as_deref(), Some("file-01.txt"));
+    let last = page(None, first.page.next_offset).await;
+    assert_eq!(last.page.total, 26);
+    assert_eq!(last.page.next_offset, None);
+    assert_eq!(last.page.files, app.files(ns, false, 25, 25).files);
+    assert_eq!(last.sources, [26]);
+    let filtered = page(Some("file 26"), None).await;
+    assert_eq!(filtered.page.total, 1);
+    assert_eq!(filtered.page.files, last.page.files);
+    assert_eq!(filtered.sources, last.sources);
+    let end = page(Some("file 26"), Some(1)).await;
+    assert!(end.page.files.is_empty());
+    assert_eq!(end.page.next_offset, None);
     app.stop().await;
 }
 
 #[tokio::test]
-async fn list_files_hides_trash_when_the_record_arrives_under_an_unchanged_hash() {
+async fn browse_collection_hides_trash_when_the_record_arrives_under_an_unchanged_hash() {
     let app = App::new().await;
     let ns = app.collection("Waiting").await;
     let id = Hash::new(b"missing original").to_hex();
@@ -94,7 +124,7 @@ async fn list_files_hides_trash_when_the_record_arrives_under_an_unchanged_hash(
     app.wait_for_pipeline_idle(ns).await;
     app.state.pipeline.unwatch(&ns).await.unwrap();
 
-    let waiting = list_files(&app, ns).await;
+    let waiting = browse_collection(&app, ns).await;
     assert_eq!(waiting.total, 1);
     assert_eq!(waiting.files[0].id, id);
     assert!(waiting.files[0].name.is_none());
@@ -103,18 +133,18 @@ async fn list_files_hides_trash_when_the_record_arrives_under_an_unchanged_hash(
     // Complete just the blob, without a new entry or catalog reconciliation.
     app.state.storage.blobs.add_slice(bytes).await.unwrap();
     assert_eq!(app.head(ns, &id).await.record, Some(record));
-    assert_eq!(list_files(&app, ns).await.files, waiting.files);
+    assert_eq!(browse_collection(&app, ns).await.files, waiting.files);
 
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
-    let preview = list_files(&app, ns).await;
+    let preview = browse_collection(&app, ns).await;
     assert_eq!(preview.total, 0);
     assert!(preview.files.is_empty());
     app.stop().await;
 }
 
 #[tokio::test]
-async fn list_files_reports_coverage_for_the_indexed_revision() {
+async fn browse_collection_reports_coverage_for_the_indexed_revision() {
     let app = App::new().await;
     let ns = app.collection("Selections").await;
     let id = app
@@ -127,7 +157,7 @@ async fn list_files_reports_coverage_for_the_indexed_revision() {
         .await;
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
-    let page = list_files(&app, ns).await;
+    let page = browse_collection(&app, ns).await;
     assert_eq!(page.files[0].partially_indexed, Some(true));
 
     // Select a readable replacement without indexing it.
@@ -140,10 +170,10 @@ async fn list_files_reports_coverage_for_the_indexed_revision() {
             .unwrap();
         storage.select_extraction(ns, &id, &root).await.unwrap();
     }
-    assert_eq!(list_files(&app, ns).await.files, page.files);
+    assert_eq!(browse_collection(&app, ns).await.files, page.files);
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
-    let page = list_files(&app, ns).await;
+    let page = browse_collection(&app, ns).await;
     let file = &page.files[0];
     assert_eq!(file.id, id);
     assert!(matches!(file.status, FileStatus::Selected { .. }));
@@ -169,7 +199,7 @@ async fn list_files_reports_coverage_for_the_indexed_revision() {
     }
     app.state.watch_namespace(ns).await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
-    let page = list_files(&app, ns).await;
+    let page = browse_collection(&app, ns).await;
     assert!(matches!(page.files[0].status, FileStatus::Selected { .. }));
     assert_eq!(page.coverage.waiting, 1);
     assert_eq!(page.files[0].partially_indexed, None);

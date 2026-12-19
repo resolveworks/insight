@@ -1,3 +1,4 @@
+import { resolve } from '$app/paths';
 import { Marked, Renderer } from 'marked';
 import type { AnswerCitation } from '#lib/types/chat.js';
 import { citationHref } from './citation-link.js';
@@ -39,32 +40,36 @@ export function renderChatMarkdown(
 		},
 	});
 	if (citations.length) {
+		const targets = new Map(citations);
+		let number = citationOffset;
 		markdown.use({
 			extensions: [
 				{
 					name: 'insightCitation',
 					level: 'inline',
-					start(src) {
-						const start = src.indexOf('[[insight-citation:');
-						return start === -1 ? undefined : start;
-					},
 					tokenizer(src) {
-						// Markdown links can't contain another anchor.
 						if (this.lexer.state.inLink) return;
-						const marker = /^\[\[insight-citation:(\d+)\]\]/.exec(src);
-						if (marker && citations[Number(marker[1])]) {
-							return {
-								type: 'insightCitation',
-								raw: marker[0],
-								index: Number(marker[1]),
-							};
-						}
+						// Models sometimes wrap just the citation in Markdown backticks.
+						const match = /^(`*)(\[\d+(?:#\d+)?\])\1(?!\()/.exec(src);
+						if (!match) return;
+						const reference = targets.get(match[2]);
+						if (reference)
+							return { type: 'insightCitation', raw: match[0], reference };
 					},
-					renderer(token) {
-						const { citation, text } = citations[token.index];
-						const href = citationHref(citation);
-						const evidence = `${citation.file_name}\n${text}`;
-						const number = citationOffset + token.index + 1;
+					renderer({ reference }) {
+						const [href, evidence] =
+							'document' in reference
+								? [
+										resolve(
+											`collections/${reference.document.collection_id}/files/${reference.document.file_id}`,
+										),
+										reference.document.file_name,
+									]
+								: [
+										citationHref(reference.citation),
+										`${reference.citation.file_name}\n${reference.text}`,
+									];
+						number++;
 						return `<a data-answer-citation href="${escapeHtml(href)}" title="${escapeHtml(evidence)}">[${number}]</a>`;
 					},
 				},

@@ -15,11 +15,11 @@ use rig::agent::{
 use rig::completion::{AssistantContent, Document, Message};
 use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig::streaming::{Item, PartKind, StreamEvent};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::pipeline::SearchCoverage;
 use crate::research::{Citation, FilePage, Passage};
-use crate::tools::{FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput};
+use crate::tools::{FigureReference, ReadFigure, ReadOutput, ResultData};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,17 +106,37 @@ pub enum ToolActivity {
         /// Whether the image itself accompanied the tool response.
         image_supplied: bool,
     },
-    /// The catalog preview as it was when the agent listed the files.
-    List(FilePage),
+    /// The catalog page as it was when the agent browsed the collection.
+    Browse(FilePage),
 }
 
-/// Exact source evidence selected by an answer marker.
+/// A document, independent of any particular extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AnswerCitation {
-    /// Exact range to highlight, including any images in it.
-    pub citation: Citation,
-    /// Original Markdown for the citation tooltip.
-    pub text: String,
+pub struct DocumentReference {
+    /// Collection containing the document.
+    pub collection_id: String,
+    /// Hash of the original file.
+    pub file_id: String,
+    /// Filename shown to the model.
+    pub file_name: String,
+}
+
+/// The target of a document or paragraph marker in an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AnswerCitation {
+    /// A whole document, opened in the document reader.
+    Document {
+        /// The document the model saw.
+        document: DocumentReference,
+    },
+    /// A paragraph or image within the exact extraction that supplied it.
+    Evidence {
+        /// Exact range to highlight.
+        citation: Citation,
+        /// Original Markdown for the citation tooltip.
+        text: String,
+    },
 }
 
 /// One block of a conversation transcript.
@@ -140,8 +160,8 @@ pub struct TranscriptItem {
     pub streaming: bool,
     /// Structured result for a successful tool call.
     pub activity: Option<Box<ToolActivity>>,
-    /// Citations indexed by `[[insight-citation:N]]` in assistant text.
-    pub answer_citations: Vec<AnswerCitation>,
+    /// Original markers and their resolved targets, in order of appearance.
+    pub answer_citations: Vec<(String, AnswerCitation)>,
 }
 
 /// One change to a conversation transcript.
@@ -225,20 +245,17 @@ fn normalize_messages(
             Message::Assistant(message) => {
                 for (block_index, block) in message.content.iter().enumerate() {
                     let item = match block {
-                        AssistantContent::Text(text) => {
-                            let answer = passages.render(&text.text, false);
-                            TranscriptItem {
-                                key: block_key(message_key, block_index),
-                                kind: TranscriptKind::AssistantText,
-                                name: String::new(),
-                                text: answer.text,
-                                provisional: false,
-                                is_error: false,
-                                streaming: false,
-                                activity: None,
-                                answer_citations: answer.citations,
-                            }
-                        }
+                        AssistantContent::Text(text) => TranscriptItem {
+                            key: block_key(message_key, block_index),
+                            kind: TranscriptKind::AssistantText,
+                            name: String::new(),
+                            text: text.text.clone(),
+                            provisional: false,
+                            is_error: false,
+                            streaming: false,
+                            activity: None,
+                            answer_citations: passages.citations(&text.text).resolved,
+                        },
                         AssistantContent::Reasoning(reasoning) => TranscriptItem {
                             key: block_key(message_key, block_index),
                             kind: TranscriptKind::Reasoning,
@@ -254,7 +271,7 @@ fn normalize_messages(
                             key: block_key(message_key, block_index),
                             kind: TranscriptKind::ToolCall,
                             name: call.function.name.to_string(),
-                            text: tool_call_text(call),
+                            text: passages.tool_call_text(call),
                             provisional: false,
                             is_error: false,
                             streaming: false,
@@ -284,7 +301,6 @@ pub struct RunTranscript {
     blocks: HashMap<usize, Option<String>>,
     calls: HashMap<String, String>,
     streaming_key: Option<String>,
-    raw_text: HashMap<usize, String>,
     passages: Passages,
     items: Vec<TranscriptItem>,
 }
@@ -300,7 +316,6 @@ impl RunTranscript {
             blocks: HashMap::new(),
             calls: HashMap::new(),
             streaming_key: None,
-            raw_text: HashMap::new(),
             passages: Passages::from_history(history),
             items: Vec::new(),
         }
@@ -309,10 +324,16 @@ impl RunTranscript {
     /// Continue the conversation's handle sequence across runs.
     pub(crate) fn tool_handles(&self) -> crate::tools::Handles {
         let mut handles = crate::tools::Handles::default();
-        for (key, (passage, index)) in &self.passages.0 {
-            handles.highest = handles
-                .highest
-                .max(key[1..].parse().expect("tool evidence number"));
+        for (&number, document) in &self.passages.documents {
+            handles.sources.insert(document.file_id.clone(), number);
+        }
+        for (key, (passage, index)) in &self.passages.paragraphs {
+            let (source, paragraph) = key.split_once('#').expect("stored paragraph marker");
+            let highest = handles
+                .paragraphs
+                .entry(source.parse().unwrap())
+                .or_default();
+            *highest = (*highest).max(paragraph.parse().unwrap());
             if let Some(href) = &passage.segments[*index].image {
                 handles
                     .images
@@ -335,7 +356,6 @@ impl RunTranscript {
                 let keys: Vec<_> = self.blocks.drain().filter_map(|(_, key)| key).collect();
                 self.items.retain(|item| !keys.contains(&item.key));
                 self.block_count = 0;
-                self.raw_text.clear();
                 self.streaming_key = None;
                 vec![ChatEvent::ItemsRemoved { keys }]
             }
@@ -406,20 +426,20 @@ impl RunTranscript {
             }
             self.streaming_key = Some(key.clone());
         }
-        let rendered = answer.then(|| {
-            let raw = self.raw_text.entry(part).or_default();
-            raw.push_str(text);
-            self.passages.render(raw, true)
-        });
-        if let Some(item) = self.item_mut(&key) {
-            if let Some(answer) = rendered {
-                item.text = answer.text;
-                item.answer_citations = answer.citations;
-            } else {
-                item.text.push_str(text);
-            }
+        if let Some(item) = self.items.iter_mut().find(|item| item.key == key) {
+            item.text.push_str(text);
             item.streaming = true;
-            events.push(ChatEvent::ItemUpserted { item: item.clone() });
+            if answer {
+                item.answer_citations = self.passages.citations(&item.text).resolved;
+            }
+            let mut update = item.clone();
+            // Hold a split marker until the closing bracket arrives.
+            if let Some((before, tail)) = update.text.rsplit_once('[') {
+                if answer && tail.bytes().all(|b| b.is_ascii_digit() || b == b'#') {
+                    update.text.truncate(before.len());
+                }
+            }
+            events.push(ChatEvent::ItemUpserted { item: update });
         }
         events
     }
@@ -442,23 +462,15 @@ impl RunTranscript {
         if self.streaming_key.as_deref() == Some(&key) {
             self.streaming_key = None;
         }
-        let rendered = match &content {
-            AssistantContent::Text(text) => {
-                self.raw_text.remove(&part);
-                Some(self.passages.render(&text.text, false))
-            }
-            _ => None,
-        };
         let mut call_id = None;
         let updated = {
-            let Some(item) = self.item_mut(&key) else {
+            let Some(item) = self.items.iter_mut().find(|item| item.key == key) else {
                 return Vec::new();
             };
             match content {
-                AssistantContent::Text(_) => {
-                    let answer = rendered.expect("ended text was rendered");
-                    item.text = answer.text;
-                    item.answer_citations = answer.citations;
+                AssistantContent::Text(text) => {
+                    item.text = text.text;
+                    item.answer_citations = self.passages.citations(&item.text).resolved;
                     item.streaming = false;
                 }
                 AssistantContent::Reasoning(reasoning) => {
@@ -467,7 +479,7 @@ impl RunTranscript {
                 }
                 AssistantContent::ToolCall(call) => {
                     item.name = call.function.name.to_string();
-                    item.text = tool_call_text(&call);
+                    item.text = self.passages.tool_call_text(&call);
                     item.streaming = false;
                     call_id = Some(call.id.to_string());
                 }
@@ -487,11 +499,12 @@ impl RunTranscript {
             events.push(event);
         }
         let id = call.id.to_string();
+        let args = self.passages.tool_call_text(call);
         match self.calls.get(&id).cloned() {
             Some(key) => {
                 if let Some(item) = self.item_mut(&key) {
                     item.name = call.function.name.to_string();
-                    item.text = tool_call_text(call);
+                    item.text = args;
                     item.streaming = false;
                     events.push(ChatEvent::ItemUpserted { item: item.clone() });
                 }
@@ -504,7 +517,7 @@ impl RunTranscript {
                     key,
                     TranscriptKind::ToolCall,
                     call.function.name.as_ref(),
-                    &tool_call_text(call),
+                    &args,
                 );
                 events.push(self.upsert(item));
             }
@@ -549,7 +562,6 @@ impl RunTranscript {
             self.assistant_index = message_index + 1;
             self.block_count = 0;
             self.blocks.clear();
-            self.raw_text.clear();
         }
         let block_index = self.block_count;
         self.block_count += 1;
@@ -601,46 +613,47 @@ fn block_key(message_index: usize, block_index: usize) -> String {
     format!("{message_index}-{block_index}")
 }
 
-/// The text of a tool call: its invalid arguments verbatim when parsing kept
-/// them, otherwise its arguments as pretty-printed JSON.
-fn tool_call_text(call: &ToolCall) -> String {
-    match &call.function.invalid_arguments {
-        Some(raw) => raw.clone(),
-        None => pretty_json(&serde_json::Value::Object(call.function.arguments.clone())),
-    }
-}
-
-const MODEL_CITATION_START: &str = "[[cite:";
-const MODEL_CITATION_END: &str = "]]";
-const APP_CITATION_START: &str = "[[insight-citation:";
-
-// These reasons are safe for the desktop log. The marker itself is model output
-// and belongs only in the conversation and the corrective request.
+// Only the reason goes in the desktop log, never the model's output.
 #[derive(Debug, thiserror::Error)]
 enum CitationError {
-    #[error("missing closing ]]")]
+    #[error("missing closing ]")]
     Unfinished,
-    #[error("expected eN or eN-eM")]
+    #[error("expected [document] or [document#paragraph]")]
     Malformed,
-    #[error("unknown handle")]
+    #[error("unknown source")]
     Unknown,
-    #[error("range crosses passages; cite each separately")]
-    DifferentPassages,
-    #[error("range is backwards")]
-    Reversed,
 }
 
 #[derive(Default)]
-struct Rendered {
-    text: String,
-    citations: Vec<AnswerCitation>,
+struct Citations {
+    resolved: Vec<(String, AnswerCitation)>,
     invalid: Vec<(String, CitationError)>,
 }
 
 #[derive(Clone, Default)]
-struct Passages(HashMap<String, (Arc<Passage>, usize)>);
+struct Passages {
+    documents: HashMap<usize, DocumentReference>,
+    paragraphs: HashMap<String, (Arc<Passage>, usize)>,
+}
 
 impl Passages {
+    /// Activity labels use file IDs, not the model's conversation-local numbers.
+    fn tool_call_text(&self, call: &ToolCall) -> String {
+        if let Some(raw) = &call.function.invalid_arguments {
+            return raw.clone();
+        }
+        let mut args = call.function.arguments.clone();
+        if let Some(file) = args.get_mut("document") {
+            if let Some(doc) = file
+                .as_u64()
+                .and_then(|id| self.documents.get(&(id as usize)))
+            {
+                *file = doc.file_id.clone().into();
+            }
+        }
+        serde_json::to_string_pretty(&args).expect("tool arguments are JSON")
+    }
+
     fn from_history(messages: &[Message]) -> Self {
         let mut passages = Self::default();
         for message in messages {
@@ -683,63 +696,72 @@ impl Passages {
         if result.is_error {
             return None;
         }
-        let [ToolResultContent::Json { value }, rest @ ..] = result.content.as_slice() else {
-            panic!("a successful research tool must return structured output");
-        };
-        Some(match result.name.as_ref() {
-            "search_collection" => {
-                let output = SearchOutput::deserialize(value).expect("invalid search result");
-                ToolActivity::Search {
-                    total_hits: output.total_hits,
-                    hits: output
-                        .hits
-                        .into_iter()
-                        .map(|hit| SearchPreview {
-                            passage: self.record(hit.passage),
-                            match_count: hit.match_count,
-                            partially_indexed: hit.partially_indexed,
-                        })
-                        .collect(),
-                    coverage: output.coverage,
-                    more: output.next_offset.is_some(),
-                }
-            }
-            "find_in_file" => {
-                let output = FindOutput::deserialize(value).expect("invalid find result");
-                ToolActivity::Find {
-                    partially_indexed: output.partially_indexed,
-                    coverage: output.coverage,
-                    passages: output
-                        .passages
-                        .into_iter()
-                        .map(|passage| self.record(passage))
-                        .collect(),
-                    more: output.next_offset.is_some(),
-                }
-            }
-            "read_file" => match ReadEvidence::deserialize(value).expect("invalid read result") {
-                ReadEvidence::Passage(passage) => ToolActivity::Read {
-                    passage: self.record(passage),
-                },
-                ReadEvidence::Figure(ReadFigure { figure, .. }) => ToolActivity::Figure {
-                    figure,
-                    image_supplied: rest
-                        .iter()
-                        .any(|part| matches!(part, ToolResultContent::Image(_))),
-                },
+        Some(match ResultData::decode(result) {
+            ResultData::Search(output) => ToolActivity::Search {
+                total_hits: output.total_hits,
+                hits: output
+                    .hits
+                    .into_iter()
+                    .map(|hit| SearchPreview {
+                        passage: self.record(hit.source, hit.passage),
+                        match_count: hit.match_count,
+                        partially_indexed: hit.partially_indexed,
+                    })
+                    .collect(),
+                coverage: output.coverage,
+                more: output.next_offset.is_some(),
             },
-            "list_files" => {
-                ToolActivity::List(FilePage::deserialize(value).expect("invalid file listing"))
+            ResultData::Find(output) => ToolActivity::Find {
+                partially_indexed: output.partially_indexed,
+                coverage: output.coverage,
+                passages: output
+                    .passages
+                    .into_iter()
+                    .map(|passage| self.record(output.source, passage))
+                    .collect(),
+                more: output.next_offset.is_some(),
+            },
+            ResultData::Read(ReadOutput { source, passage }) => ToolActivity::Read {
+                passage: self.record(source, passage),
+            },
+            ResultData::Image(ReadFigure { figure, .. }) => ToolActivity::Figure {
+                figure,
+                image_supplied: result
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ToolResultContent::Image(_))),
+            },
+            ResultData::Browse(list) => {
+                for (id, file_id, name) in list.documents() {
+                    self.documents.insert(
+                        id,
+                        DocumentReference {
+                            collection_id: list.collection_id.clone(),
+                            file_id: file_id.to_owned(),
+                            file_name: name.to_owned(),
+                        },
+                    );
+                }
+                ToolActivity::Browse(list.page)
             }
-            name => panic!("unexpected research tool: {name}"),
         })
     }
 
-    fn record(&mut self, passage: Passage) -> PassageRef {
+    fn record(&mut self, source: usize, passage: Passage) -> PassageRef {
+        let c = &passage.citation;
+        self.documents.insert(
+            source,
+            DocumentReference {
+                collection_id: c.collection_id.clone(),
+                file_id: c.file_id.clone(),
+                file_name: c.file_name.clone(),
+            },
+        );
         let passage = Arc::new(passage);
         for (index, segment) in passage.segments.iter().enumerate() {
             if let Some(handle) = &segment.handle {
-                self.0.insert(handle.clone(), (passage.clone(), index));
+                self.paragraphs
+                    .insert(handle.clone(), (passage.clone(), index));
             }
         }
         let text = passage.text();
@@ -768,40 +790,27 @@ impl Passages {
         PassageRef { citation, segments }
     }
 
-    fn lookup(&self, handle: &str) -> Result<&(Arc<Passage>, usize), CitationError> {
-        self.0.get(handle).ok_or_else(|| {
-            match handle
-                .strip_prefix('e')
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                Some(_) => CitationError::Unknown,
-                None => CitationError::Malformed,
-            }
-        })
-    }
-
     fn resolve(&self, marker: &str) -> Result<AnswerCitation, CitationError> {
-        let (first, last) = marker.split_once('-').unwrap_or((marker, marker));
-        let (passage, start) = self.lookup(first)?;
-        let (other, end) = self.lookup(last)?;
-        if !Arc::ptr_eq(passage, other) {
-            return Err(CitationError::DifferentPassages);
+        let Some((source, paragraph)) = marker.split_once('#') else {
+            let number = marker.parse().map_err(|_| CitationError::Malformed)?;
+            let document = self.documents.get(&number).ok_or(CitationError::Unknown)?;
+            return Ok(AnswerCitation::Document {
+                document: document.clone(),
+            });
+        };
+        if source.parse::<usize>().is_err() || paragraph.parse::<usize>().is_err() {
+            return Err(CitationError::Malformed);
         }
-        if start > end {
-            return Err(CitationError::Reversed);
-        }
-        let raw: String = passage.segments[*start..=*end]
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect();
+        let (passage, index) = self.paragraphs.get(marker).ok_or(CitationError::Unknown)?;
+        let raw = &passage.segments[*index].text;
         let text = raw.trim();
-        let before: usize = passage.segments[..*start]
+        let before: usize = passage.segments[..*index]
             .iter()
             .map(|s| s.text.len())
             .sum();
         let start_byte =
             passage.citation.start_byte + before + (raw.len() - raw.trim_start().len());
-        Ok(AnswerCitation {
+        Ok(AnswerCitation::Evidence {
             citation: Citation {
                 start_byte,
                 end_byte: start_byte + text.len(),
@@ -811,44 +820,32 @@ impl Passages {
         })
     }
 
-    fn render(&self, mut remaining: &str, streaming: bool) -> Rendered {
-        let mut output = Rendered::default();
-        while let Some((prose, payload)) = remaining.split_once(MODEL_CITATION_START) {
-            push_prose(&mut output.text, prose);
-            let Some((marker, after)) = payload.split_once(MODEL_CITATION_END) else {
-                if !streaming {
-                    output
-                        .invalid
-                        .push((format!("[[cite:{payload:.64}"), CitationError::Unfinished));
-                }
-                return output;
-            };
-            match self.resolve(marker) {
-                Ok(citation) => {
-                    output
-                        .text
-                        .push_str(&format!("{APP_CITATION_START}{}]]", output.citations.len()));
-                    output.citations.push(citation);
-                }
-                Err(reason) => output
+    fn citations(&self, answer: &str) -> Citations {
+        let mut citations = Citations::default();
+        for (start, _) in answer.match_indices('[') {
+            let payload = &answer[start + 1..];
+            if !payload.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let Some((marker, after)) = payload.split_once(']') else {
+                citations
                     .invalid
-                    .push((format!("[[cite:{marker:.64}]]"), reason)),
-            }
-            remaining = after;
-        }
-        // A streamed delta can end halfway through an opening delimiter.
-        if streaming {
-            if let Some(prefix) = [MODEL_CITATION_START, APP_CITATION_START]
-                .into_iter()
-                .flat_map(|opener| (1..opener.len()).map(move |end| &opener[..end]))
-                .filter(|prefix| remaining.ends_with(prefix))
-                .max_by_key(|prefix| prefix.len())
+                    .push((format!("[{payload:.64}"), CitationError::Unfinished));
+                break;
+            };
+            // Leave Markdown links and non-numeric labels alone.
+            if after.starts_with('(')
+                || marker.contains('[')
+                || marker.contains(char::is_alphabetic) && !marker.contains('#')
             {
-                remaining = &remaining[..remaining.len() - prefix.len()];
+                continue;
+            }
+            match self.resolve(marker) {
+                Ok(citation) => citations.resolved.push((format!("[{marker}]"), citation)),
+                Err(reason) => citations.invalid.push((format!("[{marker:.64}]"), reason)),
             }
         }
-        push_prose(&mut output.text, remaining);
-        output
+        citations
     }
 }
 
@@ -903,8 +900,8 @@ impl AgentHook for CheckCitations {
             let mut valid = 0;
             for block in event.content {
                 if let AssistantContent::Text(text) = block {
-                    let answer = check.passages.render(&text.text, false);
-                    valid += answer.citations.len();
+                    let answer = check.passages.citations(&text.text);
+                    valid += answer.resolved.len();
                     problems.extend(answer.invalid);
                 }
             }
@@ -912,7 +909,7 @@ impl AgentHook for CheckCitations {
                 return ModelTurnAction::Continue;
             }
             let attempt = check.failures.len() + 1;
-            let available = check.passages.0.len();
+            let available = check.passages.documents.len() + check.passages.paragraphs.len();
             log::warn!(
                 "Citation validation failed: attempt={attempt} handles={available} valid={valid} invalid={} first_reason={}",
                 problems.len(), problems[0].1
@@ -930,18 +927,11 @@ impl AgentHook for CheckCitations {
                 ));
             }
             check.feedback = Some(format!(
-                "Invalid citations: {details}. Write the answer again. Use only handles returned \
-                 by tools, e.g. [[cite:e1]], or an ordered range in one passage, e.g. [[cite:e1-e3]]. \
-                 If no evidence is available, say so instead of inventing a citation."
+                "Invalid citations: {details}. Write the answer again. Copy only document or paragraph markers shown by the tools, e.g. [1] or [1#2][1#3]. If no evidence is available, say so."
             ));
             ModelTurnAction::repeat()
         })
     }
-}
-
-fn push_prose(text: &mut String, prose: &str) {
-    // Only the app can emit link tokens, not the model's prose.
-    text.push_str(&prose.replace(APP_CITATION_START, "[\\[insight-citation:"));
 }
 
 /// Report the failure message without dumping tool data into the conversation.
@@ -954,10 +944,6 @@ fn tool_error_text(content: &[ToolResultContent]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn pretty_json(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(value).expect("a JSON value always serializes")
 }
 
 #[cfg(test)]
@@ -1027,11 +1013,11 @@ mod tests {
         let messages = [Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("figure-1"),
-                name: ToolName::new("read_file").unwrap(),
+                name: ToolName::new("view_image").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
                         "figure": { "collection_id": "col", "file_id": "source", "revision": "artifact", "occurrence": 2 },
-                        "handle": "e7", "description": "No image can be shown."
+                        "handle": "1#7", "description": "No image can be shown."
                     }),
                 }],
                 is_error: false,
@@ -1110,27 +1096,26 @@ mod tests {
     }
 
     #[test]
-    fn ranges_highlight_exact_source_bytes_including_images_and_markdown_structure() {
-        let segments = json!([
-            {"handle":"e1", "text":"  Café. "},
-            {"handle":"e2", "text":"東京!\n"},
-            {"handle":"e3", "text":"![alt](figure)", "image":"figure"},
-            {"handle":null, "text":"\n---\n"},
-            {"handle":"e4", "text":"After."}
-        ]);
+    fn adjacent_paragraphs_and_images_resolve_to_individual_source_bytes() {
+        let source = "  Café. 東京!\n![alt](figure)\n---\nAfter.";
         let tool_result = Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("read-1"),
-                name: ToolName::new("read_file").unwrap(),
+                name: ToolName::new("read_document").unwrap(),
                 content: vec![ToolResultContent::Json {
-                    value: json!({
+                    value: json!({"source":1,"passage":{
                         "citation": {
                             "collection_id": "collection", "file_id": "file", "file_name": "Source.pdf",
-                            "revision": "root", "start_byte": 20, "end_byte": 20 + "  Café. 東京!\n![alt](figure)\n---\nAfter.".len(),
+                            "revision": "root", "start_byte": 20, "end_byte": 20 + source.len(),
                         },
-                        "segments": segments, "highlight": null, "total_bytes": 100,
+                        "segments": [
+                            {"handle":"1#1", "text":"  Café. 東京!\n"},
+                            {"handle":"1#2", "text":"![alt](figure)", "image":"figure"},
+                            {"text":"\n---\n"},
+                            {"handle":"1#3", "text":"After."}
+                        ], "highlight": null, "total_bytes": 100,
                         "has_more_before": true, "has_more_after": true,
-                    }),
+                    }}),
                 }],
                 is_error: false,
             })],
@@ -1138,23 +1123,28 @@ mod tests {
         let items = from_messages(
             &[
                 tool_result,
-                Message::assistant("[[cite:e1-e2]][[cite:e2-e1]][[cite:e1-e4]][[cite:e3]][[cite:e3-e4]][[cite:e2-e3]]"),
+                Message::assistant("[link](https://example.org) [1#1][1#2][1#3]"),
             ],
             0,
         );
         let answer = &items[1];
-        let source = "  Café. 東京!\n![alt](figure)\n---\nAfter.";
+        assert_eq!(answer.text, "[link](https://example.org) [1#1][1#2][1#3]");
         let expected = [
-            "Café. 東京!",
-            source.trim(),
-            "![alt](figure)",
-            "![alt](figure)\n---\nAfter.",
-            "東京!\n![alt](figure)",
+            ("[1#1]", "Café. 東京!"),
+            ("[1#2]", "![alt](figure)"),
+            ("[1#3]", "After."),
         ];
         assert_eq!(answer.answer_citations.len(), expected.len());
-        for (item, expected) in answer.answer_citations.iter().zip(expected) {
-            assert_eq!(item.text, expected);
-            let range = &item.citation;
+        for ((marker, item), (key, expected)) in answer.answer_citations.iter().zip(expected) {
+            assert_eq!(marker, key);
+            let AnswerCitation::Evidence {
+                citation: range,
+                text,
+            } = item
+            else {
+                panic!("expected evidence")
+            };
+            assert_eq!(text, expected);
             assert_eq!(
                 &source[range.start_byte - 20..range.end_byte - 20],
                 expected
