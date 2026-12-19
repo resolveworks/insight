@@ -2,6 +2,12 @@
 
 Tauri 2 desktop app: Rust backend (`crates/insight-core`, `src-tauri`), SvelteKit + Svelte 5 frontend, Tailwind 4.
 
+## Responsibilities
+
+Give each responsibility exactly one owner. Other components rely on that owner's guarantees. This applies equally to Insight's own components and upstream dependencies.
+
+Attempt operations when needed and let actual failures surface where they occur. Investigate suspected upstream defects at the dependency boundary.
+
 ## Commands
 
 Prerequisite: libclang for `mupdf-sys`'s bindgen (`clang` on Arch, `libclang-dev clang` on Debian/Ubuntu, Xcode command line tools on macOS, LLVM + `LIBCLANG_PATH` on Windows).
@@ -37,7 +43,8 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 
 - Collections are expected to contain tens of thousands of documents; design ingestion, indexing, storage, and sync for that scale.
 - **milli is for discovery. iroh is for reading.** Use milli for browsing, counts and search. Open a known document, original, extraction or figure from iroh by ID or revision, without consulting the index or search coverage.
-- iroh is authoritative for collection membership, originals, and extractions. milli is a disposable local index. Insight verifies and reconciles it automatically from local iroh data on startup, after changes and on failure, without re-extracting. An index failure is not a failed storage mutation. Communicate incomplete search separately from content that has not synced and milli’s coverage limits. No user maintenance, persistent repair jobs, or migrations.
+- iroh is authoritative for collection membership, originals and extractions. milli is a disposable local index. The indexing pipeline owns its consistency with local iroh data and reconciles it automatically on startup, after changes and on failure, without re-extracting. Storage mutations succeed independently of indexing.
+- The UI communicates search coverage, synchronization progress and indexing limits to the user. The research agent investigates the available evidence. Insight preserves citation provenance.
 - Documents browses and searches filenames in milli: one row per known collection member, independent of evidence availability. Research searches only active rows with indexed evidence for the selected revision. Index the complete canonical extraction; milli covers at most the first 65,536 token positions of a field; a document beyond that is marked `partially_indexed`, and its full extraction remains readable.
 - A document's page count is derived from its canonical extraction's units, never stored.
 - Conversations are local and never sync; collections sync fully, blobs included.
@@ -49,9 +56,8 @@ Adding data: if Rust knows it, it is a command read through a load. If it change
 
 - Rust: stdlib first, `tokio` (iroh requires it), `thiserror` error types (never `String` errors), doc comments on public items.
 - Frontend: Svelte 5 runes, TypeScript. Tailwind 4 utilities; no `theme()` in component styles.
-- No back-compat shims, fallbacks or defensive guards. Invalid state throws with a clear error.
+- Surface invalid state with a clear error.
 - **Use consistent domain language.** Use the same terms in the UI and application code. Create, share, join and remove collections; share an invitation, import documents, and trash or restore them. Keep dependency terms (e.g. iroh's `DocTicket`) at the integration boundary. Name lower-level operations for what they actually do, such as deleting a collection's local conversations.
-- **Prefer upstream ownership.** Implement only what’s specific to Insight. Don’t duplicate a library’s state, lifecycle, scheduling, persistence, sync or recovery. Investigate upstream defects at the dependency boundary before adding workarounds in Insight.
 - Do not add a dependency for what the stdlib or the framework already does.
 - rig: work from the local checkout at `~/Projects/rig` (tag `v0.46.0`, matching the crates.io dependency), its `AGENTS.md` and `examples/`. For other Rust dependencies prefer `cargo doc`, `cargo tree` and `~/.cargo/registry/src` over the web. Local references: `~/Projects/tauri`, `~/Projects/tauri-docs`, `~/Projects/kit`, `~/Projects/svelte`.
 - Commit messages: conventional prefix (`refactor(chat): …`, `fix(ui): …`); integration merges are `merge: <topic>`.
