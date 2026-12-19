@@ -199,17 +199,14 @@ mod tests {
         let result = search::search_index(
             index,
             search::SearchParams {
-                query: "test",
+                query: "evidence",
                 limit: 10,
                 offset: 0,
                 collection_id: "col",
             },
         )
         .unwrap();
-        assert_eq!(
-            result.total_hits, 0,
-            "even a filename match must not qualify for Research"
-        );
+        assert_eq!(result.total_hits, 0);
     }
 
     #[tokio::test]

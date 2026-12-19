@@ -400,7 +400,7 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
     assert!(page(Some(11)).await.passages.is_empty());
     assert!(matches!(
         app.research().find(namespace, &file, "", 0).await,
-        Err(ResearchError::EmptyFindQuery)
+        Err(ResearchError::EmptyQuery)
     ));
     app.stop().await;
 }
@@ -434,78 +434,40 @@ async fn find_uses_search_matching_and_cites_the_original_spelling() {
     app.stop().await;
 }
 
-/// A filename-only hit has no body quote and no fabricated passage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn filename_only_hit_has_no_body_quote() {
+async fn only_browse_matches_filenames() {
     let app = App::new().await;
     let namespace = app.collection("Names").await;
-    let file_id = app
-        .import_file(namespace, "quarterly_report.pdf", TEXT_PDF)
+    let file = app
+        .known_file(
+            namespace,
+            "quarterly.txt",
+            b"original",
+            text_extraction("Budget summary"),
+        )
         .await;
+    app.wait_for_pipeline_idle(namespace).await;
 
-    let response = app.wait_for_hits(namespace, "quarterly", 1).await;
-    let hit = &response.hits[0];
-    assert_eq!(hit.file_id, file_id);
-    assert_eq!(hit.file_name, "quarterly_report.pdf");
-    let within = app
-        .research()
-        .find(namespace, &file_id, "quarterly", 0)
+    let research = app.research();
+    let page = research
+        .browse(namespace, "quarterly", 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.files[0].id, file);
+    assert_eq!(
+        app.search(namespace, "budget", 10).await.hits[0].file_id,
+        file
+    );
+    assert_eq!(app.search(namespace, "quarterly", 10).await.total_hits, 0);
+    let within = research
+        .find(namespace, &file, "quarterly", 0)
         .await
         .unwrap();
     assert!(within.passages.is_empty());
-    assert_eq!(within.next_offset, None);
-    let passage = &hit.passage;
-    assert!(
-        passage.quote().is_none(),
-        "a name-only match must not pretend the body matched"
-    );
-    assert!(
-        passage.highlight.is_none(),
-        "there is no highlighted body text: {:?}",
-        passage.segments
-    );
-    let text = full_text(&app, namespace, &file_id).await;
-    assert!(
-        !text.to_lowercase().contains("quarterly"),
-        "the body really does not contain the query"
-    );
-    assert_eq!(passage.citation.start_byte, 0);
-    assert_eq!(passage.citation.end_byte, text.len());
-    assert_eq!(passage.text(), text);
-    assert!(!passage.has_more_before);
-    assert!(!passage.has_more_after);
-
-    app.stop().await;
-}
-
-/// A filename-only result uses the same word window as a body preview.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn filename_only_passage_preserves_the_unicode_opening() {
-    let app = App::new().await;
-    let namespace = app.collection("Name with Unicode body").await;
-    let text = format!("{}end", "délibérations ".repeat(300));
-    let file_id = app
-        .known_file(
-            namespace,
-            "apricot.txt",
-            b"original for the UTF-8 passage test",
-            text_extraction(&text),
-        )
-        .await;
-
-    let response = app.wait_for_hits(namespace, "apricot", 1).await;
-    let hit = &response.hits[0];
-    assert_eq!(hit.file_id, file_id);
-    let passage = &hit.passage;
-    assert!(passage.quote().is_none());
-    assert!(passage.highlight.is_none());
-    assert_eq!(passage.citation.start_byte, 0);
-    assert_eq!(passage.text().split_whitespace().count(), 80);
-    assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
-    assert!(passage.has_more_after);
-    let opened = open_quote(&app, namespace, &passage.citation).await;
-    assert_eq!(opened.markdown, text);
-
+    assert!(matches!(
+        research.search(namespace, " ", 0, 10).await,
+        Err(ResearchError::EmptyQuery)
+    ));
     app.stop().await;
 }
 

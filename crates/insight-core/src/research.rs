@@ -273,7 +273,7 @@ pub struct SearchHit {
     pub partially_indexed: bool,
     /// Number of keyword matches in the body, including partial matches.
     pub match_count: usize,
-    /// Best body preview, or the opening if only the filename matched.
+    /// Best matching passage in the document text.
     pub passage: Passage,
 }
 
@@ -342,8 +342,8 @@ pub enum ResearchError {
     },
 
     /// A blank query cannot locate a body match.
-    #[error("find query must not be blank")]
-    EmptyFindQuery,
+    #[error("query must not be blank")]
+    EmptyQuery,
 
     /// The requested byte range cannot be sliced out of the evidence.
     #[error("{message}")]
@@ -444,6 +444,9 @@ impl Research {
         offset: usize,
         limit: usize,
     ) -> Result<SearchResponse, ResearchError> {
+        if query.trim().is_empty() {
+            return Err(ResearchError::EmptyQuery);
+        }
         let collection_id = collection.to_string();
         let snapshot = self.search_snapshot(&collection_id).await;
         let results = search::search_index(
@@ -473,7 +476,7 @@ impl Research {
         offset: usize,
     ) -> Result<FindPage, ResearchError> {
         if query.trim().is_empty() {
-            return Err(ResearchError::EmptyFindQuery);
+            return Err(ResearchError::EmptyQuery);
         }
         let collection_id = collection.to_string();
         let snapshot = self.search_snapshot(&collection_id).await;

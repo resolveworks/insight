@@ -140,7 +140,7 @@ fn namespace(state: &ToolState) -> Result<iroh_docs::NamespaceId, ToolExecutionE
 fn research_error(error: ResearchError) -> ToolExecutionError {
     match error {
         ResearchError::NotFound { .. } => ToolExecutionError::not_found("Document not found"),
-        ResearchError::EmptyFindQuery | ResearchError::InvalidRange { .. } => {
+        ResearchError::EmptyQuery | ResearchError::InvalidRange { .. } => {
             ToolExecutionError::invalid_args(error.to_string())
         }
         ResearchError::SearchChecking => ToolExecutionError::other("Search is not ready yet"),
@@ -214,7 +214,7 @@ impl Tool for SearchCollection {
 
     fn description(&self) -> String {
         format!(
-            "Search document text and filenames by keyword or quoted phrase. Returns up to {SEARCH_LIMIT} ranked documents with previews. Use next_offset for more results."
+            "Search document text by keyword or quoted phrase. Returns up to {SEARCH_LIMIT} ranked documents with previews. Use next_offset for more results."
         )
     }
 
@@ -757,22 +757,6 @@ mod tests {
             Some(&expected)
         );
         assert!(read.text().starts_with("digital"));
-    }
-
-    /// A filename-only hit carries no fabricated body quote.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn filename_only_hit_has_no_quote() {
-        let (temp, app) = app().await;
-        let path = temp.path().join("quarterly_report.pdf");
-        std::fs::write(&path, TEXT_PDF).unwrap();
-        let (namespace, _) = import_and_wait(&app, &path, "digital").await;
-        let state = scope(&app, namespace);
-
-        let response = search(&state, "quarterly_report").await.unwrap();
-        assert_eq!(response.hits.len(), 1);
-        let hit = &response.hits[0];
-        assert_eq!(hit.match_count, 0);
-        assert!(hit.passage.quote().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

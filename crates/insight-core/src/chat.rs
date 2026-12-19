@@ -59,7 +59,7 @@ pub struct PassageRef {
 /// One ranked file returned to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchPreview {
-    /// Citable preview, including for filename-only hits.
+    /// Citable preview of a text match.
     #[serde(flatten)]
     pub passage: PassageRef,
     /// Keyword matches in the indexed text, not literal occurrences.

@@ -217,7 +217,7 @@ impl From<ResearchError> for CommandError {
                 file_id.clone(),
                 format!("file {file_id}'s content has not downloaded yet"),
             ),
-            ResearchError::EmptyFindQuery | ResearchError::SearchChecking => {
+            ResearchError::EmptyQuery | ResearchError::SearchChecking => {
                 Self::internal(error.to_string())
             }
             ResearchError::ArtifactNotFound { file_id, revision } => {

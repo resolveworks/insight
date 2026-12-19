@@ -390,13 +390,6 @@ describe('Chat', () => {
 			{ revision: 'rev/1:a', start_byte: 40, end_byte: 63 },
 			quote,
 		);
-		const filenameMatch = evidenceRef({
-			file_id: 'doc-2',
-			file_name: 'notes.txt',
-			revision: 'rev-2',
-			start_byte: 0,
-			end_byte: 0,
-		});
 		await renderChat(
 			'file-links',
 			{},
@@ -406,13 +399,10 @@ describe('Chat', () => {
 					toolCall('1-0', 'search_collection', { query: 'needle' }),
 					toolResult('2-0', 'search_collection', {
 						kind: 'search',
-						total_hits: 2,
+						total_hits: 1,
 						more: false,
 						coverage: searchCoverage(),
-						hits: [
-							{ ...match, match_count: 1, partially_indexed: false },
-							{ ...filenameMatch, match_count: 0, partially_indexed: false },
-						],
+						hits: [{ ...match, match_count: 1, partially_indexed: false }],
 					}),
 				],
 			},
@@ -421,7 +411,7 @@ describe('Chat', () => {
 		const label = await screen.findByText('Searched “needle”');
 		await fireEvent.click(label);
 
-		const [quoted, filenameOnly] = screen.getAllByRole('link');
+		const quoted = screen.getByRole('link');
 
 		const href = new URL(quoted.getAttribute('href')!, 'http://localhost');
 		expect(href.pathname).toBe('/collections/col1/research');
@@ -434,18 +424,6 @@ describe('Chat', () => {
 		expect(quoted).not.toHaveTextContent(quote);
 		expect(quoted).toHaveTextContent('1 match');
 		expect(quoted).not.toHaveTextContent(/Page/);
-
-		const filenameHref = new URL(
-			filenameOnly.getAttribute('href')!,
-			'http://localhost',
-		);
-		expect(filenameHref.pathname).toBe('/collections/col1/research');
-		expect(filenameHref.searchParams.get('source')).toBe('doc-2');
-		expect(filenameHref.searchParams.get('rev')).toBe('rev-2');
-		expect(filenameHref.searchParams.has('start')).toBe(false);
-		expect(filenameHref.searchParams.has('end')).toBe(false);
-		expect(filenameOnly).toHaveTextContent('notes.txt');
-		expect(filenameOnly).toHaveTextContent('Filename match');
 	});
 
 	it('opens each find match at its byte range in the searched revision', async () => {

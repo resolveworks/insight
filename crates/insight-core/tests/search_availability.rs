@@ -199,8 +199,8 @@ async fn shared_selection_bytes_reconcile_a_waiting_collection_without_a_new_ent
     };
     app.state.watch_namespace(left).await.unwrap();
     app.wait_for_pipeline_idle(left).await;
-    let before = app.search(left, "note", 10).await;
-    assert_eq!(before.total_hits, 0, "even a filename match needs evidence");
+    let before = app.search(left, "kestrel", 10).await;
+    assert_eq!(before.total_hits, 0);
     assert_eq!(before.coverage.waiting, 1);
     let page = app.research().browse(left, "", 0, 10).await.unwrap();
     assert!(matches!(page.files.as_slice(), [item] if item.name.as_deref() == Some("note.txt")));

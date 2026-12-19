@@ -27,9 +27,8 @@
 						>
 							{#if reference.partially_indexed}Partial ·
 							{/if}
-							{reference.match_count === 0
-								? 'Filename match'
-								: `${reference.match_count} ${reference.match_count === 1 ? 'match' : 'matches'}`}
+							{reference.match_count}
+							{reference.match_count === 1 ? 'match' : 'matches'}
 						</span>
 					{:else if reference.segments.some((segment) => segment.highlight)}
 						<!-- Keep the actual match in view. Clip leading context from the left. -->

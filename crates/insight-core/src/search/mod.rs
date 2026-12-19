@@ -930,7 +930,7 @@ impl IndexedFile {
         &self,
         collection_id: &str,
         range: Range<usize>,
-        quote: Option<Range<usize>>,
+        quote: Range<usize>,
     ) -> Result<Passage> {
         Ok(window(
             &self.content,
@@ -939,7 +939,7 @@ impl IndexedFile {
             &self.file_id,
             &self.selected_revision,
             range,
-            quote,
+            Some(quote),
         )?)
     }
 }
@@ -982,26 +982,19 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
             highlight: false,
             crop: Some(preview_words),
         });
-        // A filename-only hit gets the opening (possibly empty). For a body
-        // hit use the actual slice: identical words may occur at other offsets.
-        let (preview, quote) = if matches.is_empty() {
-            (0..crop.len(), None)
-        } else {
-            let range = file
-                .content
-                .substr_range(&crop)
-                .context("milli preview is not a slice of the indexed text")?;
-            let quote = matches
-                .iter()
-                .find_map(|bounds| {
-                    let end = match_end(&file.content, bounds.start, bounds.length)?;
-                    (range.contains(&bounds.start) && end <= range.end).then_some(bounds.start..end)
-                })
-                .context("milli preview contains no mappable body match")?;
-            (range.into(), Some(quote))
-        };
-
-        let passage = file.passage(collection, preview, quote)?;
+        // Use the actual slice: identical words may occur at other offsets.
+        let preview = file
+            .content
+            .substr_range(&crop)
+            .context("milli preview is not a slice of the indexed text")?;
+        let quote = matches
+            .iter()
+            .find_map(|bounds| {
+                let end = match_end(&file.content, bounds.start, bounds.length)?;
+                (preview.contains(&bounds.start) && end <= preview.end).then_some(bounds.start..end)
+            })
+            .context("milli preview contains no mappable body match")?;
+        let passage = file.passage(collection, preview.into(), quote)?;
         hits.push(SearchHit {
             score: milli::score_details::ScoreDetails::global_score(scores.iter()),
             file_id: file.file_id,
@@ -1068,7 +1061,7 @@ pub(crate) fn find_in_file(
                 .context("milli match is not a range of the indexed text")?;
             let context = text.ceil_char_boundary(start.saturating_sub(CONTEXT))
                 ..text.floor_char_boundary(end + CONTEXT);
-            file.passage(collection_id, context, Some(start..end))
+            file.passage(collection_id, context, start..end)
         })
         .collect::<Result<_>>()?;
     Ok(Some(FileMatches {
@@ -1106,6 +1099,8 @@ fn execute_search(
         OffsetDateTime::now_utc(),
         &progress,
     );
+    let attributes = ["content".to_string()];
+    search.searchable_attributes(&attributes);
     search.query(params.query);
     search.limit(params.limit);
     search.offset(params.offset);
@@ -1737,13 +1732,6 @@ mod tests {
         assert_eq!(results.hits[0].file_id, "doc1");
         assert_eq!(results.hits[0].revision, "test-revision");
         assert!(!results.hits[0].partially_indexed);
-
-        let results = search(&index, "collection1", "pdf");
-        assert_eq!(results.hits.len(), 1);
-        assert!(
-            results.hits[0].passage.quote().is_none(),
-            "only the filename matched"
-        );
     }
 
     #[test]
