@@ -1811,7 +1811,7 @@ mod tests {
         let hit = &results.hits[0];
         let quote = hit.passage.quote().unwrap().1;
         assert_eq!(quote, format!("start{}finish", " ".repeat(2_000)));
-        assert!(hit.passage.text().contains(quote));
+        assert!(hit.passage.text().contains(&quote));
     }
 
     #[test]

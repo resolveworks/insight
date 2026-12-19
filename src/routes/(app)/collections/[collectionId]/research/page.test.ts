@@ -21,7 +21,6 @@ import { goto } from '$app/navigation';
 import type { Channel } from '@tauri-apps/api/core';
 import type {
 	ChatEvent,
-	Citation,
 	ConversationView,
 	TranscriptItem,
 } from '#lib/types/chat.js';
@@ -676,31 +675,27 @@ function previewGeometry(contentTop: (element: Element) => number) {
 }
 
 describe('Research source preview', () => {
-	it('keeps chat in place, replaces a pending quote with the selected ranges and closes back to its trigger', async () => {
+	it('keeps chat in place, highlights the selected citation’s exact range and closes back to its trigger', async () => {
 		mockFigureViewport();
-		const collectionId = 'with-quotes';
+		const collectionId = 'with-citations';
 		const markdown =
 			'Outside the quote.\n\nCafé, 東京, then café again.\n\nThe full ending.';
 		const firstRange = range('', 'Outside');
-		// The address orders the later phrase first; both are half-open UTF-8 ranges.
-		const selected = [
-			range('Outside the quote.\n\nCafé, 東京, then ', 'café'),
-			range('Outside the quote.\n\nCafé, ', '東京'),
-		];
-		const citation: Citation = {
+		const evidence = '東京, then café';
+		const selected = range('Outside the quote.\n\nCafé, ', evidence);
+		const source = {
 			collection_id: collectionId,
 			file_id: 'doc-1',
 			file_name: 'Report',
 			revision: 'retained-root',
-			...range('', markdown),
 		};
 		const first = Promise.withResolvers<FileExtraction>();
 		const next = Promise.withResolvers<FileExtraction>();
 		const calls = mockResearchIPC(
 			(cmd, args) => {
 				if (cmd === 'get_file_extraction') {
-					return (args as { ranges: typeof selected }).ranges[0].start_byte ===
-						0
+					return (args as { ranges: (typeof selected)[] }).ranges[0]
+						.start_byte === 0
 						? first.promise
 						: next.promise;
 				}
@@ -712,16 +707,12 @@ describe('Research source preview', () => {
 					text: '[[insight-citation:0]] and [[insight-citation:1]]. [External link](https://example.test/)',
 					answer_citations: [
 						{
-							quote: 'Outside',
-							verified: true,
-							citation,
-							ranges: [firstRange],
+							citation: { ...source, ...firstRange },
+							text: 'Outside',
 						},
 						{
-							quote: 'café or 東京',
-							verified: true,
-							citation,
-							ranges: selected,
+							citation: { ...source, ...selected },
+							text: evidence,
 						},
 					],
 				}),
@@ -732,8 +723,8 @@ describe('Research source preview', () => {
 			name: 'Local history',
 		});
 		expect(history).toHaveAttribute('aria-current', 'true');
-		const outside = await screen.findByRole('link', { name: '“Outside”' });
-		const quote = screen.getByRole('link', { name: '“café or 東京”' });
+		const outside = await screen.findByRole('link', { name: '[1]' });
+		const selectedLink = screen.getByRole('link', { name: '[2]' });
 		const external = screen.getByRole('link', { name: 'External link' });
 		const log = screen.getByRole('log');
 		const prompt = screen.getByRole('textbox', {
@@ -746,9 +737,9 @@ describe('Research source preview', () => {
 		document.addEventListener('click', (event) => event.preventDefault(), {
 			once: true,
 		});
-		await fireEvent.click(quote, { ctrlKey: true });
+		await fireEvent.click(selectedLink, { ctrlKey: true });
 		expect(goto).not.toHaveBeenCalled();
-		expect(quote.getAttribute('href')).toContain(workspace + '?');
+		expect(selectedLink.getAttribute('href')).toContain(workspace + '?');
 		document.addEventListener('click', (event) => event.preventDefault(), {
 			once: true,
 		});
@@ -766,7 +757,7 @@ describe('Research source preview', () => {
 		).toBeVisible();
 		expect(prompt).toHaveValue('A pending question');
 		expect(log.scrollTop).toBe(321);
-		await fireEvent.click(quote);
+		await fireEvent.click(selectedLink);
 		const expectedReads = [
 			{
 				collectionId,
@@ -778,7 +769,7 @@ describe('Research source preview', () => {
 				collectionId,
 				fileId: 'doc-1',
 				revision: 'retained-root',
-				ranges: selected,
+				ranges: [selected],
 			},
 		];
 		expect(
@@ -807,7 +798,7 @@ describe('Research source preview', () => {
 		expect(article).toHaveTextContent('The full ending.');
 		expect(
 			[...article.querySelectorAll('mark')].map((mark) => mark.textContent),
-		).toEqual(['東京', 'café']);
+		).toEqual([evidence]);
 		expect(
 			within(preview).queryByRole('button', { name: /original/i }),
 		).not.toBeInTheDocument();
@@ -823,7 +814,7 @@ describe('Research source preview', () => {
 			replace: true,
 			reset: false,
 		});
-		expect(quote).toHaveFocus();
+		expect(selectedLink).toHaveFocus();
 		expect(history).toBeVisible();
 		expect(history).toHaveAttribute('aria-current', 'true');
 		expect(screen.getByRole('log')).toBe(log);
@@ -998,12 +989,15 @@ describe('Research source preview', () => {
 		expect(mark.getBoundingClientRect().top).toBe(250);
 	});
 
-	it('opens an activity figure link to its exact occurrence in the extraction', async () => {
+	it('highlights the cited image in the retained extraction without selecting a nearby image', async () => {
 		const viewport = mockFigureViewport();
 		previewGeometry((element) =>
-			element.getAttribute('alt') === 'Second' ? 700 : 20,
+			element.matches('mark, img[alt=Second]') ? 700 : 20,
 		);
 		const collectionId = 'with-figure';
+		const prefix = '![First](image_1.png)\n\n';
+		const text = '![Second](diagram)';
+		const selected = range(prefix, text);
 		const figure = {
 			collection_id: collectionId,
 			file_id: 'doc-1',
@@ -1013,7 +1007,7 @@ describe('Research source preview', () => {
 		const calls = mockResearchIPC(
 			(cmd) => {
 				if (cmd === 'get_file_extraction')
-					return extraction('![First](image_1.png)\n\n![Second](diagram)', {
+					return extraction(prefix + text, {
 						figures: ['image_1.png', 'diagram'].map((href, occurrence) => ({
 							href,
 							occurrence,
@@ -1027,11 +1021,7 @@ describe('Research source preview', () => {
 					key: '0-0',
 					kind: 'tool_call',
 					name: 'read_file',
-					text: JSON.stringify({
-						file: figure.file_id,
-						revision: figure.revision,
-						figure: figure.occurrence,
-					}),
+					text: JSON.stringify({ figure: 'e2' }),
 				}),
 				item({
 					key: '0-1',
@@ -1040,13 +1030,36 @@ describe('Research source preview', () => {
 					text: '',
 					activity: { kind: 'figure', figure, image_supplied: true },
 				}),
+				item({
+					key: '1-0',
+					kind: 'assistant_text',
+					text: 'The second diagram. [[insight-citation:0]]',
+					answer_citations: [
+						{
+							citation: {
+								collection_id: collectionId,
+								file_id: figure.file_id,
+								revision: figure.revision,
+								file_name: 'Report',
+								...selected,
+							},
+							text,
+						},
+					],
+				}),
 			],
 		);
 		await openResearch(collectionId);
-		const step = await screen.findByRole('link', { name: 'Read Figure 2' });
-		await fireEvent.click(step);
+		const marker = await screen.findByRole('link', { name: '[1]' });
+		const step = screen.getByRole('link', { name: 'Read Figure 2' });
+		expect(step).toHaveAttribute('href', expect.stringContaining('&figure=1'));
+		await fireEvent.click(marker);
 		const pane = screen.getByRole('complementary', { name: 'Source preview' });
 		const target = await within(pane).findByRole('img', { name: 'Second' });
+		expect(target.closest('mark')).toHaveAttribute('data-first-citation');
+		expect(
+			within(pane).getByRole('img', { name: 'First' }).closest('mark'),
+		).toBeNull();
 		expect(target.getBoundingClientRect().top).toBe(200);
 		viewport.show(target);
 		await waitFor(() =>
@@ -1056,7 +1069,7 @@ describe('Research source preview', () => {
 			collectionId,
 			fileId: 'doc-1',
 			revision: 'retained-root',
-			ranges: [],
+			ranges: [selected],
 		});
 		expect(
 			calls.mock.calls.filter(([cmd]) => cmd === 'get_file_figure'),
@@ -1074,6 +1087,6 @@ describe('Research source preview', () => {
 		await fireEvent.click(
 			within(pane).getByRole('button', { name: 'Close source preview' }),
 		);
-		await waitFor(() => expect(step).toHaveFocus());
+		await waitFor(() => expect(marker).toHaveFocus());
 	});
 });

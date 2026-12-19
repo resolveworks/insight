@@ -1,4 +1,4 @@
-import type { FileSummary, SearchCoverage, SourceRange } from './files.js';
+import type { FileSummary, SearchCoverage } from './files.js';
 
 /** App-owned chat contract: what `insight` renders and what a run streams. */
 
@@ -64,12 +64,10 @@ export type ToolActivity =
 			coverage: SearchCoverage;
 	  };
 
-/** The quotation and immutable highlights chosen from a bounded tool passage. */
+/** Exact evidence from a retained extraction, cited in an answer. */
 export interface AnswerCitation {
-	quote: string;
-	verified: boolean;
 	citation: Citation;
-	ranges: SourceRange[];
+	text: string;
 }
 
 /** One renderable block of a conversation. */
@@ -95,6 +93,7 @@ export interface TranscriptItem {
 
 export type ChatEvent =
 	| { type: 'item_upserted'; item: TranscriptItem }
+	| { type: 'items_removed'; keys: string[] }
 	| { type: 'run_finished'; items: TranscriptItem[] }
 	| { type: 'run_failed'; message: string };
 

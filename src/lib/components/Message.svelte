@@ -7,9 +7,16 @@
 		text: string;
 		streaming?: boolean;
 		citations?: AnswerCitation[];
+		citationOffset?: number;
 	};
 
-	let { from, text, streaming = false, citations = [] }: Props = $props();
+	let {
+		from,
+		text,
+		streaming = false,
+		citations = [],
+		citationOffset = 0,
+	}: Props = $props();
 
 	const surface = $derived(
 		from === 'user'
@@ -19,7 +26,7 @@
 </script>
 
 <div class="text-base text-neutral-800 {surface}">
-	<Markdown content={text} {citations} />
+	<Markdown content={text} {citations} {citationOffset} />
 	{#if streaming}
 		<span
 			class="ms-0.5 inline-block h-4 w-0.5 animate-pulse bg-neutral-800 align-text-bottom"

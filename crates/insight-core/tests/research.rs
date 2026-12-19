@@ -150,7 +150,7 @@ async fn search_hits_cite_their_own_extractions() {
         assert_eq!(hit.match_count, matches.len());
         let (quote, text) = hit.passage.quote().expect("a body match has a quote");
         assert_eq!(text, "evidence");
-        assert!(matches.contains(&(quote.start_byte, text)));
+        assert!(matches.contains(&(quote.start_byte, text.as_str())));
         assert_eq!(quote.revision, hit.revision);
         let opened = open_quote(&app, namespace, &quote).await;
         assert_eq!(&opened.markdown[quote.start_byte..quote.end_byte], text);
@@ -184,7 +184,12 @@ async fn search_tool_pages_files_not_passages() {
         expected.insert(id, count);
     }
     app.wait_for_pipeline_idle(namespace).await;
-    let search = SearchCollection::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let search = SearchCollection::new(ToolState::new(
+        &app.state,
+        namespace.to_string(),
+        false,
+        Default::default(),
+    ));
     let page = async |offset| {
         search
             .call(
@@ -206,15 +211,109 @@ async fn search_tool_pages_files_not_passages() {
     assert_eq!(last.next_offset, None);
     let mut handles = BTreeSet::new();
     for hit in first.hits.iter().chain(&last.hits) {
-        let id = &hit.passage.passage.citation.file_id;
+        let id = &hit.passage.citation.file_id;
         assert_eq!(expected.remove(id), Some(hit.match_count));
-        assert!(handles.insert(&hit.passage.handle));
+        for handle in hit
+            .passage
+            .segments
+            .iter()
+            .filter_map(|s| s.handle.as_ref())
+        {
+            assert!(handles.insert(handle));
+        }
     }
     assert!(expected.is_empty());
 
     let past_end = page(Some(26)).await;
     assert!(past_end.hits.is_empty());
     assert_eq!(past_end.next_offset, None);
+    app.stop().await;
+}
+
+/// Addressable evidence is exact Markdown, split at structural and sentence
+/// boundaries. An inline image gets its own handle in reading order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tools_segment_markdown_and_reserve_consecutive_handles() {
+    use insight_core::tools::{ReadArgs, ReadFile, ToolState};
+    use rig::tool::{Tool, ToolContext};
+
+    let app = App::new().await;
+    let namespace = app.collection("Markdown evidence").await;
+    let text = concat!(
+        "# Café. Résumé.\n\n",
+        "First “quoted” sentence. 第二句。 Last sentence!\n\n",
+        "- An item. Two sentences.\n  - Nested item.\n- Another item.\n\n",
+        "> A quote. Another sentence.\n\n",
+        "| Year | Revenue |\n| --- | ---: |\n| 2025 | €1.2m |\n| 2026 | €1.4m |\n\n",
+        "```txt\nA line. Another line. ![literal](example.png)\n```\n\n",
+        "Before ![photo **alt**](image_0.png \"caption\") after.\n",
+    );
+    let file = app
+        .known_file(namespace, "note.txt", b"markdown", text_extraction(text))
+        .await;
+    let tool = ReadFile::new(ToolState::new(
+        &app.state,
+        namespace.to_string(),
+        false,
+        Default::default(),
+    ));
+    let read = async || {
+        let output = tool
+            .call(
+                &mut ToolContext::new(),
+                ReadArgs {
+                    file: Some(file.clone()),
+                    offset: None,
+                    max_bytes: None,
+                    figure: None,
+                },
+            )
+            .await
+            .unwrap();
+        serde_json::from_value::<insight_core::Passage>(output.as_json().unwrap().clone()).unwrap()
+    };
+    let (a, b) = tokio::join!(read(), read());
+    let expected = [
+        "# Café. Résumé.",
+        "First “quoted” sentence.",
+        "第二句。",
+        "Last sentence!",
+        "- An item. Two sentences.",
+        "- Nested item.",
+        "- Another item.",
+        "A quote.",
+        "Another sentence.",
+        "| Year | Revenue |",
+        "| 2025 | €1.2m |",
+        "| 2026 | €1.4m |",
+        "```txt\nA line. Another line. ![literal](example.png)\n```",
+        "Before",
+        "![photo **alt**](image_0.png \"caption\")",
+        "after.",
+    ];
+    let mut handles = [a, b].map(|result| {
+        assert_eq!(result.text(), text);
+        let citable: Vec<_> = result
+            .segments
+            .iter()
+            .filter(|s| s.handle.is_some())
+            .collect();
+        assert_eq!(
+            citable.iter().map(|s| s.text.trim()).collect::<Vec<_>>(),
+            expected
+        );
+        citable
+            .into_iter()
+            .map(|s| s.handle.clone().unwrap())
+            .collect::<Vec<_>>()
+    });
+    handles.sort();
+    let mut next = 1..;
+    for batch in handles {
+        for (handle, number) in batch.iter().zip(&mut next) {
+            assert_eq!(handle, &format!("e{number}"));
+        }
+    }
     app.stop().await;
 }
 
@@ -229,7 +328,12 @@ async fn frequent_keyword_returns_one_bounded_preview() {
     app.known_file(namespace, "minutes.txt", b"meeting", text_extraction(&text))
         .await;
     app.wait_for_pipeline_idle(namespace).await;
-    let search = SearchCollection::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let search = SearchCollection::new(ToolState::new(
+        &app.state,
+        namespace.to_string(),
+        false,
+        Default::default(),
+    ));
     let result = search
         .call(
             &mut ToolContext::new(),
@@ -242,12 +346,12 @@ async fn frequent_keyword_returns_one_bounded_preview() {
         .unwrap();
     assert_eq!(result.hits.len(), 1);
     assert_eq!(result.hits[0].match_count, 10_000);
-    assert_eq!(result.hits[0].passage.passage.quote().unwrap().1, "tender");
     let size = serde_json::to_vec(&result).unwrap().len();
     assert!(
         size < 3_000,
         "one bounded preview, not one per match: {size} bytes"
     );
+    assert_eq!(result.hits[0].passage.quote().unwrap().1, "tender");
     app.stop().await;
 }
 
@@ -266,7 +370,12 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
     let search = app.wait_for_hits(namespace, "cafe", 2).await;
     let hit = search.hits.iter().find(|hit| hit.file_id == file).unwrap();
     let revision = hit.revision.clone();
-    let find = FindInFile::new(ToolState::new(&app.state, namespace.to_string(), false, 0));
+    let find = FindInFile::new(ToolState::new(
+        &app.state,
+        namespace.to_string(),
+        false,
+        Default::default(),
+    ));
     let page = async |offset| {
         find.call(
             &mut ToolContext::new(),
@@ -291,14 +400,16 @@ async fn find_pages_the_same_keyword_matches_as_search_in_reading_order() {
     assert_eq!(first.coverage.evidence, SearchState::Ready);
     let mut expected = text.match_indices("café").chain(text.match_indices("Café"));
     for result in first.passages.iter().chain(&last.passages) {
+        for handle in result.segments.iter().filter_map(|s| s.handle.as_ref()) {
+            assert!(handles.insert(handle));
+        }
         let (start, spelling) = expected.next().unwrap();
-        let (quote, actual) = result.passage.quote().unwrap();
+        let (quote, actual) = result.quote().unwrap();
         assert_eq!(actual, spelling);
         assert_eq!(quote.start_byte, start);
         assert_eq!(quote.end_byte, start + spelling.len());
         assert_eq!(quote.revision, revision);
         assert_eq!(quote.file_id, file);
-        assert!(handles.insert(&result.handle));
     }
     assert!(expected.next().is_none());
     assert!(page(Some(26)).await.passages.is_empty());
@@ -364,7 +475,7 @@ async fn filename_only_hit_has_no_body_quote() {
         "a name-only match must not pretend the body matched"
     );
     assert!(
-        passage.segments.iter().all(|segment| !segment.highlight),
+        passage.highlight.is_none(),
         "there is no highlighted body text: {:?}",
         passage.segments
     );
@@ -402,7 +513,7 @@ async fn filename_only_passage_preserves_the_unicode_opening() {
     assert_eq!(hit.file_id, file_id);
     let passage = &hit.passage;
     assert!(passage.quote().is_none());
-    assert!(passage.segments.iter().all(|segment| !segment.highlight));
+    assert!(passage.highlight.is_none());
     assert_eq!(passage.citation.start_byte, 0);
     assert_eq!(passage.text().split_whitespace().count(), 160);
     assert_eq!(passage.text(), &text[..passage.citation.end_byte]);
@@ -587,7 +698,6 @@ async fn retained_citations_survive_selection_and_trash() {
         .expect("a body match has a quote");
     let old = app.extraction(namespace, &file_id).await;
     assert_eq!(old.figures.len(), 1);
-    assert!(response.hits[0].passage.figures.is_empty());
 
     // With reconciliation stopped, discovery keeps the indexed revision while
     // direct reads already resolve the new selection.

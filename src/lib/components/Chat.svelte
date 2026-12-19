@@ -132,6 +132,7 @@
 											text={item.text}
 											streaming={item.streaming}
 											citations={item.answer_citations}
+											citationOffset={block.citationOffset}
 										/>
 									{/if}
 								{/if}
@@ -150,7 +151,9 @@
 
 	<div class="{column} shrink-0 {starting ? 'my-auto' : 'pt-3 pb-6'}">
 		{#if conversation.error}
-			<div class="mb-4"><Alert>{conversation.error}</Alert></div>
+			<div class="mb-4 whitespace-pre-line">
+				<Alert>{conversation.error}</Alert>
+			</div>
 		{/if}
 		{#if starting && emptyCollection}
 			<EmptyState

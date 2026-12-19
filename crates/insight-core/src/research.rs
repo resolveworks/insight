@@ -39,13 +39,17 @@ pub struct Citation {
     pub end_byte: usize,
 }
 
-/// A run of displayed text, marked when it is the cited part of a passage.
+/// A verbatim slice of the passage. Research tools assign handles to citable slices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextSegment {
-    /// The text to display.
+pub struct EvidenceSegment {
+    /// Conversation-local reference, absent for spacing and Markdown structure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Local destination of a Markdown image, resolved within this revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Original Markdown, including whitespace.
     pub text: String,
-    /// Whether this run is the cited text.
-    pub highlight: bool,
 }
 
 /// A figure in a retained extraction, shared by the reader and the read tool.
@@ -64,37 +68,28 @@ pub struct FigureHandle {
 pub struct Passage {
     /// Where exactly this passage came from.
     pub citation: Citation,
-    /// The passage's text, split at the cited range.
-    pub segments: Vec<TextSegment>,
+    /// Consecutive slices whose concatenation is the original passage.
+    pub segments: Vec<EvidenceSegment>,
+    /// Passage-relative keyword match, independent of citation boundaries.
+    pub highlight: Option<Range<usize>>,
     /// Total evidence text length in bytes.
     pub total_bytes: usize,
     /// Whether text exists before the passage.
     pub has_more_before: bool,
     /// Whether text exists after the passage.
     pub has_more_after: bool,
-    /// Figure handles are available on a direct read, not on search previews.
-    pub figures: Vec<FigureHandle>,
 }
 
 impl Passage {
     /// The exact location and text of this passage's highlighted search match.
-    pub fn quote(&self) -> Option<(Citation, &str)> {
-        let mut start_byte = self.citation.start_byte;
-        for segment in &self.segments {
-            let end_byte = start_byte + segment.text.len();
-            if segment.highlight {
-                return Some((
-                    Citation {
-                        start_byte,
-                        end_byte,
-                        ..self.citation.clone()
-                    },
-                    &segment.text,
-                ));
-            }
-            start_byte = end_byte;
-        }
-        None
+    pub fn quote(&self) -> Option<(Citation, String)> {
+        let range = self.highlight.clone()?;
+        let citation = Citation {
+            start_byte: self.citation.start_byte + range.start,
+            end_byte: self.citation.start_byte + range.end,
+            ..self.citation.clone()
+        };
+        Some((citation, self.text()[range].to_owned()))
     }
 
     /// The whole passage text.
@@ -520,7 +515,7 @@ impl Research {
             .text
             .floor_char_boundary(start_byte.saturating_add(max_bytes));
 
-        let mut passage = window(
+        window(
             &evidence.text,
             &record.name,
             &collection.to_string(),
@@ -528,9 +523,7 @@ impl Research {
             &revision,
             start_byte..end,
             None,
-        )?;
-        passage.figures = figure_handles(&evidence.resources);
-        Ok(passage)
+        )
     }
 
     // =====================================================================
@@ -693,6 +686,44 @@ impl Research {
             });
         };
 
+        self.load_figure(file_id, figure).await
+    }
+
+    /// Open a passage's local image destination in its original revision.
+    pub(crate) async fn passage_figure(
+        &self,
+        collection: NamespaceId,
+        file_id: &str,
+        revision: &str,
+        href: &str,
+    ) -> Result<(usize, FigurePayload), ResearchError> {
+        let (record, root) = self
+            .reader_record(collection, file_id, Some(revision))
+            .await?;
+        if !record.is_active() {
+            return Err(ResearchError::NotFound {
+                file_id: file_id.to_owned(),
+            });
+        }
+        let resources = self
+            .storage
+            .artifact_resources(collection, file_id, root.expect("named extraction"))
+            .await?
+            .ok_or_else(|| waiting(file_id))?;
+        let (occurrence, figure) = figures(&resources)
+            .enumerate()
+            .find(|(_, figure)| figure.metadata.href == href)
+            .ok_or_else(|| ResearchError::InvalidRange {
+                message: "This image is not available in the extraction".into(),
+            })?;
+        Ok((occurrence, self.load_figure(file_id, figure).await?))
+    }
+
+    async fn load_figure(
+        &self,
+        file_id: &str,
+        figure: &ResourceRef,
+    ) -> Result<FigurePayload, ResearchError> {
         let bytes = self
             .storage
             .blob_by_hash(figure.blob)
@@ -875,37 +906,9 @@ pub(crate) fn window(
     let highlight = highlight.map(|range| {
         let highlight_start = range.start.clamp(start, end);
         let highlight_end = range.end.clamp(highlight_start, end);
-        (
-            text.floor_char_boundary(highlight_start),
-            text.ceil_char_boundary(highlight_end),
-        )
+        text.floor_char_boundary(highlight_start) - start
+            ..text.ceil_char_boundary(highlight_end) - start
     });
-
-    let mut segments = Vec::new();
-    match highlight {
-        Some((highlight_start, highlight_end)) => {
-            if highlight_start > start {
-                segments.push(TextSegment {
-                    text: text[start..highlight_start].to_string(),
-                    highlight: false,
-                });
-            }
-            segments.push(TextSegment {
-                text: text[highlight_start..highlight_end].to_string(),
-                highlight: true,
-            });
-            if highlight_end < end {
-                segments.push(TextSegment {
-                    text: text[highlight_end..end].to_string(),
-                    highlight: false,
-                });
-            }
-        }
-        None => segments.push(TextSegment {
-            text: text[start..end].to_string(),
-            highlight: false,
-        }),
-    }
 
     Ok(Passage {
         citation: Citation {
@@ -916,10 +919,14 @@ pub(crate) fn window(
             start_byte: start,
             end_byte: end,
         },
-        segments,
+        segments: vec![EvidenceSegment {
+            text: text[start..end].to_owned(),
+            handle: None,
+            image: None,
+        }],
+        highlight,
         total_bytes: text.len(),
         has_more_before: start > 0,
         has_more_after: end < text.len(),
-        figures: Vec::new(),
     })
 }

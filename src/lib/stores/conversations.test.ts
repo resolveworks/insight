@@ -235,6 +235,53 @@ describe('conversation ownership', () => {
 		expect(backend.load).toHaveBeenCalledTimes(1);
 	});
 
+	it('retracts only the failed attempt’s live items and keeps accepting the retry', async () => {
+		const backend = mockBackend();
+		const history = [item('0-0', 'Previous answer')];
+		backend.load.mockReturnValueOnce(view('col1', 'a', history));
+		const store = await importStore();
+		await store.initialize('col1', [summary('a')]);
+		const conversation = store.getSelected()!;
+		await conversation.sendMessage('Question');
+		const channel = backend.channelFor('a');
+		const question = item('1-0', 'Question', {
+			kind: 'user_text',
+			provisional: true,
+		});
+		const reasoning = item('2-0', 'First attempt', {
+			kind: 'reasoning',
+			provisional: true,
+		});
+		const partial = item('2-1', 'Discarded answer', { provisional: true });
+		for (const part of [question, reasoning, partial])
+			channel.onmessage(upsert(part));
+		channel.onmessage({
+			type: 'items_removed',
+			keys: [reasoning.key, partial.key],
+		});
+		expect(conversation).toMatchObject({
+			history,
+			live: [question],
+			isGenerating: true,
+			canCancel: true,
+			error: null,
+		});
+		expect(store.isRunning('a')).toBe(true);
+
+		const answer = item(partial.key, 'Retried answer');
+		const retried = { ...answer, provisional: true };
+		channel.onmessage(upsert(retried));
+		expect(conversation.live).toEqual([question, retried]);
+		const committed = [{ ...question, provisional: false }, answer];
+		channel.onmessage(finish(committed));
+		expect(conversation).toMatchObject({
+			history: [...history, ...committed],
+			live: [],
+			isGenerating: false,
+			error: null,
+		});
+	});
+
 	it('returns an unsuccessful question to the composer when recovery finds no saved turn', async () => {
 		const backend = mockBackend();
 		const store = await importStore();

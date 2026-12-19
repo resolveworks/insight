@@ -202,7 +202,7 @@ describe('Chat', () => {
 	});
 
 	it('keeps citations in answer tables linked to the recorded evidence', async () => {
-		const { citation } = evidenceRef();
+		const { citation } = evidenceRef({ end_byte: 126 });
 		await renderChat(
 			'answer-table',
 			{},
@@ -212,53 +212,89 @@ describe('Chat', () => {
 					item('1-0', 'assistant_text', {
 						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [[insight-citation:0]] |',
 						answer_citations: [
-							{
-								quote: 'an additional $4.2 million',
-								verified: true,
-								citation,
-								ranges: [citation],
-							},
+							{ citation, text: 'an additional $4.2 million' },
 						],
 					}),
 				],
 			},
 		);
 		const table = await screen.findByRole('table');
-		const link = within(table).getByRole('link', {
-			name: '“an additional $4.2 million”',
-		});
+		const link = within(table).getByRole('link', { name: '[1]' });
+		expect(link).toHaveAttribute(
+			'title',
+			'report.pdf\nan additional $4.2 million',
+		);
 		expect(link).toHaveAttribute(
 			'href',
-			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=120',
+			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=126',
 		);
 	});
 
-	it('shows unverified wording as a safe clickable quotation linked to the entire tool passage', async () => {
-		const quote = 'Cafè <img onerror="untrusted()"> & *text*';
-		const { citation } = evidenceRef();
+	it('exposes exact evidence as a native tooltip without rendering it as markup or inline prose', async () => {
+		const text = 'Café <img onerror="untrusted()"> & *text*\nNext line.';
+		const { citation } = evidenceRef({
+			file_name: '“Report” & "Notes".pdf',
+			end_byte: 100 + new TextEncoder().encode(text).length,
+		});
 		await renderChat(
-			'unverified-quote',
+			'citation-tooltip',
 			{},
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
 						text: 'The file says [[insight-citation:0]]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
-						answer_citations: [
-							{ quote, verified: false, citation, ranges: [citation] },
-						],
+						answer_citations: [{ citation, text }],
 					}),
 				],
 			},
 		);
-		const link = screen.getByRole('link', { name: `“${quote}” (Unverified)` });
-		expect(link).toHaveAttribute(
-			'href',
-			'/collections/col1/research?source=doc-1&rev=rev-1&start=100&end=120',
-		);
-		expect(link).toBeVisible();
+		const link = screen.getByRole('link', { name: '[1]' });
+		expect(link).toHaveAttribute('title', `${citation.file_name}\n${text}`);
+		expect(link).toHaveAccessibleDescription(/Next line\./);
+		expect(screen.queryByText(/Café/)).not.toBeInTheDocument();
 		expect(screen.getAllByRole('link')).toEqual([link]);
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
+	});
+
+	it('numbers text and figure citations across answer blocks and resets for the next answer', async () => {
+		const { citation } = evidenceRef({ end_byte: 108 });
+		const answer = item('1-0', 'assistant_text', {
+			text: 'The report describes drainage. [[insight-citation:0]]',
+			answer_citations: [{ citation, text: 'Drainage' }],
+		});
+		await renderChat(
+			'numbered-citations',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [
+					userItem('What does the report say?'),
+					answer,
+					item('1-1', 'reasoning', { text: 'Looking at the diagram' }),
+					item('2-0', 'assistant_text', {
+						text: 'It includes a diagram. [[insight-citation:0]]',
+						answer_citations: [
+							{
+								citation: { ...citation, start_byte: 200, end_byte: 219 },
+								text: '![Diagram](map.png)',
+							},
+						],
+					}),
+					item('3-0', 'user_text', { text: 'What did it describe again?' }),
+					{ ...answer, key: '4-0' },
+				],
+			},
+		);
+		const links = screen.getAllByRole('link');
+		expect(links.map((link) => link.textContent)).toEqual([
+			'[1]',
+			'[2]',
+			'[1]',
+		]);
+		expect(links[1]).toHaveAccessibleDescription(
+			'report.pdf\n![Diagram](map.png)',
+		);
 	});
 
 	it('shows ranked filenames and match counts without inline search excerpts', async () => {
@@ -554,7 +590,7 @@ describe('Chat', () => {
 					...read('1', 'One'),
 					item('2', 'reasoning', { text: 'Compare estimates.' }),
 					...read('3', 'Two'),
-					toolCall('4', 'read_file', { file: 'doc-1', figure: 1 }),
+					toolCall('4', 'read_file', { figure: 'e2' }),
 					toolResult('5', 'read_file', {
 						kind: 'figure',
 						figure: {

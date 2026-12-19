@@ -4,15 +4,16 @@
 
 	type Props = {
 		content: string;
-		citations?: AnswerCitation[];
+		citations: AnswerCitation[];
+		citationOffset: number;
 	};
 
-	let { content, citations = [] }: Props = $props();
-	const html = $derived(renderChatMarkdown(content, citations));
+	let { content, citations, citationOffset }: Props = $props();
+	const html = $derived(renderChatMarkdown(content, citations, citationOffset));
 </script>
 
 <div class="markdown">
-	<!-- eslint-disable-next-line svelte/no-at-html-tags -- isolated renderer escapes raw HTML, URLs and quotes -->
+	<!-- eslint-disable-next-line svelte/no-at-html-tags -- isolated renderer escapes raw HTML, URLs and evidence -->
 	{@html html}
 </div>
 
@@ -133,10 +134,9 @@
 
 	.markdown :global([data-answer-citation]) {
 		color: var(--color-blue-800);
-		white-space: pre-wrap;
-	}
-	.markdown :global([data-answer-citation='unverified']) {
-		color: var(--color-red-700);
+		font-size: 0.75em;
+		font-weight: 600;
+		white-space: nowrap;
 	}
 
 	.markdown :global(hr) {

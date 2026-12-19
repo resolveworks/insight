@@ -7,10 +7,13 @@
 //! the exact extraction that supplied each passage or figure.
 //!
 //! Search, find and text reads return bounded passages with conversation-scoped
-//! handles. The transcript uses these stored tool outputs to resolve quotes.
+//! segment handles. The transcript uses these stored tool outputs to resolve
+//! citations.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+mod segmentation;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use rig::message::{ImageMediaType, ToolResultContent};
 use rig::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
@@ -18,7 +21,9 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{FilePage, Passage, Research, ResearchError, FIND_LIMIT};
+use crate::research::{
+    Citation, EvidenceSegment, FilePage, Passage, Research, ResearchError, FIND_LIMIT,
+};
 
 use crate::AppState;
 
@@ -37,33 +42,59 @@ pub struct ToolState {
     collection_id: String,
     /// Whether the run's model can view images.
     native_images: bool,
-    history_len: usize,
-    next_passage: Arc<AtomicUsize>,
+    handles: Arc<Mutex<Handles>>,
+}
+
+/// Conversation-scoped numbering and image destinations from earlier passages.
+#[derive(Default)]
+pub struct Handles {
+    pub(crate) highest: usize,
+    pub(crate) images: HashMap<String, (Citation, String)>,
 }
 
 impl ToolState {
-    /// Build collection-scoped tool state for one model run, starting after
-    /// `history_len` stored messages.
+    /// Build collection-scoped tool state for one model run. Handles start
+    /// after the highest evidence number in conversation history (0 if none).
     pub fn new(
         state: &AppState,
         collection_id: String,
         native_images: bool,
-        history_len: usize,
+        handles: Handles,
     ) -> Self {
         Self {
             research: Research::for_app(state),
             collection_id,
             native_images,
-            history_len,
-            next_passage: Arc::new(AtomicUsize::new(1)),
+            handles: Arc::new(Mutex::new(handles)),
         }
     }
 
-    fn passage_handle(&self) -> String {
-        // Runs in one conversation are serialized. Their starting message
-        // counts differ; the shared counter distinguishes passages in a run.
-        let passage = self.next_passage.fetch_add(1, Ordering::Relaxed);
-        format!("p{}-{passage}", self.history_len)
+    fn prepare_passage(&self, mut passage: Passage) -> Passage {
+        let text = passage.text();
+        let parts = segmentation::segments(&text);
+        // Number the entire passage together, even for parallel tool calls.
+        let mut handles = self.handles.lock().unwrap();
+        passage.segments = parts
+            .into_iter()
+            .map(|part| {
+                let handle = part.citable.then(|| {
+                    handles.highest += 1;
+                    let handle = format!("e{}", handles.highest);
+                    if let Some(href) = &part.image {
+                        handles
+                            .images
+                            .insert(handle.clone(), (passage.citation.clone(), href.clone()));
+                    }
+                    handle
+                });
+                EvidenceSegment {
+                    handle,
+                    text: part.text.to_owned(),
+                    image: part.image,
+                }
+            })
+            .collect();
+        passage
     }
 
     /// The scoped operations these tools call.
@@ -131,7 +162,7 @@ pub struct SearchArgs {
     pub offset: Option<usize>,
 }
 
-/// The search tool's ranked results with citable passage handles.
+/// The search tool's ranked results with addressable evidence segments.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SearchOutput {
     /// Count in the index snapshot, before the tool's limit.
@@ -154,7 +185,7 @@ pub struct SearchToolHit {
     /// Individual body hits, not a count of literal occurrences of the query.
     pub match_count: usize,
     /// A single citable preview of this file.
-    pub passage: ToolPassage,
+    pub passage: Passage,
 }
 
 impl Tool for SearchCollection {
@@ -204,10 +235,7 @@ impl Tool for SearchCollection {
                     score: hit.score,
                     partially_indexed: hit.partially_indexed,
                     match_count: hit.match_count,
-                    passage: ToolPassage {
-                        handle: self.state.passage_handle(),
-                        passage: hit.passage,
-                    },
+                    passage: self.state.prepare_passage(hit.passage),
                 })
                 .collect(),
         })
@@ -247,7 +275,7 @@ pub struct FindOutput {
     /// Collection index coverage, even on an empty page.
     pub coverage: SearchCoverage,
     /// Matches in reading order.
-    pub passages: Vec<ToolPassage>,
+    pub passages: Vec<Passage>,
     /// Occurrences to skip, or null at the end.
     pub next_offset: Option<usize>,
 }
@@ -288,10 +316,7 @@ impl Tool for FindInFile {
             passages: page
                 .passages
                 .into_iter()
-                .map(|passage| ToolPassage {
-                    handle: self.state.passage_handle(),
-                    passage,
-                })
+                .map(|passage| self.state.prepare_passage(passage))
                 .collect(),
             next_offset: page.next_offset,
         })
@@ -315,26 +340,15 @@ impl ReadFile {
 /// Arguments of [`ReadFile`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ReadArgs {
-    /// The file id from a search hit, listing or citation.
-    pub file: String,
+    /// File ID to read text from. Omit when opening an image.
+    pub file: Option<String>,
     /// UTF-8 byte offset to start reading at (default 0). Use a passage's
     /// `citation.start_byte`.
     pub offset: Option<usize>,
     /// Maximum bytes to return (default 4000, maximum 32768).
     pub max_bytes: Option<usize>,
-    /// To open a figure instead of text, pass its zero-based `occurrence`
-    /// from the passage's `figures` list.
-    pub figure: Option<usize>,
-}
-
-/// A citable passage returned by search, find or a text read.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ToolPassage {
-    /// Handle for this passage, scoped to the conversation.
-    pub handle: String,
-    /// The passage and its evidence.
-    #[serde(flatten)]
-    pub passage: Passage,
+    /// To view an image, pass its segment handle, e.g. "e42".
+    pub figure: Option<String>,
 }
 
 /// The exact retained figure addressed by a successful tool read.
@@ -355,6 +369,8 @@ pub struct FigureReference {
 pub struct ReadFigure {
     /// Exact occurrence returned by the tool.
     pub figure: FigureReference,
+    /// The same handle as in the original passage.
+    pub handle: String,
     /// What the model can know about the image returned alongside this result.
     pub description: String,
 }
@@ -363,7 +379,7 @@ pub struct ReadFigure {
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ReadEvidence {
-    Passage(ToolPassage),
+    Passage(Passage),
     Figure(ReadFigure),
 }
 
@@ -374,7 +390,7 @@ impl Tool for ReadFile {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read a bounded passage of a file's extracted text, or open one of its figures. Use the returned handle to cite exact wording from the passage in your answer. To open a Markdown image, match its destination to `href` in the passage's `figures` list and pass that `occurrence` as `figure`.".to_string()
+        r#"Read text with {"file":"file_id"} or inspect an image with its segment handle, e.g. {"figure":"e42"}."#.into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -388,26 +404,26 @@ impl Tool for ReadFile {
     ) -> Result<ToolOutput, ToolExecutionError> {
         let namespace = namespace(&self.state)?;
 
-        if let Some(occurrence) = args.figure {
-            return self.open_figure(namespace, &args.file, occurrence).await;
+        if let Some(handle) = args.figure {
+            return self.open_figure(namespace, handle).await;
         }
+        let file = args.file.ok_or_else(|| {
+            ToolExecutionError::invalid_args("Provide a file ID or an image handle")
+        })?;
 
         let passage = self
             .state
             .research()
             .read(
                 namespace,
-                &args.file,
+                &file,
                 args.offset.unwrap_or(0),
                 args.max_bytes.unwrap_or(DEFAULT_READ_BYTES),
             )
             .await
             .map_err(research_error)?;
 
-        let output = ToolPassage {
-            handle: self.state.passage_handle(),
-            passage,
-        };
+        let output = self.state.prepare_passage(passage);
         let value = serde_json::to_value(output).map_err(ToolExecutionError::from_error)?;
         Ok(ToolOutput::json(value))
     }
@@ -419,13 +435,23 @@ impl ReadFile {
     async fn open_figure(
         &self,
         namespace: iroh_docs::NamespaceId,
-        file: &str,
-        occurrence: usize,
+        handle: String,
     ) -> Result<ToolOutput, ToolExecutionError> {
-        let (revision, figure) = self
+        let (source, href) = self
+            .state
+            .handles
+            .lock()
+            .unwrap()
+            .images
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| {
+                ToolExecutionError::invalid_args(format!("{handle} is not an image handle"))
+            })?;
+        let (occurrence, figure) = self
             .state
             .research()
-            .figure(namespace, file, occurrence)
+            .passage_figure(namespace, &source.file_id, &source.revision, &href)
             .await
             .map_err(research_error)?;
 
@@ -442,11 +468,12 @@ impl ReadFile {
         let reference = ReadFigure {
             figure: FigureReference {
                 collection_id: namespace.to_string(),
-                file_id: file.to_string(),
-                revision,
+                file_id: source.file_id,
+                revision: source.revision,
                 occurrence,
             },
-            description: format!("Figure {occurrence} ({}). {note}", figure.mime),
+            handle,
+            description: note.into(),
         };
         let value = serde_json::to_value(reference).map_err(ToolExecutionError::from_error)?;
         match media_type {
@@ -565,7 +592,7 @@ mod tests {
     }
 
     fn scope(app: &crate::AppState, namespace: iroh_docs::NamespaceId, images: bool) -> ToolState {
-        ToolState::new(app, namespace.to_string(), images, 0)
+        ToolState::new(app, namespace.to_string(), images, Handles::default())
     }
 
     async fn search(state: &ToolState, query: &str) -> Result<SearchOutput, ToolExecutionError> {
@@ -606,7 +633,13 @@ mod tests {
         let state = scope(&app, namespace, false);
 
         let response = search(&state, "digital").await.unwrap();
-        let ToolPassage { handle, passage } = &response.hits[0].passage;
+        let passage = &response.hits[0].passage;
+        let handles: Vec<_> = passage
+            .segments
+            .iter()
+            .filter_map(|s| s.handle.clone())
+            .collect();
+        assert_eq!(handles.first().map(String::as_str), Some("e1"));
         let (quote, text) = passage.quote().expect("a body match has a quote");
         assert_eq!(quote.file_id, file_id);
         assert_eq!(text, "digital");
@@ -618,7 +651,7 @@ mod tests {
         let output = read(
             &state,
             ReadArgs {
-                file: quote.file_id,
+                file: Some(quote.file_id),
                 offset: Some(quote.start_byte),
                 max_bytes: Some(32),
                 figure: None,
@@ -626,12 +659,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let read: ToolPassage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
-        assert!(read.passage.text().starts_with("digital"));
-        assert_ne!(
-            &read.handle, handle,
-            "each returned passage has its own handle"
+        let read: Passage = serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
+        let expected = format!("e{}", handles.len() + 1);
+        assert_eq!(
+            read.segments.iter().find_map(|s| s.handle.as_ref()),
+            Some(&expected)
         );
+        assert!(read.text().starts_with("digital"));
     }
 
     /// A filename-only hit carries no fabricated body quote.
@@ -645,82 +679,60 @@ mod tests {
 
         let response = search(&state, "quarterly_report").await.unwrap();
         assert_eq!(response.hits.len(), 1);
-        assert_eq!(response.hits[0].match_count, 0);
-        assert!(response.hits[0].passage.passage.quote().is_none());
+        let hit = &response.hits[0];
+        assert_eq!(hit.match_count, 0);
+        assert!(hit.passage.quote().is_none());
     }
 
-    /// A figure can be opened by occurrence: as an image for a vision-capable
-    /// model, and as an honest description for a text-only one.
     #[tokio::test(flavor = "multi_thread")]
-    async fn figure_is_opened_by_occurrence() {
+    async fn image_reads_reuse_the_passage_handle_with_or_without_vision() {
         let (temp, app) = app().await;
         let path = temp.path().join("resource.pdf");
         std::fs::write(&path, RESOURCE_PDF).unwrap();
         let (namespace, file_id) = import_and_wait(&app, &path, "Figure evidence").await;
 
-        // The figure is discoverable from a plain text passage: the passage
-        // carries the file's occurrence list, not a unit association.
-        let text_state = scope(&app, namespace, false);
-        let output = read(
-            &text_state,
-            ReadArgs {
-                file: file_id.clone(),
-                offset: None,
-                max_bytes: None,
-                figure: None,
-            },
-        )
-        .await
-        .unwrap();
-        let ToolPassage { passage, .. } =
-            serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
-        assert_eq!(passage.figures.len(), 1);
-        assert_eq!(passage.figures[0].occurrence, 0);
-        assert_eq!(passage.figures[0].mime, "image/jpeg");
-        assert!(passage
-            .text()
-            .contains(&format!("]({})", passage.figures[0].href)));
-
-        // The result identifies the exact extraction for later viewing.
-        let output = read(
-            &text_state,
-            ReadArgs {
-                file: file_id.clone(),
-                offset: None,
-                max_bytes: None,
-                figure: Some(0),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(image_bytes(&output).is_none());
-        let reference: ReadFigure =
-            serde_json::from_value(output.as_json().unwrap().clone()).unwrap();
-        assert_eq!(
-            reference.figure,
-            FigureReference {
-                collection_id: namespace.to_string(),
-                file_id: file_id.clone(),
-                revision: passage.citation.revision,
-                occurrence: 0,
+        for vision in [false, true] {
+            let state = scope(&app, namespace, vision);
+            let response = search(&state, "figure").await.unwrap();
+            let passage = &response.hits[0].passage;
+            let image = passage.segments.iter().find(|s| s.image.is_some()).unwrap();
+            let handle = image.handle.as_ref().unwrap();
+            let output = read(
+                &state,
+                serde_json::from_value(serde_json::json!({"figure": handle})).unwrap(),
+            )
+            .await
+            .unwrap();
+            let ToolResultContent::Json { value } = &output.as_content()[0] else {
+                panic!("expected figure metadata")
+            };
+            let reference: ReadFigure = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(reference.handle, *handle);
+            assert_eq!(reference.figure.file_id, file_id);
+            assert_eq!(reference.figure.revision, passage.citation.revision);
+            assert_eq!(reference.figure.occurrence, 0);
+            if vision {
+                assert!(image_bytes(&output)
+                    .unwrap()
+                    .starts_with(&[0xff, 0xd8, 0xff]));
+            } else {
+                assert!(image_bytes(&output).is_none());
+                assert!(reference.description.contains("No image can be shown"));
             }
-        );
-        assert!(reference.description.contains("No image can be shown"));
-
-        let image_state = scope(&app, namespace, true);
-        let output = read(
-            &image_state,
-            ReadArgs {
-                file: file_id,
-                offset: None,
-                max_bytes: None,
-                figure: Some(0),
-            },
-        )
-        .await
-        .unwrap();
-        let bytes = image_bytes(&output).expect("a vision model receives the image");
-        assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "the source's JPEG");
+            let next = search(&state, "figure").await.unwrap();
+            let first = next.hits[0]
+                .passage
+                .segments
+                .iter()
+                .find_map(|s| s.handle.as_ref())
+                .unwrap();
+            let count = passage
+                .segments
+                .iter()
+                .filter(|s| s.handle.is_some())
+                .count();
+            assert_eq!(first, &format!("e{}", count + 1));
+        }
     }
 
     /// A trashed file is not searchable and cannot be read.
@@ -739,7 +751,7 @@ mod tests {
         let err = read(
             &state,
             ReadArgs {
-                file: file_id,
+                file: Some(file_id),
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -765,7 +777,7 @@ mod tests {
         let err = read(
             &state,
             ReadArgs {
-                file: file_id,
+                file: Some(file_id),
                 offset: None,
                 max_bytes: None,
                 figure: None,
@@ -810,15 +822,19 @@ mod tests {
     #[tokio::test]
     async fn tool_definitions_declare_required_params() {
         let (temp, app) = app().await;
-        let state = ToolState::new(&app, temp.path().display().to_string(), false, 0);
+        let state = ToolState::new(
+            &app,
+            temp.path().display().to_string(),
+            false,
+            Handles::default(),
+        );
         assert_eq!(
             SearchCollection::new(state.clone()).parameters()["required"],
             serde_json::json!(["query"])
         );
-        assert_eq!(
-            ReadFile::new(state.clone()).parameters()["required"],
-            serde_json::json!(["file"])
-        );
+        let read = ReadFile::new(state).parameters();
+        assert!(read.get("required").is_none(), "an image needs no file ID");
+        assert!(read["properties"].get("figure").is_some());
         assert_eq!(ListFiles::NAME, "list_files");
     }
 
@@ -838,7 +854,7 @@ mod tests {
             file_id: cited,
             revision,
             ..
-        } = response.hits[0].passage.passage.citation.clone();
+        } = response.hits[0].passage.citation.clone();
         assert_eq!(collection_id, namespace.to_string());
         assert_eq!(cited, file_id);
         assert_eq!(

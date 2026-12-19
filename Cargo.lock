@@ -4916,6 +4916,7 @@ dependencies = [
  "log",
  "memmap2",
  "milli",
+ "pulldown-cmark",
  "rig",
  "rig-core",
  "rig-memory",
@@ -4928,6 +4929,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "xberg",
 ]
 

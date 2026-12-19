@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::StreamExt;
 use iroh_docs::NamespaceId;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
-use rig::completion::{Document, Message};
+use rig::completion::{Document, Message, PromptError};
 use rig_core::{operation::Completion, DynModel};
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +33,7 @@ Tell a clear, concise story at the level of detail the question warrants. It sho
 
 Use `search_collection` for ranked files with one preview each, `find_in_file` to page through keyword matches in one indexed file, and `read_file` for surrounding text or figures. Use the latest coverage from `search_collection`, `find_in_file` and `list_files` to qualify your findings. If a search tool fails or reports incomplete coverage, say what was and was not checked; no matches are not proof that the collection has no evidence. Note relevant extraction failures, gaps or contradictions worth pursuing.
 
-Place a short, clickable quote immediately beside each important sourced claim, even when the claim is a paraphrase. In your written answer use this inline syntax: [[cite:{"passage":"p0-1","quote":"exact wording from the source"}]]. The app displays the quote; don't repeat it in the prose just to cite it. Use a real `handle` from a search preview, find result or text read in this conversation. Copy a short, continuous quote verbatim from that handle's passage (its `segments` are consecutive parts of the text); keep case, punctuation, and whitespace unchanged, escaping characters only as JSON requires. Never invent handles, quote text outside the named passage, or calculate byte offsets for a citation."#;
+Cite each important sourced claim with a segment handle from a tool result, e.g. [[cite:e2]], or an inclusive range in one passage, e.g. [[cite:e2-e5]]. Use separate markers for separate passages. Images use the same handles as text. Inspect an image with `read_file` before describing what it shows. The app numbers citations and shows the original evidence. Quote verbatim only when the wording matters."#;
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
@@ -138,9 +138,9 @@ fn build_agent(
     system_prompt: String,
     model: DynModel<Completion>,
     native_images: bool,
-    history_len: usize,
+    handles: tools::Handles,
 ) -> Result<rig::Agent> {
-    let tool_state = ToolState::new(state, collection_id.to_string(), native_images, history_len);
+    let tool_state = ToolState::new(state, collection_id.to_string(), native_images, handles);
     Ok(AgentBuilder::new(model)
         .preamble(system_prompt)
         .tool(tools::SearchCollection::new(tool_state.clone()))
@@ -149,6 +149,7 @@ fn build_agent(
         .tool(tools::ListFiles::new(tool_state))
         .memory(state.memory.store(collection_id, conversation_id)?)
         .conversation(conversation_id)
+        .add_hook(crate::chat::CheckCitations)
         .default_max_turns(MAX_TURNS)
         .build())
 }
@@ -189,6 +190,7 @@ async fn send_message_with_model(
         item: user_item(base, &message),
     });
 
+    let mut transcript = RunTranscript::new(&initial_history);
     let agent = build_agent(
         state,
         collection_id,
@@ -196,7 +198,7 @@ async fn send_message_with_model(
         meta.system_prompt,
         model,
         native_images,
-        base,
+        transcript.tool_handles(),
     )?;
     let coverage = state.research().search_coverage(collection_id).await;
     let scope = Document {
@@ -205,7 +207,6 @@ async fn send_message_with_model(
         additional_props: Default::default(),
     };
     let mut stream = agent.prompt(message.as_str()).document(scope).stream();
-    let mut transcript = RunTranscript::new(&initial_history);
     let mut final_messages = None;
 
     loop {
@@ -230,7 +231,9 @@ async fn send_message_with_model(
                             break;
                         }
                     }
-                    Err(e) => return Err(anyhow!("agent stream failed: {e}")),
+                    // A hook stopping a rejected answer is not a user cancellation.
+                    Err(PromptError::Cancelled { reason, .. }) => return Err(anyhow!(reason)),
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -285,14 +288,10 @@ async fn load_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::ToolActivity;
-    use crate::chat::{from_messages, CitationRange};
+    use crate::chat::{from_messages, AnswerCitation, ToolActivity};
     use crate::memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
-    use rig::completion::message::AssistantContent;
     use rig::completion::Usage;
-    use rig::message::{
-        CallId, DocumentSourceKind, Image, ToolName, ToolResult, ToolResultContent, UserContent,
-    };
+    use rig::message::{ToolResultContent, UserContent};
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -638,8 +637,8 @@ mod tests {
         let id = "conv-matches";
         let collection = setup_conversation(&state, id, "Contracts", BASE_SYSTEM_PROMPT).await;
         let text = format!(
-            "First tender approved. {}Last tender cancelled.",
-            "Notes. ".repeat(300)
+            "First tender approved {}last tender cancelled.",
+            "notes ".repeat(300)
         );
         let file = import_searchable(
             &state,
@@ -658,9 +657,8 @@ mod tests {
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn(
-                r#"[[cite:{"passage":"p0-1","quote":"First tender"}]] and [[cite:{"passage":"p0-2","quote":"Last tender"}]]"#,
-            ),
+            text_stream_turn("[[cite:e1-e2]]"),
+            text_stream_turn("[[cite:e1]] and [[cite:e2]]"),
         ]));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -699,18 +697,18 @@ mod tests {
                 .any(|segment| segment.highlight && segment.text == "tender"));
             assert_eq!(citation.start_byte, start);
             assert_eq!(citation.end_byte, start + "tender".len());
-            assert!(answer[index].verified);
-            assert_eq!(answer[index].ranges[0].end_byte, citation.end_byte);
+            let AnswerCitation {
+                citation: source,
+                text: excerpt,
+            } = &answer[index];
+            assert_eq!(&text[source.start_byte..source.end_byte], excerpt);
+            assert!((source.start_byte..source.end_byte).contains(&start));
         }
         assert!(events.iter().any(|event| matches!(event, ChatEvent::ItemUpserted { item } if item.streaming && item.answer_citations == *answer)));
     }
 
-    /// The run cites exact words from a search result and links unmatched
-    /// wording to its bounded passage. Both links survive reopening.
     #[tokio::test(flavor = "multi_thread")]
     async fn answer_and_tool_citations_restore_from_the_stored_transcript() {
-        const TEXT_PDF: &[u8] = include_bytes!("../tests/fixtures/text.pdf");
-
         let (temp, state) = test_state().await;
         let id = "conv-evidence";
         let collection_id = setup_conversation(&state, id, "Files", BASE_SYSTEM_PROMPT).await;
@@ -719,8 +717,8 @@ mod tests {
         let file_id = import_searchable(
             &state,
             namespace,
-            temp.path().join("text.pdf"),
-            TEXT_PDF,
+            temp.path().join("report.txt"),
+            "Café. Count as digital. Extra.".as_bytes(),
             "digital",
         )
         .await;
@@ -728,19 +726,18 @@ mod tests {
         let events: std::sync::Arc<Mutex<Vec<ChatEvent>>> =
             std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
-        let model = mock_model(MockCompletionModel::from_stream_turns([
+        let probe = MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("digital"),
+            text_stream_turn("Rejected draft [[cite:e99]] [[cite:e2-e1]]"),
             vec![
                 MockStreamEvent::text("The file describes counting in digital form. ["),
-                MockStreamEvent::text(r#"[cite:{"passage":"p0-1","quote":"count as"#),
-                MockStreamEvent::text(r#" digital"}]"#),
-                MockStreamEvent::text(
-                    r#"] It uses this wording [[cite:{"passage":"p0-1","quote":"DIGITAL"}]]."#,
-                ),
-                MockStreamEvent::text(r#" [[cite:{"passage":"invented","quote":"digital"}]]"#),
+                MockStreamEvent::text("[cite:e1-"),
+                MockStreamEvent::text("e2]"),
+                MockStreamEvent::text("]"),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-        ]));
+        ]);
+        let model = mock_model(probe.clone());
 
         send_message_with_model(
             &state,
@@ -792,33 +789,36 @@ mod tests {
         let answer = stored.last().unwrap();
         assert_eq!(
             answer.text,
-            "The file describes counting in digital form. [[insight-citation:0]] It uses this wording [[insight-citation:1]]. "
+            "The file describes counting in digital form. [[insight-citation:0]]"
         );
-        assert_eq!(answer.answer_citations.len(), 2);
+        assert_eq!(answer.answer_citations.len(), 1);
         let verified = &answer.answer_citations[0];
-        assert_eq!(verified.quote, "count as digital");
-        assert!(verified.verified);
-        assert_eq!(verified.citation.revision, source.citation.revision);
-        assert_eq!(verified.citation.file_id, file_id);
-        assert_eq!(verified.citation.collection_id, collection_id);
+        let AnswerCitation {
+            citation: original,
+            text,
+        } = verified;
+        assert_eq!(text, "Café. Count as digital.");
+        assert_eq!(original.revision, source.citation.revision);
+        assert_eq!(original.file_id, file_id);
+        assert_eq!(original.collection_id, collection_id);
+        assert_eq!(&source_text[original.start_byte..original.end_byte], text);
         assert_eq!(
-            verified.ranges,
-            [CitationRange {
-                start_byte: source_text.find("count as digital").unwrap(),
-                end_byte: citation.end_byte,
-            }]
+            stored
+                .iter()
+                .filter(|item| item.kind == TranscriptKind::UserText)
+                .count(),
+            1
         );
-        let unverified = &answer.answer_citations[1];
-        assert_eq!(unverified.quote, "DIGITAL");
-        assert!(!unverified.verified);
-        assert_eq!(unverified.citation, verified.citation);
-        assert_eq!(
-            unverified.ranges,
-            [CitationRange {
-                start_byte: verified.citation.start_byte,
-                end_byte: verified.citation.end_byte,
-            }]
-        );
+        assert!(!stored
+            .iter()
+            .any(|item| item.text.contains("Rejected draft")));
+        assert!(events.iter().any(
+            |e| matches!(e, ChatEvent::ItemsRemoved { keys } if keys == std::slice::from_ref(&answer.key))
+        ));
+        assert!(rig::test_utils::sent_documents(&probe.requests()[2])
+            .iter()
+            .any(|(_, text)| text.contains("[[cite:e99]]: unknown handle")
+                && text.contains("[[cite:e2-e1]]: range is backwards")));
 
         let mut streamed = events.iter().filter_map(|event| match event {
             ChatEvent::ItemUpserted { item } if item.kind == TranscriptKind::AssistantText => {
@@ -830,9 +830,7 @@ mod tests {
             .clone()
             .any(|item| item.streaming
                 && item.text == "The file describes counting in digital form. "));
-        assert!(streamed
-            .clone()
-            .all(|item| !item.text.contains("[[cite:") && !item.text.contains("{\"passage\"")));
+        assert!(streamed.clone().all(|item| !item.text.contains("[[cite:")));
         let last = streamed.next_back().unwrap();
         assert_eq!(last.text, answer.text);
         assert_eq!(last.answer_citations, answer.answer_citations);
@@ -845,17 +843,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_ne!(new_revision, verified.citation.revision);
+        assert_ne!(new_revision, original.revision);
 
-        // Read a narrower span on the next turn. The same wording can be
-        // verified against the earlier search result, but not the new read.
-        let base = load_history(&state, &collection_id, id)
-            .await
-            .unwrap()
-            .len();
-        let follow_up = format!(
-            r#"Earlier [[cite:{{"passage":"p0-1","quote":"count as digital"}}]], and narrowly [[cite:{{"passage":"p{base}-1","quote":"count as digital"}}]]."#
-        );
+        let follow_up = "Earlier [[cite:e1-e2]], and narrowly [[cite:e4]].";
         let model = mock_model(MockCompletionModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call(
@@ -869,7 +859,7 @@ mod tests {
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn(&follow_up),
+            text_stream_turn(follow_up),
         ]));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -894,28 +884,71 @@ mod tests {
             "Earlier [[insight-citation:0]], and narrowly [[insight-citation:1]]."
         );
         assert_eq!(follow_up.answer_citations[0], *verified);
-        let narrow = &follow_up.answer_citations[1];
-        assert_eq!(narrow.quote, verified.quote);
-        assert!(!narrow.verified);
         assert_eq!(
-            narrow.citation,
-            crate::research::Citation {
-                revision: new_revision,
-                ..citation.clone()
+            follow_up.answer_citations[1],
+            AnswerCitation {
+                text: "digital".into(),
+                citation: crate::research::Citation {
+                    revision: new_revision,
+                    ..citation.clone()
+                },
             }
-        );
-        assert_eq!(
-            narrow.ranges,
-            [CitationRange {
-                start_byte: digital,
-                end_byte: digital + "digital".len(),
-            }]
         );
 
         // Reopening reconstructs citations from the stored conversation alone.
         let memory = FileConversationMemory::new(state.config.conversations_dir.clone()).unwrap();
         let reopened = from_messages(&memory.load(&collection_id, id).await.unwrap(), 0);
         assert_eq!(reopened, [stored.as_slice(), items.as_slice()].concat());
+    }
+
+    #[tokio::test]
+    async fn invalid_citations_exhaust_retries_without_saving_a_draft() {
+        let (_temp, state) = test_state().await;
+        let id = "conv-invalid";
+        let collection = setup_conversation(&state, id, "Files", BASE_SYSTEM_PROMPT).await;
+        let probe = MockCompletionModel::from_stream_turns([
+            text_stream_turn("Unknown [[cite:e1]]"),
+            text_stream_turn("Malformed [[cite:]]"),
+            text_stream_turn("Incomplete [[cite:e1"),
+        ]);
+        let err = send_message_with_model(
+            &state,
+            &collection,
+            id,
+            "Source?".into(),
+            mock_model(probe),
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let error = err.to_string();
+        assert!(
+            error.starts_with("Could not produce valid source citations"),
+            "{error}"
+        );
+        assert!(
+            error
+                .contains("Attempt 1 (0 handles, 0 valid, 1 invalid): [[cite:e1]]: unknown handle"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "Attempt 2 (0 handles, 0 valid, 1 invalid): [[cite:]]: expected eN or eN-eM"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "Attempt 3 (0 handles, 0 valid, 1 invalid): [[cite:e1: missing closing ]]"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("Incomplete"));
+        assert!(load_history(&state, &collection, id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1306,42 +1339,6 @@ mod tests {
         assert!(err.to_string().contains("collection not found"), "{err:#}");
     }
 
-    /// A recorded turn whose tool result carries an image.
-    fn tool_result_image_history() -> Vec<Message> {
-        let name = ToolName::new("read_file").unwrap();
-        let call = "call-1";
-        vec![
-            Message::user("What does the image show?"),
-            Message::Assistant(rig::completion::AssistantMessage::new(vec![
-                AssistantContent::tool_call(
-                    call,
-                    name.clone(),
-                    serde_json::json!({"file": "source", "figure": 2}),
-                ),
-            ])),
-            Message::User {
-                content: vec![UserContent::ToolResult(ToolResult {
-                    call: CallId::from_wire(call),
-                    name,
-                    content: vec![
-                        ToolResultContent::Json {
-                            value: serde_json::json!({
-                                "figure": { "collection_id": "col", "file_id": "source", "revision": "artifact", "occurrence": 2 },
-                                "description": "The image accompanies this result."
-                            }),
-                        },
-                        ToolResultContent::Image(Image {
-                            data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
-                            ..Default::default()
-                        }),
-                    ],
-                    is_error: false,
-                })],
-            },
-            Message::assistant("It shows a chart."),
-        ]
-    }
-
     /// How many images a request's messages carry inside tool results.
     fn tool_result_image_count(history: &[std::sync::Arc<Message>]) -> usize {
         history
@@ -1363,21 +1360,89 @@ mod tests {
             .sum()
     }
 
-    #[tokio::test]
-    async fn agent_passes_recorded_tool_result_images_to_the_completion_model() {
-        let (_tmp, state) = test_state().await;
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prior_image_handle_opens_the_original_revision_and_replays_the_image() {
+        let (temp, state) = test_state().await;
         let id = "conv-image-replay";
-        let collection_id =
-            setup_conversation(&state, id, "Climate Reports", BASE_SYSTEM_PROMPT).await;
-        let store = state.memory.store(&collection_id, id).unwrap();
-        let mut log = rig_memory::load_async(&store, id).await.unwrap();
-        log.extend(tool_result_image_history());
-        rig_memory::save_async(&store, id, &mut log).await.unwrap();
-
-        let probe = MockCompletionModel::from_stream_turns([text_stream_turn("ok")]);
+        let collection = setup_conversation(&state, id, "Reports", BASE_SYSTEM_PROMPT).await;
+        let namespace = collection.parse().unwrap();
+        let file = import_searchable(
+            &state,
+            namespace,
+            temp.path().join("scan.pdf"),
+            include_bytes!("../tests/fixtures/resource.pdf"),
+            "figure",
+        )
+        .await;
+        let model = mock_model(MockCompletionModel::from_stream_turns([
+            tool_call_stream_turn_for("figure"),
+            text_stream_turn("The passage includes an image. [[cite:e1-e2]]"),
+        ]));
         send_message_with_model(
             &state,
-            &collection_id,
+            &collection,
+            id,
+            "Find figures".into(),
+            model,
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let history = load_history(&state, &collection, id).await.unwrap();
+        let items = from_messages(&history, 0);
+        let original = &items.last().unwrap().answer_citations[0];
+        assert!(
+            original.text.contains("![](image_0.jpeg)"),
+            "{}",
+            original.text
+        );
+        let new_revision = state
+            .pipeline
+            .reextract_files(namespace, vec![file], Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(original.citation.revision, new_revision);
+
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "call-2",
+                    "read_file",
+                    serde_json::json!({"figure":"e2"}),
+                ),
+                MockStreamEvent::FinalResponse(mock_final(Usage::new())),
+            ],
+            text_stream_turn("Here it is. [[cite:e2]]"),
+        ]);
+        send_message_with_model(
+            &state,
+            &collection,
+            id,
+            "Open it".into(),
+            |_| {
+                Ok(providers::BuiltModel {
+                    model: model.erase(),
+                    native_images: true,
+                })
+            },
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let stored = from_messages(&load_history(&state, &collection, id).await.unwrap(), 0);
+        assert!(stored.iter().any(|item| matches!(item.activity.as_deref(), Some(ToolActivity::Figure { figure, image_supplied: true }) if figure.revision == original.citation.revision)));
+        let image = &stored.last().unwrap().answer_citations[0];
+        assert_eq!(image.text, "![](image_0.jpeg)");
+        assert_eq!(image.citation.revision, original.citation.revision);
+
+        let probe =
+            MockCompletionModel::from_stream_turns([text_stream_turn("Again. [[cite:e2]]")]);
+        send_message_with_model(
+            &state,
+            &collection,
             id,
             "Continue".into(),
             mock_model(probe.clone()),
@@ -1386,12 +1451,9 @@ mod tests {
         )
         .await
         .unwrap();
-
-        let requests = probe.requests();
         assert_eq!(
-            tool_result_image_count(&requests[0].chat_history),
-            1,
-            "the completion model handles replay of the recorded image"
+            tool_result_image_count(&probe.requests()[0].chat_history),
+            1
         );
     }
 

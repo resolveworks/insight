@@ -15,6 +15,7 @@ function escapeHtml(text: string): string {
 export function renderChatMarkdown(
 	content: string,
 	citations: AnswerCitation[],
+	citationOffset: number,
 ): string {
 	const markdown = new Marked({ gfm: true, breaks: true, async: false });
 	markdown.use({
@@ -48,6 +49,8 @@ export function renderChatMarkdown(
 						return start === -1 ? undefined : start;
 					},
 					tokenizer(src) {
+						// Markdown links can't contain another anchor.
+						if (this.lexer.state.inLink) return;
 						const marker = /^\[\[insight-citation:(\d+)\]\]/.exec(src);
 						if (marker && citations[Number(marker[1])]) {
 							return {
@@ -58,12 +61,11 @@ export function renderChatMarkdown(
 						}
 					},
 					renderer(token) {
-						const entry = citations[token.index];
-						const href = escapeHtml(citationHref(entry.citation, entry.ranges));
-						const source = escapeHtml(entry.citation.file_name);
-						const label = entry.verified ? '' : ' (Unverified)';
-						const status = entry.verified ? 'verified' : 'unverified';
-						return `<a data-answer-citation="${status}" href="${href}" title="${source}">“${escapeHtml(entry.quote)}”${label}</a>`;
+						const { citation, text } = citations[token.index];
+						const href = citationHref(citation);
+						const evidence = `${citation.file_name}\n${text}`;
+						const number = citationOffset + token.index + 1;
+						return `<a data-answer-citation href="${escapeHtml(href)}" title="${escapeHtml(evidence)}">[${number}]</a>`;
 					},
 				},
 			],

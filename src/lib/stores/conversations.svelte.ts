@@ -37,6 +37,11 @@ class Run {
 		this.items =
 			index === -1 ? [...this.items, item] : this.items.with(index, item);
 	}
+
+	remove(keys: string[]) {
+		const removed = new Set(keys);
+		this.items = this.items.filter((item) => !removed.has(item.key));
+	}
 }
 
 /** A draft and the same conversation once its first message creates it. */
@@ -107,6 +112,10 @@ class Conversation {
 		const onEvent = new Channel<ChatEvent>((event) => {
 			if (event.type === 'item_upserted') {
 				run.upsert(event.item);
+				return;
+			}
+			if (event.type === 'items_removed') {
+				run.remove(event.keys);
 				return;
 			}
 

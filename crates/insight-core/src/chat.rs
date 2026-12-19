@@ -6,18 +6,20 @@
 //! committed run keeps the items the live fold emitted.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use rig::agent::MultiTurnStreamItem;
-use rig::completion::{AssistantContent, Message};
+use rig::agent::{
+    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelTurnAction,
+    ModelTurnFinished, MultiTurnStreamItem, RequestPatch,
+};
+use rig::completion::{AssistantContent, Document, Message};
 use rig::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig::streaming::{Item, PartKind, StreamEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{Citation, FilePage, TextSegment};
-use crate::tools::{
-    FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput, ToolPassage,
-};
+use crate::research::{Citation, FilePage, Passage};
+use crate::tools::{FigureReference, FindOutput, ReadEvidence, ReadFigure, SearchOutput};
 
 /// The kind of block a [`TranscriptItem`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,6 +35,15 @@ pub enum TranscriptKind {
     ToolCall,
     /// A tool result answering a [`TranscriptKind::ToolCall`].
     ToolResult,
+}
+
+/// A display run in the activity list, split at keyword match boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TextSegment {
+    /// Original source text.
+    pub text: String,
+    /// Whether this is the keyword match.
+    pub highlight: bool,
 }
 
 /// The complete passage shown to the agent, linked to the exact match when
@@ -99,26 +110,13 @@ pub enum ToolActivity {
     List(FilePage),
 }
 
-/// A half-open UTF-8 byte range in a citation's immutable evidence text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CitationRange {
-    /// Inclusive starting byte.
-    pub start_byte: usize,
-    /// Exclusive ending byte.
-    pub end_byte: usize,
-}
-
-/// The assistant's quote and where the reader should open it.
+/// Exact source evidence selected by an answer marker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnswerCitation {
-    /// The wording the assistant quoted, whether verified or not.
-    pub quote: String,
-    /// Whether the quote exactly occurs in the bounded tool passage.
-    pub verified: bool,
-    /// The source and full bounds of the passage the assistant cited.
+    /// Exact range to highlight, including any images in it.
     pub citation: Citation,
-    /// Every exact occurrence in the passage, or the full passage if unverified.
-    pub ranges: Vec<CitationRange>,
+    /// Original Markdown for the citation tooltip.
+    pub text: String,
 }
 
 /// One block of a conversation transcript.
@@ -154,6 +152,11 @@ pub enum ChatEvent {
     ItemUpserted {
         /// The item to add or replace.
         item: TranscriptItem,
+    },
+    /// Retract a rejected draft without disturbing earlier tool activity.
+    ItemsRemoved {
+        /// Provisional item keys to discard.
+        keys: Vec<String>,
     },
     /// The run committed: the items this run appended, at their final keys.
     ///
@@ -223,17 +226,17 @@ fn normalize_messages(
                 for (block_index, block) in message.content.iter().enumerate() {
                     let item = match block {
                         AssistantContent::Text(text) => {
-                            let (text, answer_citations) = passages.render(&text.text, false);
+                            let answer = passages.render(&text.text, false);
                             TranscriptItem {
                                 key: block_key(message_key, block_index),
                                 kind: TranscriptKind::AssistantText,
                                 name: String::new(),
-                                text,
+                                text: answer.text,
                                 provisional: false,
                                 is_error: false,
                                 streaming: false,
                                 activity: None,
-                                answer_citations,
+                                answer_citations: answer.citations,
                             }
                         }
                         AssistantContent::Reasoning(reasoning) => TranscriptItem {
@@ -303,6 +306,22 @@ impl RunTranscript {
         }
     }
 
+    /// Continue the conversation's handle sequence across runs.
+    pub(crate) fn tool_handles(&self) -> crate::tools::Handles {
+        let mut handles = crate::tools::Handles::default();
+        for (key, (passage, index)) in &self.passages.0 {
+            handles.highest = handles
+                .highest
+                .max(key[1..].parse().expect("tool evidence number"));
+            if let Some(href) = &passage.segments[*index].image {
+                handles
+                    .images
+                    .insert(key.clone(), (passage.citation.clone(), href.clone()));
+            }
+        }
+        handles
+    }
+
     /// Fold one stream item into transcript events.
     pub fn apply(&mut self, item: MultiTurnStreamItem) -> Vec<ChatEvent> {
         match item {
@@ -312,6 +331,14 @@ impl RunTranscript {
                 self.tool_call_committed(&tool_call)
             }
             MultiTurnStreamItem::ToolResult { tool_result } => self.tool_result(&tool_result),
+            MultiTurnStreamItem::ModelTurnRetried { .. } => {
+                let keys: Vec<_> = self.blocks.drain().filter_map(|(_, key)| key).collect();
+                self.items.retain(|item| !keys.contains(&item.key));
+                self.block_count = 0;
+                self.raw_text.clear();
+                self.streaming_key = None;
+                vec![ChatEvent::ItemsRemoved { keys }]
+            }
             _ => Vec::new(),
         }
     }
@@ -385,9 +412,9 @@ impl RunTranscript {
             self.passages.render(raw, true)
         });
         if let Some(item) = self.item_mut(&key) {
-            if let Some((text, citations)) = rendered {
-                item.text = text;
-                item.answer_citations = citations;
+            if let Some(answer) = rendered {
+                item.text = answer.text;
+                item.answer_citations = answer.citations;
             } else {
                 item.text.push_str(text);
             }
@@ -429,9 +456,9 @@ impl RunTranscript {
             };
             match content {
                 AssistantContent::Text(_) => {
-                    let (text, citations) = rendered.expect("ended text was rendered");
-                    item.text = text;
-                    item.answer_citations = citations;
+                    let answer = rendered.expect("ended text was rendered");
+                    item.text = answer.text;
+                    item.answer_citations = answer.citations;
                     item.streaming = false;
                 }
                 AssistantContent::Reasoning(reasoning) => {
@@ -587,33 +614,49 @@ const MODEL_CITATION_START: &str = "[[cite:";
 const MODEL_CITATION_END: &str = "]]";
 const APP_CITATION_START: &str = "[[insight-citation:";
 
-#[derive(Deserialize)]
-struct ModelCitation {
-    passage: String,
-    quote: String,
-}
-
-struct CitablePassage {
-    citation: Citation,
-    text: String,
+// These reasons are safe for the desktop log. The marker itself is model output
+// and belongs only in the conversation and the corrective request.
+#[derive(Debug, thiserror::Error)]
+enum CitationError {
+    #[error("missing closing ]]")]
+    Unfinished,
+    #[error("expected eN or eN-eM")]
+    Malformed,
+    #[error("unknown handle")]
+    Unknown,
+    #[error("range crosses passages; cite each separately")]
+    DifferentPassages,
+    #[error("range is backwards")]
+    Reversed,
 }
 
 #[derive(Default)]
-struct Passages(HashMap<String, CitablePassage>);
+struct Rendered {
+    text: String,
+    citations: Vec<AnswerCitation>,
+    invalid: Vec<(String, CitationError)>,
+}
+
+#[derive(Clone, Default)]
+struct Passages(HashMap<String, (Arc<Passage>, usize)>);
 
 impl Passages {
     fn from_history(messages: &[Message]) -> Self {
         let mut passages = Self::default();
         for message in messages {
-            if let Message::User { content } = message {
-                for block in content {
-                    if let UserContent::ToolResult(result) = block {
-                        passages.collect(result);
-                    }
+            passages.collect_message(message);
+        }
+        passages
+    }
+
+    fn collect_message(&mut self, message: &Message) {
+        if let Message::User { content } = message {
+            for block in content {
+                if let UserContent::ToolResult(result) = block {
+                    self.collect(result);
                 }
             }
         }
-        passages
     }
 
     fn tool_item(&mut self, key: String, result: &ToolResult, provisional: bool) -> TranscriptItem {
@@ -634,7 +677,7 @@ impl Passages {
         }
     }
 
-    /// Register whole passages for answer citations, but keep the tool's own
+    /// Register evidence segments for answer citations, but keep the tool's own
     /// narrower search match as its activity link when there is one.
     fn collect(&mut self, result: &ToolResult) -> Option<ToolActivity> {
         if result.is_error {
@@ -692,89 +735,109 @@ impl Passages {
         })
     }
 
-    fn record(&mut self, ToolPassage { handle, passage }: ToolPassage) -> PassageRef {
-        self.0.insert(
-            handle,
-            CitablePassage {
-                citation: passage.citation.clone(),
-                text: passage.text(),
-            },
-        );
-        PassageRef {
-            citation: passage
-                .quote()
-                .map(|(citation, _)| citation)
-                .unwrap_or(passage.citation),
-            segments: passage.segments,
-        }
-    }
-
-    fn resolve(&self, model: ModelCitation) -> Option<AnswerCitation> {
-        let passage = self.0.get(&model.passage)?;
-        let citation = passage.citation.clone();
-        let mut ranges = Vec::new();
-        if let Some(first) = model.quote.chars().next() {
-            let mut cursor = 0;
-            while let Some(found) = passage.text[cursor..].find(&model.quote) {
-                let start = cursor + found;
-                ranges.push(CitationRange {
-                    start_byte: citation.start_byte + start,
-                    end_byte: citation.start_byte + start + model.quote.len(),
-                });
-                // Advance by one character, not the quote length, so overlapping
-                // occurrences are included without slicing within a code point.
-                cursor = start + first.len_utf8();
+    fn record(&mut self, passage: Passage) -> PassageRef {
+        let passage = Arc::new(passage);
+        for (index, segment) in passage.segments.iter().enumerate() {
+            if let Some(handle) = &segment.handle {
+                self.0.insert(handle.clone(), (passage.clone(), index));
             }
         }
-        let verified = !ranges.is_empty();
-        if !verified && citation.start_byte < citation.end_byte {
-            ranges.push(CitationRange {
-                start_byte: citation.start_byte,
-                end_byte: citation.end_byte,
-            });
-        }
-        Some(AnswerCitation {
-            quote: model.quote,
-            verified,
-            citation,
-            ranges,
+        let text = passage.text();
+        let mut citation = passage.citation.clone();
+        let segments = if let Some(range) = &passage.highlight {
+            citation.end_byte = citation.start_byte + range.end;
+            citation.start_byte += range.start;
+            [
+                (&text[..range.start], false),
+                (&text[range.clone()], true),
+                (&text[range.end..], false),
+            ]
+            .into_iter()
+            .filter(|(part, _)| !part.is_empty())
+            .map(|(part, highlight)| TextSegment {
+                text: part.into(),
+                highlight,
+            })
+            .collect()
+        } else {
+            vec![TextSegment {
+                text,
+                highlight: false,
+            }]
+        };
+        PassageRef { citation, segments }
+    }
+
+    fn lookup(&self, handle: &str) -> Result<&(Arc<Passage>, usize), CitationError> {
+        self.0.get(handle).ok_or_else(|| {
+            match handle
+                .strip_prefix('e')
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                Some(_) => CitationError::Unknown,
+                None => CitationError::Malformed,
+            }
         })
     }
 
-    fn render(&self, mut remaining: &str, streaming: bool) -> (String, Vec<AnswerCitation>) {
-        let mut text = String::new();
-        let mut citations = Vec::new();
+    fn resolve(&self, marker: &str) -> Result<AnswerCitation, CitationError> {
+        let (first, last) = marker.split_once('-').unwrap_or((marker, marker));
+        let (passage, start) = self.lookup(first)?;
+        let (other, end) = self.lookup(last)?;
+        if !Arc::ptr_eq(passage, other) {
+            return Err(CitationError::DifferentPassages);
+        }
+        if start > end {
+            return Err(CitationError::Reversed);
+        }
+        let raw: String = passage.segments[*start..=*end]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let text = raw.trim();
+        let before: usize = passage.segments[..*start]
+            .iter()
+            .map(|s| s.text.len())
+            .sum();
+        let start_byte =
+            passage.citation.start_byte + before + (raw.len() - raw.trim_start().len());
+        Ok(AnswerCitation {
+            citation: Citation {
+                start_byte,
+                end_byte: start_byte + text.len(),
+                ..passage.citation.clone()
+            },
+            text: text.to_owned(),
+        })
+    }
+
+    fn render(&self, mut remaining: &str, streaming: bool) -> Rendered {
+        let mut output = Rendered::default();
         while let Some((prose, payload)) = remaining.split_once(MODEL_CITATION_START) {
-            push_prose(&mut text, prose);
-            let mut json = serde_json::Deserializer::from_str(payload).into_iter::<ModelCitation>();
-            // Parse a JSON value first: the quote itself can contain `]]`.
-            match json.next() {
-                Some(Ok(model)) => {
-                    let suffix = payload[json.byte_offset()..].trim_start();
-                    if let Some(after) = suffix.strip_prefix(MODEL_CITATION_END) {
-                        if let Some(citation) = self.resolve(model) {
-                            text.push_str(&format!("{APP_CITATION_START}{}]]", citations.len()));
-                            citations.push(citation);
-                        }
-                        remaining = after;
-                        continue;
-                    }
-                    if streaming && MODEL_CITATION_END.starts_with(suffix) {
-                        return (text, citations);
-                    }
+            push_prose(&mut output.text, prose);
+            let Some((marker, after)) = payload.split_once(MODEL_CITATION_END) else {
+                if !streaming {
+                    output
+                        .invalid
+                        .push((format!("[[cite:{payload:.64}"), CitationError::Unfinished));
                 }
-                Some(Err(error)) if streaming && error.is_eof() => return (text, citations),
-                _ => {}
-            }
-            // Drop malformed markers; resume at their closing delimiter if present.
-            let Some((_, after)) = payload.split_once(MODEL_CITATION_END) else {
-                return (text, citations);
+                return output;
             };
+            match self.resolve(marker) {
+                Ok(citation) => {
+                    output
+                        .text
+                        .push_str(&format!("{APP_CITATION_START}{}]]", output.citations.len()));
+                    output.citations.push(citation);
+                }
+                Err(reason) => output
+                    .invalid
+                    .push((format!("[[cite:{marker:.64}]]"), reason)),
+            }
             remaining = after;
         }
+        // A streamed delta can end halfway through an opening delimiter.
         if streaming {
-            // A marker (or a reserved app placeholder) may start in this delta
-            // and finish in the next. Don't flash its prefix as ordinary text.
             if let Some(prefix) = [MODEL_CITATION_START, APP_CITATION_START]
                 .into_iter()
                 .flat_map(|opener| (1..opener.len()).map(move |end| &opener[..end]))
@@ -784,8 +847,95 @@ impl Passages {
                 remaining = &remaining[..remaining.len() - prefix.len()];
             }
         }
-        push_prose(&mut text, remaining);
-        (text, citations)
+        push_prose(&mut output.text, remaining);
+        output
+    }
+}
+
+/// Discard rejected drafts rather than saving a fake user message with the correction.
+pub(crate) struct CheckCitations;
+
+#[derive(Default, Clone)]
+struct CitationState {
+    passages: Passages,
+    failures: Vec<String>,
+    feedback: Option<String>,
+}
+
+impl AgentHook for CheckCitations {
+    async fn on_completion_call(
+        &self,
+        ctx: &HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        ctx.scratchpad().update(|check: &mut CitationState| {
+            if let Some(text) = check.feedback.take() {
+                return CompletionCallAction::patch(RequestPatch::new().context(Document {
+                    id: "citation_correction".into(),
+                    text,
+                    additional_props: Default::default(),
+                }));
+            }
+            if event.turn == 1 {
+                for message in event.history {
+                    check.passages.collect_message(message);
+                }
+            }
+            check.passages.collect_message(event.prompt);
+            CompletionCallAction::Continue
+        })
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        if event
+            .content
+            .iter()
+            .any(|block| matches!(block, AssistantContent::ToolCall(_)))
+        {
+            return ModelTurnAction::Continue;
+        }
+        ctx.scratchpad().update(|check: &mut CitationState| {
+            let mut problems = Vec::new();
+            let mut valid = 0;
+            for block in event.content {
+                if let AssistantContent::Text(text) = block {
+                    let answer = check.passages.render(&text.text, false);
+                    valid += answer.citations.len();
+                    problems.extend(answer.invalid);
+                }
+            }
+            if problems.is_empty() {
+                return ModelTurnAction::Continue;
+            }
+            let attempt = check.failures.len() + 1;
+            let available = check.passages.0.len();
+            log::warn!(
+                "Citation validation failed: attempt={attempt} handles={available} valid={valid} invalid={} first_reason={}",
+                problems.len(), problems[0].1
+            );
+            let details = problems.iter().take(3)
+                .map(|(marker, reason)| format!("{marker}: {reason}"))
+                .collect::<Vec<_>>().join("; ");
+            check.failures.push(format!(
+                "Attempt {attempt} ({available} handles, {valid} valid, {} invalid): {details}", problems.len()
+            ));
+            if attempt == 3 {
+                return ModelTurnAction::stop(format!(
+                    "Could not produce valid source citations after two retries.\n{}",
+                    check.failures.join("\n")
+                ));
+            }
+            check.feedback = Some(format!(
+                "Invalid citations: {details}. Write the answer again. Use only handles returned \
+                 by tools, e.g. [[cite:e1]], or an ordered range in one passage, e.g. [[cite:e1-e3]]. \
+                 If no evidence is available, say so instead of inventing a citation."
+            ));
+            ModelTurnAction::repeat()
+        })
     }
 }
 
@@ -881,7 +1031,7 @@ mod tests {
                 content: vec![ToolResultContent::Json {
                     value: json!({
                         "figure": { "collection_id": "col", "file_id": "source", "revision": "artifact", "occurrence": 2 },
-                        "description": "Figure 2 of the extraction."
+                        "handle": "e7", "description": "No image can be shown."
                     }),
                 }],
                 is_error: false,
@@ -960,28 +1110,26 @@ mod tests {
     }
 
     #[test]
-    fn exact_quotes_find_overlapping_utf8_ranges_and_allow_json_delimiters() {
-        let passage_text = "ééé \"a]]\"\nline";
+    fn ranges_highlight_exact_source_bytes_including_images_and_markdown_structure() {
+        let segments = json!([
+            {"handle":"e1", "text":"  Café. "},
+            {"handle":"e2", "text":"東京!\n"},
+            {"handle":"e3", "text":"![alt](figure)", "image":"figure"},
+            {"handle":null, "text":"\n---\n"},
+            {"handle":"e4", "text":"After."}
+        ]);
         let tool_result = Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: CallId::from_wire("read-1"),
                 name: ToolName::new("read_file").unwrap(),
                 content: vec![ToolResultContent::Json {
                     value: json!({
-                        "handle": "p0-1",
                         "citation": {
-                            "collection_id": "collection",
-                            "file_id": "file",
-                            "file_name": "Source.pdf",
-                            "revision": "root",
-                            "start_byte": 20,
-                            "end_byte": 20 + passage_text.len(),
+                            "collection_id": "collection", "file_id": "file", "file_name": "Source.pdf",
+                            "revision": "root", "start_byte": 20, "end_byte": 20 + "  Café. 東京!\n![alt](figure)\n---\nAfter.".len(),
                         },
-                        "segments": [{"text": passage_text, "highlight": false}],
-                        "total_bytes": 100,
-                        "has_more_before": true,
-                        "has_more_after": true,
-                        "figures": [],
+                        "segments": segments, "highlight": null, "total_bytes": 100,
+                        "has_more_before": true, "has_more_after": true,
                     }),
                 }],
                 is_error: false,
@@ -990,36 +1138,27 @@ mod tests {
         let items = from_messages(
             &[
                 tool_result,
-                Message::assistant(
-                    r#"Overlapping [[cite:{"passage":"p0-1","quote":"éé"}]]. Escaped [[cite:{"passage":"p0-1","quote":"\"a]]\"\nline"}]]."#,
-                ),
+                Message::assistant("[[cite:e1-e2]][[cite:e2-e1]][[cite:e1-e4]][[cite:e3]][[cite:e3-e4]][[cite:e2-e3]]"),
             ],
             0,
         );
         let answer = &items[1];
-        assert_eq!(
-            answer.text,
-            "Overlapping [[insight-citation:0]]. Escaped [[insight-citation:1]]."
-        );
-        let wire = serde_json::to_value(answer).unwrap();
-        let citations = wire["answer_citations"].as_array().unwrap();
-        assert_eq!(citations.len(), 2);
-        assert_eq!(citations[0]["verified"], true);
-        assert_eq!(citations[0]["quote"], "éé");
-        assert_eq!(citations[0]["citation"]["revision"], "root");
-        assert_eq!(citations[0]["citation"]["start_byte"], 20);
-        assert_eq!(
-            citations[0]["ranges"],
-            json!([
-                {"start_byte": 20, "end_byte": 24},
-                {"start_byte": 22, "end_byte": 26},
-            ])
-        );
-        assert_eq!(citations[1]["verified"], true);
-        assert_eq!(citations[1]["quote"], "\"a]]\"\nline");
-        assert_eq!(
-            citations[1]["ranges"],
-            json!([{"start_byte": 27, "end_byte": 20 + passage_text.len()}])
-        );
+        let source = "  Café. 東京!\n![alt](figure)\n---\nAfter.";
+        let expected = [
+            "Café. 東京!",
+            source.trim(),
+            "![alt](figure)",
+            "![alt](figure)\n---\nAfter.",
+            "東京!\n![alt](figure)",
+        ];
+        assert_eq!(answer.answer_citations.len(), expected.len());
+        for (item, expected) in answer.answer_citations.iter().zip(expected) {
+            assert_eq!(item.text, expected);
+            let range = &item.citation;
+            assert_eq!(
+                &source[range.start_byte - 20..range.end_byte - 20],
+                expected
+            );
+        }
     }
 }

@@ -28,7 +28,7 @@ export type ActivityStep =
 	| { kind: 'reasoning'; key: string; text: string; streaming: boolean };
 
 export type TranscriptBlock =
-	| { kind: 'item'; key: string; item: TranscriptItem }
+	| { kind: 'item'; key: string; item: TranscriptItem; citationOffset: number }
 	| { kind: 'activity'; key: string; steps: ActivityStep[] };
 
 export interface TranscriptTurn {
@@ -59,7 +59,7 @@ function pairResults(items: readonly TranscriptItem[]) {
 interface Arguments {
 	query?: string;
 	file?: string;
-	figure?: number;
+	figure?: string;
 	offset?: number;
 }
 
@@ -109,10 +109,7 @@ function toolStep(
 				label = `${result ? 'Find' : 'Finding'}${query} in ${target}`;
 				break;
 			case 'read_file': {
-				const source =
-					typeof args.figure === 'number'
-						? figureLabel(args.figure, name)
-						: target;
+				const source = args.figure ? 'image' : target;
 				label = `${result ? 'Read' : 'Reading'} ${source}`;
 				break;
 			}
@@ -203,10 +200,13 @@ export function projectTranscript(
 	// A live run can use earlier filenames without copying or mutating history's map.
 	const names = new Map<string, string>();
 	const blocks: TranscriptBlock[] = [];
+	let citationOffset = 0;
 	for (const item of items) {
 		if (item.kind === 'tool_result') continue;
 		if (item.kind === 'user_text' || item.kind === 'assistant_text') {
-			blocks.push({ kind: 'item', key: item.key, item });
+			if (item.kind === 'user_text') citationOffset = 0;
+			blocks.push({ kind: 'item', key: item.key, item, citationOffset });
+			citationOffset += item.answer_citations.length;
 			continue;
 		}
 		const last = blocks.at(-1);

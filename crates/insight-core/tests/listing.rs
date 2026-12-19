@@ -13,7 +13,7 @@ use rig::tool::{Tool, ToolContext};
 use xberg_support::{text_extraction, App};
 
 async fn list_files(app: &App, namespace: NamespaceId) -> FilePage {
-    let state = ToolState::new(&app.state, namespace.to_string(), false, 0);
+    let state = ToolState::new(&app.state, namespace.to_string(), false, Default::default());
     ListFiles::new(state)
         .call(&mut ToolContext::new(), ListFilesArgs {})
         .await

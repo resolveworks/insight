@@ -1,6 +1,5 @@
 import { resolve } from '$app/paths';
 import type { Citation, FigureRef } from '#lib/types/chat.js';
-import type { SourceRange } from '#lib/types/files.js';
 
 type SourceAddress = Pick<Citation, 'collection_id' | 'file_id' | 'revision'>;
 
@@ -17,16 +16,11 @@ function sourceQuery(source: SourceAddress): URLSearchParams {
 }
 
 /** Address the evidence itself, never a file's mutable selection. */
-export function citationHref(
-	citation: Citation,
-	ranges: SourceRange[] = citation.start_byte < citation.end_byte
-		? [citation]
-		: [],
-): string {
+export function citationHref(citation: Citation): string {
 	const query = sourceQuery(citation);
-	for (const range of ranges) {
-		query.append('start', String(range.start_byte));
-		query.append('end', String(range.end_byte));
+	if (citation.start_byte < citation.end_byte) {
+		query.set('start', String(citation.start_byte));
+		query.set('end', String(citation.end_byte));
 	}
 	return `${researchHref(citation.collection_id)}?${query}`;
 }
