@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use milli::update::IndexerConfig;
+use milli::update::StaticIndexerConfig;
 use milli::Index;
 use tokio::sync::Mutex;
 
@@ -16,7 +16,7 @@ use super::{
 #[derive(Clone)]
 pub struct SearchIndex {
     reader: Arc<Index>,
-    indexer: Arc<Mutex<IndexerConfig>>,
+    indexer: Arc<Mutex<StaticIndexerConfig>>,
 }
 
 impl SearchIndex {
@@ -24,7 +24,7 @@ impl SearchIndex {
     pub fn new(index: Index) -> Self {
         Self {
             reader: Arc::new(index),
-            indexer: Arc::new(Mutex::new(IndexerConfig::default())),
+            indexer: Arc::new(Mutex::new(StaticIndexerConfig::default())),
         }
     }
 
@@ -40,7 +40,7 @@ impl SearchIndex {
 
     async fn write<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&Index, &IndexerConfig) -> anyhow::Result<T> + Send + 'static,
+        operation: impl FnOnce(&Index, &StaticIndexerConfig) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
         // Wait in FIFO order without occupying a blocking thread. Once the
         // write is handed off, dropping the caller cannot cancel it or let a

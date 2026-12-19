@@ -29,7 +29,7 @@ use milli::search::facet::ascending_facet_sort;
 use milli::tokenizer::{SeparatorKind, TokenKind};
 use milli::update::new::indexer::{self, IndexOperations};
 use milli::update::new::tokenizer_builder;
-use milli::update::{IndexerConfig, MissingDocumentPolicy};
+use milli::update::{IndexerConfig, MissingDocumentPolicy, StaticIndexerConfig};
 use milli::vector::RuntimeEmbedders;
 use milli::{
     default_criteria, AscDesc, Condition, CreateOrOpen, Criterion, FilterableAttributesRule,
@@ -99,7 +99,7 @@ pub fn open_index(path: &Path) -> Result<Index> {
         index.primary_key(&txn)?.is_none()
     };
     if needs_setup {
-        let indexer_config = IndexerConfig::default();
+        let indexer_config = StaticIndexerConfig::default();
         let mut wtxn = index.write_txn()?;
         configure_catalog(&mut wtxn, &index, &indexer_config)?;
         wtxn.commit()?;
@@ -262,8 +262,9 @@ fn lock_index_for_recovery(file: &File) -> io::Result<()> {
 fn configure_catalog<'i>(
     wtxn: &mut milli::heed::RwTxn<'i>,
     index: &'i Index,
-    config: &IndexerConfig,
+    config: &StaticIndexerConfig,
 ) -> Result<()> {
+    let config = IndexerConfig::new(config, Default::default());
     let mut settings = milli::update::Settings::new(wtxn, index, config);
     settings.set_primary_key("id".to_string());
     settings.set_searchable_fields(
@@ -410,7 +411,7 @@ pub(crate) struct CatalogCommit {
 /// revision changes; membership edits leave the immutable body in milli.
 fn write_catalog_batch(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     files: Vec<CatalogFile>,
 ) -> Result<CatalogCommit> {
     let mut rows = Vec::with_capacity(files.len());
@@ -454,7 +455,7 @@ fn write_catalog_batch(
 /// Attach whole evidence bodies and enable Research in the same commit.
 fn index_bodies_batch(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     bodies: Vec<FileBody>,
 ) -> Result<Vec<String>> {
     let mut partial_ids = Vec::new();
@@ -588,7 +589,7 @@ fn stage_rows(rows: Vec<Map<String, Value>>) -> Result<Option<memmap2::Mmap>> {
 
 fn index_rows(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     replacements: Vec<Map<String, Value>>,
     updates: Vec<Map<String, Value>>,
 ) -> Result<()> {
@@ -610,7 +611,7 @@ fn index_rows(
 
 fn commit_index_operations(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     operation: IndexOperations<'_>,
 ) -> Result<()> {
     let rtxn = index.read_txn()?;
@@ -651,6 +652,7 @@ fn commit_index_operations(
         &progress,
         &IpPolicy::danger_always_allow(),
         &EmbedderStats::default(),
+        indexer_config.embedder_failure_modes,
     )?;
     wtxn.commit()?;
     Ok(())
@@ -1254,7 +1256,7 @@ pub fn indexed_file_ids(index: &Index, collection_id: &str) -> Result<HashSet<St
 /// Returns whether any records were deleted. Missing records are ignored.
 pub fn delete_rows(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     collection_id: &str,
     file_ids: &[String],
 ) -> Result<bool> {
@@ -1275,7 +1277,7 @@ pub fn delete_rows(
 /// Delete every file index record in one collection.
 pub fn delete_collection_rows(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     collection_id: &str,
 ) -> Result<usize> {
     let external_ids = {
@@ -1295,7 +1297,7 @@ pub fn delete_collection_rows(
 /// Delete index rows by their external IDs.
 fn delete_rows_by_external_id(
     index: &Index,
-    indexer_config: &IndexerConfig,
+    indexer_config: &StaticIndexerConfig,
     external_ids: &[String],
 ) -> Result<bool> {
     if external_ids.is_empty() {
@@ -1314,8 +1316,8 @@ mod tests {
     use super::*;
     use crate::research::FileStatus;
 
-    fn test_indexer_config() -> IndexerConfig {
-        IndexerConfig::default()
+    fn test_indexer_config() -> StaticIndexerConfig {
+        StaticIndexerConfig::default()
     }
 
     fn make_file(
@@ -1353,7 +1355,7 @@ mod tests {
 
     fn index_files_batch(
         index: &Index,
-        config: &IndexerConfig,
+        config: &StaticIndexerConfig,
         files: Vec<(CatalogFile, FileBody)>,
     ) -> Result<()> {
         let (catalog, bodies) = files.into_iter().unzip();
