@@ -927,7 +927,7 @@ impl AgentHook for CheckCitations {
                 ));
             }
             check.feedback = Some(format!(
-                "Invalid citations: {details}. Write the answer again. Copy only document or paragraph markers shown by the tools, e.g. [1] or [1#2][1#3]. If no evidence is available, say so."
+                "Invalid citations: {details}. Rewrite the answer using only citation markers from the tool results. Cite the specific passages or images that support your claims."
             ));
             ModelTurnAction::repeat()
         })

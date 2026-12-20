@@ -173,10 +173,11 @@ impl SearchCollection {
 /// Arguments of [`SearchCollection`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// The keyword search query.
+    /// Keywords or a phrase in double quotes. Put the most important keywords first:
+    /// the search can drop trailing terms to find more results. Search alternative terms separately.
     pub query: String,
-    /// Number of ranked documents to skip (default 0). For another page,
-    /// use `next_offset` from a search with the same query.
+    /// Number of ranked documents to skip. Defaults to 0.
+    /// Use the previous result's `next_offset` to continue the same search.
     pub offset: Option<usize>,
 }
 
@@ -214,7 +215,9 @@ impl Tool for SearchCollection {
 
     fn description(&self) -> String {
         format!(
-            "Search document text by keyword or quoted phrase. Returns up to {SEARCH_LIMIT} ranked documents with previews. Use next_offset for more results."
+            "Search the collection's document text. Returns the number of matching documents and \
+             up to {SEARCH_LIMIT} ranked results, each with one citable excerpt. Use `find_in_document` \
+             to locate other relevant passages or `read_document` to read more context."
         )
     }
 
@@ -280,11 +283,13 @@ impl FindInDocument {
 /// Arguments of [`FindInDocument`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct FindArgs {
-    /// Document number from a browse or search result in this conversation, e.g. 2 for [2].
+    /// Document number from a browse or search result in this conversation.
+    /// Use `2` for `[2]` or `<source id="2" ...>`.
     pub document: usize,
-    /// Keywords or a double-quoted phrase, as in `search_collection`.
+    /// Keywords or a phrase in double quotes. As in `search_collection`, trailing keywords may be dropped.
     pub query: String,
-    /// Occurrences to skip (default 0); use the previous page's `next_offset`.
+    /// Number of matches to skip. Defaults to 0.
+    /// Use the previous result's `next_offset` to continue the same search.
     pub offset: Option<usize>,
 }
 
@@ -310,7 +315,10 @@ impl Tool for FindInDocument {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        format!("Find keywords or quoted phrases within one document. Returns up to {FIND_LIMIT} matches in reading order. Use next_offset for more matches.")
+        format!(
+            "Locate passages within a known document using the same keyword search as `search_collection`. \
+             Returns up to {FIND_LIMIT} matches in reading order, each with surrounding text and citation markers."
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -364,12 +372,13 @@ impl ReadDocument {
 /// Arguments of [`ReadDocument`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ReadArgs {
-    /// Document number from a browse or search result in this conversation, e.g. 2 for [2].
+    /// Document number from a browse or search result in this conversation.
+    /// Use `2` for `[2]` or `<source id="2" ...>`.
     pub document: usize,
-    /// Start byte (default 0). Use a passage's `offset` to read from it,
-    /// or the previous read's `next_offset` to continue. Stop at "End of document."
+    /// Starting byte. Omit to read from the beginning. Use a search or find result's
+    /// `offset` to start at that passage, or a previous read's `next_offset` to continue.
     pub offset: Option<usize>,
-    /// Maximum bytes to return (default 4000, maximum 32768).
+    /// Maximum amount of text to return in bytes. Defaults to 4,000. Maximum 32,768.
     pub max_bytes: Option<usize>,
 }
 
@@ -389,7 +398,9 @@ impl Tool for ReadDocument {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read document text from the beginning or a passage offset. Use next_offset to continue."
+        "Read a continuous passage of a document, including text that did not match a search. \
+         Use it to understand the surrounding context, follow an argument or read a document in full. \
+         Returns text with citation markers and, if there is more to read, the location to continue from."
             .into()
     }
 
@@ -438,7 +449,8 @@ impl ViewImage {
 /// Arguments of [`ViewImage`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ViewImageArgs {
-    /// Image marker without brackets, e.g. "2#3" for [2#3] Image.
+    /// Copy the marker immediately preceding `Image`, without brackets.
+    /// For example, for `[2#3] Image`, pass `"2#3"`.
     pub image: String,
 }
 
@@ -473,7 +485,10 @@ impl Tool for ViewImage {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Inspect an image marked in a document passage before describing it.".into()
+        "View an image embedded in a document, such as a chart, photograph or scanned page. \
+         Passages identify images with the word `Image` after a citation marker. \
+         Use that same marker to cite the image."
+            .into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -549,9 +564,10 @@ impl BrowseCollection {
 /// Arguments of [`BrowseCollection`].
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 pub struct BrowseArgs {
-    /// Filter by filename keywords. Omit to browse all documents.
+    /// Keywords that must all match the filename. Omit to list all documents.
     pub filename: Option<String>,
-    /// Number of documents to skip (default 0). Use next_offset with the same filter.
+    /// Number of documents to skip. Defaults to 0.
+    /// Use the previous result's `next_offset` to continue with the same filter.
     pub offset: Option<usize>,
 }
 
@@ -589,7 +605,9 @@ impl Tool for BrowseCollection {
 
     fn description(&self) -> String {
         format!(
-            "Browse up to {BROWSE_LIMIT} documents in filename order, optionally filtering by filename. Returns document numbers and filenames. Use next_offset for more documents."
+            "Explore the collection by filename. Returns the total number of matching documents and \
+             up to {BROWSE_LIMIT} filenames in alphabetical order, each with a document number you can \
+             use to read or search that document. Does not search document contents."
         )
     }
 
