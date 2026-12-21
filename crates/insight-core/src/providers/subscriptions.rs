@@ -34,7 +34,7 @@ pub enum SubscriptionModelError {
     /// The model belongs to another vendor, which must not receive this credential.
     #[error("{subscription} credentials cannot be used with model '{model}'")]
     WrongVendor {
-        /// The subscription's display name.
+        /// The subscription's vendor ID.
         subscription: &'static str,
         /// The requested model's catalog reference.
         model: String,
@@ -54,15 +54,7 @@ impl Subscription {
         }
     }
 
-    /// Display name of the subscription.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ChatGpt => chatgpt::PLAN_TITLE,
-            Self::Copilot => "GitHub Copilot",
-        }
-    }
-
-    fn vendor(self) -> &'static str {
+    pub(super) fn vendor(self) -> &'static str {
         match self {
             Self::ChatGpt => chatgpt::PROVIDER_NAME,
             Self::Copilot => copilot::PROVIDER_NAME,
@@ -156,7 +148,7 @@ impl Subscription {
     ) -> Result<ErasedHandler, SubscriptionModelError> {
         if spec.provider.vendor() != self.vendor() {
             return Err(SubscriptionModelError::WrongVendor {
-                subscription: self.name(),
+                subscription: self.vendor(),
                 model: spec.reference(),
             });
         }
@@ -181,20 +173,6 @@ impl Subscription {
 
 fn token_store(data_dir: &Path) -> FileTokenStore {
     FileTokenStore::new(data_dir.join("credentials"))
-}
-
-/// SignedInModel honors the ChatGPT dialect's endpoint environment overrides.
-pub(super) fn chatgpt_endpoint() -> Result<String, rig_core::client::env::EnvError> {
-    let dialect = &chatgpt::DIALECT;
-    for name in [dialect.base_url_env, dialect.quirks.base_url_env_alias]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(url) = rig_core::client::env::optional(name)? {
-            return Ok(url);
-        }
-    }
-    Ok(dialect.base_url.into())
 }
 
 #[cfg(test)]

@@ -198,15 +198,11 @@
 
 {#snippet endpoint()}
 	<Input
-		type="url"
 		label="API endpoint"
 		value={draft.baseUrl}
 		oninput={(baseUrl) => edit({ baseUrl })}
 		required={needsEndpoint}
-		placeholder={protocol?.default_url ?? 'https://api.example.com/v1'}
-		hint={needsEndpoint
-			? undefined
-			: 'Leave blank to use the default endpoint.'}
+		placeholder={protocol?.default_url ?? undefined}
 	/>
 {/snippet}
 
@@ -250,7 +246,7 @@
 			value={draft.vendor}
 			options={[
 				{ value: '', label: 'Choose a provider' },
-				...providers.map((p) => ({ value: p.vendor, label: p.name })),
+				...providers.map((p) => ({ value: p.vendor, label: p.vendor })),
 			]}
 			onchange={selectVendor}
 		/>
@@ -259,13 +255,13 @@
 			{#if choice.sign_in}
 				<div class="flex flex-wrap items-center gap-3">
 					{#if choice.signed_in}
-						<p class="text-sm text-neutral-700">Signed in to {choice.name}</p>
+						<p class="text-sm text-neutral-700">Signed in to {choice.vendor}</p>
 						<Button variant="outline" onclick={() => update('sign-out')}>
 							{pending === 'sign-out' ? 'Signing out…' : 'Sign out'}
 						</Button>
 					{:else}
 						<Button variant="outline" onclick={signIn}>
-							Sign in with {choice.name}
+							Sign in with {choice.vendor}
 						</Button>
 					{/if}
 				</div>
@@ -274,7 +270,6 @@
 			{#if choice.models.length > 0}
 				<Select
 					label="Model"
-					hint="Suggestions only. Choose a model available on your account or device."
 					value={draft.customModel ? '' : draft.model}
 					options={[
 						...choice.models.map((m) => ({ value: m.id, label: m.name })),
@@ -319,7 +314,7 @@
 											{ value: '', label: 'Automatic' },
 											...choice.protocols.map((p) => ({
 												value: p.id,
-												label: p.name,
+												label: p.id,
 											})),
 										]}
 										onchange={(protocol) => edit({ protocol })}

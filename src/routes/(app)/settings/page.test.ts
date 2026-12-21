@@ -248,7 +248,7 @@ it('submits empty languages and null models for the defaults, and keeps edits if
 	).toBeEnabled();
 });
 
-it('loads friendly model choices even when the OCR settings read fails', async () => {
+it('loads model choices even when the OCR settings read fails', async () => {
 	const user = userEvent.setup();
 	mockIPC((cmd) => {
 		if (cmd === 'get_ocr_settings')
@@ -257,13 +257,11 @@ it('loads friendly model choices even when the OCR settings read fails', async (
 			return [
 				{
 					vendor: 'ollama',
-					name: 'Ollama',
 					sign_in: false,
 					signed_in: false,
 					protocols: [
 						{
 							id: 'openai',
-							name: 'OpenAI',
 							default_url: 'http://localhost:11434',
 							requires_key: false,
 						},
@@ -280,11 +278,8 @@ it('loads friendly model choices even when the OCR settings read fails', async (
 	expect(screen.queryByLabelText('OCR engine')).not.toBeInTheDocument();
 	const provider = screen.getByLabelText('Provider');
 	expect(provider).toHaveDisplayValue('Choose a provider');
-	await user.selectOptions(provider, 'Ollama');
+	await user.selectOptions(provider, 'ollama');
 	expect(screen.getByLabelText('Model')).toHaveDisplayValue('Test model');
-	expect(
-		screen.getByText(/apply to all conversations, including existing ones/),
-	).toBeVisible();
 });
 
 it('shows a provider catalog error without blocking OCR settings', async () => {

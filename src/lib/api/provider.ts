@@ -4,18 +4,15 @@ import { refreshProvider } from '#lib/invalidation.js';
 /** The active model configuration supplied by the root load, without secrets. */
 export interface ProviderStatus {
 	vendor: string;
-	name: string;
 	model: string;
 	protocol: string | null;
 	has_api_key: boolean;
 	base_url: string | null;
-	destination: string | null;
 	error: string | null;
 }
 
 export interface ProviderProtocol {
 	id: string;
-	name: string;
 	default_url: string | null;
 	requires_key: boolean;
 }
@@ -23,7 +20,6 @@ export interface ProviderProtocol {
 /** One vendor from the provider catalog. The first protocol is its default. */
 export interface ProviderChoice {
 	vendor: string;
-	name: string;
 	sign_in: boolean;
 	signed_in: boolean;
 	protocols: ProviderProtocol[];

@@ -5,7 +5,7 @@
 		label: string;
 		hideLabel?: boolean;
 		hint?: string;
-		type?: 'text' | 'password' | 'url';
+		type?: 'text' | 'password';
 		placeholder?: string;
 		required?: boolean;
 		oninput?: (value: string) => void;

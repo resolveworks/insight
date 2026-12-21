@@ -363,7 +363,7 @@ fn saved_key_stays_private_and_only_follows_a_model_edit_on_the_same_route() {
     let status = || app.call("get_provider_status", json!({})).unwrap();
     let saved = status();
     assert_eq!(saved["model"], "private/deployment:2");
-    assert_eq!(saved["destination"], "gateway.example:8443");
+    assert_eq!(saved["base_url"], "https://gateway.example:8443/v1");
     assert_eq!(saved["has_api_key"], true);
     assert!(!saved.to_string().contains("secret"));
     for (field, value) in [

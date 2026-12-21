@@ -177,7 +177,6 @@ async fn send_message_with_model(
     let providers::BuiltModel {
         handler,
         native_images,
-        ..
     } = build_model(state)?;
     let initial_history = load_history(state, collection_id, conversation_id).await?;
     let base = initial_history.len();
@@ -364,7 +363,6 @@ mod tests {
         |_| {
             Ok(providers::BuiltModel {
                 handler: ErasedHandler::new(ModelAdapter::<Completion>::new("test", model.erase())),
-                destination: None,
                 native_images: false,
             })
         }

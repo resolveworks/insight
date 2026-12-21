@@ -222,19 +222,6 @@
 					{/snippet}
 				</Textarea>
 			</form>
-			{#if !isGenerating && provider}
-				<p class="mt-2 text-center text-xs wrap-anywhere text-neutral-600">
-					<a
-						class="font-medium underline underline-offset-2"
-						href={resolve('settings')}
-					>
-						{provider.name} · {provider.model}
-					</a>
-					<br />
-					Conversation history and retrieved evidence go to {provider.destination ??
-						provider.name}.
-				</p>
-			{/if}
 		{:else if starting}
 			<EmptyState
 				title={provider?.error ??

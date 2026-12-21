@@ -13,19 +13,16 @@ import type {
 
 const openai: ProviderChoice = {
 	vendor: 'openai',
-	name: 'OpenAI',
 	sign_in: false,
 	signed_in: false,
 	protocols: [
 		{
 			id: 'responses',
-			name: 'Responses',
 			default_url: 'https://api.example.com/v1',
 			requires_key: true,
 		},
 		{
 			id: 'chat',
-			name: 'Chat Completions',
 			default_url: 'https://api.example.com/v1',
 			requires_key: true,
 		},
@@ -39,13 +36,11 @@ const openai: ProviderChoice = {
 
 const local: ProviderChoice = {
 	vendor: 'ollama',
-	name: 'Ollama',
 	sign_in: false,
 	signed_in: false,
 	protocols: [
 		{
 			id: 'chat',
-			name: 'Chat Completions',
 			default_url: 'http://localhost:11434',
 			requires_key: false,
 		},
@@ -56,11 +51,9 @@ const local: ProviderChoice = {
 const gateway: ProviderChoice = {
 	...local,
 	vendor: 'gateway',
-	name: 'Private Gateway',
 	protocols: [
 		{
 			id: 'chat',
-			name: 'Chat Completions',
 			default_url: null,
 			requires_key: true,
 		},
@@ -69,12 +62,10 @@ const gateway: ProviderChoice = {
 
 const status: ProviderStatus = {
 	vendor: 'openai',
-	name: 'OpenAI',
 	model: 'gpt-test',
 	protocol: null,
 	has_api_key: true,
 	base_url: null,
-	destination: 'https://api.example.com/v1',
 	error: null,
 };
 
@@ -92,7 +83,7 @@ const save = () => screen.getByRole('button', { name: 'Save' });
 const key = () => screen.getByLabelText('API key');
 const endpoint = () => screen.getByLabelText('API endpoint');
 
-it('starts without a selected vendor and offers friendly names and custom models', async () => {
+it('starts without a selected vendor and offers registered vendors and custom models', async () => {
 	const user = userEvent.setup();
 	const write = vi.fn();
 	mockIPC((cmd, args) => {
@@ -105,9 +96,9 @@ it('starts without a selected vendor and offers friendly names and custom models
 		within(vendorSelect())
 			.getAllByRole('option')
 			.map((option) => option.textContent),
-	).toEqual(['Choose a provider', 'OpenAI', 'Ollama', 'Private Gateway']);
+	).toEqual(['Choose a provider', 'openai', 'ollama', 'gateway']);
 	expect(save()).toBeDisabled();
-	await user.selectOptions(vendorSelect(), 'OpenAI');
+	await user.selectOptions(vendorSelect(), 'openai');
 	const model = screen.getByLabelText('Model');
 	expect(model).toHaveDisplayValue('GPT Test');
 	expect(key()).toBeVisible();
@@ -134,7 +125,7 @@ it('starts without a selected vendor and offers friendly names and custom models
 it('shows a direct model field and a custom endpoint when the catalog has no defaults', async () => {
 	const user = userEvent.setup();
 	renderSelector();
-	await user.selectOptions(vendorSelect(), 'Private Gateway');
+	await user.selectOptions(vendorSelect(), 'gateway');
 	expect(screen.queryByLabelText('Model')).not.toBeInTheDocument();
 	expect(screen.getByLabelText('Model name')).toBeVisible();
 	expect(endpoint()).toBeRequired();
@@ -167,7 +158,7 @@ it('redacts a saved key and keeps it for a model edit at the same endpoint and p
 		});
 	});
 
-	expect(vendorSelect()).toHaveDisplayValue('OpenAI');
+	expect(vendorSelect()).toHaveDisplayValue('openai');
 	expect(screen.getByLabelText('Model name')).toHaveValue('private-model');
 	expect(key()).toHaveValue('');
 	expect(key()).toHaveAccessibleDescription(/keep the saved key/);
@@ -201,7 +192,6 @@ it.each([
 	renderSelector({
 		...status,
 		vendor: 'ollama',
-		name: 'Ollama',
 		model: 'local-model',
 	});
 	expect(key()).toBeVisible();
@@ -228,7 +218,7 @@ it('does not send an endpoint or key entered for another vendor', async () => {
 	});
 	renderSelector({ ...status, base_url: 'https://gateway.example.com' });
 	await user.type(key(), 'replacement');
-	await user.selectOptions(vendorSelect(), 'Ollama');
+	await user.selectOptions(vendorSelect(), 'ollama');
 	await user.type(screen.getByLabelText('Model name'), 'local-model');
 	await user.click(save());
 	await screen.findByText('Provider settings saved.');
@@ -250,10 +240,7 @@ it.each(['endpoint', 'protocol override', 'model protocol'])(
 		await user.type(key(), 'replacement');
 		if (change === 'endpoint') await user.clear(endpoint());
 		else if (change === 'protocol override')
-			await user.selectOptions(
-				screen.getByLabelText('API protocol'),
-				'Chat Completions',
-			);
+			await user.selectOptions(screen.getByLabelText('API protocol'), 'chat');
 		else await user.selectOptions(screen.getByLabelText('Model'), 'GPT Chat');
 
 		expect(key()).toHaveValue('');
@@ -306,7 +293,6 @@ it('shows an unusable configuration and allows disabling it', async () => {
 
 const copilot: ProviderChoice = {
 	vendor: 'copilot',
-	name: 'GitHub Copilot',
 	sign_in: true,
 	signed_in: false,
 	protocols: [],
@@ -315,7 +301,6 @@ const copilot: ProviderChoice = {
 const chatgpt: ProviderChoice = {
 	...copilot,
 	vendor: 'chatgpt',
-	name: 'ChatGPT',
 };
 
 it('shows Copilot device sign-in, opens the browser on request, and re-reads sign-in and sign-out', async () => {
@@ -345,23 +330,23 @@ it('shows Copilot device sign-in, opens the browser on request, and re-reads sig
 		.mockImplementationOnce(async () => {
 			await rerender({ providers: [copilot] });
 		});
-	await user.selectOptions(vendorSelect(), 'GitHub Copilot');
+	await user.selectOptions(vendorSelect(), 'copilot');
 	expect(screen.queryByLabelText('API key')).not.toBeInTheDocument();
 	expect(screen.queryByLabelText('API endpoint')).not.toBeInTheDocument();
 	expect(save()).toBeDisabled();
 	await user.click(
-		screen.getByRole('button', { name: 'Sign in with GitHub Copilot' }),
+		screen.getByRole('button', { name: 'Sign in with copilot' }),
 	);
 	expect(await screen.findByText('ABCD-EFGH')).toBeVisible();
 	expect(openBrowser).not.toHaveBeenCalled();
 	await user.click(screen.getByRole('button', { name: 'Open browser' }));
 	expect(openBrowser).toHaveBeenCalledWith({ url });
 	signIn.resolve();
-	await screen.findByText('Signed in to GitHub Copilot');
+	await screen.findByText('Signed in to copilot');
 	await waitFor(() => expect(save()).toBeEnabled());
 	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
 	await user.click(screen.getByRole('button', { name: 'Sign out' }));
-	await screen.findByRole('button', { name: 'Sign in with GitHub Copilot' });
+	await screen.findByRole('button', { name: 'Sign in with copilot' });
 	expect(signOut).toHaveBeenCalledWith({ vendor: 'copilot' });
 	expect(invalidate).toHaveBeenCalledTimes(2);
 	expect(save()).toBeDisabled();
@@ -387,9 +372,9 @@ it.each(['Cancel sign-in', 'leaving settings'])(
 			if (cmd === 'plugin:opener|open_url') openBrowser(args);
 		});
 		const { unmount } = renderSelector(null, [chatgpt]);
-		await user.selectOptions(vendorSelect(), 'ChatGPT');
+		await user.selectOptions(vendorSelect(), 'chatgpt');
 		await user.click(
-			screen.getByRole('button', { name: 'Sign in with ChatGPT' }),
+			screen.getByRole('button', { name: 'Sign in with chatgpt' }),
 		);
 		expect(
 			await screen.findByText(/Complete sign-in in your browser/),
@@ -399,7 +384,7 @@ it.each(['Cancel sign-in', 'leaving settings'])(
 		else {
 			await user.click(screen.getByRole('button', { name: 'Cancel sign-in' }));
 			expect(
-				screen.getByRole('button', { name: 'Sign in with ChatGPT' }),
+				screen.getByRole('button', { name: 'Sign in with chatgpt' }),
 			).toBeEnabled();
 			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		}

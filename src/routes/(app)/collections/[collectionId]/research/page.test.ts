@@ -190,12 +190,10 @@ describe('Research workspace without a chat provider', () => {
 
 const readyProvider = {
 	vendor: 'openai',
-	name: 'OpenAI',
 	model: 'test-model',
 	protocol: null,
 	has_api_key: true,
 	base_url: null,
-	destination: 'api.openai.com',
 	error: null,
 } as const;
 

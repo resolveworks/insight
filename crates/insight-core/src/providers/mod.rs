@@ -9,11 +9,10 @@ use rig_core::catalog::{Catalog, ModelSpec};
 use rig_core::completion::ReplayTarget;
 use rig_core::providers::gemini;
 use rig_core::providers::openai::wire::OpenAiWire;
-use rig_core::providers::registry::{Format, ProviderConfig, ProviderId};
+use rig_core::providers::registry::{ProviderConfig, ProviderId};
 use rig_core::serve::ErasedHandler;
 use serde::{Deserialize, Serialize};
 use subscriptions::Subscription;
-use url::Url;
 
 /// The saved configuration. Only the redacted [`ProviderStatus`] reaches the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,13 +31,10 @@ pub struct ProviderSettings {
 #[derive(Serialize)]
 pub struct ProviderStatus {
     vendor: String,
-    name: String,
     model: String,
     protocol: Option<String>,
     has_api_key: bool,
     base_url: Option<String>,
-    /// Host and port, absent for session-dependent routing.
-    pub destination: Option<String>,
     /// Why the saved provider cannot be used, if unavailable.
     pub error: Option<String>,
 }
@@ -48,8 +44,6 @@ pub struct ProviderStatus {
 pub struct ProviderChoice {
     /// Stable provider identifier.
     pub vendor: &'static str,
-    /// Display name.
-    pub name: String,
     /// Whether this provider uses account sign-in instead of an API key.
     pub sign_in: bool,
     /// Whether Insight has stored a sign-in on this device.
@@ -65,7 +59,6 @@ pub struct ProviderChoice {
 pub struct Protocol {
     /// Identifier used for an explicit protocol override.
     pub id: &'static str,
-    name: &'static str,
     /// The endpoint used without an override, if one exists.
     pub default_url: Option<String>,
     /// Whether an API key is required.
@@ -92,13 +85,10 @@ pub enum ProviderRegistryError {
     MissingModel,
     /// A required key was not supplied.
     #[error("{0} requires an API key.")]
-    MissingApiKey(String),
+    MissingApiKey(&'static str),
     /// This provider has no default endpoint.
     #[error("{0} requires an API endpoint.")]
-    MissingBaseUrl(String),
-    /// This address is unsuitable for an API base URL.
-    #[error("Enter an HTTP or HTTPS API endpoint without credentials, query or fragment.")]
-    InvalidEndpoint,
+    MissingBaseUrl(&'static str),
     /// A saved credential may not follow a change of destination.
     #[error("Enter the API key for the new provider or endpoint.")]
     KeyMismatch,
@@ -114,36 +104,6 @@ pub enum ProviderRegistryError {
     /// Rig could not build the signed-in handler.
     #[error(transparent)]
     Subscription(#[from] subscriptions::SubscriptionModelError),
-    /// Rig could not read its endpoint override.
-    #[error(transparent)]
-    Environment(#[from] rig_core::client::env::EnvError),
-}
-
-// Brand spelling only. Registration, capabilities and routing come from Rig.
-fn display_name(vendor: &str) -> String {
-    if let Some(plan) = Subscription::for_vendor(vendor) {
-        return plan.name().into();
-    }
-    match vendor {
-        "openai" => "OpenAI",
-        "azure.openai" => "Azure OpenAI",
-        "gcp.gemini" => "Google Gemini",
-        "deepseek" => "DeepSeek",
-        "huggingface" => "Hugging Face",
-        "llamacpp" => "llama.cpp",
-        "openrouter" => "OpenRouter",
-        "minimax" => "MiniMax",
-        "xai" => "xAI",
-        "zai" => "Z.ai",
-        _ => {
-            let mut name = vendor.replace(['.', '-'], " ");
-            if let Some(first) = name.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            return name;
-        }
-    }
-    .into()
 }
 
 fn protocol(id: ProviderId) -> Protocol {
@@ -151,11 +111,6 @@ fn protocol(id: ProviderId) -> Protocol {
     let config = id.config("").expect("registered provider");
     Protocol {
         id: format.as_str(),
-        name: match format {
-            Format::OpenAi => "OpenAI",
-            Format::Anthropic => "Anthropic",
-            Format::Gemini => "Gemini",
-        },
         default_url: (!config.base_url().is_empty()).then(|| config.base_url().into()),
         requires_key: id.requires_credential(),
     }
@@ -174,7 +129,7 @@ pub async fn choices(data_dir: &Path) -> Result<Vec<ProviderChoice>, ProviderReg
         };
         let mut protocols: Vec<_> = ProviderId::vendor_selections(vendor).collect();
         protocols.sort_by_key(|p| *p != id);
-        let mut models: Vec<_> = Catalog::builtin()
+        let models = Catalog::builtin()
             .iter()
             .filter(|s| {
                 s.provider.vendor() == vendor
@@ -188,19 +143,15 @@ pub async fn choices(data_dir: &Path) -> Result<Vec<ProviderChoice>, ProviderReg
                 protocol: s.format().expect("registered model protocol").as_str(),
             })
             .collect();
-        if plan == Some(Subscription::ChatGpt) {
-            models.sort_by_key(|m| m.id != rig_core::providers::chatgpt::DEFAULT_MODEL);
-        }
         choices.push(ProviderChoice {
             vendor,
-            name: display_name(vendor),
             sign_in: plan.is_some(),
             signed_in,
             protocols: protocols.into_iter().map(protocol).collect(),
             models,
         });
     }
-    choices.sort_by_cached_key(|choice| choice.name.to_lowercase());
+    choices.sort_by_key(|choice| choice.vendor);
     Ok(choices)
 }
 
@@ -239,28 +190,25 @@ impl ProviderSettings {
     }
 
     /// Validate locally, without an authentication request or model probe.
-    pub async fn validate(&self, data_dir: &Path) -> Result<Option<String>, ProviderRegistryError> {
-        let built = self.build(data_dir)?;
+    pub async fn validate(&self, data_dir: &Path) -> Result<(), ProviderRegistryError> {
+        self.build(data_dir)?;
         if let Some(plan) = Subscription::for_vendor(self.vendor()) {
             if !plan.signed_in(data_dir).await? {
-                return Err(ProviderRegistryError::SignedOut(plan.name()));
+                return Err(ProviderRegistryError::SignedOut(plan.vendor()));
             }
         }
-        Ok(built.destination)
+        Ok(())
     }
 
     /// Expose a single consistent snapshot without the saved secret.
     pub async fn status(&self, data_dir: &Path) -> ProviderStatus {
-        let result = self.validate(data_dir).await;
         ProviderStatus {
             vendor: self.vendor().into(),
-            name: display_name(self.vendor()),
             model: self.model.clone(),
             protocol: self.family.split_once('/').map(|(_, p)| p.into()),
             has_api_key: self.api_key.is_some(),
             base_url: self.base_url.clone(),
-            error: result.as_ref().err().map(ToString::to_string),
-            destination: result.ok().flatten(),
+            error: self.validate(data_dir).await.err().map(|e| e.to_string()),
         }
     }
 
@@ -283,20 +231,15 @@ impl ProviderSettings {
             return Err(Error::SignInOnly);
         }
         if plan.is_none() && id.requires_credential() && key.is_empty() {
-            return Err(Error::MissingApiKey(display_name(id.vendor())));
+            return Err(Error::MissingApiKey(id.vendor()));
         }
         let mut config = id.config(key).expect("registered provider");
         if let Some(url) = custom {
             config = config.with_base_url(url);
         }
-        let destination = match plan {
-            Some(Subscription::Copilot) => None, // Session token determines the host.
-            Some(Subscription::ChatGpt) => Some(host(&subscriptions::chatgpt_endpoint()?)?),
-            None if config.base_url().is_empty() => {
-                return Err(Error::MissingBaseUrl(display_name(id.vendor())))
-            }
-            None => Some(host(config.base_url())?),
-        };
+        if config.base_url().is_empty() {
+            return Err(Error::MissingBaseUrl(id.vendor()));
+        }
         let catalog = Catalog::builtin();
         let facts = catalog.facts(id, model);
         let accepts = match &config {
@@ -328,29 +271,13 @@ impl ProviderSettings {
         Ok(BuiltModel {
             handler,
             native_images: accepts.user_images || accepts.tool_result_images,
-            destination,
         })
     }
-}
-
-fn host(base_url: &str) -> Result<String, ProviderRegistryError> {
-    let url = Url::parse(base_url).map_err(|_| ProviderRegistryError::InvalidEndpoint)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ProviderRegistryError::InvalidEndpoint);
-    }
-    Ok(url[url::Position::BeforeHost..url::Position::AfterPort].into())
 }
 
 pub(crate) struct BuiltModel {
     pub handler: ErasedHandler,
     pub native_images: bool,
-    pub destination: Option<String>,
 }
 
 #[cfg(test)]
@@ -370,9 +297,7 @@ mod tests {
     async fn settings_offer_each_vendor_once_with_its_requirements() {
         let dir = tempfile::tempdir().unwrap();
         let list = choices(dir.path()).await.unwrap();
-        assert!(list
-            .windows(2)
-            .all(|p| p[0].name.to_lowercase() < p[1].name.to_lowercase()));
+        assert!(list.windows(2).all(|p| p[0].vendor < p[1].vendor));
         let find = |vendor: &str| list.iter().find(|p| p.vendor == vendor).unwrap();
         let local = find("ollama");
         assert_eq!(local.protocols[0].id, "openai");
@@ -421,24 +346,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoints_must_be_http_addresses_without_embedded_secrets() {
-        let dir = tempfile::tempdir().unwrap();
-        for url in [
-            "malformed",
-            "file:///tmp/test",
-            "https://user:pass@example.com",
-            "https://example.com?token=key",
-        ] {
-            assert!(matches!(
-                settings("ollama", None, Some(url))
-                    .validate(dir.path())
-                    .await,
-                Err(ProviderRegistryError::InvalidEndpoint)
-            ));
-        }
-    }
-
-    #[tokio::test]
     async fn validate_required_fields_and_allow_local_models_without_a_key() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
@@ -460,10 +367,7 @@ mod tests {
             Err(ProviderRegistryError::Unknown(_))
         ));
         let provider = settings("ollama", None, None);
-        assert_eq!(
-            provider.validate(dir.path()).await.unwrap().as_deref(),
-            Some("localhost:11434")
-        );
+        provider.validate(dir.path()).await.unwrap();
     }
 
     #[test]
