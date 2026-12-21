@@ -12,7 +12,7 @@ futures = "0.3"
 # iroh P2P
 iroh = "1"
 iroh-blobs = "0.103"
-iroh-docs = "0.101"
+iroh-docs.workspace = true
 iroh-gossip = "0.101"
 
 # Xberg is the only document text extractor: native PDF, Office/Excel, and

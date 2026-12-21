@@ -5,6 +5,10 @@ members = [
 ]
 resolver = "2"
 
+[workspace.dependencies]
+# 0.101.0 predates the sync isolation fix (n0-computer/iroh-docs#117).
+iroh-docs = { git = "https://github.com/n0-computer/iroh-docs.git", rev = "8cfeacb087b4b195b1930683aa4448e990da0659" }
+
 [profile.test]
 # Keep source locations in test backtraces without full debugger information.
 debug = "line-tables-only"
