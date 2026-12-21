@@ -30,7 +30,6 @@ import type {
 	Collection,
 	FileSummary,
 	FileWindow,
-	ImportCapabilities,
 	ImportFailure,
 	SearchCoverage,
 } from '#lib/types/files.js';
@@ -46,10 +45,6 @@ const collection: Collection = {
 };
 
 const providerStatus = { family: null, model: null, error: null };
-
-const capabilities: ImportCapabilities = {
-	extensions: ['pdf', 'docx', 'png', 'jpg'],
-};
 
 const failures: ImportFailure[] = [
 	{ path: '/tmp/bad.pdf', message: 'invalid PDF' },
@@ -749,51 +744,40 @@ describe('Collection files page', () => {
 		expect(screen.queryByText(matchName)).not.toBeInTheDocument();
 	});
 
-	it('uses the extractor’s supported extensions in the file picker', async () => {
-		vi.mocked(open).mockResolvedValue(null);
-		mockIPC((cmd) => {
-			if (cmd === 'get_import_capabilities') return capabilities;
-		});
+	it.each([
+		{
+			action: 'Add files',
+			directory: false,
+			paths: ['/tmp/memo', '/tmp/report.pdf'],
+		},
+		{
+			action: 'Add folders',
+			directory: true,
+			paths: ['/tmp/Records', '/tmp/Reports'],
+		},
+	])(
+		'$action imports the selection without extension filters',
+		async ({ action, directory, paths }) => {
+			vi.mocked(open).mockResolvedValue(paths);
+			const ipc = vi.fn();
+			mockIPC(ipc);
+			renderPage();
 
-		renderPage();
+			await fireEvent.click(screen.getByRole('button', { name: action }));
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Add files' }));
-
-		expect(open).toHaveBeenCalledWith({
-			multiple: true,
-			filters: [
-				{
-					name: 'Supported files',
-					extensions: capabilities.extensions,
-				},
-			],
-		});
-	});
-
-	it('imports multiple selected folders together without file filters', async () => {
-		const paths = ['/tmp/Records', '/tmp/Reports'];
-		vi.mocked(open).mockResolvedValue(paths);
-		const ipc = vi.fn();
-		mockIPC(ipc);
-		renderPage();
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Add folders' }));
-
-		expect(open).toHaveBeenCalledWith({ directory: true, multiple: true });
-		await waitFor(() =>
-			expect(ipc).toHaveBeenCalledWith('start_import', {
-				collectionId: 'col1',
-				paths,
-			}),
-		);
-	});
+			expect(open).toHaveBeenCalledWith({ directory, multiple: true });
+			await waitFor(() =>
+				expect(ipc).toHaveBeenCalledWith('start_import', {
+					collectionId: 'col1',
+					paths,
+				}),
+			);
+		},
+	);
 
 	it('opens only one picker on double-click and re-enables both actions on cancel', async () => {
 		const picker = Promise.withResolvers<null>();
 		vi.mocked(open).mockReturnValue(picker.promise);
-		mockIPC((cmd) => {
-			if (cmd === 'get_import_capabilities') return capabilities;
-		});
 		renderPage();
 		const addFiles = screen.getByRole('button', { name: 'Add files' });
 
@@ -814,7 +798,6 @@ describe('Collection files page', () => {
 			.mockResolvedValueOnce(['/tmp/report.pdf'])
 			.mockResolvedValueOnce(['/tmp/new.pdf']);
 		mockIPC((cmd, args) => {
-			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'start_import') {
 				return new Promise<void>((finish) => requests.push({ args, finish }));
 			}
@@ -850,7 +833,6 @@ describe('Collection files page', () => {
 	it('shows why an import could not be started', async () => {
 		vi.mocked(open).mockResolvedValue(['/tmp/report.pdf']);
 		mockIPC((cmd) => {
-			if (cmd === 'get_import_capabilities') return capabilities;
 			if (cmd === 'start_import') throw new Error('disk full');
 		});
 

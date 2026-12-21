@@ -6,7 +6,6 @@ import type {
 	FileMetadata,
 	FileWindow,
 	ExtractionHistoryEntry,
-	ImportCapabilities,
 	ImportFailure,
 	PipelineProgress,
 	SourceRange,
@@ -177,11 +176,6 @@ export async function restoreFile(
 ): Promise<void> {
 	await invoke('restore_file', { collectionId, fileId });
 	await refreshCollection(collectionId);
-}
-
-/** Read the formats supported by the linked extractor. */
-export async function getImportCapabilities(): Promise<ImportCapabilities> {
-	return invoke<ImportCapabilities>('get_import_capabilities');
 }
 
 /** Import files into a collection, then re-read the collection and its listing. */

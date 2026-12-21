@@ -66,7 +66,6 @@ impl Boundary {
                 commands::files::get_file_figure,
                 commands::files::start_import,
                 commands::files::get_import_failures,
-                commands::files::get_import_capabilities,
                 commands::files::trash_file,
                 commands::files::restore_file,
                 commands::files::get_pipeline_progress,
@@ -517,36 +516,7 @@ fn unsupported_ocr_preferences_do_not_replace_saved_settings() {
 }
 
 #[test]
-fn import_capabilities_report_normalized_extensions() {
-    let boundary = Boundary::new();
-    let capabilities = boundary
-        .call("get_import_capabilities", json!({}))
-        .expect("get_import_capabilities should succeed");
-
-    let extensions: Vec<&str> = capabilities["extensions"]
-        .as_array()
-        .expect("extensions array")
-        .iter()
-        .map(|extension| extension.as_str().expect("extension string"))
-        .collect();
-
-    assert!(!extensions.is_empty());
-    let mut sorted = extensions.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), extensions.len(), "extensions are unique");
-    assert_eq!(sorted, extensions, "extensions are sorted");
-    assert!(
-        extensions
-            .iter()
-            .all(|extension| !extension.contains('.') && !extension.is_empty()),
-        "extensions carry no dot: {extensions:?}"
-    );
-    assert_eq!(capabilities, json!({ "extensions": extensions }));
-}
-
-#[test]
-fn folder_import_flattens_supported_files_from_multiple_trees() {
+fn folder_import_flattens_multiple_trees_without_filtering_extensions() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Folder import");
     let source = tempfile::tempdir().unwrap();
@@ -558,15 +528,19 @@ fn folder_import_flattens_supported_files_from_multiple_trees() {
     std::fs::write(first.join("report.txt"), b"First report").unwrap();
     std::fs::write(nested.join("report.txt"), b"Different report").unwrap();
     std::fs::write(second.join("notes.TXT"), b"Field notes").unwrap();
-    std::fs::write(nested.join("ignored.unsupported"), b"Not selected").unwrap();
+    std::fs::write(nested.join("memo"), b"Notes without an extension").unwrap();
+    let unreadable = nested.join("broken.unknown");
+    std::fs::write(&unreadable, b"%PDF-1.7\ninvalid").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&first, nested.join("loop")).unwrap();
 
     boundary.import(&collection, &[first, second]);
-    assert_eq!(boundary.import_failures(&collection), json!([]));
+    let failures = boundary.import_failures(&collection);
+    assert_eq!(failures.as_array().unwrap().len(), 1, "{failures}");
+    assert_eq!(failures[0]["path"], unreadable.to_str().unwrap());
     let page = eventually(
         || boundary.files(&collection, false, "", 0, 10),
-        |page| page["total"] == 3,
+        |page| page["total"] == 4,
     );
     let names: Vec<_> = page["files"]
         .as_array()
@@ -574,23 +548,19 @@ fn folder_import_flattens_supported_files_from_multiple_trees() {
         .iter()
         .map(|file| file["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["notes.TXT", "report.txt", "report.txt"]);
+    assert_eq!(names, ["memo", "notes.TXT", "report.txt", "report.txt"]);
 }
 
 #[test]
-fn folder_import_reports_when_no_files_are_supported() {
+fn folder_import_reports_empty_folders() {
     let boundary = Boundary::new();
-    let collection = boundary.create_collection("No supported files");
+    let collection = boundary.create_collection("Empty folder");
     let folder = tempfile::tempdir().unwrap();
-    std::fs::write(folder.path().join("ignored.unsupported"), b"Not selected").unwrap();
     let error = boundary.call_err(
         "start_import",
         json!({ "collectionId": collection, "paths": [folder.path()] }),
     );
-    assert_eq!(
-        error["message"],
-        "No supported files found in the selected folders."
-    );
+    assert_eq!(error["message"], "No files found in the selected folders.");
 }
 
 #[test]

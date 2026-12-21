@@ -37,26 +37,11 @@ use xberg::{
 
 use crate::ocr::OcrPreferences;
 
-/// The file extensions this build's extractor actually handles.
-///
-/// Xberg's [`xberg::list_supported_formats`] intersects its format table with
-/// the document extractors registered in the linked build, so this is the
-/// import surface of *this* binary and its feature set, not a list maintained
-/// here: a format whose extractor is not compiled in is absent, and one added
-/// by a future feature appears without an edit.
-///
-/// Extensions are lowercase and without the dot, sorted and unique. A file
-/// whose extension is absent can still be stored: acceptance depends on the
-/// bytes, and an unsupported input is a per-file `Failed` extraction, never a
-/// truncated success.
-pub fn supported_extensions() -> Vec<String> {
-    let mut extensions: Vec<String> = xberg::list_supported_formats()
-        .into_iter()
-        .map(|format| format.extension.to_ascii_lowercase())
-        .collect();
-    extensions.sort_unstable();
-    extensions.dedup();
-    extensions
+/// Whether the linked extractors recognize this extension for opening originals.
+pub fn supports_extension(extension: &str) -> bool {
+    xberg::list_supported_formats()
+        .iter()
+        .any(|format| format.extension.eq_ignore_ascii_case(extension))
 }
 
 /// One resource occurrence, in the order its blob is linked by the extraction.
@@ -422,21 +407,5 @@ mod tests {
         .unwrap();
         assert!(output.text.contains("A native text document."));
         assert_eq!(pages_read.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn supported_extensions_report_this_build() {
-        let extensions = supported_extensions();
-        assert!(!extensions.is_empty());
-        assert!(
-            extensions.windows(2).all(|pair| pair[0] < pair[1]),
-            "extensions are sorted and unique"
-        );
-        assert!(
-            extensions.iter().all(|extension| extension
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric())),
-            "extensions carry no dot or separator"
-        );
     }
 }

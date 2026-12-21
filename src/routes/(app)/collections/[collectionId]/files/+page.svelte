@@ -12,7 +12,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ImportFailures from './ImportFailures.svelte';
-	import { getImportCapabilities, startImport } from '#lib/api/file.js';
+	import { startImport } from '#lib/api/file.js';
 	import { fileCountLabel } from '#lib/api/collection.js';
 	import { describeError } from '#lib/api/provider.js';
 	import { createFileSelection } from '#lib/file-selection.svelte.js';
@@ -144,19 +144,7 @@
 	async function pickFiles(kind: ImportSelection) {
 		pickingFiles = true;
 		try {
-			if (kind === 'folders') {
-				return await open({ directory: true, multiple: true });
-			}
-			const { extensions } = await getImportCapabilities();
-			return await open({
-				multiple: true,
-				filters: [
-					{
-						name: 'Supported files',
-						extensions,
-					},
-				],
-			});
+			return await open({ directory: kind === 'folders', multiple: true });
 		} finally {
 			pickingFiles = false;
 		}

@@ -15,7 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 use iroh_docs::NamespaceId;
 
 use super::CollectionId;
-use crate::core::extraction::supported_extensions;
+use crate::core::extraction::supports_extension;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
 use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
@@ -307,13 +307,7 @@ fn staged_file_name(name: &str, file_id: &str) -> String {
     let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let (stem, extension) = match cleaned.rsplit_once('.') {
         None => (cleaned, ""),
-        Some((stem, ext))
-            if supported_extensions()
-                .binary_search(&ext.to_ascii_lowercase())
-                .is_ok() =>
-        {
-            (stem, &cleaned[stem.len()..])
-        }
+        Some((stem, ext)) if supports_extension(ext) => (stem, &cleaned[stem.len()..]),
         Some((stem, _)) => (stem, ".bin"),
     };
     let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
@@ -412,15 +406,12 @@ impl From<FailedFile> for FailedImport {
     }
 }
 
-// Only filter files discovered inside folders. Explicit file selections go
-// straight to extraction, which can recognise formats from their bytes.
 fn import_paths(paths: Vec<PathBuf>) -> CommandResult<Vec<PathBuf>> {
     let (mut folders, mut files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
     if folders.is_empty() {
         return Ok(files);
     }
 
-    let extensions = supported_extensions();
     while let Some(folder) = folders.pop() {
         let read_error = |error| {
             CommandError::external(format!(
@@ -435,25 +426,20 @@ fn import_paths(paths: Vec<PathBuf>) -> CommandResult<Vec<PathBuf>> {
             let path = entry.path();
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| extensions.binary_search(&ext.to_ascii_lowercase()).is_ok())
-            {
+            } else if kind.is_file() {
                 files.push(path);
             }
         }
     }
     if files.is_empty() {
         return Err(CommandError::external(
-            "No supported files found in the selected folders.",
+            "No files found in the selected folders.",
         ));
     }
     Ok(files)
 }
 
-/// Import selected files and the supported files inside selected folders.
+/// Import selected files and all regular files inside selected folders.
 ///
 /// Per-file failures are available through `get_import_failures`. Indexing runs separately.
 #[tauri::command]
@@ -494,21 +480,6 @@ pub async fn get_import_failures(
         .into_iter()
         .map(FailedImport::from)
         .collect())
-}
-
-/// The import formats supported by this build.
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportCapabilities {
-    /// File extensions, without the dot, that this build's extractor handles.
-    pub extensions: Vec<String>,
-}
-
-/// Return the file extensions claimed by the linked Xberg extractors.
-#[tauri::command]
-pub fn get_import_capabilities() -> ImportCapabilities {
-    ImportCapabilities {
-        extensions: supported_extensions(),
-    }
 }
 
 // =============================================================================

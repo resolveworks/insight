@@ -18,7 +18,6 @@ import {
 	getFile,
 	getFileFigure,
 	getFileExtraction,
-	getImportCapabilities,
 	getImportFailures,
 	getPipelineProgress,
 	listFiles,
@@ -87,10 +86,6 @@ const extraction: FileExtraction = {
 	figures: [{ occurrence: 0, href: 'plot', mime: 'image/png' }],
 	diagnostics: { method: 'native' },
 	markdown: '# Report\n\nCafé and 東京.',
-};
-
-const capabilities = {
-	extensions: ['pdf', 'png'],
 };
 
 function commandArgs(args: unknown): Record<string, unknown> {
@@ -300,15 +295,6 @@ describe('File commands', () => {
 				args: { collectionId: 'col1', fileId: 'doc1', revision: 'rev1' },
 			},
 		]);
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it('reads the extractor’s actual import capabilities', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'get_import_capabilities') return capabilities;
-		});
-
-		expect(await getImportCapabilities()).toEqual(capabilities);
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 

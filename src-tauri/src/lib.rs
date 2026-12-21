@@ -225,7 +225,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::files::open_file_original,
             commands::files::start_import,
             commands::files::get_import_failures,
-            commands::files::get_import_capabilities,
             commands::files::get_pipeline_progress,
             commands::files::select_extraction,
             commands::files::trash_file,

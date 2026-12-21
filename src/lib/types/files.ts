@@ -167,12 +167,6 @@ export interface PipelineProgress {
 	search: SearchCoverage;
 }
 
-/** The import formats supported by this build. */
-export interface ImportCapabilities {
-	/** File extensions, without the dot, that this build's extractor handles. */
-	extensions: string[];
-}
-
 /** A file that could not be imported. */
 export interface ImportFailure {
 	path: string;
