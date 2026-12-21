@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
+	import { describeError } from '#lib/api/error.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
 	import Input from './Input.svelte';
@@ -7,12 +8,13 @@
 	import {
 		cancelProviderSignIn,
 		configureProvider,
-		describeError,
+		modelProtocol,
 		disableProvider,
 		openSignInUrl,
 		signInProvider,
 		signOutProvider,
 		type ProviderChoice,
+		type ProviderSettings,
 		type ProviderStatus,
 		type SignInPrompt,
 	} from '#lib/api/provider.js';
@@ -23,125 +25,142 @@
 		providers: ProviderChoice[];
 	}
 
-	interface Draft {
-		vendor: string;
-		model: string;
-		customModel: boolean;
-		protocol: string;
-		baseUrl: string;
-		apiKey: string;
-		keepApiKey: boolean;
-	}
-
 	let { provider, providerError, providers }: Props = $props();
-	let edits = $state<Draft | null>(null);
+	let draft = $state(createDraft());
 	let error = $state<string | null>(null);
-	let pending = $state<'save' | 'disable' | 'sign-in' | 'sign-out' | null>(
-		null,
-	);
+	type Action = 'save' | 'disable' | 'sign-in' | 'sign-out';
+	let pending = $state<Action | null>(null);
 	let feedback = $state('');
 	let prompt = $state<SignInPrompt | null>(null);
 	let cancelling = $state(false);
-	let signInTask: Promise<void> | null = null;
+	let lookup = $state<Promise<string> | null>(null);
+	let lookupError = $state<string | null>(null);
 
-	const savedChoice = $derived(
-		providers.find((p) => p.vendor === provider?.vendor),
-	);
-	const draft = $derived(
-		edits ?? {
-			vendor: savedChoice?.vendor ?? '',
-			model: provider?.model ?? '',
-			customModel: !savedChoice?.models.some((m) => m.id === provider?.model),
-			protocol: provider?.protocol ?? '',
-			baseUrl: provider?.base_url ?? '',
+	function createDraft(
+		vendor = provider?.vendor,
+		saved: ProviderStatus | null = provider,
+	) {
+		const choice = providers.find((p) => p.vendor === vendor);
+		const model = saved?.model ?? choice?.models[0]?.id ?? '';
+		const connection = choice?.signed_in === null ? saved : null;
+		return {
+			vendor: choice?.vendor ?? '',
+			model,
+			customModel: !choice?.models.some((m) => m.id === model),
+			protocol: connection?.protocol ?? '',
+			automatic: null as string | null,
+			baseUrl: connection?.base_url ?? '',
 			apiKey: '',
-			keepApiKey: provider?.has_api_key ?? false,
-		},
-	);
+			keepApiKey: connection?.has_api_key ?? false,
+		};
+	}
+
+	// Preview and save the same values, leaving the text being edited untouched.
+	const settings = $derived<ProviderSettings>({
+		vendor: draft.vendor,
+		model: draft.model.trim(),
+		protocol: draft.protocol || null,
+		base_url: draft.baseUrl.trim() || null,
+		api_key: draft.apiKey.trim() || null,
+	});
 	const choice = $derived(providers.find((p) => p.vendor === draft.vendor));
-	const protocol = $derived(choice && resolveProtocol(choice, draft));
+	const defaultProtocol = $derived(choice?.protocols[0]);
+	const protocol = $derived(
+		choice?.protocols.find(
+			(p) => p.id === (settings.protocol ?? draft.automatic),
+		) ?? defaultProtocol,
+	);
 	const needsEndpoint = $derived(protocol?.default_url === null);
 	const needsKey = $derived(protocol?.requires_key ?? false);
 	const canSave = $derived(
 		!!choice &&
-			!!draft.model.trim() &&
-			(choice.sign_in
-				? choice.signed_in
-				: (!needsEndpoint || !!draft.baseUrl.trim()) &&
-					(!needsKey || draft.keepApiKey || !!draft.apiKey.trim())),
+			!!settings.model &&
+			!lookup &&
+			!lookupError &&
+			(choice.signed_in ??
+				((!needsEndpoint || !!settings.base_url) &&
+					(!needsKey || draft.keepApiKey || !!settings.api_key))),
 	);
 
-	function resolveProtocol(choice: ProviderChoice, draft: Draft) {
-		const id =
-			draft.protocol ||
-			choice.models.find((m) => m.id === draft.model.trim())?.protocol;
-		return choice.protocols.find((p) => p.id === id) ?? choice.protocols[0];
-	}
-
-	function selectVendor(vendor: string) {
-		const model =
-			providers.find((p) => p.vendor === vendor)?.models[0]?.id ?? '';
-		edits = {
-			vendor,
-			model,
-			customModel: !model,
-			protocol: '',
-			baseUrl: '',
-			apiKey: '',
-			keepApiKey: false,
-		};
-		error = null;
-		feedback = '';
-	}
-
-	function edit(change: Partial<Draft>) {
-		const next = { ...draft, ...change };
-		// A key belongs to the protocol and endpoint it was entered for.
+	// Both saved and newly entered keys belong to the selected destination.
+	function edit(change: Partial<typeof draft>) {
+		const previous = settings;
+		const automatic = draft.automatic;
+		Object.assign(draft, change);
 		if (
-			next.baseUrl.trim() !== draft.baseUrl.trim() ||
-			next.protocol !== draft.protocol ||
-			(choice && resolveProtocol(choice, next)?.id !== protocol?.id)
+			settings.vendor !== previous.vendor ||
+			settings.base_url !== previous.base_url ||
+			settings.protocol !== previous.protocol ||
+			(automatic !== null && draft.automatic !== automatic)
 		) {
-			next.apiKey = '';
-			next.keepApiKey = false;
+			draft.apiKey = '';
+			draft.keepApiKey = false;
 		}
-		edits = next;
+	}
+
+	async function selectModel(change?: Partial<typeof draft>) {
+		if (change) edit(change);
+		lookup = null;
+		lookupError = null;
+		if (!choice || choice.protocols.length < 2 || settings.protocol) return;
+		const { model } = settings;
+		const known = choice.models.find((m) => m.id === model)?.protocol;
+		if (known || !model)
+			return edit({ automatic: known ?? defaultProtocol?.id });
+
+		// Only Rig knows how to match custom names such as dated snapshots.
+		const request = modelProtocol(choice.vendor, model);
+		lookup = request;
+		try {
+			const automatic = await request;
+			if (lookup === request) edit({ automatic });
+		} catch (e) {
+			if (lookup === request) lookupError = describeError(e);
+		} finally {
+			if (lookup === request) lookup = null;
+		}
+	}
+
+	void selectModel();
+
+	function clearMessages() {
 		error = null;
 		feedback = '';
 	}
 
-	async function update(action: 'save' | 'disable' | 'sign-out') {
-		if (pending || cancelling) return;
+	async function update(action: Action) {
+		if (pending) return;
 		const trigger = document.activeElement;
 		pending = action;
-		feedback = '';
-		error = null;
+		clearMessages();
 		try {
 			if (action === 'save') {
-				const apiKey = choice?.sign_in ? null : draft.apiKey.trim() || null;
-				await configureProvider({
-					vendor: draft.vendor,
-					model: draft.model.trim(),
-					protocol: choice?.sign_in ? null : draft.protocol || null,
-					baseUrl: choice?.sign_in ? null : draft.baseUrl.trim() || null,
-					apiKey,
-					keepApiKey: !choice?.sign_in && !apiKey && draft.keepApiKey,
-				});
+				await configureProvider(
+					settings,
+					!settings.api_key && draft.keepApiKey,
+				);
 				feedback = 'Provider settings saved.';
 			} else if (action === 'disable') {
 				await disableProvider();
 				feedback = 'Provider disabled.';
+			} else if (action === 'sign-in') {
+				await signInProvider(draft.vendor, (value) => (prompt = value));
 			} else {
 				await signOutProvider(draft.vendor);
 			}
-			if (action !== 'sign-out') edits = null;
+			if (action === 'save' || action === 'disable') {
+				draft = createDraft();
+				void selectModel();
+			}
 		} catch (e) {
-			error = describeError(e);
+			if (!cancelling) error = describeError(e);
 		} finally {
 			pending = null;
+			prompt = null;
+			cancelling = false;
 		}
 		// Disabling the fieldset blurs its controls. Don't interrupt someone who tabbed away.
-		if (error && trigger instanceof HTMLElement) {
+		if (action !== 'sign-in' && error && trigger instanceof HTMLElement) {
 			await tick();
 			if (document.activeElement === document.body) trigger.focus();
 		}
@@ -152,32 +171,12 @@
 		if (canSave) void update('save');
 	}
 
-	async function signIn() {
-		if (pending || cancelling) return;
-		pending = 'sign-in';
-		error = null;
-		feedback = '';
-		signInTask = signInProvider(draft.vendor, (value) => (prompt = value));
-		try {
-			await signInTask;
-		} catch (e) {
-			if (!cancelling) error = describeError(e);
-		} finally {
-			prompt = null;
-			pending = null;
-			signInTask = null;
-		}
-	}
-
 	async function cancelSignIn() {
-		if (cancelling) return;
 		cancelling = true;
 		try {
 			await cancelProviderSignIn();
-			await signInTask?.catch(() => {});
 		} catch (e) {
 			error = describeError(e);
-		} finally {
 			cancelling = false;
 		}
 	}
@@ -199,8 +198,7 @@
 {#snippet endpoint()}
 	<Input
 		label="API endpoint"
-		value={draft.baseUrl}
-		oninput={(baseUrl) => edit({ baseUrl })}
+		bind:value={() => draft.baseUrl, (baseUrl) => edit({ baseUrl })}
 		required={needsEndpoint}
 		placeholder={protocol?.default_url ?? undefined}
 	/>
@@ -210,8 +208,7 @@
 	<Input
 		type="password"
 		label="API key"
-		value={draft.apiKey}
-		oninput={(apiKey) => edit({ apiKey })}
+		bind:value={draft.apiKey}
 		required={needsKey && !draft.keepApiKey}
 		placeholder={draft.keepApiKey ? 'Saved API key' : undefined}
 		hint={draft.keepApiKey
@@ -223,7 +220,10 @@
 			<Button
 				variant="outline"
 				size="sm"
-				onclick={() => edit({ keepApiKey: false })}
+				onclick={() => {
+					draft.keepApiKey = false;
+					clearMessages();
+				}}
 			>
 				Remove saved key
 			</Button>
@@ -231,15 +231,12 @@
 	{/if}
 {/snippet}
 
-<form class="flex flex-col gap-4" onsubmit={submit}>
+<form class="flex flex-col gap-4" onsubmit={submit} oninput={clearMessages}>
 	{#if providerError || provider?.error}
 		<Alert>{providerError ?? provider?.error}</Alert>
 	{/if}
 
-	<fieldset
-		class="flex min-w-0 flex-col gap-4"
-		disabled={pending !== null || cancelling}
-	>
+	<fieldset class="flex min-w-0 flex-col gap-4" disabled={pending !== null}>
 		<legend class="sr-only">Language model</legend>
 		<Select
 			label="Provider"
@@ -248,11 +245,11 @@
 				{ value: '', label: 'Choose a provider' },
 				...providers.map((p) => ({ value: p.vendor, label: p.vendor })),
 			]}
-			onchange={selectVendor}
+			onchange={(vendor) => selectModel(createDraft(vendor, null))}
 		/>
 
 		{#if choice}
-			{#if choice.sign_in}
+			{#if choice.signed_in !== null}
 				<div class="flex flex-wrap items-center gap-3">
 					{#if choice.signed_in}
 						<p class="text-sm text-neutral-700">Signed in to {choice.vendor}</p>
@@ -260,7 +257,7 @@
 							{pending === 'sign-out' ? 'Signing out…' : 'Sign out'}
 						</Button>
 					{:else}
-						<Button variant="outline" onclick={signIn}>
+						<Button variant="outline" onclick={() => update('sign-in')}>
 							Sign in with {choice.vendor}
 						</Button>
 					{/if}
@@ -275,19 +272,18 @@
 						...choice.models.map((m) => ({ value: m.id, label: m.name })),
 						{ value: '', label: 'Enter a model name…' },
 					]}
-					onchange={(model) => edit({ model, customModel: !model })}
+					onchange={(model) => selectModel({ model, customModel: !model })}
 				/>
 			{/if}
 			{#if draft.customModel}
 				<Input
 					label="Model name"
 					required
-					value={draft.model}
-					oninput={(model) => edit({ model })}
+					bind:value={() => draft.model, (model) => selectModel({ model })}
 				/>
 			{/if}
 
-			{#if !choice.sign_in}
+			{#if choice.signed_in === null}
 				{#if needsEndpoint}{@render endpoint()}{/if}
 				{#if needsKey}{@render key()}{/if}
 				{#if choice.protocols.length > 1 || !needsEndpoint || !needsKey}
@@ -317,7 +313,7 @@
 												label: p.id,
 											})),
 										]}
-										onchange={(protocol) => edit({ protocol })}
+										onchange={(protocol) => selectModel({ protocol })}
 									/>
 								{/if}
 								{#if !needsEndpoint}{@render endpoint()}{/if}
@@ -375,7 +371,7 @@
 		</div>
 	{/if}
 
-	{#if error}
-		<Alert>{error}</Alert>
+	{#if lookupError || error}
+		<Alert>{lookupError ?? error}</Alert>
 	{/if}
 </form>

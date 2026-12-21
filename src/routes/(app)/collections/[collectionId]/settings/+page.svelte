@@ -12,7 +12,7 @@
 		collectionDisplayName,
 		removeCollection,
 	} from '#lib/api/collection.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();

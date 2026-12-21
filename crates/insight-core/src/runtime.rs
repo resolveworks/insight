@@ -13,7 +13,6 @@ use iroh_docs::NamespaceId;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::{Document, Message, PromptError};
 use rig::handlers::Handlers;
-use rig_core::serve::ErasedHandler;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
@@ -125,20 +124,19 @@ fn build_agent(
     collection_id: &str,
     conversation_id: &str,
     system_prompt: String,
-    handler: ErasedHandler,
-    native_images: bool,
+    model: providers::BuiltModel,
     handles: tools::Handles,
 ) -> Result<rig::Agent> {
     let tool_state = ToolState::new(state, collection_id.to_string(), handles);
     let handlers = Handlers::default();
-    handlers.register_erased("research", handler)?;
+    handlers.register_erased("research", model.handler)?;
     let mut builder = AgentBuilder::over_handlers(handlers, "research", "research".into())
         .preamble(system_prompt)
         .tool(tools::BrowseCollection::new(tool_state.clone()))
         .tool(tools::SearchCollection::new(tool_state.clone()))
         .tool(tools::FindInDocument::new(tool_state.clone()))
         .tool(tools::ReadDocument::new(tool_state.clone()));
-    if native_images {
+    if model.native_images {
         builder = builder.tool(tools::ViewImage::new(tool_state));
     }
     Ok(builder
@@ -174,10 +172,7 @@ async fn send_message_with_model(
     let metadata = state.storage.get_collection_metadata(namespace_id).await?;
     anyhow::ensure!(exists, "collection not found: {collection_id}");
 
-    let providers::BuiltModel {
-        handler,
-        native_images,
-    } = build_model(state)?;
+    let model = build_model(state)?;
     let initial_history = load_history(state, collection_id, conversation_id).await?;
     let base = initial_history.len();
     on_event(ChatEvent::ItemUpserted {
@@ -190,8 +185,7 @@ async fn send_message_with_model(
         collection_id,
         conversation_id,
         meta.system_prompt,
-        handler,
-        native_images,
+        model,
         transcript.tool_handles(),
     )?;
     let mut prompt = agent.prompt(message.as_str());
@@ -289,7 +283,10 @@ mod tests {
     use rig::completion::Usage;
     use rig::message::{ToolResultContent, UserContent};
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
-    use rig_core::{operation::Completion, serve::adapters::ModelAdapter};
+    use rig_core::{
+        operation::Completion,
+        serve::{adapters::ModelAdapter, ErasedHandler},
+    };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -372,7 +369,7 @@ mod tests {
     /// sync is resumed, so collections previously shared or joined sync again
     /// after a restart.
     #[tokio::test]
-    async fn startup_resumes_live_sync_for_existing_collections() {
+    async fn startup_resumes_live_sync_even_with_invalid_settings() {
         let (_tmp, state) = test_state().await;
         let (collection_id, _) = state
             .storage
@@ -389,7 +386,8 @@ mod tests {
                 .sync_running
         );
 
-        state.restore_configs_from_settings().await.unwrap();
+        std::fs::write(&state.config.settings_file, "{ invalid").unwrap();
+        state.resume_collections().await.unwrap();
 
         assert!(
             state
@@ -1435,7 +1433,8 @@ mod tests {
             .unwrap();
         let settings = Settings {
             provider: Some(crate::providers::ProviderSettings {
-                family: "ollama/openai".into(),
+                vendor: "ollama".into(),
+                protocol: Some("openai".into()),
                 model: "llama3".into(),
                 api_key: None,
                 base_url: None,

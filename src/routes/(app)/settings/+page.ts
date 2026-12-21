@@ -1,5 +1,6 @@
 import { getOcrSettings } from '#lib/api/ocr.js';
-import { describeError, listProviders } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
+import { listProviders } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { PageLoad } from './$types';
 

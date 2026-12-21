@@ -35,7 +35,7 @@ impl Peer {
         };
         config.ensure_dirs().unwrap();
         let (state, _events) = AppState::new(config).await.unwrap();
-        state.restore_configs_from_settings().await.unwrap();
+        state.resume_collections().await.unwrap();
         Self { temp, state }
     }
 

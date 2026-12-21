@@ -11,7 +11,6 @@ import {
 import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import Chat from './Chat.svelte';
-import type { ProviderStatus } from '#lib/api/provider.js';
 import { searchCoverage } from '../../tests/fixtures/pipeline';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
@@ -32,14 +31,7 @@ const collection = {
 
 const props = {
 	collection,
-	provider: {
-		vendor: 'openai',
-		model: 'private-model',
-		protocol: null,
-		has_api_key: true,
-		base_url: 'https://gateway.example:9000/v1',
-		error: null,
-	} as ProviderStatus | null,
+	provider: { error: null } as { error: string | null } | null,
 };
 
 type RenderOptions = {
@@ -159,6 +151,12 @@ describe('Chat', () => {
 			'href',
 			'/settings',
 		);
+		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+	});
+
+	it('shows why a saved model is unavailable instead of offering a prompt', async () => {
+		await renderChat('signed-out', { provider: { error: 'Sign in again.' } });
+		expect(screen.getByText('Sign in again.')).toBeVisible();
 		expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
 	});
 

@@ -1,5 +1,5 @@
 import type { ClientInit } from '@sveltejs/kit/hooks';
-import { describeError } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
 import { registerListeners } from '#lib/invalidation.js';
 
 export let listenerError: string | null = null;

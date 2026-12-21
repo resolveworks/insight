@@ -50,10 +50,8 @@ impl Config {
 pub struct Settings {
     /// Active chat provider configuration, as consumed by
     /// [`crate::providers::ProviderSettings`].
-    #[serde(default)]
     pub provider: Option<ProviderSettings>,
     /// Device-local preferences for new extraction jobs.
-    #[serde(default)]
     pub ocr: OcrPreferences,
 }
 
@@ -185,15 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_all_defaults_when_empty_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        std::fs::write(&path, "{}").unwrap();
-        let settings = Settings::load(&path).unwrap();
-        assert!(settings.provider.is_none());
-    }
-
-    #[test]
     fn load_missing_file_returns_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -202,28 +191,15 @@ mod tests {
     }
 
     #[test]
-    fn load_valid_file() {
+    fn malformed_or_incomplete_settings_are_parse_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{"provider":{"family":"anthropic/anthropic","model":"claude","api_key":"k","base_url":null}}"#,
-        )
-        .unwrap();
-        let settings = Settings::load(&path).unwrap();
-        let provider = settings.provider.expect("provider configured");
-        assert_eq!(provider.family, "anthropic/anthropic");
-        assert_eq!(provider.model, "claude");
-    }
-
-    #[test]
-    fn load_malformed_json_is_parse_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        match Settings::load(&path) {
-            Err(SettingsError::Parse { path: err_path, .. }) => assert_eq!(err_path, path),
-            other => panic!("expected parse error, got {other:?}"),
+        for contents in ["{ not json", "{}"] {
+            std::fs::write(&path, contents).unwrap();
+            match Settings::load(&path) {
+                Err(SettingsError::Parse { path: err_path, .. }) => assert_eq!(err_path, path),
+                other => panic!("expected parse error, got {other:?}"),
+            }
         }
     }
 

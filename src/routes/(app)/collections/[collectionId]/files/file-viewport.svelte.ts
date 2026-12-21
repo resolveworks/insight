@@ -1,6 +1,6 @@
 import { tick, untrack } from 'svelte';
 import { listFiles } from '#lib/api/file.js';
-import { describeError } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
 import type { FileWindow } from '#lib/types/files.js';
 
 export const FILE_WINDOW_SIZE = 80;

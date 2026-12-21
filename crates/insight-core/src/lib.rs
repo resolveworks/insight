@@ -61,7 +61,6 @@ pub use config::{Config, Settings, SettingsError, SettingsFile};
 pub use extraction::{Diagnostics, Extraction, Method};
 pub use memory::{ConversationSummary, FileConversationMemory, DEFAULT_TITLE};
 pub use pipeline::{AppEvent, Pipeline, PipelineProgress};
-pub use providers::{ModelChoice, ProviderSettings};
 pub use research::{
     Citation, EvidenceSegment, ExtractionRange, FigureHandle, FileExtraction, FileMetadata,
     FilePage, FileStatus, FileSummary, MembershipView, Passage, Research, ResearchError, SearchHit,
@@ -436,35 +435,9 @@ impl AppState {
         Ok(())
     }
 
-    /// Restore provider configuration from settings and resume existing
-    /// collections. Called once at startup.
-    ///
-    /// Subscribe to every existing collection before resuming live sync.
-    /// Verify local search independently of missing peer content.
-    ///
-    /// Fails when the persisted settings cannot be read or parsed; invalid
-    /// settings are never silently treated as an unconfigured provider.
-    pub async fn restore_configs_from_settings(&self) -> anyhow::Result<()> {
-        {
-            let _admin = self.collection_admin.enter().await?;
-            self.watch_existing_collections().await;
-        }
-
-        let settings = self.settings.load().context("failed to load settings")?;
-        if let Some(ref provider) = settings.provider {
-            match provider.validate(&self.config.data_dir).await {
-                Ok(_) => log::info!("Chat provider configured"),
-                Err(_) => log::warn!(
-                    "Configured chat provider failed validation; chat will be unavailable until it is reconfigured"
-                ),
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Subscribe to and resume live sync for every existing collection.
-    async fn watch_existing_collections(&self) {
+    /// Watch existing collections, resume live sync and verify local search at startup.
+    pub async fn resume_collections(&self) -> anyhow::Result<()> {
+        let _admin = self.collection_admin.enter().await?;
         let collections = async {
             self.storage
                 .docs()
@@ -475,10 +448,13 @@ impl AppState {
                 .await
         }
         .await;
-        let Ok(collections) = collections else {
-            log::error!("Cannot enumerate local collections for search verification");
-            self.pipeline.scan_failed().await;
-            return;
+        let collections = match collections {
+            Ok(collections) => collections,
+            Err(error) => {
+                self.pipeline.scan_failed().await;
+                return Err(error)
+                    .context("cannot enumerate local collections for search verification");
+            }
         };
         for namespace_id in &collections {
             if self.pipeline.watch(*namespace_id).await.is_err() {
@@ -516,6 +492,7 @@ impl AppState {
             "Finished startup sync setup for {} collections",
             collections.len()
         );
+        Ok(())
     }
 
     /// Start watching a namespace for pipeline events.
@@ -757,7 +734,7 @@ mod tests {
                 .sync_running
         );
 
-        target.restore_configs_from_settings().await.unwrap();
+        target.resume_collections().await.unwrap();
 
         assert!(
             target

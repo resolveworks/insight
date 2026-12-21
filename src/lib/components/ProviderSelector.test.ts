@@ -13,8 +13,7 @@ import type {
 
 const openai: ProviderChoice = {
 	vendor: 'openai',
-	sign_in: false,
-	signed_in: false,
+	signed_in: null,
 	protocols: [
 		{
 			id: 'responses',
@@ -36,8 +35,7 @@ const openai: ProviderChoice = {
 
 const local: ProviderChoice = {
 	vendor: 'ollama',
-	sign_in: false,
-	signed_in: false,
+	signed_in: null,
 	protocols: [
 		{
 			id: 'chat',
@@ -87,6 +85,7 @@ it('starts without a selected vendor and offers registered vendors and custom mo
 	const user = userEvent.setup();
 	const write = vi.fn();
 	mockIPC((cmd, args) => {
+		if (cmd === 'model_protocol') return 'responses';
 		if (cmd === 'configure_provider') write(args);
 	});
 	renderSelector();
@@ -113,11 +112,13 @@ it('starts without a selected vendor and offers registered vendors and custom mo
 
 	await screen.findByText('Provider settings saved.');
 	expect(write).toHaveBeenCalledWith({
-		vendor: 'openai',
-		model: 'my-deployment',
-		protocol: null,
-		baseUrl: null,
-		apiKey: 'secret',
+		provider: {
+			vendor: 'openai',
+			model: 'my-deployment',
+			protocol: null,
+			base_url: null,
+			api_key: 'secret',
+		},
 		keepApiKey: false,
 	});
 });
@@ -138,6 +139,7 @@ it('redacts a saved key and keeps it for a model edit at the same endpoint and p
 	const write = Promise.withResolvers<void>();
 	const configure = vi.fn();
 	mockIPC((cmd, args) => {
+		if (cmd === 'model_protocol') return 'responses';
 		if (cmd === 'configure_provider') {
 			configure(args);
 			return write.promise;
@@ -163,14 +165,17 @@ it('redacts a saved key and keeps it for a model edit at the same endpoint and p
 	expect(key()).toHaveValue('');
 	expect(key()).toHaveAccessibleDescription(/keep the saved key/);
 	expect(endpoint()).toBeVisible();
+	await user.type(endpoint(), '  ');
 	await user.selectOptions(screen.getByLabelText('Model'), 'GPT Mini');
 	await user.click(save());
 	expect(configure).toHaveBeenCalledWith({
-		vendor: 'openai',
-		model: 'gpt-mini',
-		protocol: null,
-		baseUrl: 'https://gateway.example.com',
-		apiKey: null,
+		provider: {
+			vendor: 'openai',
+			model: 'gpt-mini',
+			protocol: null,
+			base_url: 'https://gateway.example.com',
+			api_key: null,
+		},
 		keepApiKey: true,
 	});
 	expect(invalidate).not.toHaveBeenCalled();
@@ -178,6 +183,7 @@ it('redacts a saved key and keeps it for a model edit at the same endpoint and p
 	await screen.findByText('Provider settings saved.');
 	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
 	expect(screen.getByLabelText('Model name')).toHaveValue('canonical-model');
+	expect(key()).toHaveAccessibleDescription(/keep the saved key/);
 });
 
 it.each([
@@ -201,11 +207,13 @@ it.each([
 	await user.click(save());
 	await screen.findByText('Provider settings saved.');
 	expect(write).toHaveBeenCalledWith({
-		vendor: 'ollama',
-		model: 'local-model',
-		protocol: null,
-		baseUrl: null,
-		apiKey,
+		provider: {
+			vendor: 'ollama',
+			model: 'local-model',
+			protocol: null,
+			base_url: null,
+			api_key: apiKey,
+		},
 		keepApiKey: false,
 	});
 });
@@ -223,11 +231,13 @@ it('does not send an endpoint or key entered for another vendor', async () => {
 	await user.click(save());
 	await screen.findByText('Provider settings saved.');
 	expect(write).toHaveBeenCalledWith({
-		vendor: 'ollama',
-		model: 'local-model',
-		protocol: null,
-		baseUrl: null,
-		apiKey: null,
+		provider: {
+			vendor: 'ollama',
+			model: 'local-model',
+			protocol: null,
+			base_url: null,
+			api_key: null,
+		},
 		keepApiKey: false,
 	});
 });
@@ -251,6 +261,58 @@ it.each(['endpoint', 'protocol override', 'model protocol'])(
 		expect(save()).toBeDisabled();
 	},
 );
+
+it('uses the protocol Rig resolves for a custom model and ignores stale lookups', async () => {
+	const user = userEvent.setup();
+	const first = Promise.withResolvers<string>();
+	mockIPC((cmd, args) => {
+		if (cmd === 'model_protocol')
+			return (args as { model: string }).model === 'x' ? first.promise : 'chat';
+	});
+	const choice = {
+		...openai,
+		protocols: [
+			openai.protocols[0],
+			{ ...openai.protocols[1], default_url: 'https://other.example' },
+		],
+	};
+	renderSelector(status, [choice]);
+	await user.click(screen.getByText('Advanced settings'));
+	await user.selectOptions(
+		screen.getByLabelText('Model'),
+		'Enter a model name…',
+	);
+	const model = screen.getByLabelText('Model name');
+	await user.type(model, 'x');
+	expect(save()).toBeDisabled();
+	await user.type(model, 'y');
+	expect(endpoint()).toHaveAttribute('placeholder', 'https://other.example');
+	expect(key()).toBeRequired();
+	await user.type(key(), 'replacement');
+	first.resolve('responses');
+	await user.click(model);
+	expect(key()).toHaveValue('replacement');
+	expect(endpoint()).toHaveAttribute('placeholder', 'https://other.example');
+	expect(save()).toBeEnabled();
+});
+
+it('blocks saving an unresolved model until a protocol is selected', async () => {
+	const user = userEvent.setup();
+	mockIPC((cmd) => {
+		if (cmd === 'model_protocol') throw { message: 'Cannot resolve protocol' };
+	});
+	renderSelector({ ...status, model: 'private-model' });
+	expect(await screen.findByRole('alert')).toHaveTextContent(
+		'Cannot resolve protocol',
+	);
+	expect(save()).toBeDisabled();
+	await user.click(screen.getByText('Advanced settings'));
+	await user.selectOptions(screen.getByLabelText('API protocol'), 'chat');
+	expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	expect(key()).toBeRequired();
+	await user.type(key(), 'replacement');
+	expect(save()).toBeEnabled();
+});
 
 it('shows save errors without discarding changes or refreshing', async () => {
 	const user = userEvent.setup();
@@ -293,7 +355,6 @@ it('shows an unusable configuration and allows disabling it', async () => {
 
 const copilot: ProviderChoice = {
 	vendor: 'copilot',
-	sign_in: true,
 	signed_in: false,
 	protocols: [],
 	models: [{ id: 'gpt-test', name: 'GPT Test', protocol: 'chat' }],
@@ -331,6 +392,11 @@ it('shows Copilot device sign-in, opens the browser on request, and re-reads sig
 			await rerender({ providers: [copilot] });
 		});
 	await user.selectOptions(vendorSelect(), 'copilot');
+	await user.selectOptions(
+		screen.getByLabelText('Model'),
+		'Enter a model name…',
+	);
+	await user.type(screen.getByLabelText('Model name'), 'my-snapshot');
 	expect(screen.queryByLabelText('API key')).not.toBeInTheDocument();
 	expect(screen.queryByLabelText('API endpoint')).not.toBeInTheDocument();
 	expect(save()).toBeDisabled();
@@ -344,6 +410,7 @@ it('shows Copilot device sign-in, opens the browser on request, and re-reads sig
 	signIn.resolve();
 	await screen.findByText('Signed in to copilot');
 	await waitFor(() => expect(save()).toBeEnabled());
+	expect(screen.getByLabelText('Model name')).toHaveValue('my-snapshot');
 	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
 	await user.click(screen.getByRole('button', { name: 'Sign out' }));
 	await screen.findByRole('button', { name: 'Sign in with copilot' });

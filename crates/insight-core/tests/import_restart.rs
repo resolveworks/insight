@@ -82,7 +82,7 @@ async fn hold_search_writer(app: &App) -> oneshot::Sender<()> {
 async fn reopen_at_startup(dir: &Path) -> App {
     // App::at calls AppState::new, but does not restore the startup config.
     let app = App::at(dir).await;
-    app.state.restore_configs_from_settings().await.unwrap();
+    app.state.resume_collections().await.unwrap();
     app
 }
 

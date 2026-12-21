@@ -6,7 +6,7 @@ import {
 	loadConversation,
 	startChat,
 } from '#lib/api/conversation.js';
-import { describeError } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
 import type {
 	ChatEvent,
 	ConversationSummary,

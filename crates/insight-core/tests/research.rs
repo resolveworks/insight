@@ -1116,7 +1116,7 @@ async fn startup_repairs_index_from_ready_evidence_and_removes_orphans() {
     app.stop().await;
 
     let app = App::at(temp.path()).await;
-    app.state.restore_configs_from_settings().await.unwrap();
+    app.state.resume_collections().await.unwrap();
     app.wait_for_pipeline_idle(namespace).await;
     app.wait_for_pipeline_idle(other).await;
 

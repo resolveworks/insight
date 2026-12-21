@@ -6,7 +6,7 @@ import {
 	trashFiles,
 	restoreFiles,
 } from '#lib/api/file.js';
-import { describeError } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
 import type { FileBatchReport, FileWindow } from '#lib/types/files.js';
 
 // A large move can outlive the listing that started it.

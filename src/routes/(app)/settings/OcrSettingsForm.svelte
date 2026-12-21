@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { setOcrPreferences } from '#lib/api/ocr.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 	import OcrPreferenceFields from '#lib/components/OcrPreferenceFields.svelte';

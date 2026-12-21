@@ -2,7 +2,7 @@
 	import Modal from './Modal.svelte';
 	import CollectionInvitation from './CollectionInvitation.svelte';
 	import { shareCollection } from '#lib/api/collection.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 
 	interface Props {
 		collectionId: string;

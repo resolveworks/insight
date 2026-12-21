@@ -1,7 +1,9 @@
 //! Desktop sign-in for Rig's ChatGPT and GitHub Copilot subscriptions.
 
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
+use chatgpt::auth::Authenticator as ChatGptAuth;
+use copilot::auth::Authenticator as CopilotAuth;
 use rig_core::catalog::ModelSpec;
 use rig_core::client::signed_in::SignedInModel;
 use rig_core::providers::auth::{AuthError, DeviceCodeHandler, FileTokenStore, TokenStore};
@@ -28,22 +30,6 @@ pub struct SignInPrompt {
     pub code: Option<String>,
 }
 
-/// Why a signed-in model handler could not be built.
-#[derive(Debug, thiserror::Error)]
-pub enum SubscriptionModelError {
-    /// The model belongs to another vendor, which must not receive this credential.
-    #[error("{subscription} credentials cannot be used with model '{model}'")]
-    WrongVendor {
-        /// The subscription's vendor ID.
-        subscription: &'static str,
-        /// The requested model's catalog reference.
-        model: String,
-    },
-    /// Rig could not construct the model.
-    #[error(transparent)]
-    Connect(#[from] ConnectError),
-}
-
 impl Subscription {
     /// Recognize a subscription by its canonical Rig vendor ID.
     pub fn for_vendor(vendor: &str) -> Option<Self> {
@@ -54,7 +40,7 @@ impl Subscription {
         }
     }
 
-    pub(super) fn vendor(self) -> &'static str {
+    fn vendor(self) -> &'static str {
         match self {
             Self::ChatGpt => chatgpt::PROVIDER_NAME,
             Self::Copilot => copilot::PROVIDER_NAME,
@@ -77,10 +63,9 @@ impl Subscription {
     pub async fn sign_in(
         self,
         data_dir: &Path,
-        prompt: impl Fn(SignInPrompt) + Send + Sync + 'static,
+        prompt: impl Fn(SignInPrompt) + Clone + Send + Sync + 'static,
     ) -> Result<(), AuthError> {
-        let prompt = Arc::new(prompt);
-        let device_prompt = Arc::clone(&prompt);
+        let device_prompt = prompt.clone();
         let device = DeviceCodeHandler::new(move |code| {
             device_prompt(SignInPrompt {
                 url: code.verification_uri,
@@ -91,8 +76,8 @@ impl Subscription {
         let http = rig::rig_reqwest::shared();
         match self {
             Self::ChatGpt => {
-                use chatgpt::auth::{AuthSource, Authenticator, SignInMethod};
-                Authenticator::new(AuthSource::OAuth, store, device, true)
+                use chatgpt::auth::{AuthSource, SignInMethod};
+                ChatGptAuth::new(AuthSource::OAuth, store, device, true)
                     .with_app_name("Insight")
                     .sign_in(&http, SignInMethod::Browser, move |event| {
                         if let chatgpt::auth::SignInPrompt::Browser(page) = event {
@@ -105,8 +90,7 @@ impl Subscription {
                     .await?;
             }
             Self::Copilot => {
-                use copilot::auth::{AuthSource, Authenticator};
-                Authenticator::new(AuthSource::OAuth, store, device, true)
+                CopilotAuth::new(copilot::auth::AuthSource::OAuth, store, device, true)
                     .auth_context(&http)
                     .await?;
             }
@@ -120,15 +104,9 @@ impl Subscription {
         let store = token_store(data_dir);
         match self {
             Self::ChatGpt => {
-                use chatgpt::auth::{AuthSource, Authenticator};
-                Authenticator::new(
-                    AuthSource::OAuth,
-                    store,
-                    DeviceCodeHandler::default(),
-                    false,
-                )
-                .sign_out(&rig::rig_reqwest::shared())
-                .await?;
+                chatgpt_auth(store)
+                    .sign_out(&rig::rig_reqwest::shared())
+                    .await?;
             }
             Self::Copilot => {
                 let key = self.vendor();
@@ -138,37 +116,39 @@ impl Subscription {
         }
         Ok(())
     }
+}
 
-    /// Build a handler with a fresh authenticator for this subscription's model.
-    /// Requests can refresh stored credentials but never prompt for sign-in.
-    pub fn handler(
-        self,
-        data_dir: &Path,
-        spec: ModelSpec,
-    ) -> Result<ErasedHandler, SubscriptionModelError> {
-        if spec.provider.vendor() != self.vendor() {
-            return Err(SubscriptionModelError::WrongVendor {
-                subscription: self.vendor(),
-                model: spec.reference(),
-            });
+fn chatgpt_auth(store: FileTokenStore) -> ChatGptAuth {
+    let device = DeviceCodeHandler::default();
+    ChatGptAuth::new(chatgpt::auth::AuthSource::OAuth, store, device, false)
+}
+
+/// Use a subscription only for its own vendor, without prompting during Research.
+pub(super) fn handler(
+    data_dir: &Path,
+    resolved: &super::ResolvedModel<'_>,
+) -> Result<Option<ErasedHandler>, ConnectError> {
+    let Some(plan) = Subscription::for_vendor(resolved.provider.vendor()) else {
+        return Ok(None);
+    };
+    let mut spec = resolved
+        .facts
+        .spec()
+        .cloned()
+        .unwrap_or_else(|| ModelSpec::new(resolved.provider, resolved.model));
+    spec.id = resolved.model.into(); // Keep a dated snapshot's exact ID.
+    let http = rig::rig_reqwest::shared();
+    let store = token_store(data_dir);
+    Ok(Some(match plan {
+        Subscription::ChatGpt => {
+            ErasedHandler::new(SignedInModel::new(spec, chatgpt_auth(store), http)?)
         }
-
-        let store = token_store(data_dir);
-        let http = rig::rig_reqwest::shared();
-        let device = DeviceCodeHandler::default();
-        Ok(match self {
-            Self::ChatGpt => {
-                use chatgpt::auth::{AuthSource, Authenticator};
-                let auth = Authenticator::new(AuthSource::OAuth, store, device, false);
-                ErasedHandler::new(SignedInModel::new(spec, auth, http)?)
-            }
-            Self::Copilot => {
-                use copilot::auth::{AuthSource, Authenticator};
-                let auth = Authenticator::new(AuthSource::OAuth, store, device, false);
-                ErasedHandler::new(SignedInModel::new(spec, auth, http)?)
-            }
-        })
-    }
+        Subscription::Copilot => {
+            let device = DeviceCodeHandler::default();
+            let auth = CopilotAuth::new(copilot::auth::AuthSource::OAuth, store, device, false);
+            ErasedHandler::new(SignedInModel::new(spec, auth, http)?)
+        }
+    }))
 }
 
 fn token_store(data_dir: &Path) -> FileTokenStore {
@@ -178,7 +158,6 @@ fn token_store(data_dir: &Path) -> FileTokenStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::catalog::Catalog;
 
     #[tokio::test]
     async fn copilot_sign_out_forgets_only_its_credentials_in_this_data_dir() {
@@ -201,17 +180,5 @@ mod tests {
             .signed_in(other_app.path())
             .await
             .unwrap());
-    }
-
-    #[test]
-    fn subscription_rejects_another_vendors_model() {
-        let app = tempfile::tempdir().unwrap();
-        let spec = Catalog::builtin().resolve("openai/gpt-4o").unwrap().spec;
-        for subscription in [Subscription::ChatGpt, Subscription::Copilot] {
-            assert!(matches!(
-                subscription.handler(app.path(), spec.clone()),
-                Err(SubscriptionModelError::WrongVendor { .. })
-            ));
-        }
     }
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { createCollection, joinCollection } from '#lib/api/collection.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';
 	import Input from './Input.svelte';

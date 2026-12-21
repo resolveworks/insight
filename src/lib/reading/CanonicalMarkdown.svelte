@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { getFileFigure } from '#lib/api/file.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import type { FileExtraction, SourceRange } from '#lib/types/files.js';
 	import { renderCanonicalMarkdown } from './canonical-markdown.js';
 

@@ -257,8 +257,7 @@ it('loads model choices even when the OCR settings read fails', async () => {
 			return [
 				{
 					vendor: 'ollama',
-					sign_in: false,
-					signed_in: false,
+					signed_in: null,
 					protocols: [
 						{
 							id: 'openai',

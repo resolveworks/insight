@@ -1,5 +1,4 @@
 <script lang="ts">
-	import type { ProviderStatus } from '#lib/api/provider.js';
 	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import Button from './Button.svelte';
@@ -21,7 +20,7 @@
 	type Props = {
 		collection: Collection;
 		conversation: Conversation;
-		provider: ProviderStatus | null;
+		provider: { error: string | null } | null;
 		scrollElement?: HTMLElement;
 		composer?: HTMLTextAreaElement;
 	};

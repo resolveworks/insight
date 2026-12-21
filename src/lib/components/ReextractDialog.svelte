@@ -3,7 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { reextractFiles } from '#lib/api/file.js';
 	import { getOcrSettings } from '#lib/api/ocr.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import type { OcrPreferences } from '#lib/types/ocr.js';
 	import Alert from './Alert.svelte';
 	import Button from './Button.svelte';

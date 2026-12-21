@@ -5,20 +5,22 @@ pub mod subscriptions;
 
 use std::path::Path;
 
-use rig_core::catalog::{Catalog, ModelSpec};
+use rig_core::catalog::{Catalog, ModelFacts};
 use rig_core::completion::ReplayTarget;
 use rig_core::providers::gemini;
 use rig_core::providers::openai::wire::OpenAiWire;
-use rig_core::providers::registry::{ProviderConfig, ProviderId};
+use rig_core::providers::registry::{ConnectError, Format, ProviderConfig, ProviderId};
 use rig_core::serve::ErasedHandler;
 use serde::{Deserialize, Serialize};
 use subscriptions::Subscription;
 
 /// The saved configuration. Only the redacted [`ProviderStatus`] reaches the UI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSettings {
-    /// A vendor for automatic selection, or `vendor/protocol` for an override.
-    pub family: String,
+    /// Registered vendor.
+    pub vendor: String,
+    /// Explicit protocol, otherwise Rig selects it from the model.
+    pub protocol: Option<String>,
     /// Provider-side model identifier.
     pub model: String,
     /// API key, never a subscription credential.
@@ -42,35 +44,24 @@ pub struct ProviderStatus {
 /// One vendor and the configuration choices supplied by Rig.
 #[derive(Serialize)]
 pub struct ProviderChoice {
-    /// Stable provider identifier.
-    pub vendor: &'static str,
-    /// Whether this provider uses account sign-in instead of an API key.
-    pub sign_in: bool,
-    /// Whether Insight has stored a sign-in on this device.
-    pub signed_in: bool,
-    /// Available protocols, default first.
-    pub protocols: Vec<Protocol>,
-    /// Suggested research models, not an allowlist.
-    pub models: Vec<ModelChoice>,
+    vendor: &'static str,
+    // None for providers that don't use account sign-in.
+    signed_in: Option<bool>,
+    protocols: Vec<Protocol>,
+    models: Vec<ModelChoice>,
 }
 
-/// One registered protocol's configuration requirements.
 #[derive(Serialize)]
-pub struct Protocol {
-    /// Identifier used for an explicit protocol override.
-    pub id: &'static str,
-    /// The endpoint used without an override, if one exists.
-    pub default_url: Option<String>,
-    /// Whether an API key is required.
-    pub requires_key: bool,
+struct Protocol {
+    id: &'static str,
+    default_url: Option<String>,
+    requires_key: bool,
 }
 
-/// One suggested model.
 #[derive(Serialize)]
-pub struct ModelChoice {
-    /// Provider-side model identifier.
-    pub id: String,
-    name: String,
+struct ModelChoice {
+    id: &'static str,
+    name: &'static str,
     protocol: &'static str,
 }
 
@@ -103,7 +94,7 @@ pub enum ProviderRegistryError {
     Auth(#[from] rig_core::providers::auth::AuthError),
     /// Rig could not build the signed-in handler.
     #[error(transparent)]
-    Subscription(#[from] subscriptions::SubscriptionModelError),
+    Subscription(#[from] ConnectError),
 }
 
 fn protocol(id: ProviderId) -> Protocol {
@@ -122,13 +113,14 @@ pub async fn choices(data_dir: &Path) -> Result<Vec<ProviderChoice>, ProviderReg
     let mut choices = Vec::new();
     for id in ProviderId::all().filter(|id| ProviderId::catalog(id.vendor()) == Some(*id)) {
         let vendor = id.vendor();
-        let plan = Subscription::for_vendor(vendor);
-        let signed_in = match plan {
-            Some(plan) => plan.signed_in(data_dir).await?,
-            None => false,
+        let (signed_in, protocols) = match Subscription::for_vendor(vendor) {
+            Some(plan) => (Some(plan.signed_in(data_dir).await?), Vec::new()),
+            None => {
+                let mut ids: Vec<_> = ProviderId::vendor_selections(vendor).collect();
+                ids.sort_by_key(|p| *p != id);
+                (None, ids.into_iter().map(protocol).collect())
+            }
         };
-        let mut protocols: Vec<_> = ProviderId::vendor_selections(vendor).collect();
-        protocols.sort_by_key(|p| *p != id);
         let models = Catalog::builtin()
             .iter()
             .filter(|s| {
@@ -138,16 +130,15 @@ pub async fn choices(data_dir: &Path) -> Result<Vec<ProviderChoice>, ProviderReg
                     && s.tools
             })
             .map(|s| ModelChoice {
-                id: s.id.clone(),
-                name: s.display_name.clone(),
+                id: &s.id,
+                name: &s.display_name,
                 protocol: s.format().expect("registered model protocol").as_str(),
             })
             .collect();
         choices.push(ProviderChoice {
             vendor,
-            sign_in: plan.is_some(),
             signed_in,
-            protocols: protocols.into_iter().map(protocol).collect(),
+            protocols,
             models,
         });
     }
@@ -155,33 +146,50 @@ pub async fn choices(data_dir: &Path) -> Result<Vec<ProviderChoice>, ProviderReg
     Ok(choices)
 }
 
+struct ResolvedModel<'a> {
+    provider: ProviderId,
+    model: &'a str,
+    facts: ModelFacts,
+}
+
+fn resolve<'a>(
+    vendor: &str,
+    model: &'a str,
+    protocol: Option<&str>,
+) -> Result<ResolvedModel<'a>, ProviderRegistryError> {
+    let primary = ProviderId::catalog(vendor)
+        .filter(ProviderId::is_registered)
+        .ok_or_else(|| ProviderRegistryError::Unknown(vendor.into()))?;
+    let facts = Catalog::builtin().facts(primary, model);
+    let provider = match protocol {
+        None => facts.spec().map_or(primary, |s| s.provider),
+        Some(name) => Format::named(name)
+            .and_then(|format| ProviderId::new(vendor, format))
+            .ok_or_else(|| ProviderRegistryError::Unknown(format!("{vendor}/{name}")))?,
+    };
+    Ok(ResolvedModel {
+        provider,
+        model,
+        facts,
+    })
+}
+
+/// Rig's automatic protocol for a manually entered model, including dated snapshots.
+pub fn model_protocol(vendor: &str, model: &str) -> Result<&'static str, ProviderRegistryError> {
+    let id = resolve(vendor, model, None)?.provider;
+    Ok(id.format().expect("registered protocol").as_str())
+}
+
 impl ProviderSettings {
-    /// The vendor independent of any protocol override.
-    fn vendor(&self) -> &str {
-        self.family.split('/').next().unwrap_or_default()
-    }
-
-    fn selection(&self) -> Result<ProviderId, ProviderRegistryError> {
-        let id = if self.family.contains('/') {
-            ProviderId::resolve(&self.family).ok()
-        } else {
-            ProviderId::catalog(&self.family)
-                .filter(ProviderId::is_registered)
-                .map(|id| {
-                    Catalog::builtin()
-                        .get(id, &self.model)
-                        .map_or(id, |r| r.spec.provider)
-                })
-        };
-        id.ok_or_else(|| ProviderRegistryError::Unknown(self.family.clone()))
-    }
-
     /// Keep a stored key only on the same vendor, protocol and endpoint.
     pub fn retain_key(&mut self, saved: Option<&Self>) -> Result<(), ProviderRegistryError> {
         let saved = saved.ok_or(ProviderRegistryError::KeyMismatch)?;
-        if self.family != saved.family
+        if self.vendor != saved.vendor
+            || self.protocol != saved.protocol
             || self.base_url != saved.base_url
-            || self.selection()? != saved.selection()?
+            || (self.protocol.is_none()
+                && model_protocol(&self.vendor, &self.model)?
+                    != model_protocol(&saved.vendor, &saved.model)?)
         {
             return Err(ProviderRegistryError::KeyMismatch);
         }
@@ -191,83 +199,71 @@ impl ProviderSettings {
 
     /// Validate locally, without an authentication request or model probe.
     pub async fn validate(&self, data_dir: &Path) -> Result<(), ProviderRegistryError> {
-        self.build(data_dir)?;
-        if let Some(plan) = Subscription::for_vendor(self.vendor()) {
+        let (config, _) = self.configure()?;
+        if let Some(plan) = Subscription::for_vendor(config.vendor()) {
             if !plan.signed_in(data_dir).await? {
-                return Err(ProviderRegistryError::SignedOut(plan.vendor()));
+                return Err(ProviderRegistryError::SignedOut(config.vendor()));
             }
         }
         Ok(())
     }
 
     /// Expose a single consistent snapshot without the saved secret.
-    pub async fn status(&self, data_dir: &Path) -> ProviderStatus {
+    pub async fn status(self, data_dir: &Path) -> ProviderStatus {
         ProviderStatus {
-            vendor: self.vendor().into(),
-            model: self.model.clone(),
-            protocol: self.family.split_once('/').map(|(_, p)| p.into()),
-            has_api_key: self.api_key.is_some(),
-            base_url: self.base_url.clone(),
             error: self.validate(data_dir).await.err().map(|e| e.to_string()),
+            vendor: self.vendor,
+            model: self.model,
+            protocol: self.protocol,
+            has_api_key: self.api_key.is_some(),
+            base_url: self.base_url,
         }
+    }
+
+    fn configure(&self) -> Result<(ProviderConfig, ResolvedModel<'_>), ProviderRegistryError> {
+        use ProviderRegistryError as Error;
+        if self.model.trim().is_empty() {
+            return Err(Error::MissingModel);
+        }
+        let resolved = resolve(&self.vendor, &self.model, self.protocol.as_deref())?;
+        let id = resolved.provider;
+        let subscription = Subscription::for_vendor(id.vendor()).is_some();
+        let key = self.api_key.as_deref().unwrap_or_default();
+        if subscription
+            && (self.api_key.is_some() || self.base_url.is_some() || self.protocol.is_some())
+        {
+            return Err(Error::SignInOnly);
+        }
+        if !subscription && id.requires_credential() && key.trim().is_empty() {
+            return Err(Error::MissingApiKey(id.vendor()));
+        }
+        let mut config = id.config(key).expect("registered provider");
+        if let Some(url) = &self.base_url {
+            config = config.with_base_url(url);
+        }
+        if config.base_url().trim().is_empty() {
+            return Err(Error::MissingBaseUrl(id.vendor()));
+        }
+        Ok((config, resolved))
     }
 
     /// Build a per-run handler. Rig refreshes subscription credentials per request.
     pub(crate) fn build(&self, data_dir: &Path) -> Result<BuiltModel, ProviderRegistryError> {
-        use ProviderRegistryError as Error;
-        let model = self.model.trim();
-        if model.is_empty() {
-            return Err(Error::MissingModel);
-        }
-        let id = self.selection()?;
-        let plan = Subscription::for_vendor(id.vendor());
-        let key = self.api_key.as_deref().unwrap_or_default().trim();
-        let custom = self
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty());
-        if plan.is_some() && (!key.is_empty() || custom.is_some() || self.family.contains('/')) {
-            return Err(Error::SignInOnly);
-        }
-        if plan.is_none() && id.requires_credential() && key.is_empty() {
-            return Err(Error::MissingApiKey(id.vendor()));
-        }
-        let mut config = id.config(key).expect("registered provider");
-        if let Some(url) = custom {
-            config = config.with_base_url(url);
-        }
-        if config.base_url().is_empty() {
-            return Err(Error::MissingBaseUrl(id.vendor()));
-        }
-        let catalog = Catalog::builtin();
-        let facts = catalog.facts(id, model);
+        let (config, resolved) = self.configure()?;
+        let model = resolved.model;
         let accepts = match &config {
-            ProviderConfig::OpenAi(provider) => {
-                match OpenAiWire::new(provider.clone(), model).with_facts(facts.clone()) {
-                    OpenAiWire::Chat(wire) => wire.accepts(model),
-                    OpenAiWire::Responses(wire) => wire.accepts(model),
-                }
-            }
-            ProviderConfig::Anthropic(provider) => provider
-                .completion(model)
-                .with_facts(facts.clone())
-                .accepts(model),
+            ProviderConfig::OpenAi(provider) => match OpenAiWire::new(provider.clone(), model) {
+                OpenAiWire::Chat(wire) => wire.accepts(model),
+                OpenAiWire::Responses(wire) => wire.accepts(model),
+            },
+            ProviderConfig::Anthropic(provider) => provider.completion(model).accepts(model),
             ProviderConfig::Gemini(provider) => {
-                gemini::completion::GenerateContent::new(provider.clone(), model)
-                    .with_facts(facts.clone())
-                    .accepts(model)
+                gemini::completion::GenerateContent::new(provider.clone(), model).accepts(model)
             }
         };
-        let handler = if let Some(plan) = plan {
-            let mut spec = catalog
-                .get(id, model)
-                .map_or_else(|| ModelSpec::new(id, model), |r| r.spec.clone());
-            spec.id = model.into(); // Preserve a dated snapshot matched to its base model.
-            plan.handler(data_dir, spec)?
-        } else {
-            config.completion_handler(model, model, rig::rig_reqwest::shared(), facts)
-        };
+        let handler = subscriptions::handler(data_dir, &resolved)?.unwrap_or_else(|| {
+            config.completion_handler(model, model, rig::rig_reqwest::shared(), resolved.facts)
+        });
         Ok(BuiltModel {
             handler,
             native_images: accepts.user_images || accepts.tool_result_images,
@@ -284,9 +280,10 @@ pub(crate) struct BuiltModel {
 mod tests {
     use super::*;
 
-    fn settings(family: &str, api_key: Option<&str>, base_url: Option<&str>) -> ProviderSettings {
+    fn settings(vendor: &str, api_key: Option<&str>, base_url: Option<&str>) -> ProviderSettings {
         ProviderSettings {
-            family: family.into(),
+            vendor: vendor.into(),
+            protocol: None,
             model: "test-model".into(),
             api_key: api_key.map(Into::into),
             base_url: base_url.map(Into::into),
@@ -299,22 +296,26 @@ mod tests {
         let list = choices(dir.path()).await.unwrap();
         assert!(list.windows(2).all(|p| p[0].vendor < p[1].vendor));
         let find = |vendor: &str| list.iter().find(|p| p.vendor == vendor).unwrap();
-        let local = find("ollama");
-        assert_eq!(local.protocols[0].id, "openai");
-        assert_eq!(local.protocols.len(), 2);
-        assert!(!local.protocols[0].requires_key);
-        assert!(local.protocols[0].default_url.is_some());
-        assert!(find("azure.openai").protocols[0].default_url.is_none());
-        let openai = find("openai");
-        assert!(openai.protocols[0].requires_key);
-        assert!(openai.models.iter().any(|m| m.id == "gpt-4o"));
-        assert!(!openai
-            .models
-            .iter()
-            .any(|m| m.id.starts_with("text-embedding-") || m.id == "gpt-4"));
+        for choice in &list {
+            if choice.signed_in.is_none() {
+                let primary = ProviderId::catalog(choice.vendor).unwrap();
+                assert_eq!(choice.protocols[0].id, primary.format().unwrap().as_str());
+                assert_eq!(
+                    choice.protocols[0].requires_key,
+                    primary.requires_credential()
+                );
+            }
+            for model in &choice.models {
+                let spec = Catalog::builtin()
+                    .get_exact(ProviderId::catalog(choice.vendor).unwrap(), model.id)
+                    .unwrap();
+                assert!(spec.tools && !spec.deprecated && spec.details.kind.is_none());
+            }
+        }
         for vendor in ["chatgpt", "copilot"] {
             let choice = find(vendor);
-            assert!(choice.sign_in && !choice.signed_in);
+            assert_eq!(choice.signed_in, Some(false));
+            assert!(choice.protocols.is_empty());
             assert!(
                 !choice.models.is_empty(),
                 "{vendor} has no suggested models"
@@ -372,16 +373,13 @@ mod tests {
 
     #[test]
     fn native_images_follow_the_configured_model() {
-        for (family, model, accepts_images) in [
-            ("openai/openai", "gpt-4o", true),
-            ("anthropic/anthropic", "claude-sonnet-4-6", true),
-            ("gcp.gemini/gemini", "gemini-3-flash-preview", true),
-            ("gcp.gemini/gemini", "gemini-2.5-flash", true),
-            ("ollama/openai", "gemma3", true),
-            ("deepseek/openai", "deepseek-flash", true),
-            ("deepseek/openai", "deepseek-v4-pro", false),
+        for (vendor, model, accepts_images) in [
+            ("openai", "gpt-4o", true),
+            ("anthropic", "claude-sonnet-4-6", true),
+            ("gcp.gemini", "gemini-2.5-flash", true),
+            ("deepseek", "deepseek-v4-pro", false),
         ] {
-            let mut provider = settings(family, Some("test-key"), None);
+            let mut provider = settings(vendor, Some("test-key"), None);
             provider.model = model.into();
             assert_eq!(
                 provider
@@ -389,7 +387,7 @@ mod tests {
                     .unwrap()
                     .native_images,
                 accepts_images,
-                "{family}: {model}"
+                "{vendor}: {model}"
             );
         }
     }
@@ -397,7 +395,7 @@ mod tests {
     #[test]
     fn native_images_do_not_depend_on_the_endpoint_address() {
         for url in ["http://localhost:8080/v1", "https://example.com/v1"] {
-            let provider = settings("llamacpp/openai", None, Some(url));
+            let provider = settings("llamacpp", None, Some(url));
             assert!(
                 provider
                     .build(tempfile::tempdir().unwrap().path())

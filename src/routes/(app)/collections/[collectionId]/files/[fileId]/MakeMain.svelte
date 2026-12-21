@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { selectExtraction } from '#lib/api/file.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import Alert from '#lib/components/Alert.svelte';
 	import Button from '#lib/components/Button.svelte';
 

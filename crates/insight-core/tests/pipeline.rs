@@ -171,7 +171,7 @@ async fn interrupted_staging_does_not_publish_on_restart() {
     state.shutdown().await.unwrap();
     drop(state);
     let (state, _events) = AppState::new(config).await.unwrap();
-    state.restore_configs_from_settings().await.unwrap();
+    state.resume_collections().await.unwrap();
     wait_for_pipeline_idle(&state, &ns.to_string()).await;
     assert!(!state
         .storage

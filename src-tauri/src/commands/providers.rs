@@ -45,26 +45,19 @@ pub async fn get_provider_status(
     })
 }
 
+/// Resolve the protocol without contacting a provider.
+#[tauri::command]
+pub fn model_protocol(vendor: &str, model: &str) -> CommandResult<&'static str> {
+    Ok(providers::model_protocol(vendor, model)?)
+}
+
 /// Validate and save the complete model configuration without contacting the provider.
 #[tauri::command]
 pub async fn configure_provider(
-    vendor: String,
-    model: String,
-    protocol: Option<String>,
-    api_key: Option<String>,
-    base_url: Option<String>,
+    mut provider: ProviderSettings,
     keep_api_key: bool,
     state: State<'_, AppState>,
 ) -> CommandResult<()> {
-    let mut provider = ProviderSettings {
-        family: match protocol {
-            Some(protocol) => format!("{vendor}/{protocol}"),
-            None => vendor,
-        },
-        model: model.trim().into(),
-        api_key,
-        base_url,
-    };
     if keep_api_key {
         provider.retain_key(state.settings.load().storage_err()?.provider.as_ref())?;
     }
@@ -102,14 +95,16 @@ pub async fn sign_in_provider(
         *active = Some(cancel.clone());
     }
     let disconnected = cancel.clone();
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(CommandError::external("Sign-in cancelled.")),
-        result = plan.sign_in(&state.config.data_dir, move |prompt| {
-            if on_prompt.send(prompt).is_err() { disconnected.cancel(); }
-        }) => result.external_err(),
-    };
+    let sign_in = plan.sign_in(&state.config.data_dir, move |prompt| {
+        if on_prompt.send(prompt).is_err() {
+            disconnected.cancel();
+        }
+    });
+    let result = cancel.run_until_cancelled(sign_in).await;
     *pending.0.lock().expect("sign-in lock poisoned") = None;
     result
+        .ok_or_else(|| CommandError::external("Sign-in cancelled."))?
+        .external_err()
 }
 
 /// Stop waiting for the browser or device authorization.

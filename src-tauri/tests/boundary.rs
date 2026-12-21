@@ -73,6 +73,7 @@ impl Boundary {
                 commands::files::select_extraction,
                 commands::ocr::get_ocr_settings,
                 commands::ocr::set_ocr_preferences,
+                commands::providers::model_protocol,
                 commands::providers::configure_provider,
                 commands::providers::get_provider_status,
                 commands::providers::disable_provider,
@@ -352,12 +353,15 @@ fn fixture_path(name: &str) -> PathBuf {
 fn saved_key_stays_private_and_only_follows_a_model_edit_on_the_same_route() {
     let app = Boundary::new();
     let mut args = json!({
-        "vendor": "openai", "protocol": null, "model": "gpt-4o",
-        "apiKey": "secret", "baseUrl": "https://gateway.example:8443/v1", "keepApiKey": false
+        "provider": {
+            "vendor": "openai", "protocol": null, "model": "gpt-4o",
+            "api_key": "secret", "base_url": "https://gateway.example:8443/v1"
+        },
+        "keepApiKey": false
     });
     app.call("configure_provider", args.clone()).unwrap();
-    args["model"] = json!("private/deployment:2");
-    args["apiKey"] = Value::Null;
+    args["provider"]["model"] = json!("private/deployment:2");
+    args["provider"]["api_key"] = Value::Null;
     args["keepApiKey"] = json!(true);
     app.call("configure_provider", args.clone()).unwrap();
     let status = || app.call("get_provider_status", json!({})).unwrap();
@@ -368,17 +372,47 @@ fn saved_key_stays_private_and_only_follows_a_model_edit_on_the_same_route() {
     assert!(!saved.to_string().contains("secret"));
     for (field, value) in [
         ("vendor", json!("ollama")),
-        ("baseUrl", Value::Null),
+        ("base_url", Value::Null),
         ("protocol", json!("openai")),
     ] {
         let mut changed = args.clone();
-        changed[field] = value;
+        changed["provider"][field] = value;
         let error = app.call_err("configure_provider", changed);
         assert_eq!(error["code"], "external_error");
         assert_eq!(status(), saved);
     }
     app.call("disable_provider", json!({})).unwrap();
     assert!(status().is_null());
+}
+
+#[test]
+fn automatic_protocol_matches_key_retention_for_dated_models() {
+    let app = Boundary::new();
+    let protocol = |model: &str| {
+        app.call(
+            "model_protocol",
+            json!({"vendor":"opencode", "model": model}),
+        )
+        .unwrap()
+    };
+    let snapshot = "claude-sonnet-4-6-20260101";
+    assert_eq!(protocol(snapshot), protocol("claude-sonnet-4-6"));
+    assert_ne!(protocol(snapshot), protocol("gpt-5"));
+    let mut args = json!({
+        "provider": {"vendor": "opencode", "model": snapshot, "api_key": "secret"},
+        "keepApiKey": false
+    });
+    app.call("configure_provider", args.clone()).unwrap();
+    args["keepApiKey"] = json!(true);
+    args["provider"]["api_key"] = Value::Null;
+    args["provider"]["model"] = json!("claude-sonnet-4-6");
+    app.call("configure_provider", args.clone()).unwrap();
+    args["provider"]["model"] = json!("gpt-5");
+    let error = app.call_err("configure_provider", args);
+    assert_eq!(
+        error["message"],
+        "Enter the API key for the new provider or endpoint."
+    );
 }
 
 #[test]

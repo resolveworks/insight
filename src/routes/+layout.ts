@@ -4,7 +4,8 @@
 // See: https://v2.tauri.app/start/frontend/sveltekit/ for more info
 import { invoke } from '@tauri-apps/api/core';
 import type { LayoutLoad } from './$types';
-import { describeError, type ProviderStatus } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
+import type { ProviderStatus } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 
 export const ssr = false;

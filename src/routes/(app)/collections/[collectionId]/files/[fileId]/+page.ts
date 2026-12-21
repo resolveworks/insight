@@ -3,7 +3,7 @@ import {
 	getFileExtraction,
 	getExtractionHistory,
 } from '#lib/api/file.js';
-import { describeError } from '#lib/api/provider.js';
+import { describeError } from '#lib/api/error.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { PageLoad } from './$types';
 

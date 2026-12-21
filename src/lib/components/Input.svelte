@@ -8,7 +8,6 @@
 		type?: 'text' | 'password';
 		placeholder?: string;
 		required?: boolean;
-		oninput?: (value: string) => void;
 		autofocus?: boolean;
 		readonly?: boolean;
 		disabled?: boolean;
@@ -22,7 +21,6 @@
 		type = 'text',
 		placeholder,
 		required,
-		oninput,
 		autofocus = false,
 		readonly = false,
 		disabled = false,
@@ -38,7 +36,6 @@
 			{type}
 			{placeholder}
 			{required}
-			oninput={(event) => oninput?.(event.currentTarget.value)}
 			autofocus={autofocus || undefined}
 			{readonly}
 			{disabled}

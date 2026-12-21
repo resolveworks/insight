@@ -1,13 +1,18 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { refreshProvider } from '#lib/invalidation.js';
 
-/** The active model configuration supplied by the root load, without secrets. */
-export interface ProviderStatus {
+/** The provider configuration stored in the settings file. */
+export interface ProviderSettings {
 	vendor: string;
 	model: string;
 	protocol: string | null;
-	has_api_key: boolean;
 	base_url: string | null;
+	api_key: string | null;
+}
+
+/** The active model configuration supplied by the root load, without secrets. */
+export interface ProviderStatus extends Omit<ProviderSettings, 'api_key'> {
+	has_api_key: boolean;
 	error: string | null;
 }
 
@@ -20,8 +25,8 @@ export interface ProviderProtocol {
 /** One vendor from the provider catalog. The first protocol is its default. */
 export interface ProviderChoice {
 	vendor: string;
-	sign_in: boolean;
-	signed_in: boolean;
+	/** null for providers without account sign-in. */
+	signed_in: boolean | null;
 	protocols: ProviderProtocol[];
 	models: { id: string; name: string; protocol: string }[];
 }
@@ -36,16 +41,17 @@ export function listProviders(): Promise<ProviderChoice[]> {
 	return invoke('list_providers');
 }
 
+/** Resolve an unlisted name through the same catalog as Research. */
+export function modelProtocol(vendor: string, model: string): Promise<string> {
+	return invoke('model_protocol', { vendor, model });
+}
+
 /** Save the model configuration, then re-read it. */
-export async function configureProvider(opts: {
-	vendor: string;
-	model: string;
-	protocol: string | null;
-	baseUrl: string | null;
-	apiKey: string | null;
-	keepApiKey: boolean;
-}): Promise<void> {
-	await invoke('configure_provider', opts);
+export async function configureProvider(
+	provider: ProviderSettings,
+	keepApiKey: boolean,
+): Promise<void> {
+	await invoke('configure_provider', { provider, keepApiKey });
 	await refreshProvider();
 }
 
@@ -78,18 +84,4 @@ export async function signOutProvider(vendor: string): Promise<void> {
 /** Open the provider's sign-in page in the system browser via Tauri opener. */
 export function openSignInUrl(url: string): Promise<void> {
 	return invoke('plugin:opener|open_url', { url });
-}
-
-/**
- * The message of an error thrown by a command.
- *
- * Command errors arrive as `{ code, message }` objects rather than `Error`
- * instances.
- */
-export function describeError(error: unknown): string {
-	if (error instanceof Error) return error.message;
-	if (typeof error === 'object' && error !== null && 'message' in error) {
-		return String((error as { message: unknown }).message);
-	}
-	return String(error);
 }

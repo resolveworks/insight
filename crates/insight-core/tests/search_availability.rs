@@ -51,7 +51,7 @@ async fn blocked_index_stops_startup_and_a_fresh_start_recovers_stored_evidence(
 
     std::fs::remove_file(&config.search_dir).unwrap();
     let app = App::at(temp.path()).await;
-    app.state.restore_configs_from_settings().await.unwrap();
+    app.state.resume_collections().await.unwrap();
     wait_for_coverage(&app, notes, SearchState::Ready).await;
     let result = app.search(notes, "peregrine", 10).await;
     assert!(
@@ -248,7 +248,7 @@ async fn unchanged_evidence_survives_restart_and_membership_edits_without_the_so
     app.stop().await;
     std::fs::remove_dir_all(blobs).unwrap();
     let app = App::at(temp.path()).await;
-    app.state.restore_configs_from_settings().await.unwrap();
+    app.state.resume_collections().await.unwrap();
     app.wait_for_pipeline_idle(ns).await;
     let results = app.search(ns, "peregrine", 10).await;
     assert_eq!(results.coverage.partial, 1);

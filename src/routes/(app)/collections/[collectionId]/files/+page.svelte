@@ -14,7 +14,7 @@
 	import ImportFailures from './ImportFailures.svelte';
 	import { startImport } from '#lib/api/file.js';
 	import { fileCountLabel } from '#lib/api/collection.js';
-	import { describeError } from '#lib/api/provider.js';
+	import { describeError } from '#lib/api/error.js';
 	import { createFileSelection } from '#lib/file-selection.svelte.js';
 	import {
 		isCatalogComplete,

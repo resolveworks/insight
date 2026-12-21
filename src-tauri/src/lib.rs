@@ -185,8 +185,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
                 }
                 Err(error) => return Err(error.into()),
             };
-            app.manage(state);
-            let state = app.state::<AppState>();
+            app.manage(state.clone());
 
             // Forward pipeline events to the frontend for the app's lifetime.
             app.manage(EventForwarder::spawn(app.handle().clone(), app_events_rx));
@@ -195,13 +194,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?
                 .build()?;
 
-            // Restore the chat provider config from settings (no remote
-            // connections opened yet) once the async runtime is up.
-            let state_clone = state.inner().clone();
-
             tauri::async_runtime::spawn(async move {
-                if state_clone.restore_configs_from_settings().await.is_err() {
-                    log::error!("Failed to restore provider configuration from settings");
+                if let Err(error) = state.resume_collections().await {
+                    log::error!("Failed to resume collections: {error}");
                 }
             });
 
@@ -240,6 +235,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             // Provider management
             commands::providers::list_providers,
             commands::providers::get_provider_status,
+            commands::providers::model_protocol,
             commands::providers::configure_provider,
             commands::providers::disable_provider,
             commands::providers::sign_in_provider,
