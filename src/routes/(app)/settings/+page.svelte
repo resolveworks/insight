@@ -20,11 +20,15 @@
 	{/snippet}
 	<CardSection
 		title="Language Model"
-		description="Files are stored locally. Research sends your conversation and relevant file content to your selected provider."
+		description="Files are stored locally. These settings apply to all conversations, including existing ones. When you continue a conversation, its history and relevant file content may be sent to the newly selected provider."
 	>
+		{#if data.providersError}
+			<Alert>Couldn’t load providers: {data.providersError}</Alert>
+		{/if}
 		<ProviderSelector
 			provider={data.provider}
 			providerError={data.providerError}
+			providers={data.providers}
 		/>
 	</CardSection>
 	<section id="ocr" class="scroll-mt-6">

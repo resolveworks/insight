@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
+import type { ProviderChoice } from '#lib/api/provider.js';
 import type { OcrSettings } from '#lib/types/ocr.js';
 import Page from './+page.svelte';
 import { load } from './+page';
@@ -21,10 +22,7 @@ const settings: OcrSettings = {
 
 async function loadPage(depends = vi.fn()) {
 	return {
-		provider: {
-			current: null,
-			status: { family: null, model: null, error: null },
-		},
+		provider: null,
 		providerError: null,
 		update: Promise.resolve(null),
 		...(await load({ depends } as unknown as Parameters<typeof load>[0])),
@@ -56,7 +54,7 @@ it('loads stored preferences and shows both model pickers in Automatic', async (
 	const depends = vi.fn();
 	await renderPage(depends);
 
-	expect(depends).toHaveBeenCalledWith('app:ocr');
+	expect(depends).toHaveBeenCalledWith('app:ocr', 'app:provider');
 	expect(reads).toHaveBeenCalledWith({});
 	expect(screen.getByLabelText('Detect page orientation')).toBeChecked();
 	expect(screen.getByLabelText('OCR engine')).toHaveDisplayValue('Automatic');
@@ -250,20 +248,54 @@ it('submits empty languages and null models for the defaults, and keeps edits if
 	).toBeEnabled();
 });
 
-it('keeps the language model section usable when the OCR settings read fails', async () => {
+it('loads friendly model choices even when the OCR settings read fails', async () => {
+	const user = userEvent.setup();
 	mockIPC((cmd) => {
 		if (cmd === 'get_ocr_settings')
 			throw { code: 'io', message: 'Unreadable settings' };
-		if (cmd === 'list_providers') return ['openai/openai'];
-		if (cmd === 'list_provider_models')
-			return [{ id: 'gpt-test', name: 'Test model' }];
+		if (cmd === 'list_providers')
+			return [
+				{
+					vendor: 'ollama',
+					name: 'Ollama',
+					sign_in: false,
+					signed_in: false,
+					protocols: [
+						{
+							id: 'openai',
+							name: 'OpenAI',
+							default_url: 'http://localhost:11434',
+							requires_key: false,
+						},
+					],
+					models: [
+						{ id: 'test-model', name: 'Test model', protocol: 'openai' },
+					],
+				},
+			] satisfies ProviderChoice[];
 	});
 	await renderPage();
 
 	expect(screen.getByRole('alert')).toHaveTextContent('Unreadable settings');
 	expect(screen.queryByLabelText('OCR engine')).not.toBeInTheDocument();
+	const provider = screen.getByLabelText('Provider');
+	expect(provider).toHaveDisplayValue('Choose a provider');
+	await user.selectOptions(provider, 'Ollama');
+	expect(screen.getByLabelText('Model')).toHaveDisplayValue('Test model');
 	expect(
-		await screen.findByRole('option', { name: 'Test model' }),
-	).toBeInTheDocument();
-	expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		screen.getByText(/apply to all conversations, including existing ones/),
+	).toBeVisible();
+});
+
+it('shows a provider catalog error without blocking OCR settings', async () => {
+	mockIPC((cmd) => {
+		if (cmd === 'get_ocr_settings') return settings;
+		if (cmd === 'list_providers')
+			throw { code: 'io', message: 'Catalog unavailable' };
+	});
+	await renderPage();
+
+	expect(screen.getByRole('alert')).toHaveTextContent('Catalog unavailable');
+	expect(screen.getByLabelText('OCR engine')).toBeVisible();
+	expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
 });

@@ -1,312 +1,409 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import {
-	render,
-	screen,
-	waitFor,
-	fireEvent,
-	cleanup,
-} from '@testing-library/svelte';
+import { expect, it, vi } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/svelte';
+import userEvent from '@testing-library/user-event';
+import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { invalidate } from '$app/navigation';
 import ProviderSelector from './ProviderSelector.svelte';
-import type { CurrentProvider, ProviderStatus } from '#lib/api/provider.js';
+import type {
+	ProviderChoice,
+	ProviderStatus,
+	SignInPrompt,
+} from '#lib/api/provider.js';
 
-const SELECTIONS = ['ollama/openai', 'openai/openai'];
-
-const MODELS: Record<string, Array<{ id: string; name: string }>> = {
-	'openai/openai': [
-		{ id: 'gpt-4o', name: 'GPT-4o' },
-		{ id: 'gpt-4o-mini', name: 'GPT-4o mini' },
+const openai: ProviderChoice = {
+	vendor: 'openai',
+	name: 'OpenAI',
+	sign_in: false,
+	signed_in: false,
+	protocols: [
+		{
+			id: 'responses',
+			name: 'Responses',
+			default_url: 'https://api.example.com/v1',
+			requires_key: true,
+		},
+		{
+			id: 'chat',
+			name: 'Chat Completions',
+			default_url: 'https://api.example.com/v1',
+			requires_key: true,
+		},
 	],
-	'ollama/openai': [{ id: 'llama3', name: 'Llama 3' }],
+	models: [
+		{ id: 'gpt-test', name: 'GPT Test', protocol: 'responses' },
+		{ id: 'gpt-mini', name: 'GPT Mini', protocol: 'responses' },
+		{ id: 'gpt-chat', name: 'GPT Chat', protocol: 'chat' },
+	],
 };
 
-const idleStatus: ProviderStatus = { family: null, model: null, error: null };
+const local: ProviderChoice = {
+	vendor: 'ollama',
+	name: 'Ollama',
+	sign_in: false,
+	signed_in: false,
+	protocols: [
+		{
+			id: 'chat',
+			name: 'Chat Completions',
+			default_url: 'http://localhost:11434',
+			requires_key: false,
+		},
+	],
+	models: [],
+};
+
+const gateway: ProviderChoice = {
+	...local,
+	vendor: 'gateway',
+	name: 'Private Gateway',
+	protocols: [
+		{
+			id: 'chat',
+			name: 'Chat Completions',
+			default_url: null,
+			requires_key: true,
+		},
+	],
+};
+
+const status: ProviderStatus = {
+	vendor: 'openai',
+	name: 'OpenAI',
+	model: 'gpt-test',
+	protocol: null,
+	has_api_key: true,
+	base_url: null,
+	destination: 'https://api.example.com/v1',
+	error: null,
+};
 
 function renderSelector(
-	current: CurrentProvider | null,
-	status: ProviderStatus = idleStatus,
-	providerError: string | null = null,
+	provider: ProviderStatus | null = null,
+	providers = [openai, local, gateway],
 ) {
-	render(ProviderSelector, {
-		props: { provider: { current, status }, providerError },
+	return render(ProviderSelector, {
+		props: { provider, providers, providerError: null },
 	});
 }
 
-afterEach(() => {
-	cleanup();
+const vendorSelect = () => screen.getByLabelText('Provider');
+const save = () => screen.getByRole('button', { name: 'Save' });
+const key = () => screen.getByLabelText('API key');
+const endpoint = () => screen.getByLabelText('API endpoint');
+
+it('starts without a selected vendor and offers friendly names and custom models', async () => {
+	const user = userEvent.setup();
+	const write = vi.fn();
+	mockIPC((cmd, args) => {
+		if (cmd === 'configure_provider') write(args);
+	});
+	renderSelector();
+
+	expect(vendorSelect()).toHaveDisplayValue('Choose a provider');
+	expect(
+		within(vendorSelect())
+			.getAllByRole('option')
+			.map((option) => option.textContent),
+	).toEqual(['Choose a provider', 'OpenAI', 'Ollama', 'Private Gateway']);
+	expect(save()).toBeDisabled();
+	await user.selectOptions(vendorSelect(), 'OpenAI');
+	const model = screen.getByLabelText('Model');
+	expect(model).toHaveDisplayValue('GPT Test');
+	expect(key()).toBeVisible();
+	expect(key()).toBeRequired();
+	expect(endpoint()).not.toBeVisible();
+	await user.click(screen.getByText('Advanced settings'));
+	expect(screen.getByLabelText('API protocol')).toHaveDisplayValue('Automatic');
+	await user.selectOptions(model, 'Enter a model name…');
+	await user.type(screen.getByLabelText('Model name'), ' my-deployment ');
+	await user.type(key(), ' secret ');
+	await user.click(save());
+
+	await screen.findByText('Provider settings saved.');
+	expect(write).toHaveBeenCalledWith({
+		vendor: 'openai',
+		model: 'my-deployment',
+		protocol: null,
+		baseUrl: null,
+		apiKey: 'secret',
+		keepApiKey: false,
+	});
 });
 
-describe('ProviderSelector', () => {
-	beforeEach(() => {
-		vi.mocked(invalidate).mockClear();
+it('shows a direct model field and a custom endpoint when the catalog has no defaults', async () => {
+	const user = userEvent.setup();
+	renderSelector();
+	await user.selectOptions(vendorSelect(), 'Private Gateway');
+	expect(screen.queryByLabelText('Model')).not.toBeInTheDocument();
+	expect(screen.getByLabelText('Model name')).toBeVisible();
+	expect(endpoint()).toBeRequired();
+	expect(endpoint()).toBeVisible();
+	expect(screen.queryByLabelText('API protocol')).not.toBeInTheDocument();
+});
+
+it('redacts a saved key and keeps it for a model edit at the same endpoint and protocol', async () => {
+	const user = userEvent.setup();
+	const write = Promise.withResolvers<void>();
+	const configure = vi.fn();
+	mockIPC((cmd, args) => {
+		if (cmd === 'configure_provider') {
+			configure(args);
+			return write.promise;
+		}
 	});
-
-	it('offers rig selections and preselects the configured provider and model', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models') return MODELS['openai/openai'];
-		});
-		renderSelector(
-			{
-				family: 'openai/openai',
-				model: 'gpt-4o',
-				api_key: 'sk-stored',
-				base_url: null,
-			},
-			{ family: 'openai/openai', model: 'gpt-4o', error: null },
-		);
-
-		const provider = (await screen.findByLabelText(
-			'Provider',
-		)) as HTMLSelectElement;
-		await waitFor(() => expect(provider.value).toBe('openai/openai'));
-		expect(Array.from(provider.options).map((o) => o.value)).toEqual(
-			SELECTIONS,
-		);
-
-		const model = screen.getByLabelText('Model') as HTMLSelectElement;
-		await waitFor(() => expect(model.value).toBe('gpt-4o'));
-		expect(
-			screen.getByRole('option', { name: 'GPT-4o mini' }),
-		).toBeInTheDocument();
-
-		expect((screen.getByLabelText('API Key') as HTMLInputElement).value).toBe(
-			'sk-stored',
-		);
-		expect(screen.getByLabelText('Base URL')).toBeInTheDocument();
+	const { rerender } = renderSelector({
+		...status,
+		model: 'private-model',
+		base_url: 'https://gateway.example.com',
 	});
-
-	it('shows a failed provider read in the form', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models') return [];
-		});
-		render(ProviderSelector, {
-			props: {
-				provider: null,
-				providerError: 'malformed settings file',
+	vi.mocked(invalidate).mockImplementationOnce(async () => {
+		await rerender({
+			provider: {
+				...status,
+				model: 'canonical-model',
+				base_url: 'https://gateway.example.com',
 			},
 		});
-
-		expect(
-			await screen.findByText('malformed settings file'),
-		).toBeInTheDocument();
-		expect(screen.getByLabelText('Provider')).toBeInTheDocument();
 	});
 
-	it('shows a failed selection listing instead of an empty select', async () => {
-		const reason = 'provider catalog unavailable';
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers')
-				throw { code: 'external_error', message: reason };
-		});
-		renderSelector(null);
-
-		expect(await screen.findByText(reason)).toBeInTheDocument();
+	expect(vendorSelect()).toHaveDisplayValue('OpenAI');
+	expect(screen.getByLabelText('Model name')).toHaveValue('private-model');
+	expect(key()).toHaveValue('');
+	expect(key()).toHaveAccessibleDescription(/keep the saved key/);
+	expect(endpoint()).toBeVisible();
+	await user.selectOptions(screen.getByLabelText('Model'), 'GPT Mini');
+	await user.click(save());
+	expect(configure).toHaveBeenCalledWith({
+		vendor: 'openai',
+		model: 'gpt-mini',
+		protocol: null,
+		baseUrl: 'https://gateway.example.com',
+		apiKey: null,
+		keepApiKey: true,
 	});
+	expect(invalidate).not.toHaveBeenCalled();
+	write.resolve();
+	await screen.findByText('Provider settings saved.');
+	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
+	expect(screen.getByLabelText('Model name')).toHaveValue('canonical-model');
+});
 
-	it('shows a failed model listing instead of an empty model select', async () => {
-		const reason = 'model catalog unavailable';
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models')
-				throw { code: 'external_error', message: reason };
-		});
-		renderSelector(null);
-
-		expect(await screen.findByText(reason)).toBeInTheDocument();
+it.each([
+	['replace', 'new-key'],
+	['remove', null],
+] as const)('can %s a saved optional key', async (action, apiKey) => {
+	const user = userEvent.setup();
+	const write = vi.fn();
+	mockIPC((cmd, args) => {
+		if (cmd === 'configure_provider') write(args);
 	});
-
-	it('says why a configured provider cannot be used', async () => {
-		const reason = 'no registered provider is named `deepseek`';
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models') return [];
-		});
-		renderSelector(
-			{
-				family: 'deepseek',
-				model: 'deepseek-flash',
-				api_key: 'sk',
-				base_url: null,
-			},
-			{ family: 'deepseek', model: 'deepseek-flash', error: reason },
-		);
-
-		expect(await screen.findByText(reason)).toBeInTheDocument();
+	renderSelector({
+		...status,
+		vendor: 'ollama',
+		name: 'Ollama',
+		model: 'local-model',
 	});
-
-	it('swaps the model list when the provider changes', async () => {
-		mockIPC((cmd, args) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models')
-				return MODELS[(args as { family: string }).family];
-		});
-		renderSelector(null);
-
-		const provider = (await screen.findByLabelText(
-			'Provider',
-		)) as HTMLSelectElement;
-		await waitFor(() => expect(provider.value).toBe('ollama/openai'));
-		await waitFor(() =>
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'llama3',
-			),
-		);
-
-		await fireEvent.change(provider, { target: { value: 'openai/openai' } });
-
-		await waitFor(() =>
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'gpt-4o',
-			),
-		);
+	expect(key()).toBeVisible();
+	if (action === 'replace') await user.type(key(), 'new-key');
+	else
+		await user.click(screen.getByRole('button', { name: 'Remove saved key' }));
+	await user.click(save());
+	await screen.findByText('Provider settings saved.');
+	expect(write).toHaveBeenCalledWith({
+		vendor: 'ollama',
+		model: 'local-model',
+		protocol: null,
+		baseUrl: null,
+		apiKey,
+		keepApiKey: false,
 	});
+});
 
-	it('keeps a configured model the catalog does not list', async () => {
-		mockIPC((cmd) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models') return MODELS['openai/openai'];
-		});
-		renderSelector(
-			{
-				family: 'openai/openai',
-				model: 'my-private-deployment',
-				api_key: 'sk',
-				base_url: 'https://gateway.internal/v1',
-			},
-			{
-				family: 'openai/openai',
-				model: 'my-private-deployment',
-				error: null,
-			},
-		);
-
-		const model = (await screen.findByLabelText('Model')) as HTMLSelectElement;
-		await waitFor(() => expect(model.value).toBe('my-private-deployment'));
-		expect(
-			screen.getByRole('option', { name: 'my-private-deployment' }),
-		).toBeInTheDocument();
+it('does not send an endpoint or key entered for another vendor', async () => {
+	const user = userEvent.setup();
+	const write = vi.fn();
+	mockIPC((cmd, args) => {
+		if (cmd === 'configure_provider') write(args);
 	});
+	renderSelector({ ...status, base_url: 'https://gateway.example.com' });
+	await user.type(key(), 'replacement');
+	await user.selectOptions(vendorSelect(), 'Ollama');
+	await user.type(screen.getByLabelText('Model name'), 'local-model');
+	await user.click(save());
+	await screen.findByText('Provider settings saved.');
+	expect(write).toHaveBeenCalledWith({
+		vendor: 'ollama',
+		model: 'local-model',
+		protocol: null,
+		baseUrl: null,
+		apiKey: null,
+		keepApiKey: false,
+	});
+});
 
-	it('invokes configure_provider on save and refreshes the provider load', async () => {
-		const saving = Promise.withResolvers<void>();
-		const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-		mockIPC((cmd, args) => {
-			calls.push({ cmd, args: args as Record<string, unknown> });
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models')
-				return MODELS[(args as { family: string }).family];
-			if (cmd === 'configure_provider') return saving.promise;
-		});
-		renderSelector(null);
-
-		const provider = (await screen.findByLabelText(
-			'Provider',
-		)) as HTMLSelectElement;
-		await waitFor(() =>
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'llama3',
-			),
-		);
-		await fireEvent.change(provider, { target: { value: 'openai/openai' } });
-		await fireEvent.input(screen.getByLabelText('API Key'), {
-			target: { value: ' sk-typed ' },
-		});
-
-		await waitFor(() => {
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'gpt-4o',
+it.each(['endpoint', 'protocol override', 'model protocol'])(
+	'clears entered and saved keys when changing the %s',
+	async (change) => {
+		const user = userEvent.setup();
+		renderSelector({ ...status, base_url: 'https://gateway.example.com' });
+		await user.type(key(), 'replacement');
+		if (change === 'endpoint') await user.clear(endpoint());
+		else if (change === 'protocol override')
+			await user.selectOptions(
+				screen.getByLabelText('API protocol'),
+				'Chat Completions',
 			);
-		});
-		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-		expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
-		expect(provider).toBeDisabled();
-		saving.resolve();
-		expect(await screen.findByText('Provider settings saved.')).toBeVisible();
-		expect(provider).toBeEnabled();
-		await fireEvent.input(screen.getByLabelText('Base URL'), {
-			target: { value: 'https://example.com' },
-		});
+		else await user.selectOptions(screen.getByLabelText('Model'), 'GPT Chat');
+
+		expect(key()).toHaveValue('');
+		expect(key()).toBeRequired();
 		expect(
-			screen.queryByText('Provider settings saved.'),
+			screen.queryByRole('button', { name: 'Remove saved key' }),
 		).not.toBeInTheDocument();
+		expect(save()).toBeDisabled();
+	},
+);
 
-		await waitFor(() => {
-			const call = calls.find((c) => c.cmd === 'configure_provider');
-			expect(call?.args).toMatchObject({
-				family: 'openai/openai',
-				apiKey: 'sk-typed',
-				baseUrl: null,
-				model: 'gpt-4o',
-			});
-		});
-		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:provider', true),
-		);
+it('shows save errors without discarding changes or refreshing', async () => {
+	const user = userEvent.setup();
+	mockIPC((cmd) => {
+		if (cmd === 'configure_provider')
+			throw { code: 'io', message: 'Disk is read-only' };
 	});
-
-	it('shows the message of a rejected configure, not the error object', async () => {
-		const reason = "provider 'openai/openai' requires an API key";
-		mockIPC((cmd, args) => {
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models')
-				return MODELS[(args as { family: string }).family];
-			if (cmd === 'configure_provider')
-				throw { code: 'external_error', message: reason };
-			return null;
-		});
-		renderSelector(null);
-
-		const provider = (await screen.findByLabelText(
-			'Provider',
-		)) as HTMLSelectElement;
-		await waitFor(() =>
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'llama3',
-			),
-		);
-		await fireEvent.change(provider, { target: { value: 'openai/openai' } });
-		await waitFor(() =>
-			expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe(
-				'gpt-4o',
-			),
-		);
-
-		screen.getByRole('button', { name: 'Save' }).click();
-
-		expect(await screen.findByText(reason)).toBeInTheDocument();
-		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
-		expect(screen.queryByText(/\[object Object\]/)).not.toBeInTheDocument();
-		expect(invalidate).not.toHaveBeenCalled();
-	});
-
-	it('disables the configured provider and refreshes the provider load', async () => {
-		const disabling = Promise.withResolvers<void>();
-		mockIPC((cmd) => {
-			if (cmd === 'disable_provider') return disabling.promise;
-			if (cmd === 'list_providers') return SELECTIONS;
-			if (cmd === 'list_provider_models') return MODELS['openai/openai'];
-			return null;
-		});
-		renderSelector(
-			{
-				family: 'openai/openai',
-				model: 'gpt-4o',
-				api_key: 'sk',
-				base_url: null,
-			},
-			{ family: 'openai/openai', model: 'gpt-4o', error: null },
-		);
-
-		await fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
-		expect(screen.getByRole('button', { name: 'Disabling…' })).toBeDisabled();
-		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
-		disabling.resolve();
-		expect(await screen.findByText('Provider disabled.')).toBeVisible();
-		await waitFor(() =>
-			expect(invalidate).toHaveBeenCalledWith('app:provider', true),
-		);
-	});
+	renderSelector(status);
+	const model = screen.getByLabelText('Model');
+	await user.selectOptions(model, 'GPT Mini');
+	await user.click(save());
+	expect(await screen.findByRole('alert')).toHaveTextContent(
+		'Disk is read-only',
+	);
+	expect(model).toHaveDisplayValue('GPT Mini');
+	expect(save()).toBeEnabled();
+	expect(invalidate).not.toHaveBeenCalled();
 });
+
+it('shows an unusable configuration and allows disabling it', async () => {
+	const user = userEvent.setup();
+	const disable = vi.fn();
+	mockIPC((cmd) => {
+		if (cmd === 'disable_provider') disable();
+	});
+	const { rerender } = renderSelector({ ...status, error: 'Invalid endpoint' });
+	vi.mocked(invalidate).mockImplementationOnce(async () => {
+		await rerender({ provider: null });
+	});
+	expect(screen.getByRole('alert')).toHaveTextContent('Invalid endpoint');
+	await user.click(screen.getByRole('button', { name: 'Disable' }));
+	await screen.findByText('Provider disabled.');
+	expect(disable).toHaveBeenCalledOnce();
+	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
+	expect(vendorSelect()).toHaveDisplayValue('Choose a provider');
+	expect(
+		screen.queryByRole('button', { name: 'Disable' }),
+	).not.toBeInTheDocument();
+});
+
+const copilot: ProviderChoice = {
+	vendor: 'copilot',
+	name: 'GitHub Copilot',
+	sign_in: true,
+	signed_in: false,
+	protocols: [],
+	models: [{ id: 'gpt-test', name: 'GPT Test', protocol: 'chat' }],
+};
+const chatgpt: ProviderChoice = {
+	...copilot,
+	vendor: 'chatgpt',
+	name: 'ChatGPT',
+};
+
+it('shows Copilot device sign-in, opens the browser on request, and re-reads sign-in and sign-out', async () => {
+	const user = userEvent.setup();
+	const signIn = Promise.withResolvers<void>();
+	const url = 'https://github.com/login/device';
+	const openBrowser = vi.fn();
+	const signOut = vi.fn();
+	mockIPC((cmd, args) => {
+		if (cmd === 'sign_in_provider') {
+			const { vendor, onPrompt } = args as {
+				vendor: string;
+				onPrompt: Channel<SignInPrompt>;
+			};
+			expect(vendor).toBe('copilot');
+			onPrompt.onmessage({ url, code: 'ABCD-EFGH' });
+			return signIn.promise;
+		}
+		if (cmd === 'plugin:opener|open_url') openBrowser(args);
+		if (cmd === 'sign_out_provider') signOut(args);
+	});
+	const { rerender } = renderSelector(null, [copilot]);
+	vi.mocked(invalidate)
+		.mockImplementationOnce(async () => {
+			await rerender({ providers: [{ ...copilot, signed_in: true }] });
+		})
+		.mockImplementationOnce(async () => {
+			await rerender({ providers: [copilot] });
+		});
+	await user.selectOptions(vendorSelect(), 'GitHub Copilot');
+	expect(screen.queryByLabelText('API key')).not.toBeInTheDocument();
+	expect(screen.queryByLabelText('API endpoint')).not.toBeInTheDocument();
+	expect(save()).toBeDisabled();
+	await user.click(
+		screen.getByRole('button', { name: 'Sign in with GitHub Copilot' }),
+	);
+	expect(await screen.findByText('ABCD-EFGH')).toBeVisible();
+	expect(openBrowser).not.toHaveBeenCalled();
+	await user.click(screen.getByRole('button', { name: 'Open browser' }));
+	expect(openBrowser).toHaveBeenCalledWith({ url });
+	signIn.resolve();
+	await screen.findByText('Signed in to GitHub Copilot');
+	await waitFor(() => expect(save()).toBeEnabled());
+	expect(invalidate).toHaveBeenCalledWith('app:provider', true);
+	await user.click(screen.getByRole('button', { name: 'Sign out' }));
+	await screen.findByRole('button', { name: 'Sign in with GitHub Copilot' });
+	expect(signOut).toHaveBeenCalledWith({ vendor: 'copilot' });
+	expect(invalidate).toHaveBeenCalledTimes(2);
+	expect(save()).toBeDisabled();
+});
+
+it.each(['Cancel sign-in', 'leaving settings'])(
+	'cancels ChatGPT browser sign-in on %s',
+	async (action) => {
+		const user = userEvent.setup();
+		const signIn = Promise.withResolvers<void>();
+		const cancel = vi.fn(() => signIn.reject({ message: 'Sign-in cancelled' }));
+		const openBrowser = vi.fn();
+		mockIPC((cmd, args) => {
+			if (cmd === 'sign_in_provider') {
+				const { onPrompt } = args as { onPrompt: Channel<SignInPrompt> };
+				onPrompt.onmessage({
+					url: 'https://auth.example.com/authorize',
+					code: null,
+				});
+				return signIn.promise;
+			}
+			if (cmd === 'cancel_provider_sign_in') cancel();
+			if (cmd === 'plugin:opener|open_url') openBrowser(args);
+		});
+		const { unmount } = renderSelector(null, [chatgpt]);
+		await user.selectOptions(vendorSelect(), 'ChatGPT');
+		await user.click(
+			screen.getByRole('button', { name: 'Sign in with ChatGPT' }),
+		);
+		expect(
+			await screen.findByText(/Complete sign-in in your browser/),
+		).toBeVisible();
+		expect(openBrowser).not.toHaveBeenCalled();
+		if (action === 'leaving settings') unmount();
+		else {
+			await user.click(screen.getByRole('button', { name: 'Cancel sign-in' }));
+			expect(
+				screen.getByRole('button', { name: 'Sign in with ChatGPT' }),
+			).toBeEnabled();
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		}
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(invalidate).not.toHaveBeenCalled();
+	},
+);

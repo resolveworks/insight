@@ -5,8 +5,10 @@
 		label: string;
 		hideLabel?: boolean;
 		hint?: string;
-		type?: 'text' | 'password';
+		type?: 'text' | 'password' | 'url';
 		placeholder?: string;
+		required?: boolean;
+		oninput?: (value: string) => void;
 		autofocus?: boolean;
 		readonly?: boolean;
 		disabled?: boolean;
@@ -19,6 +21,8 @@
 		hint,
 		type = 'text',
 		placeholder,
+		required,
+		oninput,
 		autofocus = false,
 		readonly = false,
 		disabled = false,
@@ -33,6 +37,8 @@
 			{...field}
 			{type}
 			{placeholder}
+			{required}
+			oninput={(event) => oninput?.(event.currentTarget.value)}
 			autofocus={autofocus || undefined}
 			{readonly}
 			{disabled}
