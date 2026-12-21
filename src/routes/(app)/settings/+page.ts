@@ -1,14 +1,20 @@
 import { getOcrSettings } from '#lib/api/ocr.js';
-import { describeError } from '#lib/api/provider.js';
+import { describeError, listProviders } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 import type { PageLoad } from './$types';
 
 export const load = (async ({ depends }) => {
-	depends(dataKeys.ocr);
+	depends(dataKeys.ocr, dataKeys.provider);
 
-	try {
-		return { ocr: await getOcrSettings(), ocrError: null };
-	} catch (error) {
-		return { ocr: null, ocrError: describeError(error) };
-	}
+	const [ocr, catalog] = await Promise.allSettled([
+		getOcrSettings(),
+		listProviders(),
+	]);
+	return {
+		ocr: ocr.status === 'fulfilled' ? ocr.value : null,
+		ocrError: ocr.status === 'rejected' ? describeError(ocr.reason) : null,
+		providers: catalog.status === 'fulfilled' ? catalog.value : [],
+		providersError:
+			catalog.status === 'rejected' ? describeError(catalog.reason) : null,
+	};
 }) satisfies PageLoad;

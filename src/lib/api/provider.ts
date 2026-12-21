@@ -1,89 +1,92 @@
-/**
- * Chat provider commands and the configuration the UI gates on.
- *
- * The provider is app-global storage truth owned by the backend; the root
- * layout load reads it, and mutations invalidate that load.
- */
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { refreshProvider } from '#lib/invalidation.js';
 
-// =============================================================================
-// Types (backend contract)
-// =============================================================================
-
-/** A chat model rig's catalog lists for a provider, as the model field offers it. */
-export interface ModelChoice {
-	id: string;
-	name: string;
-}
-
-export interface CurrentProvider {
-	family: string;
-	model: string;
-	api_key: string | null;
-	base_url: string | null;
-}
-
+/** The active model configuration supplied by the root load, without secrets. */
 export interface ProviderStatus {
-	family: string | null;
-	model: string | null;
-	/** Why the configured provider cannot be used, if it cannot. */
+	vendor: string;
+	name: string;
+	model: string;
+	protocol: string | null;
+	has_api_key: boolean;
+	base_url: string | null;
+	destination: string | null;
 	error: string | null;
 }
 
-/** The provider configuration the root layout load supplies. */
-export interface ProviderConfig {
-	current: CurrentProvider | null;
-	status: ProviderStatus;
+export interface ProviderProtocol {
+	id: string;
+	name: string;
+	default_url: string | null;
+	requires_key: boolean;
 }
 
-// =============================================================================
-// Commands
-// =============================================================================
-
-/** Every provider selection rig registers, canonically spelled. */
-export function listProviders(): Promise<string[]> {
-	return invoke<string[]>('list_providers');
+/** One vendor from the provider catalog. The first protocol is its default. */
+export interface ProviderChoice {
+	vendor: string;
+	name: string;
+	sign_in: boolean;
+	signed_in: boolean;
+	protocols: ProviderProtocol[];
+	models: { id: string; name: string; protocol: string }[];
 }
 
-/** The chat models rig's catalog lists for `family`'s vendor. */
-export function listModels(family: string): Promise<ModelChoice[]> {
-	return invoke<ModelChoice[]>('list_provider_models', { family });
+export interface SignInPrompt {
+	url: string;
+	code: string | null;
 }
 
-/** Configure a provider, then refresh the root layout's provider config. */
+/** Read the choices and sign-in state for the settings page. */
+export function listProviders(): Promise<ProviderChoice[]> {
+	return invoke('list_providers');
+}
+
+/** Save the model configuration, then re-read it. */
 export async function configureProvider(opts: {
-	family: string;
-	apiKey?: string | null;
-	baseUrl?: string | null;
+	vendor: string;
 	model: string;
+	protocol: string | null;
+	baseUrl: string | null;
+	apiKey: string | null;
+	keepApiKey: boolean;
 }): Promise<void> {
-	await invoke('configure_provider', {
-		family: opts.family,
-		apiKey: opts.apiKey ?? null,
-		baseUrl: opts.baseUrl ?? null,
-		model: opts.model,
-	});
+	await invoke('configure_provider', opts);
 	await refreshProvider();
 }
 
-/** Disable the configured provider, then refresh the root layout's provider config. */
+/** Disable the configured model, then re-read the configuration. */
 export async function disableProvider(): Promise<void> {
 	await invoke('disable_provider');
 	await refreshProvider();
 }
 
-// =============================================================================
-// Pure helpers
-// =============================================================================
+/** Start sign-in, receiving browser or device prompts while it runs. */
+export async function signInProvider(
+	vendor: string,
+	onPrompt: (prompt: SignInPrompt) => void,
+): Promise<void> {
+	await invoke('sign_in_provider', { vendor, onPrompt: new Channel(onPrompt) });
+	await refreshProvider();
+}
+
+/** Cancel the in-progress sign-in. */
+export function cancelProviderSignIn(): Promise<void> {
+	return invoke('cancel_provider_sign_in');
+}
+
+/** Sign out of the selected vendor, then re-read its sign-in state. */
+export async function signOutProvider(vendor: string): Promise<void> {
+	await invoke('sign_out_provider', { vendor });
+	await refreshProvider();
+}
+
+/** Open the provider's sign-in page in the system browser via Tauri opener. */
+export function openSignInUrl(url: string): Promise<void> {
+	return invoke('plugin:opener|open_url', { url });
+}
 
 /** Whether chat is enabled: a provider is configured and usable. */
-export function isProviderReady(provider: ProviderConfig | null): boolean {
-	return (
-		provider !== null &&
-		provider.status.family !== null &&
-		provider.status.error === null
-	);
+export function isProviderReady(provider: ProviderStatus | null): boolean {
+	return provider !== null && provider.error === null;
 }
 
 /**
