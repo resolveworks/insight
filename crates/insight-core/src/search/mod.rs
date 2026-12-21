@@ -12,7 +12,6 @@ pub use local_index::SearchIndex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, Write};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -40,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::research::{window, FileSummary, MembershipView, Passage, SearchHit, FIND_LIMIT};
+use crate::research::{FileSummary, MembershipView, Passage, PassageSource, SearchHit, FIND_LIMIT};
 
 /// Fields indexed for keyword search, in relevance order.
 const SEARCHABLE_FIELDS: [&str; 2] = ["file_name", "content"];
@@ -926,21 +925,14 @@ pub fn catalog_counts<'a>(
 // ============================================================================
 
 impl IndexedFile {
-    fn passage(
-        &self,
-        collection_id: &str,
-        range: Range<usize>,
-        quote: Range<usize>,
-    ) -> Result<Passage> {
-        Ok(window(
+    fn source<'a>(&'a self, collection_id: &'a str) -> PassageSource<'a> {
+        PassageSource::new(
             &self.content,
             &self.file_name,
             collection_id,
             &self.file_id,
             &self.selected_revision,
-            range,
-            Some(quote),
-        )?)
+        )
     }
 }
 
@@ -994,7 +986,9 @@ pub fn search_index(index: &Index, params: SearchParams<'_>) -> Result<SearchRes
                 (preview.contains(&bounds.start) && end <= preview.end).then_some(bounds.start..end)
             })
             .context("milli preview contains no mappable body match")?;
-        let passage = file.passage(collection, preview.into(), quote)?;
+        let passage = file
+            .source(collection)
+            .window(preview.into(), Some(quote))?;
         hits.push(SearchHit {
             score: milli::score_details::ScoreDetails::global_score(scores.iter()),
             file_id: file.file_id,
@@ -1051,6 +1045,7 @@ pub(crate) fn find_in_file(
     let text = &file.content;
     let matches = builder.build(text, None).matches(&[]);
     let end = offset.saturating_add(FIND_LIMIT).min(matches.len());
+    let source = file.source(collection_id);
     let passages = matches
         .iter()
         .skip(offset)
@@ -1061,7 +1056,7 @@ pub(crate) fn find_in_file(
                 .context("milli match is not a range of the indexed text")?;
             let context = text.ceil_char_boundary(start.saturating_sub(CONTEXT))
                 ..text.floor_char_boundary(end + CONTEXT);
-            file.passage(collection_id, context, start..end)
+            Ok(source.window(context, Some(start..end))?)
         })
         .collect::<Result<_>>()?;
     Ok(Some(FileMatches {

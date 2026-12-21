@@ -1,4 +1,3 @@
-import { resolve } from '$app/paths';
 import { Marked, Renderer } from 'marked';
 import type { AnswerCitation } from '#lib/types/chat.js';
 import { citationHref } from './citation-link.js';
@@ -57,18 +56,11 @@ export function renderChatMarkdown(
 							return { type: 'insightCitation', raw: match[0], reference };
 					},
 					renderer({ reference }) {
-						const [href, evidence] =
-							'document' in reference
-								? [
-										resolve(
-											`collections/${reference.document.collection_id}/files/${reference.document.file_id}`,
-										),
-										reference.document.file_name,
-									]
-								: [
-										citationHref(reference.citation),
-										`${reference.citation.file_name}\n${reference.text}`,
-									];
+						const { citation, text } = reference;
+						const href = citationHref(citation);
+						const evidence = text
+							? `${citation.file_name}\n${text}`
+							: citation.file_name;
 						number++;
 						return `<a data-answer-citation href="${escapeHtml(href)}" title="${escapeHtml(evidence)}">[${number}]</a>`;
 					},

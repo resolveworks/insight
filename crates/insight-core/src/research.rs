@@ -5,6 +5,10 @@
 //! open retained extractions by root, regardless of selection or trash.
 //! All offsets are UTF-8 bytes of the Markdown of one immutable root.
 
+mod passage;
+
+pub(crate) use passage::PassageSource;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -42,6 +46,9 @@ pub struct Citation {
 /// A verbatim slice of the passage. Research tools assign handles to citable slices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceSegment {
+    /// Only needed between cutting the passage and assigning conversation handles.
+    #[serde(skip)]
+    pub(crate) needs_handle: bool,
     /// Conversation-local reference, absent for spacing and Markdown structure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
@@ -527,15 +534,14 @@ impl Research {
             .text
             .floor_char_boundary(start_byte.saturating_add(max_bytes));
 
-        window(
+        PassageSource::new(
             &evidence.text,
             &record.name,
             &collection.to_string(),
             file_id,
             &revision,
-            start_byte..end,
-            None,
         )
+        .window(start_byte..end, None)
     }
 
     // =====================================================================
@@ -889,56 +895,4 @@ pub(crate) fn summary_of(head: &FileHead) -> FileSummary {
         status,
         partially_indexed: None,
     }
-}
-
-/// Build a citable passage from an indexed or directly read extraction.
-pub(crate) fn window(
-    text: &str,
-    file_name: &str,
-    collection_id: &str,
-    file_id: &str,
-    revision: &str,
-    Range { start, end }: Range<usize>,
-    highlight: Option<Range<usize>>,
-) -> Result<Passage, ResearchError> {
-    if start > text.len()
-        || end > text.len()
-        || start > end
-        || !text.is_char_boundary(start)
-        || !text.is_char_boundary(end)
-    {
-        return Err(ResearchError::InvalidRange {
-            message: format!(
-                "bytes {start}..{end} are not a range of the {}-byte text",
-                text.len()
-            ),
-        });
-    }
-
-    let highlight = highlight.map(|range| {
-        let highlight_start = range.start.clamp(start, end);
-        let highlight_end = range.end.clamp(highlight_start, end);
-        text.floor_char_boundary(highlight_start) - start
-            ..text.ceil_char_boundary(highlight_end) - start
-    });
-
-    Ok(Passage {
-        citation: Citation {
-            collection_id: collection_id.to_string(),
-            file_id: file_id.to_string(),
-            file_name: file_name.to_string(),
-            revision: revision.to_string(),
-            start_byte: start,
-            end_byte: end,
-        },
-        segments: vec![EvidenceSegment {
-            text: text[start..end].to_owned(),
-            handle: None,
-            image: None,
-        }],
-        highlight,
-        total_bytes: text.len(),
-        has_more_before: start > 0,
-        has_more_after: end < text.len(),
-    })
 }

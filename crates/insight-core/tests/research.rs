@@ -302,6 +302,58 @@ async fn rereading_markdown_issues_fresh_paragraph_and_image_markers() {
     app.stop().await;
 }
 
+/// A preview can begin or end inside an image, even halfway through its filename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cropped_search_and_find_excerpts_keep_image_markers_instead_of_filename_fragments() {
+    use insight_core::tools::{FindArgs, FindInDocument, SearchArgs, SearchCollection, ToolState};
+    use rig::tool::{Tool, ToolContext};
+
+    let app = App::new().await;
+    let namespace = app.collection("Figures").await;
+    let images = "![](image_96.jpeg)\n\n".repeat(90);
+    let text = format!("{images}needle\n\n{images}");
+    app.known_file(namespace, "slides.pdf", b"slides", text_extraction(&text))
+        .await;
+    app.wait_for_pipeline_idle(namespace).await;
+    let state = ToolState::new(&app.state, namespace.to_string(), Default::default());
+    let search = SearchCollection::new(state.clone())
+        .call(
+            &mut ToolContext::new(),
+            SearchArgs {
+                query: "needle".into(),
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
+    let hit = &search.hits[0];
+    let find = FindInDocument::new(state)
+        .call(
+            &mut ToolContext::new(),
+            FindArgs {
+                document: hit.source,
+                query: "needle".into(),
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
+    for passage in [&hit.passage, &find.passages[0]] {
+        let c = &passage.citation;
+        assert_eq!(passage.text(), text[c.start_byte..c.end_byte]);
+        let (quote, matched) = passage.quote().unwrap();
+        assert_eq!(matched, "needle");
+        assert_eq!(quote.start_byte, images.len());
+        for part in &passage.segments {
+            if !matches!(part.text.trim(), "" | "needle") {
+                assert_eq!(part.image.as_deref(), Some("image_96.jpeg"));
+                assert!(part.handle.is_some());
+            }
+        }
+    }
+    app.stop().await;
+}
+
 /// A frequent keyword must not multiply the size of the model's search result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frequent_keyword_returns_one_bounded_preview() {

@@ -711,7 +711,7 @@ mod tests {
             .flat_map(|item| &item.answer_citations)
             .map(|(_, target)| target)
             .collect::<Vec<_>>();
-        let [AnswerCitation::Document { document }, AnswerCitation::Evidence { citation, .. }] =
+        let [AnswerCitation::Document { citation: document }, AnswerCitation::Evidence { citation, .. }] =
             refs.as_slice()
         else {
             panic!("expected a document and a paragraph")

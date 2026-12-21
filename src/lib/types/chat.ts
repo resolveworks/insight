@@ -5,15 +5,19 @@ import type { FileSummary, SearchCoverage } from './files.js';
 export type TranscriptKind =
 	'user_text' | 'assistant_text' | 'reasoning' | 'tool_call' | 'tool_result';
 
+/** A document reference does not select a particular extraction. */
+export interface DocumentReference {
+	collection_id: string;
+	file_id: string;
+	file_name: string;
+}
+
 /**
  * Where a cited passage lives: the collection, file and evidence revision
  * its byte range was taken from. Offsets are half-open UTF-8 bytes into that
  * revision's evidence text, never string indices.
  */
-export interface Citation {
-	collection_id: string;
-	file_id: string;
-	file_name: string;
+export interface Citation extends DocumentReference {
 	revision: string;
 	start_byte: number;
 	end_byte: number;
@@ -69,10 +73,7 @@ export type ToolActivity =
 export type AnswerCitation = [
 	marker: string,
 	target:
-		| { citation: Citation; text: string }
-		| {
-				document: { collection_id: string; file_id: string; file_name: string };
-		  },
+		{ citation: Citation; text: string } | { citation: DocumentReference },
 ];
 
 /** One renderable block of a conversation. */

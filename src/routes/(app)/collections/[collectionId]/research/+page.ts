@@ -6,7 +6,7 @@ import type { PageLoad } from './$types';
 function parseSource(params: URLSearchParams) {
 	const invalid = () =>
 		new Error(
-			'Use one source, a retained revision, and paired byte ranges or one figure.',
+			'Use one source. A byte range or figure requires a retained revision.',
 		);
 	const one = (key: string) => {
 		const values = params.getAll(key);
@@ -21,7 +21,6 @@ function parseSource(params: URLSearchParams) {
 	};
 
 	const fileId = one('source');
-	const revision = one('rev');
 	const figure = params.has('figure') ? number(one('figure')) : null;
 	const ranges: SourceRange[] = [];
 	let start: number | null = null;
@@ -37,6 +36,8 @@ function parseSource(params: URLSearchParams) {
 		}
 	}
 	if (start !== null) throw invalid();
+	const revision =
+		params.has('rev') || ranges.length || figure !== null ? one('rev') : null;
 	return { fileId, revision, ranges, figure };
 }
 
@@ -67,8 +68,8 @@ export const load = (({ params, url }) => {
 	const { collectionId } = params;
 	const query = url.search;
 	const search = new URLSearchParams(query);
-	// The address names an immutable revision. Conversation and collection
-	// refreshes must not interrupt reading it or jump back to the quote.
+	// Conversation and collection refreshes must not interrupt reading
+	// the preview or jump back to the quote.
 	return {
 		source: search.has('source')
 			? { query, content: readSource(collectionId, search) }

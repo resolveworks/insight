@@ -4,7 +4,7 @@
 	import LoadingSpinner from './LoadingSpinner.svelte';
 	import EvidenceReferences from './EvidenceReferences.svelte';
 	import type { ActivityStep } from '#lib/chat/activity.js';
-	import { citationHref, figureHref } from '#lib/chat/citation-link.js';
+	import { citationHref } from '#lib/chat/citation-link.js';
 	import type { SearchCoverage } from '#lib/types/files.js';
 
 	let { step }: { step: ActivityStep } = $props();
@@ -72,9 +72,11 @@
 	{#if direct}
 		<!-- eslint-disable svelte/no-navigation-without-resolve -- source links resolve the research route -->
 		<a
-			href={outcome.kind === 'figure'
-				? figureHref(outcome.figure)
-				: citationHref(outcome.passages[0].citation)}
+			href={citationHref(
+				outcome.kind === 'figure'
+					? outcome.figure
+					: outcome.passages[0].citation,
+			)}
 			class="flex items-center gap-2 rounded-sm py-1 ps-6 text-sm text-neutral-700 hover:bg-neutral-100 hover:text-neutral-950 focus-visible:focus-ring"
 		>
 			{@render label()}

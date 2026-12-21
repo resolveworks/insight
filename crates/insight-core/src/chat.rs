@@ -125,10 +125,10 @@ pub struct DocumentReference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum AnswerCitation {
-    /// A whole document, opened in the document reader.
+    /// A whole document, with no passage to highlight.
     Document {
         /// The document the model saw.
-        document: DocumentReference,
+        citation: DocumentReference,
     },
     /// A paragraph or image within the exact extraction that supplied it.
     Evidence {
@@ -795,21 +795,27 @@ impl Passages {
             let number = marker.parse().map_err(|_| CitationError::Malformed)?;
             let document = self.documents.get(&number).ok_or(CitationError::Unknown)?;
             return Ok(AnswerCitation::Document {
-                document: document.clone(),
+                citation: document.clone(),
             });
         };
         if source.parse::<usize>().is_err() || paragraph.parse::<usize>().is_err() {
             return Err(CitationError::Malformed);
         }
         let (passage, index) = self.paragraphs.get(marker).ok_or(CitationError::Unknown)?;
-        let raw = &passage.segments[*index].text;
-        let text = raw.trim();
+        let segment = &passage.segments[*index];
+        let raw = segment.text.as_str();
+        // A clipped image can consist of nothing but whitespace from its alt text.
+        let text = if segment.image.is_some() {
+            raw
+        } else {
+            raw.trim()
+        };
         let before: usize = passage.segments[..*index]
             .iter()
             .map(|s| s.text.len())
             .sum();
         let start_byte =
-            passage.citation.start_byte + before + (raw.len() - raw.trim_start().len());
+            passage.citation.start_byte + before + raw.substr_range(text).unwrap().start;
         Ok(AnswerCitation::Evidence {
             citation: Citation {
                 start_byte,

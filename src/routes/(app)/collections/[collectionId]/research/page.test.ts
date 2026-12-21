@@ -675,6 +675,46 @@ function previewGeometry(contentTop: (element: Element) => number) {
 }
 
 describe('Research source preview', () => {
+	it('opens a whole-document citation beside the chat without highlighting a passage', async () => {
+		mockFigureViewport();
+		const collectionId = 'whole-document';
+		const citation = {
+			collection_id: collectionId,
+			file_id: 'doc-1',
+			file_name: 'Report',
+		};
+		const calls = mockResearchIPC(
+			(cmd) => {
+				if (cmd === 'get_file_extraction')
+					return extraction('The full report.', { revision: 'current-root' });
+			},
+			[
+				item({
+					key: '1-0',
+					kind: 'assistant_text',
+					text: 'See the report [7].',
+					answer_citations: [['[7]', { citation }]],
+				}),
+			],
+		);
+		await openResearch(collectionId);
+		const link = await screen.findByRole('link', { name: '[1]' });
+		await fireEvent.click(link);
+		const preview = await screen.findByRole('complementary', {
+			name: 'Source preview',
+		});
+		const article = await within(preview).findByRole('article');
+		expect(article).toHaveTextContent('The full report.');
+		expect(article.querySelector('mark')).toBeNull();
+		expect(link).toBeVisible();
+		expect(calls).toHaveBeenCalledWith('get_file_extraction', {
+			collectionId,
+			fileId: 'doc-1',
+			revision: null,
+			ranges: [],
+		});
+	});
+
 	it('keeps chat in place, highlights the selected citation’s exact range and closes back to its trigger', async () => {
 		mockFigureViewport();
 		const collectionId = 'with-citations';

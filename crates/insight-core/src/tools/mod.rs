@@ -11,7 +11,6 @@
 //! citations.
 
 mod presentation;
-mod segmentation;
 
 pub(crate) use presentation::{ModelTools, ResultData};
 
@@ -24,9 +23,7 @@ use rig_core::tool::args_schema;
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::SearchCoverage;
-use crate::research::{
-    Citation, EvidenceSegment, FilePage, Passage, Research, ResearchError, FIND_LIMIT,
-};
+use crate::research::{Citation, FilePage, Passage, Research, ResearchError, FIND_LIMIT};
 
 use crate::AppState;
 
@@ -84,31 +81,22 @@ impl ToolState {
     }
 
     fn prepare_passage(&self, source: usize, mut passage: Passage) -> Passage {
-        let text = passage.text();
-        let parts = segmentation::segments(&text);
         // Number the entire passage together, even for parallel tool calls.
         let mut handles = self.handles.lock().unwrap();
-        passage.segments = parts
-            .into_iter()
-            .map(|part| {
-                let handle = part.citable.then(|| {
-                    let paragraph = handles.paragraphs.entry(source).or_default();
-                    *paragraph += 1;
-                    let handle = format!("{source}#{paragraph}");
-                    if let Some(href) = &part.image {
-                        handles
-                            .images
-                            .insert(handle.clone(), (passage.citation.clone(), href.clone()));
-                    }
-                    handle
-                });
-                EvidenceSegment {
-                    handle,
-                    text: part.text.to_owned(),
-                    image: part.image,
-                }
-            })
-            .collect();
+        for part in &mut passage.segments {
+            if !std::mem::take(&mut part.needs_handle) {
+                continue;
+            }
+            let paragraph = handles.paragraphs.entry(source).or_default();
+            *paragraph += 1;
+            let handle = format!("{source}#{paragraph}");
+            if let Some(href) = &part.image {
+                handles
+                    .images
+                    .insert(handle.clone(), (passage.citation.clone(), href.clone()));
+            }
+            part.handle = Some(handle);
+        }
         passage
     }
 
@@ -788,27 +776,46 @@ mod tests {
         let response = search(&state, "figure").await.unwrap();
         let passage = &response.hits[0].passage;
         let image = passage.segments.iter().find(|s| s.image.is_some()).unwrap();
-        let handle = image.handle.as_ref().unwrap();
-        let output = ViewImage::new(state)
-            .call(
-                &mut ToolContext::new(),
-                ViewImageArgs {
-                    image: handle.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        let ToolResultContent::Json { value } = &output.as_content()[0] else {
-            panic!("expected figure metadata")
-        };
-        let reference: ReadFigure = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(reference.handle, *handle);
-        assert_eq!(reference.figure.file_id, file_id);
-        assert_eq!(reference.figure.revision, passage.citation.revision);
-        assert_eq!(reference.figure.occurrence, 0);
-        assert!(image_bytes(&output)
-            .unwrap()
-            .starts_with(&[0xff, 0xd8, 0xff]));
+        let start = passage.citation.start_byte + passage.text().find(&image.text).unwrap();
+        // Drop the opening `!` and cut off the end of the destination.
+        let clipped = read(
+            &state,
+            ReadArgs {
+                document: response.hits[0].source,
+                offset: Some(start + 1),
+                max_bytes: Some(image.text.len() - 3),
+            },
+        )
+        .await
+        .unwrap()
+        .passage;
+        assert_eq!(clipped.text(), image.text[1..image.text.len() - 2]);
+        assert_eq!(clipped.citation.end_byte, start + image.text.len() - 2);
+        assert!(clipped.has_more_after);
+        let view = ViewImage::new(state);
+        for image in [image, &clipped.segments[0]] {
+            let handle = image.handle.as_ref().unwrap();
+            let output = view
+                .call(
+                    &mut ToolContext::new(),
+                    ViewImageArgs {
+                        image: handle.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let ToolResultContent::Json { value } = &output.as_content()[0] else {
+                panic!("expected figure metadata")
+            };
+            let reference: ReadFigure = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(reference.handle, *handle);
+            assert_eq!(reference.figure.file_id, file_id);
+            assert_eq!(reference.figure.revision, passage.citation.revision);
+            assert_eq!(reference.figure.occurrence, 0);
+            assert!(image_bytes(&output)
+                .unwrap()
+                .starts_with(&[0xff, 0xd8, 0xff]));
+        }
     }
 
     /// A trashed file is not searchable and cannot be read.

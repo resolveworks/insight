@@ -274,20 +274,23 @@ describe('Chat', () => {
 					item('1-0', 'assistant_text', {
 						text: 'See [7][4#5]. Again [7]. [7](https://example.org)',
 						answer_citations: [
-							['[7]', { document }],
+							['[7]', { citation: document }],
 							['[4#5]', { citation, text: 'Drainage' }],
-							['[7]', { document }],
+							['[7]', { citation: document }],
 						],
 					}),
 				],
 			},
 		);
 		const link = screen.getByRole('link', { name: '[1]' });
-		expect(link).toHaveAttribute('href', '/collections/col1/files/doc-2');
+		expect(link).toHaveAttribute(
+			'href',
+			'/collections/col1/research?source=doc-2',
+		);
 		expect(link).toHaveAttribute('title', fileName);
 		expect(screen.getByRole('link', { name: '[3]' })).toHaveAttribute(
 			'href',
-			'/collections/col1/files/doc-2',
+			'/collections/col1/research?source=doc-2',
 		);
 		expect(screen.getByRole('link', { name: '7' })).toHaveAttribute(
 			'href',
