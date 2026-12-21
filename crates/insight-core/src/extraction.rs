@@ -37,13 +37,6 @@ use xberg::{
 
 use crate::ocr::OcrPreferences;
 
-/// Whether the linked extractors recognize this extension for opening originals.
-pub fn supports_extension(extension: &str) -> bool {
-    xberg::list_supported_formats()
-        .iter()
-        .any(|format| format.extension.eq_ignore_ascii_case(extension))
-}
-
 /// One resource occurrence, in the order its blob is linked by the extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceMetadata {

@@ -15,7 +15,6 @@ use tauri_plugin_opener::OpenerExt;
 use iroh_docs::NamespaceId;
 
 use super::CollectionId;
-use crate::core::extraction::supports_extension;
 use crate::core::ocr::{OcrPreferences, OcrPreferencesError};
 use crate::core::pipeline::{BatchReport, FailedFile};
 use crate::core::search::{self, CatalogWindow};
@@ -208,7 +207,7 @@ pub async fn open_file_original<R: tauri::Runtime>(
         .await?;
     let (name, len, mut original) = (original.name, original.len, original.reader);
 
-    let path = stage_original(&app, &file_id, &name).await?;
+    let path = stage_original(&app, &name).await?;
     if let Err(error) = stream_original(&mut original, &path, len).await {
         // Never hand the OS opener a truncated file.
         remove_staged(&path);
@@ -253,18 +252,16 @@ fn remove_staged(path: &Path) {
     }
 }
 
-/// Stage a copy of an original under the cache directory and return its path.
-///
-/// The copy is named after the imported basename (sanitized, extension or not)
-/// inside a fresh per-call directory, so two files with the same name and
-/// two opens of the same file never collide. Staged copies are kept for the
-/// external viewer and pruned when they are older than
-/// [`STAGED_ORIGINAL_TTL`].
+/// Keep the original basename in a fresh directory for each external viewer.
 async fn stage_original<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    file_id: &str,
     name: &str,
 ) -> CommandResult<PathBuf> {
+    let name = Path::new(name);
+    if name.file_name() != Some(name.as_os_str()) {
+        return Err(CommandError::external("Invalid original filename"));
+    }
+
     let root = app
         .path()
         .app_cache_dir()
@@ -273,85 +270,9 @@ async fn stage_original<R: tauri::Runtime>(
     tokio::fs::create_dir_all(&root).await?;
     prune_staged(&root);
 
-    let directory = root.join(format!(
-        "{}-{}",
-        safe_component(file_id),
-        uuid::Uuid::new_v4()
-    ));
+    let directory = root.join(uuid::Uuid::new_v4().to_string());
     tokio::fs::create_dir(&directory).await?;
-    Ok(directory.join(staged_file_name(name, file_id)))
-}
-
-/// The file name a staged original is opened under.
-///
-/// Treat peer-supplied names as untrusted. Keep a portable, byte-bounded
-/// basename, preserving a recognized file extension without allowing a
-/// peer to request an executable launcher or a Windows device name.
-fn staged_file_name(name: &str, file_id: &str) -> String {
-    let basename = name
-        .rsplit(['/', '\\'])
-        .next()
-        .expect("rsplit always has a segment");
-    let cleaned: String = basename
-        .chars()
-        .map(|character| {
-            if character.is_control()
-                || matches!(character, ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            {
-                '_'
-            } else {
-                character
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let (stem, extension) = match cleaned.rsplit_once('.') {
-        None => (cleaned, ""),
-        Some((stem, ext)) if supports_extension(ext) => (stem, &cleaned[stem.len()..]),
-        Some((stem, _)) => (stem, ".bin"),
-    };
-    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let mut name = if stem.is_empty() {
-        safe_component(file_id)
-    } else {
-        let device = stem
-            .split('.')
-            .next()
-            .expect("split always has a segment")
-            .trim_end()
-            .to_ascii_uppercase();
-        let reserved = matches!(
-            device.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || device
-            .strip_prefix("COM")
-            .or_else(|| device.strip_prefix("LPT"))
-            .is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            });
-        let mut name = if reserved {
-            String::from("_")
-        } else {
-            String::new()
-        };
-        let budget = 120 - name.len() - extension.len();
-        name.push_str(&stem[..stem.floor_char_boundary(budget)]);
-        name
-    };
-    name.push_str(extension);
-    name
-}
-
-/// A file id as a path component.
-fn safe_component(file_id: &str) -> String {
-    file_id
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .take(64)
-        .collect()
+    Ok(directory.join(name))
 }
 
 /// Remove staged originals older than [`STAGED_ORIGINAL_TTL`].

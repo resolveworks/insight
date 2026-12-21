@@ -731,6 +731,24 @@ fn a_known_member_whose_content_has_not_arrived_is_counted_and_waits() {
 }
 
 #[test]
+fn open_original_rejects_a_peer_path_in_place_of_a_filename() {
+    let boundary = Boundary::new();
+    let collection = boundary.create_collection("Shared files");
+    let original = boundary.original_member(&collection, "note.txt", b"Field notes");
+    boundary.write_membership(
+        &collection,
+        &original.file_id,
+        "folder/note.txt",
+        Membership::Active,
+    );
+    let error = boundary.call_err(
+        "open_file_original",
+        json!({ "collectionId": collection, "fileId": original.file_id, "revision": null }),
+    );
+    assert_eq!(error["message"], "Invalid original filename");
+}
+
+#[test]
 fn import_ipc_retains_file_failures_only_in_their_collection() {
     let boundary = Boundary::new();
     let collection = boundary.create_collection("Unreadable");
