@@ -8,7 +8,6 @@
 	import LoadingSpinner from '#lib/components/LoadingSpinner.svelte';
 	import SplitPane from '#lib/components/SplitPane.svelte';
 	import { fileCountLabel } from '#lib/api/collection.js';
-	import { isProviderReady } from '#lib/api/provider.js';
 	import { researchHref } from '#lib/chat/citation-link.js';
 	import { isNormalClick } from '#lib/navigation/links.js';
 	import { pipelineProgressFor } from '#lib/pipeline.svelte.js';
@@ -20,7 +19,6 @@
 	const collection = $derived(data.collection);
 	const collectionId = $derived(data.collection.id);
 	const conversations = $derived(data.conversations);
-	const providerReady = $derived(isProviderReady(data.provider));
 	const activeCollectionId = $derived(chat.getActiveCollectionId());
 	const selected = $derived(chat.getSelected());
 	const progress = $derived(pipelineProgressFor(collectionId));
@@ -216,7 +214,7 @@
 						<Chat
 							{collection}
 							conversation={selected}
-							{providerReady}
+							provider={data.provider}
 							bind:scrollElement
 							bind:composer
 						/>

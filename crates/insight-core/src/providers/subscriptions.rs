@@ -183,6 +183,20 @@ fn token_store(data_dir: &Path) -> FileTokenStore {
     FileTokenStore::new(data_dir.join("credentials"))
 }
 
+/// SignedInModel honors the ChatGPT dialect's endpoint environment overrides.
+pub(super) fn chatgpt_endpoint() -> Result<String, rig_core::client::env::EnvError> {
+    let dialect = &chatgpt::DIALECT;
+    for name in [dialect.base_url_env, dialect.quirks.base_url_env_alias]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(url) = rig_core::client::env::optional(name)? {
+            return Ok(url);
+        }
+    }
+    Ok(dialect.base_url.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

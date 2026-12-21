@@ -11,6 +11,7 @@ import {
 import type { Channel } from '@tauri-apps/api/core';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import Chat from './Chat.svelte';
+import type { ProviderStatus } from '#lib/api/provider.js';
 import { searchCoverage } from '../../tests/fixtures/pipeline';
 import * as chat from '#lib/stores/conversations.svelte.js';
 import type {
@@ -31,7 +32,16 @@ const collection = {
 
 const props = {
 	collection,
-	providerReady: true,
+	provider: {
+		vendor: 'openai',
+		name: 'OpenAI',
+		model: 'private-model',
+		protocol: null,
+		has_api_key: true,
+		base_url: 'https://gateway.example:9000/v1',
+		destination: 'gateway.example:9000',
+		error: null,
+	} as ProviderStatus | null,
 };
 
 type RenderOptions = {
@@ -130,10 +140,30 @@ async function renderChat(
 }
 
 describe('Chat', () => {
+	it('discloses the next recipient and custom destination when continuing a conversation', async () => {
+		await renderChat(
+			'recipient',
+			{},
+			{
+				conversations: [{ id: 'c1', title: 'Existing chat' }],
+				transcript: [userItem('Earlier question')],
+			},
+		);
+		expect(await screen.findByText('Earlier question')).toBeVisible();
+		expect(
+			screen.getByText(/Conversation history and retrieved evidence/),
+		).toHaveTextContent(
+			'Conversation history and retrieved evidence go to gateway.example:9000.',
+		);
+		expect(
+			screen.getByRole('link', { name: 'OpenAI · private-model' }),
+		).toHaveAttribute('href', '/settings');
+	});
+
 	it('directs an empty collection to Files before model setup', async () => {
 		await renderChat('empty-state', {
 			collection: { ...collection, file_count: 0 },
-			providerReady: false,
+			provider: null,
 		});
 		expect(screen.getByRole('link', { name: 'Open Files' })).toHaveAttribute(
 			'href',
@@ -143,7 +173,7 @@ describe('Chat', () => {
 	});
 
 	it('offers model setup instead of an unusable prompt for an empty conversation', async () => {
-		await renderChat('setup', { providerReady: false });
+		await renderChat('setup', { provider: null });
 		expect(
 			screen.getByText('Choose a language model to start researching'),
 		).toBeVisible();
@@ -157,7 +187,7 @@ describe('Chat', () => {
 	it('shows a stored transcript with a link to Settings and no input', async () => {
 		await renderChat(
 			'no-provider',
-			{ providerReady: false },
+			{ provider: null },
 			{
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [userItem('Earlier question')],
@@ -253,7 +283,9 @@ describe('Chat', () => {
 		expect(link).toHaveAttribute('title', `${citation.file_name}\n${text}`);
 		expect(link).toHaveAccessibleDescription(/Next line\./);
 		expect(screen.queryByText(/Café/)).not.toBeInTheDocument();
-		expect(screen.getAllByRole('link')).toEqual([link]);
+		expect(within(screen.getByRole('log')).getAllByRole('link')).toEqual([
+			link,
+		]);
 		expect(screen.queryByRole('img')).not.toBeInTheDocument();
 	});
 
@@ -335,7 +367,7 @@ describe('Chat', () => {
 				],
 			},
 		);
-		const links = screen.getAllByRole('link');
+		const links = within(screen.getByRole('log')).getAllByRole('link');
 		expect(links.map((link) => link.textContent)).toEqual([
 			'[1]',
 			'[2]',
@@ -415,7 +447,7 @@ describe('Chat', () => {
 		const label = await screen.findByText('Searched “needle”');
 		await fireEvent.click(label);
 
-		const quoted = screen.getByRole('link');
+		const quoted = within(screen.getByRole('log')).getByRole('link');
 
 		const href = new URL(quoted.getAttribute('href')!, 'http://localhost');
 		expect(href.pathname).toBe('/collections/col1/research');
@@ -471,7 +503,7 @@ describe('Chat', () => {
 		expect(
 			screen.getByText('Only part of this file was indexed.'),
 		).toBeVisible();
-		const links = screen.getAllByRole('link');
+		const links = within(screen.getByRole('log')).getAllByRole('link');
 		expect(links[0]).toHaveTextContent('Thread the needle carefully.');
 		expect(
 			within(links[0]).getByText('needle', { selector: 'mark' }),
@@ -519,7 +551,9 @@ describe('Chat', () => {
 				'Search results may have been incomplete or out of date.',
 			),
 		).toBeVisible();
-		expect(screen.queryByRole('link')).not.toBeInTheDocument();
+		expect(
+			within(screen.getByRole('log')).queryByRole('link'),
+		).not.toBeInTheDocument();
 	});
 
 	it('shows a running step while its result is pending', async () => {
@@ -559,7 +593,9 @@ describe('Chat', () => {
 		const message = await screen.findByText('search query failed');
 		expect(message).toBeVisible();
 		expect(screen.getByRole('img', { name: 'Failed' })).toBeVisible();
-		expect(screen.queryByRole('link')).not.toBeInTheDocument();
+		expect(
+			within(screen.getByRole('log')).queryByRole('link'),
+		).not.toBeInTheDocument();
 		expect(screen.queryByText(/references?$/)).not.toBeInTheDocument();
 		expect(
 			screen.queryByRole('status', { name: 'Running' }),

@@ -222,7 +222,7 @@
 			? 'Leave blank to keep the saved key, or enter a new one to replace it.'
 			: undefined}
 	/>
-	{#if draft.keepApiKey}
+	{#if draft.keepApiKey && !needsKey}
 		<div>
 			<Button
 				variant="outline"
@@ -274,6 +274,7 @@
 			{#if choice.models.length > 0}
 				<Select
 					label="Model"
+					hint="Suggestions only. Choose a model available on your account or device."
 					value={draft.customModel ? '' : draft.model}
 					options={[
 						...choice.models.map((m) => ({ value: m.id, label: m.name })),
@@ -299,7 +300,7 @@
 						<details
 							open={provider?.vendor === choice.vendor &&
 								!!(
-									provider.protocol ||
+									(provider.protocol && choice.protocols.length > 1) ||
 									(provider.base_url && !needsEndpoint) ||
 									(provider.has_api_key && !needsKey)
 								)}

@@ -452,7 +452,7 @@ impl AppState {
 
         let settings = self.settings.load().context("failed to load settings")?;
         if let Some(ref provider) = settings.provider {
-            match providers::build_model(provider) {
+            match provider.validate(&self.config.data_dir).await {
                 Ok(_) => log::info!("Chat provider configured"),
                 Err(_) => log::warn!(
                     "Configured chat provider failed validation; chat will be unavailable until it is reconfigured"

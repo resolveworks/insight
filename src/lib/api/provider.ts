@@ -84,11 +84,6 @@ export function openSignInUrl(url: string): Promise<void> {
 	return invoke('plugin:opener|open_url', { url });
 }
 
-/** Whether chat is enabled: a provider is configured and usable. */
-export function isProviderReady(provider: ProviderStatus | null): boolean {
-	return provider !== null && provider.error === null;
-}
-
 /**
  * The message of an error thrown by a command.
  *

@@ -28,8 +28,6 @@ const collection: Collection = {
 	file_count: 2,
 };
 
-const providerStatus = { family: null, model: null, error: null };
-
 function renderPage(
 	collections = [collection],
 	progress: PipelineProgress[] = [],
@@ -40,7 +38,7 @@ function renderPage(
 			data: {
 				collections,
 				progress,
-				provider: { current: null, status: providerStatus },
+				provider: null,
 				providerError: null,
 				update: Promise.resolve(null),
 			},

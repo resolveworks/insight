@@ -19,8 +19,6 @@ const collection: Collection = {
 	file_count: 2,
 };
 
-const providerStatus = { family: null, model: null, error: null };
-
 const sharingStatus: CollectionSharingStatus = {
 	sync_running: true,
 	network: 'online',
@@ -42,7 +40,7 @@ function renderPage(sharing = sharingStatus, activeCollection = collection) {
 			data: {
 				collections: [activeCollection],
 				collection: activeCollection,
-				provider: { current: null, status: providerStatus },
+				provider: null,
 				providerError: null,
 				update: Promise.resolve(null),
 				progress: undefined,

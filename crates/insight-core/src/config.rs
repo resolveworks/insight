@@ -49,7 +49,7 @@ impl Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     /// Active chat provider configuration, as consumed by
-    /// [`crate::providers::build_model`].
+    /// [`crate::providers::ProviderSettings`].
     #[serde(default)]
     pub provider: Option<ProviderSettings>,
     /// Device-local preferences for new extraction jobs.

@@ -73,6 +73,9 @@ impl Boundary {
                 commands::files::select_extraction,
                 commands::ocr::get_ocr_settings,
                 commands::ocr::set_ocr_preferences,
+                commands::providers::configure_provider,
+                commands::providers::get_provider_status,
+                commands::providers::disable_provider,
                 commands::updates::check_for_update,
                 commands::updates::install_update,
                 commands::files::open_file_original,
@@ -343,6 +346,39 @@ fn fixture_path(name: &str) -> PathBuf {
         .join("tests")
         .join("fixtures")
         .join(name)
+}
+
+#[test]
+fn saved_key_stays_private_and_only_follows_a_model_edit_on_the_same_route() {
+    let app = Boundary::new();
+    let mut args = json!({
+        "vendor": "openai", "protocol": null, "model": "gpt-4o",
+        "apiKey": "secret", "baseUrl": "https://gateway.example:8443/v1", "keepApiKey": false
+    });
+    app.call("configure_provider", args.clone()).unwrap();
+    args["model"] = json!("private/deployment:2");
+    args["apiKey"] = Value::Null;
+    args["keepApiKey"] = json!(true);
+    app.call("configure_provider", args.clone()).unwrap();
+    let status = || app.call("get_provider_status", json!({})).unwrap();
+    let saved = status();
+    assert_eq!(saved["model"], "private/deployment:2");
+    assert_eq!(saved["destination"], "gateway.example:8443");
+    assert_eq!(saved["has_api_key"], true);
+    assert!(!saved.to_string().contains("secret"));
+    for (field, value) in [
+        ("vendor", json!("ollama")),
+        ("baseUrl", Value::Null),
+        ("protocol", json!("openai")),
+    ] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        let error = app.call_err("configure_provider", changed);
+        assert_eq!(error["code"], "external_error");
+        assert_eq!(status(), saved);
+    }
+    app.call("disable_provider", json!({})).unwrap();
+    assert!(status().is_null());
 }
 
 #[test]

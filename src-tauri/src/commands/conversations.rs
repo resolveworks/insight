@@ -7,7 +7,7 @@ use tauri::{ipc::Channel, State};
 
 use super::CollectionId;
 use crate::core::{
-    from_messages, providers, runtime, AppState, ChatEvent, ConversationSummary, TranscriptItem,
+    from_messages, runtime, AppState, ChatEvent, ConversationSummary, TranscriptItem,
     BASE_SYSTEM_PROMPT, DEFAULT_TITLE,
 };
 use crate::error::{CommandError, CommandResult, ResultExt};
@@ -76,22 +76,16 @@ pub async fn load_conversation(
     conversation_view(&state, &collection_id, &conversation_id, meta.title).await
 }
 
-/// Whether the configured chat provider passes validation.
-async fn provider_ready(state: &AppState) -> CommandResult<bool> {
-    let settings = state.settings.load().storage_err()?;
-    Ok(settings
-        .provider
-        .as_ref()
-        .is_some_and(|p| providers::build_model(p).is_ok()))
-}
-
 /// Start a new chat conversation in a collection.
 #[tauri::command]
 pub async fn start_chat(
     collection_id: CollectionId,
     state: State<'_, AppState>,
 ) -> CommandResult<ConversationView> {
-    if !provider_ready(&state).await? {
+    if super::providers::get_provider_status(state.clone())
+        .await?
+        .is_none_or(|status| status.error.is_some())
+    {
         return Err(CommandError::provider_not_configured());
     }
 

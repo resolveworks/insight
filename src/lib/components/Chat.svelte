@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ProviderStatus } from '#lib/api/provider.js';
 	import { tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import Button from './Button.svelte';
@@ -20,7 +21,7 @@
 	type Props = {
 		collection: Collection;
 		conversation: Conversation;
-		providerReady: boolean;
+		provider: ProviderStatus | null;
 		scrollElement?: HTMLElement;
 		composer?: HTMLTextAreaElement;
 	};
@@ -28,7 +29,7 @@
 	let {
 		collection,
 		conversation,
-		providerReady,
+		provider,
 		scrollElement = $bindable(),
 		composer = $bindable(),
 	}: Props = $props();
@@ -170,7 +171,7 @@
 					</ButtonLink>
 				{/snippet}
 			</EmptyState>
-		{:else if providerReady || isGenerating}
+		{:else if provider?.error === null || isGenerating}
 			<form onsubmit={handleSubmit}>
 				<Textarea
 					label="Ask about your files"
@@ -221,15 +222,30 @@
 					{/snippet}
 				</Textarea>
 			</form>
+			{#if !isGenerating && provider}
+				<p class="mt-2 text-center text-xs wrap-anywhere text-neutral-600">
+					<a
+						class="font-medium underline underline-offset-2"
+						href={resolve('settings')}
+					>
+						{provider.name} · {provider.model}
+					</a>
+					<br />
+					Conversation history and retrieved evidence go to {provider.destination ??
+						provider.name}.
+				</p>
+			{/if}
 		{:else if starting}
 			<EmptyState
-				title="Choose a language model to start researching"
+				title={provider?.error ??
+					'Choose a language model to start researching'}
 				action={settingsLink}
 			/>
 		{:else}
 			<div class="flex flex-wrap items-center justify-between gap-4">
 				<p class="text-sm text-neutral-500">
-					Choose a language model to continue this conversation.
+					{provider?.error ??
+						'Choose a language model to continue this conversation.'}
 				</p>
 				{@render settingsLink()}
 			</div>

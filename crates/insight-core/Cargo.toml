@@ -58,6 +58,7 @@ thiserror = "2"
 log = "0.4"
 dirs = "7"
 tokio-util = "0.7"
+url = "2"
 
 [dev-dependencies]
 # Test-only rig features (mock completion models for runtime tests).

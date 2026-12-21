@@ -4,11 +4,7 @@
 // See: https://v2.tauri.app/start/frontend/sveltekit/ for more info
 import { invoke } from '@tauri-apps/api/core';
 import type { LayoutLoad } from './$types';
-import {
-	describeError,
-	type CurrentProvider,
-	type ProviderStatus,
-} from '#lib/api/provider.js';
+import { describeError, type ProviderStatus } from '#lib/api/provider.js';
 import { dataKeys } from '#lib/invalidation.js';
 
 export const ssr = false;
@@ -18,12 +14,8 @@ export const load: LayoutLoad = async ({ depends }) => {
 	depends(dataKeys.provider);
 
 	try {
-		const [current, status] = await Promise.all([
-			invoke<CurrentProvider | null>('get_current_provider'),
-			invoke<ProviderStatus>('get_provider_status'),
-		]);
-
-		return { provider: { current, status }, providerError: null };
+		const provider = await invoke<ProviderStatus | null>('get_provider_status');
+		return { provider, providerError: null };
 	} catch (e) {
 		return { provider: null, providerError: describeError(e) };
 	}

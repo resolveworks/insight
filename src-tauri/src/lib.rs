@@ -165,6 +165,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(commands::providers::PendingSignIn::default())
         .manage(commands::updates::PendingUpdate::default())
         .setup(|app| {
             // The log plugin installs its logger while plugins are set up, so
@@ -236,14 +237,14 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             commands::conversations::send_message,
             commands::conversations::cancel_generation,
             commands::conversations::delete_conversation,
-            // Chat provider status
-            commands::models::get_provider_status,
             // Provider management
             commands::providers::list_providers,
-            commands::providers::list_provider_models,
+            commands::providers::get_provider_status,
             commands::providers::configure_provider,
             commands::providers::disable_provider,
-            commands::providers::get_current_provider,
+            commands::providers::sign_in_provider,
+            commands::providers::cancel_provider_sign_in,
+            commands::providers::sign_out_provider,
             commands::ocr::get_ocr_settings,
             commands::ocr::set_ocr_preferences,
             commands::updates::check_for_update,

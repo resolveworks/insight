@@ -44,8 +44,6 @@ const collection: Collection = {
 	file_count: 1,
 };
 
-const providerStatus = { family: null, model: null, error: null };
-
 const failures: ImportFailure[] = [
 	{ path: '/tmp/bad.pdf', message: 'invalid PDF' },
 ];
@@ -122,7 +120,7 @@ function pageData({
 	return {
 		collections: [collection],
 		collection,
-		provider: { current: null, status: providerStatus },
+		provider: null,
 		providerError: null,
 		update: Promise.resolve(null),
 		progress: undefined,

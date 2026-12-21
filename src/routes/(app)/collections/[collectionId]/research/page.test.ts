@@ -47,19 +47,13 @@ const collection = {
 
 const conversations = [{ id: 'c1', title: 'Local history' }];
 
-const provider = {
-	current: null,
-	status: { family: null, model: null, error: null },
-};
+const provider = null;
 
 let Page: typeof import('./+page.svelte').default;
 
 function mockDefaultIPC() {
 	mockIPC((cmd) => {
-		if (cmd === 'get_current_provider') return null;
-		if (cmd === 'get_provider_status') {
-			return { family: null, model: null, error: null };
-		}
+		if (cmd === 'get_provider_status') return null;
 		if (cmd === 'load_conversation') {
 			return {
 				id: 'c1',
@@ -168,10 +162,8 @@ describe('Research workspace without a chat provider', () => {
 	it('shows the Settings link when settings cannot be read', async () => {
 		const reason = 'malformed settings file';
 		mockIPC((cmd) => {
-			if (cmd === 'get_current_provider')
-				throw { code: 'storage_error', message: reason };
 			if (cmd === 'get_provider_status')
-				return { family: null, model: null, error: null };
+				throw { code: 'storage_error', message: reason };
 			if (cmd === 'get_collections') return [collection];
 			if (cmd === 'get_files') return [];
 			if (cmd === 'list_providers') return [];
@@ -197,8 +189,14 @@ describe('Research workspace without a chat provider', () => {
 });
 
 const readyProvider = {
-	current: null,
-	status: { family: 'openai', model: 'test-model', error: null },
+	vendor: 'openai',
+	name: 'OpenAI',
+	model: 'test-model',
+	protocol: null,
+	has_api_key: true,
+	base_url: null,
+	destination: 'api.openai.com',
+	error: null,
 } as const;
 
 it('keeps unsent questions separate when switching between history and a new conversation', async () => {

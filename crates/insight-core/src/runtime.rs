@@ -12,7 +12,8 @@ use futures::StreamExt;
 use iroh_docs::NamespaceId;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::{Document, Message, PromptError};
-use rig_core::{operation::Completion, DynModel};
+use rig::handlers::Handlers;
+use rig_core::serve::ErasedHandler;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{from_run_messages, ChatEvent, RunTranscript, TranscriptItem, TranscriptKind};
@@ -110,7 +111,8 @@ fn build_configured_model(state: &AppState) -> Result<providers::BuiltModel> {
     let provider = settings
         .provider
         .ok_or_else(|| anyhow!("no chat provider configured"))?;
-    providers::build_model_with_capabilities(&provider)
+    provider
+        .build(&state.config.data_dir)
         .map_err(|e| anyhow!("failed to build chat model: {e}"))
 }
 
@@ -123,12 +125,14 @@ fn build_agent(
     collection_id: &str,
     conversation_id: &str,
     system_prompt: String,
-    model: DynModel<Completion>,
+    handler: ErasedHandler,
     native_images: bool,
     handles: tools::Handles,
 ) -> Result<rig::Agent> {
     let tool_state = ToolState::new(state, collection_id.to_string(), handles);
-    let mut builder = AgentBuilder::new(model)
+    let handlers = Handlers::default();
+    handlers.register_erased("research", handler)?;
+    let mut builder = AgentBuilder::over_handlers(handlers, "research", "research".into())
         .preamble(system_prompt)
         .tool(tools::BrowseCollection::new(tool_state.clone()))
         .tool(tools::SearchCollection::new(tool_state.clone()))
@@ -171,8 +175,9 @@ async fn send_message_with_model(
     anyhow::ensure!(exists, "collection not found: {collection_id}");
 
     let providers::BuiltModel {
-        model,
+        handler,
         native_images,
+        ..
     } = build_model(state)?;
     let initial_history = load_history(state, collection_id, conversation_id).await?;
     let base = initial_history.len();
@@ -186,7 +191,7 @@ async fn send_message_with_model(
         collection_id,
         conversation_id,
         meta.system_prompt,
-        model,
+        handler,
         native_images,
         transcript.tool_handles(),
     )?;
@@ -285,6 +290,7 @@ mod tests {
     use rig::completion::Usage;
     use rig::message::{ToolResultContent, UserContent};
     use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
+    use rig_core::{operation::Completion, serve::adapters::ModelAdapter};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -357,7 +363,8 @@ mod tests {
     ) -> impl FnOnce(&AppState) -> Result<providers::BuiltModel> {
         |_| {
             Ok(providers::BuiltModel {
-                model: model.erase(),
+                handler: ErasedHandler::new(ModelAdapter::<Completion>::new("test", model.erase())),
+                destination: None,
                 native_images: false,
             })
         }
@@ -1559,11 +1566,10 @@ mod tests {
             &collection,
             id,
             "Open it".into(),
-            |_| {
-                Ok(providers::BuiltModel {
-                    model: model.clone().erase(),
-                    native_images: true,
-                })
+            |state| {
+                let mut built = mock_model(model.clone())(state)?;
+                built.native_images = true;
+                Ok(built)
             },
             |_| {},
             CancellationToken::new(),
