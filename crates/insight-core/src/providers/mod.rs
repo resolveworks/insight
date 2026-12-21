@@ -15,6 +15,8 @@
 //! - [`build_model`] builds just the model for callers that do not need the
 //!   capability.
 
+pub mod subscriptions;
+
 use rig_core::catalog::Catalog;
 use rig_core::completion::ReplayTarget;
 use rig_core::providers::gemini;
