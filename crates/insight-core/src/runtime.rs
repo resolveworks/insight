@@ -46,7 +46,7 @@ Citations are clickable links that let the journalist verify your findings. A pa
 
 Place citations alongside the claims they support. Choose the most specific passage or image that lets the journalist verify each finding. Cite a whole document only when referring to the document itself, such as when listing relevant documents.
 
-Copy citation markers from tool results in this conversation. For example, [1#3] identifies a passage or image and [1] identifies a document. Copy multiple markers separately, e.g. [1#3][1#4], never as a range."#;
+Copy citation markers from tool results in this conversation. For example, [@1#3] identifies a passage or image and [@1] identifies a document. Copy multiple markers separately, e.g. [@1#3][@1#4], never as a range."#;
 
 /// Maximum tool-call iterations per user message.
 const MAX_TURNS: usize = 100;
@@ -665,11 +665,11 @@ mod tests {
                 MockStreamEvent::tool_call("list", "browse_collection", serde_json::json!({})),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn("The second document [2]."),
+            text_stream_turn("The second document [@2]."),
             tool_call_stream_turn_for("three"),
             read("first", 0),
             read("last", 6),
-            text_stream_turn("The second document says three [2#1]."),
+            text_stream_turn("The second document says three [@2#1]."),
         ]);
         for question in ["What is here?", "What mentions three?"] {
             send_message_with_model(
@@ -693,14 +693,14 @@ mod tests {
         };
         assert_eq!(
             list.text,
-            "Documents: 2 (2 shown)\n[1] a.txt\n[2] b.txt\nEnd of listing."
+            "Documents: 2 (2 shown)\n[@1] a.txt\n[@2] b.txt\nEnd of listing."
         );
         assert_eq!(
             search.text,
             concat!(
                 "Matching documents: 1 (1 shown)\n",
                 "<source id=\"2\" name=\"b.txt\" offset=\"0\">\n",
-                "[2#1] Two. Three.\n</source>\nEnd of search results.",
+                "[@2#1] Two. Three.\n</source>\nEnd of search results.",
             )
         );
         assert!(first.text.ends_with("next_offset: 6"));
@@ -774,7 +774,7 @@ mod tests {
         };
         assert_eq!(
             browse.text,
-            "Documents: 1 (1 shown)\n[1] note.txt\nEnd of listing."
+            "Documents: 1 (1 shown)\n[@1] note.txt\nEnd of listing."
         );
         assert_eq!(
             search.text,
@@ -819,7 +819,7 @@ mod tests {
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn("[1#1] and [1#2]"),
+            text_stream_turn("[@1#1] and [@1#2]"),
         ]));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
@@ -882,7 +882,7 @@ mod tests {
             &state,
             namespace,
             temp.path().join("report.txt"),
-            "Café. Count as digital. Extra.".as_bytes(),
+            "Café. Count as digital [1] [99]. Extra.".as_bytes(),
             "digital",
         )
         .await;
@@ -892,9 +892,10 @@ mod tests {
         let sink = events.clone();
         let probe = MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("digital"),
-            text_stream_turn("Rejected draft [99] [1#99]"),
+            text_stream_turn("Rejected draft [@99] [@1#99]"),
             vec![
-                MockStreamEvent::text("The file describes counting in digital form. ["),
+                MockStreamEvent::text("The file says “Count as digital [1] [99].” ["),
+                MockStreamEvent::text("@"),
                 MockStreamEvent::text("1#"),
                 MockStreamEvent::text("1"),
                 MockStreamEvent::text("]"),
@@ -953,7 +954,7 @@ mod tests {
         let answer = stored.last().unwrap();
         assert_eq!(
             answer.text,
-            "The file describes counting in digital form. [1#1]"
+            "The file says “Count as digital [1] [99].” [@1#1]"
         );
         assert_eq!(answer.answer_citations.len(), 1);
         let verified = &answer.answer_citations[0].1;
@@ -964,7 +965,7 @@ mod tests {
         else {
             panic!("expected evidence")
         };
-        assert_eq!(text, "Café. Count as digital. Extra.");
+        assert_eq!(text, "Café. Count as digital [1] [99]. Extra.");
         assert_eq!(original.revision, source.citation.revision);
         assert_eq!(original.file_id, file_id);
         assert_eq!(original.collection_id, collection_id);
@@ -984,8 +985,8 @@ mod tests {
         ));
         assert!(rig::test_utils::sent_documents(&probe.requests()[2])
             .iter()
-            .any(|(_, text)| text.contains("[99]: unknown source")
-                && text.contains("[1#99]: unknown source")));
+            .any(|(_, text)| text.contains("[@99]: unknown source")
+                && text.contains("[@1#99]: unknown source")));
 
         let mut streamed = events.iter().filter_map(|event| match event {
             ChatEvent::ItemUpserted { item } if item.kind == TranscriptKind::AssistantText => {
@@ -993,13 +994,12 @@ mod tests {
             }
             _ => None,
         });
+        assert!(streamed.clone().any(
+            |item| item.streaming && item.text == "The file says “Count as digital [1] [99].” "
+        ));
         assert!(streamed
             .clone()
-            .any(|item| item.streaming
-                && item.text == "The file describes counting in digital form. "));
-        assert!(streamed
-            .clone()
-            .all(|item| !item.text.ends_with(['[', '#']) && !item.text.ends_with("[1#1")));
+            .all(|item| !item.text.ends_with(['[', '@', '#']) && !item.text.ends_with("[@1#1")));
         let last = streamed.next_back().unwrap();
         assert_eq!(last.text, answer.text);
         assert_eq!(last.answer_citations, answer.answer_citations);
@@ -1014,7 +1014,7 @@ mod tests {
             .unwrap();
         assert_ne!(new_revision, original.revision);
 
-        let follow_up = "Earlier [1#1], and narrowly [1#2].";
+        let follow_up = "Earlier [@1#1], and narrowly [@1#2].";
         let model = mock_model(MockCompletionModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call(
@@ -1048,7 +1048,7 @@ mod tests {
             panic!("the follow-up should commit");
         };
         let follow_up = items.last().unwrap();
-        assert_eq!(follow_up.text, "Earlier [1#1], and narrowly [1#2].");
+        assert_eq!(follow_up.text, "Earlier [@1#1], and narrowly [@1#2].");
         assert_eq!(follow_up.answer_citations[0].1, *verified);
         assert_eq!(
             follow_up.answer_citations[1].1,
@@ -1073,9 +1073,9 @@ mod tests {
         let id = "conv-invalid";
         let collection = setup_conversation(&state, id, "Files", BASE_SYSTEM_PROMPT).await;
         let probe = MockCompletionModel::from_stream_turns([
-            text_stream_turn("Unknown [1]"),
-            text_stream_turn("Malformed [1#]"),
-            text_stream_turn("Incomplete [1"),
+            text_stream_turn("Unknown [@1]"),
+            text_stream_turn("Malformed [@1#]"),
+            text_stream_turn("Incomplete [@1"),
         ]);
         let err = send_message_with_model(
             &state,
@@ -1094,17 +1094,17 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.contains("Attempt 1 (0 handles, 0 valid, 1 invalid): [1]: unknown source"),
+            error.contains("Attempt 1 (0 handles, 0 valid, 1 invalid): [@1]: unknown source"),
             "{error}"
         );
         assert!(
             error.contains(
-                "Attempt 2 (0 handles, 0 valid, 1 invalid): [1#]: expected [document] or [document#paragraph]"
+                "Attempt 2 (0 handles, 0 valid, 1 invalid): [@1#]: expected [@document] or [@document#passage]"
             ),
             "{error}"
         );
         assert!(
-            error.contains("Attempt 3 (0 handles, 0 valid, 1 invalid): [1: missing closing ]"),
+            error.contains("Attempt 3 (0 handles, 0 valid, 1 invalid): [@1: missing closing ]"),
             "{error}"
         );
         assert!(!error.contains("Incomplete"));
@@ -1512,7 +1512,7 @@ mod tests {
         .await;
         let model = mock_model(MockCompletionModel::from_stream_turns([
             tool_call_stream_turn_for("figure"),
-            text_stream_turn("The passage includes an image. [1#2]"),
+            text_stream_turn("The passage includes an image. [@1#2]"),
         ]));
         send_message_with_model(
             &state,
@@ -1552,7 +1552,7 @@ mod tests {
                 ),
                 MockStreamEvent::FinalResponse(mock_final(Usage::new())),
             ],
-            text_stream_turn("Here it is. [1#2]"),
+            text_stream_turn("Here it is. [@1#2]"),
         ]);
         send_message_with_model(
             &state,
@@ -1586,7 +1586,7 @@ mod tests {
         assert_eq!(text, "![](image_0.jpeg)");
         assert_eq!(image.revision, original.revision);
 
-        let probe = MockCompletionModel::from_stream_turns([text_stream_turn("Again. [1#2]")]);
+        let probe = MockCompletionModel::from_stream_turns([text_stream_turn("Again. [@1#2]")]);
         send_message_with_model(
             &state,
             &collection,
@@ -1607,7 +1607,7 @@ mod tests {
         let Some(ToolResultContent::Text(search)) = tool_content(history).next() else {
             panic!("expected a search result")
         };
-        assert!(search.text.contains("[1#2] Image"));
+        assert!(search.text.contains("[@1#2] Image"));
         assert!(!search.text.contains("image_0.jpeg"));
         assert_eq!(
             tool_content(history)

@@ -692,8 +692,8 @@ describe('Research source preview', () => {
 				item({
 					key: '1-0',
 					kind: 'assistant_text',
-					text: 'See the report [7].',
-					answer_citations: [['[7]', { citation }]],
+					text: 'See the report [@7].',
+					answer_citations: [['[@7]', { citation }]],
 				}),
 			],
 		);
@@ -744,13 +744,16 @@ describe('Research source preview', () => {
 				item({
 					key: '1-0',
 					kind: 'assistant_text',
-					text: '[1#2] and [1#3]. [External link](https://example.test/)',
+					text: '[@1#2] and [@1#3]. [External link](https://example.test/)',
 					answer_citations: [
 						[
-							'[1#2]',
+							'[@1#2]',
 							{ citation: { ...source, ...firstRange }, text: 'Outside' },
 						],
-						['[1#3]', { citation: { ...source, ...selected }, text: evidence }],
+						[
+							'[@1#3]',
+							{ citation: { ...source, ...selected }, text: evidence },
+						],
 					],
 				}),
 			],
@@ -1070,10 +1073,10 @@ describe('Research source preview', () => {
 				item({
 					key: '1-0',
 					kind: 'assistant_text',
-					text: 'The second diagram. [1#2]',
+					text: 'The second diagram. [@1#2]',
 					answer_citations: [
 						[
-							'[1#2]',
+							'[@1#2]',
 							{
 								citation: {
 									collection_id: collectionId,

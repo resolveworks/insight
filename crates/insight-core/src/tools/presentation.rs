@@ -56,7 +56,7 @@ impl ResultData {
                 )
                 .unwrap();
                 for (id, _, name) in list.documents() {
-                    writeln!(text, "[{id}] {name}").unwrap();
+                    writeln!(text, "[@{id}] {name}").unwrap();
                 }
                 (list.page.next_offset, "End of listing.")
             }
@@ -85,7 +85,7 @@ impl ResultData {
                 write_source(&mut text, source, passage);
                 (next, "End of document.")
             }
-            Self::Image(image) => return format!("[{}] {}", image.handle, image.description),
+            Self::Image(image) => return format!("[@{}] {}", image.handle, image.description),
         };
         match next {
             Some(offset) => write!(text, "next_offset: {offset}").unwrap(),
@@ -108,7 +108,7 @@ fn write_source(text: &mut String, id: usize, passage: Passage) {
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            write!(text, "[{handle}] ").unwrap();
+            write!(text, "[@{handle}] ").unwrap();
         }
         text.push_str(if segment.image.is_some() {
             "Image"

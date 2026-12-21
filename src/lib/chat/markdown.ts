@@ -49,7 +49,7 @@ export function renderChatMarkdown(
 					tokenizer(src) {
 						if (this.lexer.state.inLink) return;
 						// Models sometimes wrap just the citation in Markdown backticks.
-						const match = /^(`*)(\[\d+(?:#\d+)?\])\1(?!\()/.exec(src);
+						const match = /^(`*)(\[@\d+(?:#\d+)?\])\1(?!\()/.exec(src);
 						if (!match) return;
 						const reference = targets.get(match[2]);
 						if (reference)

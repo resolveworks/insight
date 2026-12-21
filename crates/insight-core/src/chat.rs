@@ -435,7 +435,12 @@ impl RunTranscript {
             let mut update = item.clone();
             // Hold a split marker until the closing bracket arrives.
             if let Some((before, tail)) = update.text.rsplit_once('[') {
-                if answer && tail.bytes().all(|b| b.is_ascii_digit() || b == b'#') {
+                if answer
+                    && (tail.is_empty()
+                        || tail
+                            .strip_prefix('@')
+                            .is_some_and(|id| id.bytes().all(|b| b.is_ascii_digit() || b == b'#')))
+                {
                     update.text.truncate(before.len());
                 }
             }
@@ -618,7 +623,7 @@ fn block_key(message_index: usize, block_index: usize) -> String {
 enum CitationError {
     #[error("missing closing ]")]
     Unfinished,
-    #[error("expected [document] or [document#paragraph]")]
+    #[error("expected [@document] or [@document#passage]")]
     Malformed,
     #[error("unknown source")]
     Unknown,
@@ -828,27 +833,24 @@ impl Passages {
 
     fn citations(&self, answer: &str) -> Citations {
         let mut citations = Citations::default();
-        for (start, _) in answer.match_indices('[') {
-            let payload = &answer[start + 1..];
+        for (start, prefix) in answer.match_indices("[@") {
+            let payload = &answer[start + prefix.len()..];
             if !payload.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 continue;
             }
             let Some((marker, after)) = payload.split_once(']') else {
                 citations
                     .invalid
-                    .push((format!("[{payload:.64}"), CitationError::Unfinished));
+                    .push((format!("[@{payload:.64}"), CitationError::Unfinished));
                 break;
             };
-            // Leave Markdown links and non-numeric labels alone.
-            if after.starts_with('(')
-                || marker.contains('[')
-                || marker.contains(char::is_alphabetic) && !marker.contains('#')
-            {
+            // Leave Markdown links alone.
+            if after.starts_with('(') {
                 continue;
             }
             match self.resolve(marker) {
-                Ok(citation) => citations.resolved.push((format!("[{marker}]"), citation)),
-                Err(reason) => citations.invalid.push((format!("[{marker:.64}]"), reason)),
+                Ok(citation) => citations.resolved.push((format!("[@{marker}]"), citation)),
+                Err(reason) => citations.invalid.push((format!("[@{marker:.64}]"), reason)),
             }
         }
         citations
@@ -1129,16 +1131,19 @@ mod tests {
         let items = from_messages(
             &[
                 tool_result,
-                Message::assistant("[link](https://example.org) [1#1][1#2][1#3]"),
+                Message::assistant("[link](https://example.org) [@1#1][@1#2][@1#3]"),
             ],
             0,
         );
         let answer = &items[1];
-        assert_eq!(answer.text, "[link](https://example.org) [1#1][1#2][1#3]");
+        assert_eq!(
+            answer.text,
+            "[link](https://example.org) [@1#1][@1#2][@1#3]"
+        );
         let expected = [
-            ("[1#1]", "Café. 東京!"),
-            ("[1#2]", "![alt](figure)"),
-            ("[1#3]", "After."),
+            ("[@1#1]", "Café. 東京!"),
+            ("[@1#2]", "![alt](figure)"),
+            ("[@1#3]", "After."),
         ];
         assert_eq!(answer.answer_citations.len(), expected.len());
         for ((marker, item), (key, expected)) in answer.answer_citations.iter().zip(expected) {

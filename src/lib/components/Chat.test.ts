@@ -210,9 +210,9 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [103#108] |',
+						text: '| Item | Evidence |\n| --- | --- |\n| Drainage | [@103#108] |',
 						answer_citations: [
-							['[103#108]', { citation, text: 'an additional $4.2 million' }],
+							['[@103#108]', { citation, text: 'an additional $4.2 million' }],
 						],
 					}),
 				],
@@ -243,8 +243,8 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: 'The file says [103#108]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
-						answer_citations: [['[103#108]', { citation, text }]],
+						text: 'The file says [@103#108]. [Unsafe link](javascript:untrusted) <img src="https://example.com/image.jpg">',
+						answer_citations: [['[@103#108]', { citation, text }]],
 					}),
 				],
 			},
@@ -272,16 +272,17 @@ describe('Chat', () => {
 				conversations: [{ id: 'c1', title: 'Existing chat' }],
 				transcript: [
 					item('1-0', 'assistant_text', {
-						text: 'See [7][4#5]. Again [7]. [7](https://example.org)',
+						text: '“See [7] and [4#5].” [@7][@4#5]. Again [@7]. [7](https://example.org)',
 						answer_citations: [
-							['[7]', { citation: document }],
-							['[4#5]', { citation, text: 'Drainage' }],
-							['[7]', { citation: document }],
+							['[@7]', { citation: document }],
+							['[@4#5]', { citation, text: 'Drainage' }],
+							['[@7]', { citation: document }],
 						],
 					}),
 				],
 			},
 		);
+		expect(screen.getByText(/“See \[7\] and \[4#5\]\.”/)).toBeVisible();
 		const link = screen.getByRole('link', { name: '[1]' });
 		expect(link).toHaveAttribute(
 			'href',
@@ -305,8 +306,8 @@ describe('Chat', () => {
 	it('numbers text and figure citations across answer blocks and resets for the next answer', async () => {
 		const { citation } = evidenceRef({ end_byte: 108 });
 		const answer = item('1-0', 'assistant_text', {
-			text: 'The report describes drainage. [4#5]',
-			answer_citations: [['[4#5]', { citation, text: 'Drainage' }]],
+			text: 'The report describes drainage. [@4#5]',
+			answer_citations: [['[@4#5]', { citation, text: 'Drainage' }]],
 		});
 		await renderChat(
 			'numbered-citations',
@@ -318,10 +319,10 @@ describe('Chat', () => {
 					answer,
 					item('1-1', 'reasoning', { text: 'Looking at the diagram' }),
 					item('2-0', 'assistant_text', {
-						text: 'It includes a diagram (`[103#108]`).',
+						text: 'It includes a diagram (`[@103#108]`).',
 						answer_citations: [
 							[
-								'[103#108]',
+								'[@103#108]',
 								{
 									citation: { ...citation, start_byte: 200, end_byte: 219 },
 									text: '![Diagram](map.png)',

@@ -272,7 +272,7 @@ impl FindInDocument {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct FindArgs {
     /// Document number from a browse or search result in this conversation.
-    /// Use `2` for `[2]` or `<source id="2" ...>`.
+    /// Use `2` for `[@2]` or `<source id="2" ...>`.
     pub document: usize,
     /// Keywords or a phrase in double quotes. As in `search_collection`, trailing keywords may be dropped.
     pub query: String,
@@ -361,7 +361,7 @@ impl ReadDocument {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ReadArgs {
     /// Document number from a browse or search result in this conversation.
-    /// Use `2` for `[2]` or `<source id="2" ...>`.
+    /// Use `2` for `[@2]` or `<source id="2" ...>`.
     pub document: usize,
     /// Starting byte. Omit to read from the beginning. Use a search or find result's
     /// `offset` to start at that passage, or a previous read's `next_offset` to continue.
@@ -437,8 +437,7 @@ impl ViewImage {
 /// Arguments of [`ViewImage`].
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ViewImageArgs {
-    /// Copy the marker immediately preceding `Image`, without brackets.
-    /// For example, for `[2#3] Image`, pass `"2#3"`.
+    /// Image identifier from a passage. For `[@2#3] Image`, pass `"2#3"`.
     pub image: String,
 }
 
